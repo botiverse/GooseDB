@@ -44,7 +44,7 @@ export interface WorkerEntry {
   last_heartbeat_ms: number;
   registered_at_ms: number;
   state: string;
-  generation: number;
+  generation: string;
   instance_id: number;
   cache?: CacheStats | null;
 }
