@@ -175,7 +175,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             },
         )
         .map_err(CliError::from_dataframe)?;
-        let local = LocalSql::new(&db)?;
+        let local = LocalSql::new(&db, memory_limit_bytes)?;
         local
             .session
             .set_stdin_available(cfg.script.is_some() && !cfg.sql_from_stdin);
@@ -220,6 +220,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
 }
 
 struct LocalSql {
+    memory_limit_bytes: Option<usize>,
     session: Session,
     baseline: WorkspaceSpec,
     catalog: Mutex<Option<(fastant::Instant, repl::CatalogSnapshot)>>,
@@ -227,11 +228,15 @@ struct LocalSql {
 }
 
 impl LocalSql {
-    fn new(db: &Arc<Database>) -> exn::Result<Arc<Self>, CliError> {
+    fn new(
+        db: &Arc<Database>,
+        memory_limit_bytes: Option<usize>,
+    ) -> exn::Result<Arc<Self>, CliError> {
         let session = db
             .session(Default::default())
             .map_err(CliError::from_dataframe)?;
         Ok(Arc::new(Self {
+            memory_limit_bytes,
             baseline: session.workspace(),
             session,
             catalog: Mutex::new(None),
@@ -250,6 +255,8 @@ impl LocalSql {
             }
             Ok(())
         };
+        check_interrupt()?;
+        crate::allocator::before_query(self.memory_limit_bytes);
         check_interrupt()?;
         let first_word = repl::first_sql_word(sql).unwrap_or_default();
         let plans = if explain && !first_word.eq_ignore_ascii_case("explain") {
@@ -485,7 +492,7 @@ impl Connection {
             prepare_local_warehouse(Some(target), true)?;
         }
         let db = Database::open(target, Default::default()).map_err(CliError::from_dataframe)?;
-        Ok(Self::local(LocalSql::new(&db)?, Some(target)))
+        Ok(Self::local(LocalSql::new(&db, None)?, Some(target)))
     }
 
     fn execute(
@@ -627,6 +634,7 @@ mod tests {
         let db = Database::open(warehouse, DatabaseOptions::default()).unwrap();
         let session = db.session(Default::default()).unwrap();
         LocalSql {
+            memory_limit_bytes: None,
             baseline: session.workspace(),
             session,
             next_query_id: AtomicU64::new(1),
