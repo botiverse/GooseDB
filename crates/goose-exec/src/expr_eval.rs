@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -41,7 +41,7 @@ use crate::error::ExecError;
 
 /// Exact identity for eager integer and decimal arithmetic within one batch and active mask.
 /// Logical expression equality also equates some differently typed expressions
-/// and can ignore the fallback name of a bound column in a legacy schema.
+/// and can ignore the name used to resolve a bound column against fields without IDs.
 #[stacksafe]
 pub(crate) fn same_fixed_point_operand(left: &Expr, right: &Expr) -> bool {
     let fixed = |dt: &DataType| dt.is_integer() || matches!(dt, DataType::Decimal(..));
@@ -848,7 +848,7 @@ mod arithmetic_tests {
     }
 
     #[test]
-    fn repeated_operands_preserve_legacy_column_resolution() {
+    fn repeated_operands_respect_names_in_schemas_without_ids() {
         let schema = Arc::new(Schema::new(vec![
             goose_ir::Field::new("a", DataType::Int64, false),
             goose_ir::Field::new("b", DataType::Int64, false),

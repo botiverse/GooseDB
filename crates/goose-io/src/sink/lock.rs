@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -38,7 +38,7 @@ use crate::opendal_store::redact_uri;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::RemoteCommitArtifacts;
 
-pub(super) const STAGING_DIR_PREFIX: &str = ".brisk-tmp-";
+pub(super) const STAGING_DIR_PREFIX: &str = ".goose-tmp-";
 
 /// Generates a unique run ID for staging directories and append-safe shard filenames.
 pub fn new_run_id() -> String {
@@ -199,7 +199,7 @@ pub(crate) fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoE
     let name = target
         .file_name()
         .ok_or_else(|| IoError::internal("Sink target must name a file or directory"))?;
-    let mut lock_name = std::ffi::OsString::from(".brisk-lock-");
+    let mut lock_name = std::ffi::OsString::from(".goose-lock-");
     lock_name.push(name);
     std::fs::create_dir_all(parent)
         .map_err(|e| IoError::internal(format!("Failed to create {}: {e}", parent.display())))?;
@@ -321,7 +321,7 @@ pub(super) fn remote_single_file_staging_prefix(
         .rsplit_once('/')
         .ok_or_else(|| IoError::invalid_sql("A remote single-file sink needs an object key"))?;
     Ok(format!(
-        "{scheme}://{parent}/.brisk-staged-{run_id}-{file}-"
+        "{scheme}://{parent}/.goose-staged-{run_id}-{file}-"
     ))
 }
 
@@ -619,7 +619,7 @@ pub fn commit_custom_single_file(
             redact_uri(trimmed)
         ))));
     }
-    let prefix = format!("{scheme}://{parent}/.brisk-staged-");
+    let prefix = format!("{scheme}://{parent}/.goose-staged-");
     let mut staged_files = Vec::with_capacity(files.len());
     for mut file in files {
         let rel = Path::new(&file.relative_path);

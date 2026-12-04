@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -88,7 +88,7 @@ impl SinkFormat {
             "iceberg" => Self::Iceberg,
             "jsonl" | "ndjson" | "json" => Self::Jsonl,
             "csv" => Self::Csv,
-            "goose" | "brisk" => Self::Goose,
+            "goose" => Self::Goose,
             "memory" => Self::Memory,
             _ => return None,
         })

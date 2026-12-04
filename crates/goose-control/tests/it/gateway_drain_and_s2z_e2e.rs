@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -58,6 +58,7 @@ impl FullCoord {
         if let Some(tok) = auth_token {
             let opts = JobOptions {
                 auth: Some(BearerToken::new(tok.to_owned()).unwrap()),
+                cluster_auth: Some(BearerToken::new("worker-fixture".into()).unwrap()),
                 ..Default::default()
             };
             control = control
@@ -202,7 +203,7 @@ async fn health_probes_show_drain_and_worker_discovery_uses_auth() {
     );
     let boot = goose_control::discover_worker_bootstrap(
         std::slice::from_ref(&c.http_url),
-        Some("test-password"),
+        Some("worker-fixture"),
     )
     .await
     .unwrap();

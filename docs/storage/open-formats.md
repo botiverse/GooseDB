@@ -34,7 +34,7 @@ CREATE ICEBERG TABLE analytics.orders (
 WITH (FORMAT_VERSION = 3, COMPRESSION = 'snappy');
 ```
 
-- **Persisted options**: Stores `brisk.write.*` table properties (`profile`, `compression`, `column.<col>.encoding`, `column.<col>.compression`, sizing keys) across `INSERT` and `OPTIMIZE TABLE`.
+- **Persisted options**: Stores `goose.write.*` table properties (`profile`, `compression`, `column.<col>.encoding`, `column.<col>.compression`, sizing keys) across `INSERT` and `OPTIMIZE TABLE`.
 - **Pruning & deletes**: Prunes manifests/files (`identity`, `year`, `month`, `day`, `hour`, `bucket[N]`, `truncate[W]`) and lazily loads v2 positional/equality deletes and v3 Puffin Deletion Vectors (`PFA1` / `deletion-vector-v1`).
 - **Evolution & commits**: Maps `PARQUET:field_id` → `schema.name-mapping.default` → name (including nested `STRUCT`/`LIST`/`MAP` root/child field IDs and binary `Variant` groups; `Int32→Int64`, `Float32→Float64`, `Decimal`, `Utf8→Variant`), supports v3 `initial-default`/`write-default`, preserves `_row_id` / `_last_updated_sequence_number`, retries remote CAS commits up to 3 attempts, and preserves written data files on `ErrorIfExists` conflicts.
 

@@ -28,6 +28,6 @@ func main() {
 ```
 
 - **Typed decoding**: `INT64`/`UINT64` decode to `int64`/`uint64`, `DECIMAL(...)` returns exact `string`, and other numbers preserve `json.Number`.
-- **Jobs & cancellation**: `Submit` returns a `*Job` (`ID`, `State`, `Progress`, `Wait`, `Rows`, `Cancel`); `WithHTTPClient`/`WithWorkspace`/`WithHeaders` configure transport, UUID v4 `idempotency_key`, `X-Brisk-Coordinator-Id` pinning, and `ctx` cancellation.
+- **Jobs & cancellation**: `Submit` returns a `*Job` (`ID`, `State`, `Progress`, `Wait`, `Rows`, `Cancel`); `WithHTTPClient`/`WithWorkspace`/`WithHeaders` configure transport, UUID v4 `idempotency_key`, `X-Goose-Coordinator-Id` pinning, and `ctx` cancellation.
 
 Run `go test ./...` (`cargo build --bin goose` at repo root enables live coordinator integration tests).

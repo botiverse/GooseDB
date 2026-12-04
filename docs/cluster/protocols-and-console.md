@@ -4,9 +4,9 @@
 
 ## HTTP API (`/api/v1/jobs` Control & Data Planes)
 
-Limits: `256` connections, `15 s` I/O timeout, `64 KiB` headers, `16 MiB` body. JSON `POST` routes require `Content-Type: application/json` (`415`); duplicate `Host`/`Origin`/`Authorization`/`Content-Type`/`Content-Length`/`X-Brisk-Tenant*` headers return `400`; foreign `Origin` headers or DNS-rebinding loopback `Host` headers return `403`.
+Limits: `256` connections, `15 s` I/O timeout, `64 KiB` headers, `16 MiB` body. JSON `POST` routes require `Content-Type: application/json` (`415`); duplicate `Host`/`Origin`/`Authorization`/`Content-Type`/`Content-Length`/`X-Goose-Tenant*` headers return `400`; foreign `Origin` headers or DNS-rebinding loopback `Host` headers return `403`.
 
-When client auth is enabled, `/api/v1/*` and `/metrics` require `Authorization: Bearer <token>` (`401` with `WWW-Authenticate: Bearer` or `403` on missing scope), and worker routes accept only `--cluster-token-file`. Passing `X-Brisk-Tenant` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`) differing from the token tenant or `X-Brisk-Tenant-Weight` (`1..=10000`, default `100`) requires `cluster:admin` (`403` otherwise); unauthenticated loopback/`--insecure-no-auth` servers honor tenant headers directly.
+When client auth is enabled, `/api/v1/*` and `/metrics` require `Authorization: Bearer <token>` (`401` with `WWW-Authenticate: Bearer` or `403` on missing scope), and worker routes accept only `--cluster-token-file`. Passing `X-Goose-Tenant` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`) differing from the token tenant or `X-Goose-Tenant-Weight` (`1..=10000`, default `100`) requires `cluster:admin` (`403` otherwise); unauthenticated loopback/`--insecure-no-auth` servers honor tenant headers directly.
 
 | Method & Route | Plane | Scope / Auth | Purpose |
 | --- | --- | --- | --- |
@@ -33,7 +33,7 @@ When client auth is enabled, `/api/v1/*` and `/metrics` require `Authorization: 
 
 - **SQL jobs** execute semicolon-separated statements in order and return the last result. The coordinator checks access before starting a script that writes. Jobs reject empty input, session DDL (`ATTACH`, `DETACH`, `CREATE/DROP/SHOW SECRET`, `USE`, `SET`), and `TEMP TABLE` DDL.
 - **Request schema & quotas**: `{ sql, params?, idempotency_key?, wait_ms?, timeout_ms?, memory_limit?, max_scan_bytes?, limits?: { timeout_ms?, memory_limit?, max_scan_bytes? }, result_mode?, workspace? }`. Non-empty `workspace` requires `query:write`, applies ephemerally in memory (oversized results use `<scratch-dir>/results` or `memory://job_<id>.parquet`), and never persists secrets. Limits clamp to `min(server_default, principal_cap, request_limit)`; exceeding `max_concurrency` returns `429` (`quota_exceeded`, `Retry-After: 1`).
-- **Idempotency & progress**: `idempotency_key` binds to `(tenant_id, owner_subject, hash(sql, params, workspace_fingerprint, limits, result_mode))` (`409 cas_conflict` on mismatch). Responses set `X-Brisk-Coordinator-Id` and return `owner_subject`, `tenant_id`, `schema`, live `progress` (`phase`, `current_stage`/`total_stages`, `splits_done`/`splits_total`, `rows_scanned`, `bytes_scanned`, `estimated_scan_bytes`, `spilled_bytes`, `active_workers`), and `result` (`total_rows`, `total_bytes`, `chunk_count`, `preferred_chunk_rows: 65536`, `binary_encoding: "hex"`, `expires_at_ms`).
+- **Idempotency & progress**: `idempotency_key` binds to `(tenant_id, owner_subject, hash(sql, params, workspace_fingerprint, limits, result_mode))` (`409 cas_conflict` on mismatch). Responses set `X-Goose-Coordinator-Id` and return `owner_subject`, `tenant_id`, `schema`, live `progress` (`phase`, `current_stage`/`total_stages`, `splits_done`/`splits_total`, `rows_scanned`, `bytes_scanned`, `estimated_scan_bytes`, `spilled_bytes`, `active_workers`), and `result` (`total_rows`, `total_bytes`, `chunk_count`, `preferred_chunk_rows: 65536`, `binary_encoding: "hex"`, `expires_at_ms`).
 
 ### Data-Plane Negotiation (`/results`)
 
@@ -45,7 +45,7 @@ Python remote `sql()` opens the live Arrow cursor. Use `submit()` to retain the 
 
 | `Accept` Header | Format & Lossless Types |
 | --- | --- |
-| `application/vnd.apache.arrow.stream` (default / `*/*`) | Arrow IPC Stream preserving `Decimal`, `TimestampMicros`, `Date32`, `UInt64`, `Binary`, `brisk.variant_json`, duplicate names, 0-row schemas |
+| `application/vnd.apache.arrow.stream` (default / `*/*`) | Arrow IPC Stream preserving `Decimal`, `TimestampMicros`, `Date32`, `UInt64`, `Binary`, `goose.variant_json`, duplicate names, 0-row schemas |
 | `application/x-ndjson` | Streaming NDJSON; `Int64`/`UInt64` beyond `±(2^53 - 1)` and `Decimal` as decimal strings, `Binary` as hex (repeated columns add `_2`, skipping existing names: `a, a, a_2, a` → `a, a_3, a_2, a_4`) |
 | `text/csv` / `text/tab-separated-values` | RFC 4180 CSV or escaped TSV |
 | `application/json` | `{ chunk_index, chunk_count, row_count, rows: [[...], ...] }` with identical string/hex encoding |

@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,29 +44,6 @@ pub(crate) struct ResolvedWorkerConfig {
     pub(crate) shuffle_inbox_limit_bytes: Option<usize>,
     pub(crate) idle_exit: Option<Duration>,
     drain_timeout: Duration,
-}
-
-pub(crate) fn resolve_worker_token(
-    args: &WorkerArgs,
-    file: &ServerConfigFile,
-) -> exn::Result<Option<String>, CliError> {
-    if let Some(cluster) =
-        config::cluster_credential(args.cluster_token_file.as_deref(), &file.auth)?
-    {
-        return Ok(Some(cluster));
-    }
-    let token = config::resolve_bearer_credential(
-        args.token.as_deref(),
-        args.token_file.as_deref(),
-        || file.auth_credential(),
-    )?;
-    if token
-        .as_deref()
-        .is_some_and(|s| !goose_io::auth::valid_bearer(s))
-    {
-        return Err(CliError::auth_required("Invalid worker credential").into());
-    }
-    Ok(token)
 }
 
 pub(crate) fn resolve_worker_config(
@@ -134,7 +111,8 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
     let scope = goose_io::caching::worker_cache_scope(&wid);
     open_cache(&resolved.cache, &scope).await?;
 
-    let coord_token = resolve_worker_token(&args, &server_file)?;
+    let coord_token =
+        config::cluster_credential(args.cluster_token_file.as_deref(), &server_file.auth)?;
     let endpoint = explicit_url
         .ok_or_else(|| CliError::invalid_arg("Missing required --join <coordinator_http_url>"))?;
     let seed_urls = goose_control::parse_coordinator_urls(&endpoint);

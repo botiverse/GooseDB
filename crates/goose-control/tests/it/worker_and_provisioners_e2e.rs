@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -138,7 +138,7 @@ async fn distributed_ctas_and_full_outer_join_use_object_store_shuffle() {
     .with_job_store(
         Arc::new(MemoryJobStore::new(64)),
         JobOptions {
-            auth: Some(BearerToken::new(token_str.into()).unwrap()),
+            cluster_auth: Some(BearerToken::new(token_str.into()).unwrap()),
             ..Default::default()
         },
     )

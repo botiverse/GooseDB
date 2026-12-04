@@ -1,4 +1,4 @@
-# Copyright 2026 Brisk Developers
+# Copyright 2026 GooseDB Developers
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -97,19 +97,13 @@ class Progress(C.Structure):
     _fields_ = [("struct_size", C.c_uint32), ("phase", C.c_uint32)] + [
         (key, C.c_uint64) for key in (
             "current_stage", "total_stages", "splits_done", "splits_total",
-            "rows_scanned", "bytes_scanned", "spilled_bytes",
+            "rows_scanned", "bytes_scanned", "spilled_bytes", "remaining_table_bytes",
         )
     ]
 
 
-class BindingProgress(Progress):
-    _fields_ = [("remaining_table_bytes", C.c_uint64)]
-
-
 def _library_path() -> Path:
     override = os.environ.get("GOOSE_LIB_PATH")
-    if override is None and os.environ.get("BRISK_LIB_PATH"):
-        raise GooseError("Replace BRISK_LIB_PATH with GOOSE_LIB_PATH pointing to the new Goose shared library")
     if override is not None:
         if not override:
             raise GooseError("GOOSE_LIB_PATH is empty")

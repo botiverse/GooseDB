@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -95,6 +95,16 @@ impl Drop for InvalidateCacheLease<'_> {
             Self::Prefix(key) => crate::caching::invalidate_process_cache_version_prefix(key),
         }
     }
+}
+
+pub(crate) fn read_limit_scope(uri: &str) -> exn::Result<String, IoError> {
+    let scope = parse_location(uri)?.base_uri;
+    if scope.is_empty() {
+        exn::bail!(IoError::invalid_sql(
+            "A per-store read limit requires a remote storage location"
+        ));
+    }
+    Ok(scope)
 }
 
 enum ResolvedTarget {
@@ -301,6 +311,7 @@ pub struct OpenDalObjectStore {
     client: Client,
     operators: Mutex<HashMap<OperatorCacheKey, Operator>>,
     metrics: Arc<ObjectStoreMetrics>,
+    wire_reads: Arc<crate::object_store::WireReads>,
 }
 
 impl std::fmt::Debug for OpenDalObjectStore {
@@ -336,6 +347,7 @@ impl OpenDalObjectStore {
             client: io.http_client(crate::HttpUrlPolicy::default(), true),
             operators: Mutex::new(HashMap::new()),
             metrics: Arc::new(ObjectStoreMetrics::new()),
+            wire_reads: io.wire_reads.clone(),
         }
     }
 
@@ -607,9 +619,8 @@ impl OpenDalObjectStore {
             .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let transport = transport::ScheduledTransport::new(
             op.context().http_transport().clone(),
-            self.queue.clone(),
-            self.slots.clone(),
-            self.metrics.clone(),
+            self,
+            &parsed.base_uri,
             probe_allowed.clone(),
             expiry,
         );
@@ -636,12 +647,19 @@ impl OpenDalObjectStore {
         url: &str,
         bytes: u64,
     ) -> exn::Result<crate::io_scheduler::ObjectIoPermit, IoError> {
+        let budget = crate::object_store::query_scan();
+        let limits = if budget.read_limits().is_some() {
+            budget.read_limiters(&read_limit_scope(url)?)
+        } else {
+            Default::default()
+        };
         let mut permit = crate::io_scheduler::acquire_wire(
             &self.queue,
             &self.slots,
             &goose_ir::TenantTag::current(),
             bytes,
             crate::io_scheduler::inherited_read(&self.queue).as_deref(),
+            &limits,
         )
         .await;
         self.credentials.lookup_location_now(url)?;
@@ -656,7 +674,11 @@ impl OpenDalObjectStore {
     ) -> exn::Result<DirectReadPermit<'_>, IoError> {
         let permit = self.direct_permit(url, bytes).await?;
         Ok(DirectReadPermit {
-            _inflight: self.metrics.enter_inflight(),
+            _inflight: crate::object_store::InflightGuard::wire(
+                self.metrics.as_ref(),
+                &self.wire_reads,
+                (bytes != 0).then_some(bytes),
+            ),
             permit,
         })
     }
@@ -725,7 +747,7 @@ impl OpenDalObjectStore {
         let context = format!("HTTP size probe failed for '{}'", redact_uri(url));
         let (response, _permit) =
             send_admitted(req, &context, true, transient_direct_status, || {
-                self.direct_permit(url, 1)
+                self.direct_read_permit(url, 1)
             })
             .await?;
         let range = response

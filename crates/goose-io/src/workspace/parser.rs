@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -364,7 +364,7 @@ pub(super) fn parse(
                 let kind = p.advance()?.text.to_ascii_lowercase();
                 let mut uri = p.string()?;
                 if p.base_dir.is_some()
-                    && matches!(kind.as_str(), "goose" | "brisk" | "directory")
+                    && matches!(kind.as_str(), "goose" | "directory")
                     && !crate::is_remote_uri(&uri)
                     && !crate::is_sample_uri(&uri)
                     && !uri

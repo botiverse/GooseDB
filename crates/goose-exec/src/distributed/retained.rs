@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -588,7 +588,7 @@ mod tests {
             .unwrap()
             .path()
             .extension()
-            .is_some_and(|ext| ext == "brkf")));
+            .is_some_and(|ext| ext == "gsf")));
         inbox.clear(1).unwrap();
         retained.clear(1);
         assert_eq!(pool.reserved_bytes(), 0);

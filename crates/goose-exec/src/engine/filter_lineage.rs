@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -857,9 +857,9 @@ mod tests {
             let mut wire = BufWriter::new();
             encode_physical_plan(&mut wire, &plan);
             let mut restored = decode_physical_plan(&mut BufReader::new(&wire.buf)).unwrap();
-            let mut legacy = BufWriter::new();
-            encode_physical_plan(&mut legacy, &restored);
-            assert_eq!(wire.buf, legacy.buf);
+            let mut reencoded = BufWriter::new();
+            encode_physical_plan(&mut reencoded, &restored);
+            assert_eq!(wire.buf, reencoded.buf);
             assert!(!restored.display_tree().contains("build=left"));
             crate::planner::build_side::prepare(&mut restored, &catalog);
             assert_eq!(plan.display_tree(), restored.display_tree());

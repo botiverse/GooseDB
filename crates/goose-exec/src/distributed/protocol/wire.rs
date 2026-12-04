@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -429,11 +429,6 @@ pub enum WireMessage {
         bucket_id: u16,
         chunk_bytes: Vec<u8>,
     },
-    OpenBudgetedJob {
-        job_id: u64,
-        worker: String,
-        endpoint: ScanCreditEndpoint,
-    },
     ChargeScanBytes {
         job_id: u64,
         worker: String,
@@ -441,6 +436,8 @@ pub enum WireMessage {
     },
     OpenJob {
         job_id: u64,
+        scan_credit: Option<(String, ScanCreditEndpoint)>,
+        read_limits: goose_vector::ReadLimits,
     },
     CancelJob {
         job_id: u64,
@@ -871,6 +868,37 @@ fn read_outgoing_exchange(
     })
 }
 
+fn write_read_limits(w: &mut BufWriter, limits: &goose_vector::ReadLimits) {
+    w.u32(limits.max_inflight.map_or(0, |n| n.get()));
+    w.u32(limits.stores.len() as u32);
+    for (store, cap) in &limits.stores {
+        w.str(store);
+        w.u32(cap.get());
+    }
+}
+
+fn read_limits(r: &mut BufReader<'_>) -> exn::Result<goose_vector::ReadLimits, DistributedError> {
+    use std::num::NonZeroU32;
+    let max_inflight = NonZeroU32::new(r.u32()?);
+    let pairs = r.read_vec(|r| {
+        let name = r.str()?;
+        let cap = NonZeroU32::new(r.u32()?)
+            .ok_or_else(|| DistributedError::data_corruption("Invalid zero store limit"))?;
+        Ok((name, cap))
+    })?;
+    let count = pairs.len();
+    let limits = goose_vector::ReadLimits {
+        max_inflight,
+        stores: pairs.into_iter().collect(),
+    };
+    if limits.is_empty() || count != limits.stores.len() {
+        exn::bail!(DistributedError::data_corruption(
+            "Invalid query read limits"
+        ));
+    }
+    Ok(limits)
+}
+
 fn write_credit_endpoint(w: &mut BufWriter, endpoint: &ScanCreditEndpoint) {
     w.str(&endpoint.addr);
     w.u64(endpoint.instance);
@@ -957,7 +985,7 @@ fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedE
 }
 
 /// Packed attempt replay requires readers that understand its durable index.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 1;
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1174,16 +1202,6 @@ impl WireMessage {
                 w.u16(*bucket_id);
                 w.bytes(chunk_bytes);
             }
-            WireMessage::OpenBudgetedJob {
-                job_id,
-                worker,
-                endpoint,
-            } => {
-                w.u8(63);
-                w.u64(*job_id);
-                w.str(worker);
-                write_credit_endpoint(&mut w, endpoint);
-            }
             WireMessage::ChargeScanBytes {
                 job_id,
                 worker,
@@ -1194,9 +1212,21 @@ impl WireMessage {
                 w.str(worker);
                 w.u64(*bytes);
             }
-            WireMessage::OpenJob { job_id } => {
+            WireMessage::OpenJob {
+                job_id,
+                scan_credit,
+                read_limits,
+            } => {
                 w.u8(24);
                 w.u64(*job_id);
+                w.write_opt(scan_credit.as_ref(), |w, (worker, endpoint)| {
+                    w.str(worker);
+                    write_credit_endpoint(w, endpoint);
+                });
+                w.write_opt(
+                    (!read_limits.is_empty()).then_some(read_limits),
+                    write_read_limits,
+                );
             }
             WireMessage::CancelJob { job_id } => {
                 w.u8(23);
@@ -1504,7 +1534,11 @@ impl WireMessage {
                 bucket_id: r.u16()?,
                 chunk_bytes: r.bytes()?,
             }),
-            24 => Ok(WireMessage::OpenJob { job_id: r.u64()? }),
+            24 => Ok(WireMessage::OpenJob {
+                job_id: r.u64()?,
+                scan_credit: r.read_opt(|r| Ok((r.str()?, read_credit_endpoint(r)?)))?,
+                read_limits: r.read_opt(read_limits)?.unwrap_or_default(),
+            }),
             23 => Ok(WireMessage::CancelJob { job_id: r.u64()? }),
             2 => Ok(WireMessage::PushShuffleAck),
             Self::RESULT_BATCH_TAG => Ok(Self::StageResultBatch {
@@ -1553,11 +1587,6 @@ impl WireMessage {
                     tenant: tail.tenant,
                 })
             }
-            63 => Ok(WireMessage::OpenBudgetedJob {
-                job_id: r.u64()?,
-                worker: r.str()?,
-                endpoint: read_credit_endpoint(&mut r)?,
-            }),
             64 => Ok(WireMessage::ChargeScanBytes {
                 job_id: r.u64()?,
                 worker: r.str()?,

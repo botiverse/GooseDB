@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -2509,7 +2509,7 @@ mod tests {
         let cache = CachingObjectStore::open(&dir, &test_cache_settings(), inner.clone())
             .await
             .unwrap();
-        let key = "s3://fixture/db.BriSK?tag=fixture";
+        let key = "s3://fixture/db.GooSE?tag=fixture";
         for version in [1, 2] {
             inner.version.store(version, Ordering::Relaxed);
             assert_eq!(

@@ -46,7 +46,7 @@ import type {
 } from "./types";
 
 const PALETTE_KEY = "goose_console_palette";
-const TABS_KEY = "brisk_console_sql_tabs";
+const TABS_KEY = "goose_console_sql_tabs";
 
 const PAGE_TITLES: Record<PageId, { title: string; crumb: string }> = {
   overview: { title: "Overview", crumb: "coordinator posture, workers & recent queries" },

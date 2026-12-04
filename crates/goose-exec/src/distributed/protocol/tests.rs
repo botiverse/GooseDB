@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -21,6 +21,15 @@ use crate::ProfileOperatorKind;
 use crate::ProfileRuntimeFilterMeta;
 
 #[test]
+fn optional_fields_reject_invalid_presence_bytes() {
+    for tag in [2, 255] {
+        let bytes = [tag, 42];
+        let mut reader = BufReader::new(&bytes);
+        assert!(reader.read_opt(BufReader::u8).is_err());
+    }
+}
+
+#[test]
 fn owned_committed_response_keeps_its_socket_buffer_through_forwarding() {
     let frame = vec![60, 3, 0, 0, 0, 11, 13, 17];
     let original_body = frame[5..].as_ptr();
@@ -34,7 +43,7 @@ fn owned_committed_response_keeps_its_socket_buffer_through_forwarding() {
 }
 
 #[test]
-fn builtin_sink_formats_keep_the_legacy_wire_layout() {
+fn builtin_sink_formats_roundtrip_the_version_one_wire_layout() {
     use goose_ir::SinkFormat;
     use goose_ir::SinkSpec;
     use goose_ir::SinkWriteMode;
@@ -443,7 +452,7 @@ mod scan_projection_tests {
     }
 
     #[test]
-    fn null_safe_join_wire_preserves_legacy_and_extended_tags() {
+    fn hash_join_uses_one_tag_for_all_null_equality_modes() {
         use goose_ir::binary;
         use goose_ir::lit;
         use goose_ir::BinaryOp;
@@ -456,7 +465,7 @@ mod scan_projection_tests {
                 schema: Schema::empty(),
             })
         };
-        for (flags, tag) in [(Vec::new(), 6), (vec![false], 6), (vec![true], 25)] {
+        for flags in [Vec::new(), vec![false], vec![true]] {
             let plan = PhysicalPlan::HashJoin {
                 build_side: Default::default(),
                 left: empty(),
@@ -470,11 +479,11 @@ mod scan_projection_tests {
                 )))),
                 schema: Schema::empty(),
                 output_projection: None,
-                null_equals_null: flags,
+                null_equals_null: flags.clone(),
             };
             let mut w = BufWriter::new();
             encode_physical_plan(&mut w, &plan);
-            assert_eq!(w.buf[0], tag);
+            assert_eq!(w.buf[0], 6);
             let decoded = decode_physical_plan(&mut BufReader::new(&w.buf)).unwrap();
             let PhysicalPlan::HashJoin {
                 null_equals_null,
@@ -484,18 +493,15 @@ mod scan_projection_tests {
             else {
                 panic!("expected decoded HashJoin");
             };
-            assert_eq!(
-                null_equals_null,
-                if tag == 25 { vec![true] } else { Vec::new() }
-            );
+            assert_eq!(null_equals_null, flags);
             assert!(
                 matches!(filter, Some(Expr::Try(ref inner)) if matches!(inner.as_ref(),
                     Expr::BinaryExpr { op: BinaryOp::IsDistinctFrom, .. }
                 ))
             );
-            if tag == 25 {
+            if !flags.is_empty() {
                 let last = w.buf.len() - 1;
-                w.buf[last] = 0;
+                w.buf[last - 4] = 2;
                 assert!(decode_physical_plan(&mut BufReader::new(&w.buf)).is_err());
             }
         }
@@ -814,5 +820,47 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
         .unwrap();
         assert_eq!(rf.eval_on_vector(&keys, None).active_count(), 3);
         assert_eq!(rf.is_exact(), last != i64::MAX);
+    }
+}
+
+#[test]
+fn worker_open_encodes_read_caps_only_when_configured() {
+    for cap in [None, std::num::NonZeroU32::new(2)] {
+        let limits = goose_vector::ReadLimits {
+            max_inflight: cap,
+            stores: cap
+                .into_iter()
+                .map(|n| ("s3://events".to_owned(), n))
+                .collect(),
+        };
+        for scan_credit in [
+            None,
+            Some((
+                "a".into(),
+                ScanCreditEndpoint {
+                    addr: "127.0.0.1:1".into(),
+                    instance: 7,
+                },
+            )),
+        ] {
+            let message = WireMessage::OpenJob {
+                job_id: 19,
+                read_limits: limits.clone(),
+                scan_credit,
+            };
+            let bytes = message.encode();
+            assert_eq!(bytes[0], 24);
+            for unused_tag in [63, 79, 80] {
+                let mut unsupported = bytes.clone();
+                unsupported[0] = unused_tag;
+                assert!(WireMessage::decode(&unsupported).is_err());
+            }
+            let decoded = WireMessage::decode(&bytes).unwrap();
+            assert_eq!(decoded.encode(), bytes);
+            let WireMessage::OpenJob { read_limits, .. } = decoded else {
+                panic!("expected an open job")
+            };
+            assert_eq!(read_limits, limits);
+        }
     }
 }

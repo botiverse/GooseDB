@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,8 +18,8 @@
 //! - Zero-copy buffer export for flat primitive Goose vectors (`AlignedBuffer<T>` kept alive until
 //!   the consumer invokes `ArrowArray::release`).
 //! - Encodes `DataType::Variant` as UTF-8 JSON (`u`/`U`) carrying Arrow schema extension metadata
-//!   `ARROW:extension:name = brisk.variant_json` for Arrow C host applications, and decodes
-//!   `brisk.variant_json` columns back into `FlatVector::Variant` on import.
+//!   `ARROW:extension:name = goose.variant_json` for Arrow C host applications, and decodes
+//!   `goose.variant_json` columns back into `FlatVector::Variant` on import.
 //! - Deterministic, leak-free `release` callbacks marking `release = None` after freeing resources.
 
 use std::os::raw::c_char;
@@ -52,7 +52,7 @@ pub const ARROW_FLAG_MAP_KEYS_SORTED: i64 = 4;
 /// Arrow schema extension metadata key & value used to round-trip Goose `Variant` columns
 /// across the Apache Arrow C Data Interface.
 pub const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
-pub const VARIANT_EXTENSION_NAME: &str = "brisk.variant_json";
+pub const VARIANT_EXTENSION_NAME: &str = "goose.variant_json";
 
 const ERRNO_EINVAL: c_int = 22;
 const ERRNO_EIO: c_int = 5;

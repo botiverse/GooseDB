@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -528,6 +528,14 @@ impl Session {
         // Progress, cancellation and the producer belong to one query generation.
         // Releasing an older handle therefore cannot cancel its successor.
         let state = Arc::new(QueryState::default());
+        let limits = ctx
+            .workspace()
+            .read_limits()
+            .map_err(DataFrameError::from_io)?;
+        state
+            .scans
+            .set_read_limits(limits)
+            .map_err(DataFrameError::from_io)?;
         let previous = std::mem::replace(
             &mut *self.state.lock().unwrap_or_else(|e| e.into_inner()),
             state.clone(),
@@ -1371,6 +1379,10 @@ mod tests {
             "",
             DatabaseOptions {
                 scratch_dir: Some(root.join("scratch")),
+                cache_settings: Some(goose_io::CacheSettings {
+                    cache_dir: Some(root.join("scratch").join("cache")),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -1415,6 +1427,10 @@ mod tests {
                 "",
                 DatabaseOptions {
                     scratch_dir: Some(dir.join(name)),
+                    cache_settings: Some(goose_io::CacheSettings {
+                        cache_dir: Some(dir.join(name).join("cache")),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
             )

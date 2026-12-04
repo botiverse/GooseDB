@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -113,7 +113,7 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
                 .await
                 .unwrap();
             if path == "/api/v1/jobs" {
-                coordinator = r.headers.get("x-brisk-coordinator-id").cloned();
+                coordinator = r.headers.get("x-goose-coordinator-id").cloned();
                 assert!(coordinator.is_some());
             }
             assert_eq!(r.status, if path.starts_with("/api") { 401 } else { 200 });
@@ -551,7 +551,7 @@ async fn result_formats_and_workspace_bound_retries() {
     let auth = ("Authorization", "Bearer test-only");
     let arrow = http_request("GET", &url, None, &[auth]).await.unwrap();
     assert_eq!(
-        arrow.headers["x-brisk-coordinator-id"],
+        arrow.headers["x-goose-coordinator-id"],
         job["coordinator_id"].as_str().unwrap()
     );
     assert_eq!(

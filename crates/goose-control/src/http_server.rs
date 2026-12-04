@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -227,7 +227,7 @@ async fn route_request(
     let is_job = req.path == "/api/v1/jobs" || req.path.starts_with("/api/v1/jobs/");
     let response = route_with_cors(req, local, control).await;
     if is_job {
-        response.with_header("X-Brisk-Coordinator-Id", &control.jobs.coordinator_id)
+        response.with_header("X-Goose-Coordinator-Id", &control.jobs.coordinator_id)
     } else {
         response
     }
@@ -241,7 +241,7 @@ async fn route_with_cors(
     let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
     let internal = req.path.starts_with("/api/v1/internal/worker/");
     let public_without_auth = if internal {
-        control.jobs.options.cluster_credential().is_none()
+        control.jobs.options.cluster_auth.is_none()
     } else {
         !control.jobs.options.requires_auth()
     };
@@ -282,11 +282,11 @@ async fn route_with_cors(
         response
             .with_header("Access-Control-Allow-Origin", origin)
             .with_header("Vary", "Origin")
-            .with_header("Access-Control-Expose-Headers", "X-Brisk-Coordinator-Id")
+            .with_header("Access-Control-Expose-Headers", "X-Goose-Coordinator-Id")
             .with_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             .with_header(
                 "Access-Control-Allow-Headers",
-                "Authorization, Content-Type, X-Brisk-Tenant, X-Brisk-Tenant-Weight, X-Brisk-Timeout-Ms",
+                "Authorization, Content-Type, X-Goose-Tenant, X-Goose-Tenant-Weight, X-Goose-Timeout-Ms",
             )
     } else {
         response
@@ -299,7 +299,8 @@ async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane
     let internal = req.path.starts_with("/api/v1/internal/worker/");
     let principal = if internal {
         options
-            .cluster_credential()
+            .cluster_auth
+            .as_ref()
             .map_or(!options.requires_auth(), |token| token.authenticate(header))
             .then(|| (goose_io::auth::Principal::operator(), None))
     } else if req.path.starts_with("/api/v1/") || req.path == "/metrics" {
@@ -341,10 +342,10 @@ async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane
         );
     }
     let mut tenant = control.tenant();
-    let explicit_tenant = req.headers.get("x-brisk-tenant").map(String::as_str);
+    let explicit_tenant = req.headers.get("x-goose-tenant").map(String::as_str);
     if req.path.starts_with("/api/v1/") {
         let id = explicit_tenant;
-        let weight = req.headers.get("x-brisk-tenant-weight").map(String::as_str);
+        let weight = req.headers.get("x-goose-tenant-weight").map(String::as_str);
         if options.requires_auth()
             && !principal.scopes.contains("cluster:admin")
             && (id.is_some_and(|id| id != principal.tenant) || weight.is_some())
@@ -414,10 +415,10 @@ async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane
     if req.path.starts_with("/api/v1/") {
         if req
             .headers
-            .get("x-brisk-timeout-ms")
+            .get("x-goose-timeout-ms")
             .is_some_and(|raw| raw.parse::<u64>().is_err())
         {
-            return HttpOut::error(&ControlError::invalid_sql("Invalid X-Brisk-Timeout-Ms"));
+            return HttpOut::error(&ControlError::invalid_sql("Invalid X-Goose-Timeout-Ms"));
         }
         if req
             .query
@@ -603,7 +604,7 @@ fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, HttpOut>
 fn request_timeout_ms(req: &ParsedHttpRequest, body: Option<u64>) -> Option<u64> {
     let header = req
         .headers
-        .get("x-brisk-timeout-ms")
+        .get("x-goose-timeout-ms")
         .and_then(|v| v.parse::<u64>().ok());
     header.into_iter().chain(body).min()
 }
@@ -730,28 +731,38 @@ mod deadline_tests {
                 Arc::new(crate::MemoryJobStore::new(4)),
                 crate::JobOptions {
                     auth: Some(crate::BearerToken::new("fixture".into()).unwrap()),
+                    cluster_auth: Some(crate::BearerToken::new("worker-fixture".into()).unwrap()),
                     ..Default::default()
                 },
             )
             .unwrap();
-        for (method, path, extra, status) in [
-            ("POST", "/api/v1/jobs", None, 415),
+        for (method, path, credential, extra, status) in [
+            ("POST", "/api/v1/jobs", "fixture", None, 415),
             (
                 "DELETE",
                 "/api/v1/jobs/1",
+                "fixture",
                 Some(("origin", "https://ui.invalid")),
                 403,
             ),
             (
                 "POST",
                 "/api/v1/internal/worker/test/drain",
+                "worker-fixture",
                 Some(("content-type", "text/plain")),
                 415,
+            ),
+            (
+                "POST",
+                "/api/v1/internal/worker/test/drain",
+                "fixture",
+                None,
+                401,
             ),
         ] {
             let mut headers = HashMap::from([
                 ("host".into(), "localhost".into()),
-                ("authorization".into(), "Bearer fixture".into()),
+                ("authorization".into(), format!("Bearer {credential}")),
             ]);
             if let Some((key, value)) = extra {
                 headers.insert(key.into(), value.into());
@@ -789,7 +800,7 @@ mod deadline_tests {
                 "POST",
                 "/api/v1/jobs",
                 HashMap::new(),
-                HashMap::from([("x-brisk-timeout-ms".into(), "invalid".into())]),
+                HashMap::from([("x-goose-timeout-ms".into(), "invalid".into())]),
             ),
             &control,
         )
@@ -820,8 +831,8 @@ mod deadline_tests {
                 query: Default::default(),
                 headers: HashMap::from([
                     ("authorization".into(), "Bearer fixture".into()),
-                    ("x-brisk-tenant".into(), id.into()),
-                    ("x-brisk-tenant-weight".into(), weight.into()),
+                    ("x-goose-tenant".into(), id.into()),
+                    ("x-goose-tenant-weight".into(), weight.into()),
                 ]),
                 body: serde_json::to_vec(&body).unwrap(),
                 keep_alive: false,
@@ -830,7 +841,7 @@ mod deadline_tests {
         tables.method = "GET".into();
         tables
             .headers
-            .insert("x-brisk-timeout-ms".into(), "0".into());
+            .insert("x-goose-timeout-ms".into(), "0".into());
         let response = test_request(tables, &secured).await;
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["error_code"],
@@ -903,7 +914,7 @@ mod deadline_tests {
     async fn duplicate_tenant_headers_are_bad_requests() {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        for name in ["X-Brisk-Tenant", "X-Brisk-Tenant-Weight"] {
+        for name in ["X-Goose-Tenant", "X-Goose-Tenant-Weight"] {
             let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
                 .await
                 .unwrap();
@@ -1002,7 +1013,7 @@ mod deadline_tests {
             .contains(&("Vary".into(), "Origin".into())));
         assert!(response.extra_headers.contains(&(
             "Access-Control-Expose-Headers".into(),
-            "X-Brisk-Coordinator-Id".into()
+            "X-Goose-Coordinator-Id".into()
         )));
         assert!(response.extra_headers.contains(&(
             "Access-Control-Allow-Origin".into(),
@@ -1091,7 +1102,7 @@ mod deadline_tests {
             path: String::new(),
 
             query: Default::default(),
-            headers: HashMap::from([("x-brisk-timeout-ms".into(), "7".into())]),
+            headers: HashMap::from([("x-goose-timeout-ms".into(), "7".into())]),
             body: vec![],
             keep_alive: false,
         };

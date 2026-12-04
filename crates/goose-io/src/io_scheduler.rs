@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,6 +29,7 @@ pub(crate) enum ObjectIoPermit {
 pub(crate) struct HostTransfer {
     _slot: OwnedSemaphorePermit,
     weighted: WeightedIoPermit<'static>,
+    _read_limits: [Option<WeightedIoPermit<'static>>; 2],
 }
 
 impl ObjectIoPermit {
@@ -88,7 +89,26 @@ pub(crate) async fn acquire_wire(
     tenant: &TenantTag,
     estimate: u64,
     inherited: Option<&AdmittedRead>,
+    limits: &[Option<Arc<WeightedIoLimiter>>; 2],
 ) -> ObjectIoPermit {
+    let mut read_permits = [None, None];
+    if limits.iter().any(Option::is_some) {
+        // Avoid holding a wrapper's pre-granted host credit while waiting on a query cap.
+        if let Some(parent) = inherited {
+            drop(
+                parent
+                    .credit
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take(),
+            );
+        }
+        for (permit, limit) in read_permits.iter_mut().zip(limits) {
+            if let Some(limit) = limit {
+                *permit = Some(limit.acquire_owned(tenant, estimate).await);
+            }
+        }
+    }
     let credit = if let Some(read) = inherited {
         let _child = read.children.clone().acquire_owned(1).await;
         read.credit.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -103,6 +123,7 @@ pub(crate) async fn acquire_wire(
     // rechecking the retry window, query deadline and delegated credentials.
     if let ObjectIoPermit::Host(Some(transfer)) = &mut permit {
         transfer.weighted.set_service(None);
+        transfer._read_limits = read_permits;
     }
     permit
 }
@@ -119,6 +140,7 @@ async fn acquire_host(
     weighted.set_service(Some(estimate));
     ObjectIoPermit::Host(Some(HostTransfer {
         weighted,
+        _read_limits: [None, None],
         _slot: slot,
     }))
 }
@@ -227,12 +249,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_saturated_bucket_leaves_room_for_other_stores_and_queries() {
+        let host = Arc::new(WeightedIoLimiter::new(3));
+        let slots = Arc::new(Semaphore::new(3));
+        let tag = TenantTag::default();
+        let query = Some(Arc::new(WeightedIoLimiter::new(2)));
+        let limited = [Some(Arc::new(WeightedIoLimiter::new(1))), query.clone()];
+        let other_store = [None, query];
+        let unrestricted = [None, None];
+        let first = acquire_wire(&host, &slots, &tag, 64, None, &limited).await;
+        let mut waiting = Box::pin(acquire_wire(&host, &slots, &tag, 64, None, &limited));
+        assert!(poll(waiting.as_mut()).is_pending());
+        let next = acquire_wire(&host, &slots, &tag, 64, None, &other_store).await;
+        let independent = acquire_wire(&host, &slots, &tag, 64, None, &unrestricted).await;
+        assert_eq!(host.available(), 0);
+        drop(first);
+        assert!(poll(waiting.as_mut()).is_ready());
+        drop((next, independent));
+        assert_eq!(host.available(), 3);
+    }
+
+    #[tokio::test]
+    async fn third_read_waits_and_cancelled_waiter_returns_its_bucket_permit() {
+        let host = Arc::new(WeightedIoLimiter::new(4));
+        let slots = Arc::new(Semaphore::new(4));
+        let tag = TenantTag::default();
+        let query = Arc::new(WeightedIoLimiter::new(2));
+        let bucket = Arc::new(WeightedIoLimiter::new(3));
+        let limits = [Some(bucket.clone()), Some(query.clone())];
+        let first = acquire_wire(&host, &slots, &tag, 1, None, &limits).await;
+        let second = acquire_wire(&host, &slots, &tag, 1, None, &limits).await;
+        let mut waiting = Box::pin(acquire_wire(&host, &slots, &tag, 1, None, &limits));
+        assert!(poll(waiting.as_mut()).is_pending());
+        assert_eq!(bucket.available(), 0);
+        drop(waiting);
+        assert_eq!(bucket.available(), 1);
+        drop((first, second));
+        assert_eq!(
+            (query.available(), bucket.available(), host.available()),
+            (2, 3, 4)
+        );
+    }
+
+    #[tokio::test]
     async fn wire_admission_only_charges_attempts_that_were_issued() {
         let queue = Arc::new(WeightedIoLimiter::new(1));
         let slots = Arc::new(Semaphore::new(1));
         let tag = TenantTag::default();
-        drop(acquire_wire(&queue, &slots, &tag, 8192, None).await);
-        let mut issued = acquire_wire(&queue, &slots, &tag, 8192, None).await;
+        drop(acquire_wire(&queue, &slots, &tag, 8192, None, &[None, None]).await);
+        let mut issued = acquire_wire(&queue, &slots, &tag, 8192, None, &[None, None]).await;
         issued.transferred(16384);
         drop(issued);
         let snapshot = &queue.snapshot()[0];

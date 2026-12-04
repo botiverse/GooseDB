@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -151,7 +151,13 @@ impl<'a> BufReader<'a> {
     }
 
     pub fn bool(&mut self) -> exn::Result<bool, DistributedError> {
-        Ok(self.u8()? != 0)
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(exn::Exn::new(DistributedError::data_corruption(
+                "Invalid boolean tag",
+            ))),
+        }
     }
 
     pub fn u16(&mut self) -> exn::Result<u16, DistributedError> {
@@ -236,7 +242,7 @@ impl<'a> BufReader<'a> {
         &mut self,
         decode: impl FnOnce(&mut Self) -> exn::Result<T, DistributedError>,
     ) -> exn::Result<Option<T>, DistributedError> {
-        if self.u8()? == 0 {
+        if !self.bool()? {
             Ok(None)
         } else {
             Ok(Some(decode(self)?))

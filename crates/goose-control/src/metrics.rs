@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -259,6 +259,39 @@ impl ControlPlane {
         ] {
             metric_header(&mut out, name, "counter", help);
             let _ = writeln!(out, "{name} {value}");
+        }
+        let reads = goose_io::IoGlobalContext::current().wire_reads.snapshot();
+        for (name, help, value) in [
+            (
+                "goose_object_read_inflight",
+                "Physical HTTP GET attempts from dispatch until release.",
+                u128::from(reads.active),
+            ),
+            (
+                "goose_object_read_peak_inflight",
+                "Peak concurrent physical GET attempts on this host.",
+                u128::from(reads.peak_active),
+            ),
+            (
+                "goose_object_read_inflight_bytes",
+                "Requested range bytes held by physical GET attempts with a known size.",
+                reads.requested_bytes,
+            ),
+            (
+                "goose_object_read_peak_inflight_bytes",
+                "Peak outstanding requested range bytes on this host.",
+                reads.peak_requested_bytes,
+            ),
+            (
+                "goose_object_read_inflight_unknown_size",
+                "Outstanding GET attempts without a bounded range.",
+                u128::from(reads.active_unknown_size),
+            ),
+        ] {
+            metric(&mut out, name, "gauge", help, value);
+        }
+        if let Some(p99) = reads.attempt_p99_us {
+            metric(&mut out, "goose_object_read_attempt_p99_microseconds", "gauge", "Nearest-rank p99 of the last 256 retired GET attempts, including errors and cancellations, excluding admission wait.", p99);
         }
         let queues = goose_io::IoGlobalContext::queue_snapshots();
         type QueueValue = fn(&goose_vector::io_scheduler::IoQueueSnapshot) -> u64;

@@ -4,8 +4,8 @@ target/
 *.log
 **/__pycache__/
 **/*.pyc
-**/.brisk-lock-*
-**/.brisk-tmp-*
+**/.goose-lock-*
+**/.goose-tmp-*
 **/.goose-commit-*
 
 python/dist/
