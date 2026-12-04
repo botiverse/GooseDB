@@ -12,13 +12,50 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Dense and rank-indexed bitsets for exact membership of integer offsets.
+
 use std::sync::Arc;
 
 use super::BloomFilter;
 
+// Default upper span safety cap for unbounded exact bitsets (~4 MiB).
+pub const EXACT_BITSET_MAX_SPAN: i128 = 33_554_432;
+const SMALL_EXACT_BYTES: usize = 32 * 1024;
+
+/// Returns true when an exact dense bitset over `span + 1` values is memory-competitive
+/// with a Bloom filter of `key_count` entries and fits within `max_bitset_bytes`.
+#[inline]
+pub fn exact_bitset_allowed_with_budget(
+    span: i128,
+    key_count: usize,
+    max_bitset_bytes: usize,
+) -> bool {
+    if span < 0 || max_bitset_bytes == 0 {
+        return false;
+    }
+    let Some(num_bits) = (span as u128).checked_add(1) else {
+        return false;
+    };
+    let bitset_bytes = num_bits.div_ceil(8);
+    if bitset_bytes > max_bitset_bytes as u128 {
+        return false;
+    }
+    bitset_bytes <= competitive_exact_bytes(key_count) as u128
+}
+
+fn competitive_exact_bytes(key_count: usize) -> usize {
+    SMALL_EXACT_BYTES.max(BloomFilter::estimated_bytes(key_count).saturating_mul(4))
+}
+
+#[inline]
+pub(super) fn should_use_exact_bitset(span: i128, key_count: usize) -> bool {
+    let default_max_bytes = ((EXACT_BITSET_MAX_SPAN as usize) + 1).div_ceil(8);
+    exact_bitset_allowed_with_budget(span, key_count, default_max_bytes)
+}
+
 /// Exact offsets stored densely or with one rank entry per 4096 values.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ExactIntegerSet {
+pub struct ExactBitset {
     words: Arc<Vec<u64>>,
     index: Option<WordIndex>,
 }
@@ -30,19 +67,19 @@ struct WordIndex {
     logical_words: usize,
 }
 
-impl From<Vec<u64>> for ExactIntegerSet {
+impl From<Vec<u64>> for ExactBitset {
     fn from(words: Vec<u64>) -> Self {
         Arc::new(words).into()
     }
 }
 
-impl From<Arc<Vec<u64>>> for ExactIntegerSet {
+impl From<Arc<Vec<u64>>> for ExactBitset {
     fn from(words: Arc<Vec<u64>>) -> Self {
         Self { words, index: None }
     }
 }
 
-impl ExactIntegerSet {
+impl ExactBitset {
     pub fn cardinality(&self) -> usize {
         self.words
             .iter()
@@ -118,7 +155,7 @@ impl CompressedBitsetPlan {
             .checked_mul(size_of::<u64>() + size_of::<u32>())?
             .checked_add(max_nonempty.checked_mul(size_of::<u64>())?)?;
         // Use the same memory premium as a dense exact filter, including the directory.
-        let ceiling = super::competitive_exact_bytes(distinct).min(budget);
+        let ceiling = competitive_exact_bytes(distinct).min(budget);
         (bytes <= ceiling && bytes < logical_words.saturating_mul(8)).then_some(Self {
             logical_words,
             blocks,
@@ -127,7 +164,7 @@ impl CompressedBitsetPlan {
         })
     }
 
-    pub fn build(self, offsets: impl Iterator<Item = u64> + Clone) -> Option<ExactIntegerSet> {
+    pub fn build(self, offsets: impl Iterator<Item = u64> + Clone) -> Option<ExactBitset> {
         let mut present = vec![0u64; self.blocks];
         for offset in offsets.clone() {
             let word = usize::try_from(offset >> 6).ok()?;
@@ -157,7 +194,7 @@ impl CompressedBitsetPlan {
             let rank = ranks[block] + (mask & (bit - 1)).count_ones();
             words[rank as usize] |= 1 << (offset % 64);
         }
-        Some(ExactIntegerSet {
+        Some(ExactBitset {
             words: Arc::new(words),
             index: Some(WordIndex {
                 present,
@@ -195,7 +232,7 @@ mod tests {
             .unwrap()
             .build([u64::MAX].into_iter())
             .is_none());
-        let partial = ExactIntegerSet::from(vec![1]);
+        let partial = ExactBitset::from(vec![1]);
         assert!(!partial.covers_offset(64));
         assert!(partial.might_contain_offset(64));
         assert!(!partial.might_contain_offset(63));

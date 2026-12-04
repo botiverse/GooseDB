@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_vector::runtime_filter::ExactIntegerSet;
+use goose_vector::runtime_filter::ExactBitset;
 
 use super::*;
 
@@ -196,7 +196,7 @@ pub(super) fn cmp_ord<T: PartialOrd>(v: T, op: BinaryOp, lit: T) -> bool {
 }
 
 #[inline(always)]
-pub(super) fn rf_bitset_i32(v: i32, min: i32, span: u32, bitset: &ExactIntegerSet) -> bool {
+pub(super) fn rf_bitset_i32(v: i32, min: i32, span: u32, bitset: &ExactBitset) -> bool {
     let off = (v as u32).wrapping_sub(min as u32);
     if off > span {
         return false;
@@ -205,7 +205,7 @@ pub(super) fn rf_bitset_i32(v: i32, min: i32, span: u32, bitset: &ExactIntegerSe
 }
 
 #[inline(always)]
-pub(super) fn rf_bitset_i64(v: i64, min: i64, span: u64, bitset: &ExactIntegerSet) -> bool {
+pub(super) fn rf_bitset_i64(v: i64, min: i64, span: u64, bitset: &ExactBitset) -> bool {
     let off = (v as u64).wrapping_sub(min as u64);
     if off > span {
         return false;
@@ -217,7 +217,7 @@ pub(super) enum I32Atom<'a> {
     RfBitset {
         min: i32,
         span: u32,
-        bitset: &'a ExactIntegerSet,
+        bitset: &'a ExactBitset,
     },
     RfBloom {
         min: i32,
@@ -227,7 +227,7 @@ pub(super) enum I32Atom<'a> {
     RfBitsetI64 {
         min: i64,
         span: u64,
-        bitset: &'a ExactIntegerSet,
+        bitset: &'a ExactBitset,
     },
     RfBloomI64 {
         min: i64,
@@ -294,7 +294,7 @@ pub(super) enum CompiledI32<'a> {
     SingleRfBitset {
         min: i32,
         span: u32,
-        bitset: &'a ExactIntegerSet,
+        bitset: &'a ExactBitset,
     },
     SingleRfBloom {
         min: i32,
@@ -491,7 +491,7 @@ pub(super) enum I64Atom<'a> {
     RfBitset {
         min: i64,
         span: u64,
-        bitset: &'a ExactIntegerSet,
+        bitset: &'a ExactBitset,
     },
     RfBloom {
         min: i64,
@@ -530,7 +530,7 @@ pub(super) enum CompiledI64<'a> {
     SingleRfBitset {
         min: i64,
         span: u64,
-        bitset: &'a ExactIntegerSet,
+        bitset: &'a ExactBitset,
     },
     SingleRfBloom {
         min: i64,
