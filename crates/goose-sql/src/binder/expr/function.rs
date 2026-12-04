@@ -33,6 +33,7 @@ use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::DuplicateTreatment;
 use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::Function;
 use crate::syntax::ast::FunctionArg;
 use crate::syntax::ast::FunctionArgExpr;
@@ -61,7 +62,7 @@ impl SqlBinder<'_> {
             || func.null_treatment.is_some()
         {
             exn::bail!(SqlError::invalid_sql(format!(
-                "Unsupported modifiers on {fname}: {func}"
+                "Unsupported modifiers on {fname}"
             )));
         }
         if matches!(func.args, FunctionArguments::None) && func.over.is_none() {
@@ -88,7 +89,7 @@ impl SqlBinder<'_> {
                         );
                 if !al.clauses.is_empty() && !ordered_collection {
                     exn::bail!(SqlError::invalid_sql(format!(
-                        "Unsupported argument clause on {fname}: {func}"
+                        "Unsupported argument clause on {fname}"
                     )));
                 }
                 if al.duplicate_treatment.is_some() && aggregate.is_none() {
@@ -218,7 +219,7 @@ impl SqlBinder<'_> {
             order_by,
             frame,
             filter,
-            output_name: func.text.to_string(),
+            output_name: func.window_name.clone(),
         };
         if w.args
             .iter()
@@ -374,8 +375,10 @@ impl SqlBinder<'_> {
             });
         }
         if fname == "DATEADD" {
-            if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlExpr::Identifier(unit))), tail @ ..] =
-                args_list
+            if let [FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlExpr {
+                kind: ExprKind::Identifier(unit),
+                ..
+            })), tail @ ..] = args_list
             {
                 if unit.quote_style.is_none()
                     && goose_ir::types::TemporalUnit::parse(&unit.value).is_some()
@@ -468,9 +471,7 @@ impl SqlBinder<'_> {
                     out.push(UntypedExpr::Wildcard { qualifier: None });
                 }
                 _ => {
-                    exn::bail!(SqlError::invalid_sql(format!(
-                        "Unsupported function argument"
-                    )));
+                    exn::bail!(SqlError::invalid_sql("Unsupported function argument"));
                 }
             }
         }
@@ -574,8 +575,8 @@ fn bind_window_frame(frame: &ast::WindowFrame) -> exn::Result<WindowFrame, SqlEr
     };
     fn bound(b: &ast::WindowFrameBound) -> exn::Result<WindowFrameBound, SqlError> {
         use ast::WindowFrameBound as B;
-        let offset = |e: &SqlExpr| match e {
-            SqlExpr::Value(v) if matches!(&v.value, Value::Number(_)) => {
+        let offset = |e: &SqlExpr| match &e.kind {
+            ExprKind::Value(v) if matches!(&v.value, Value::Number(_)) => {
                 v.value.to_string().parse::<u64>().map_err(|_| {
                     exn::Exn::new(SqlError::invalid_sql(
                         "Window offset requires an unsigned integer",

@@ -43,6 +43,7 @@ use super::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::JoinConstraint;
 use crate::syntax::ast::LimitClause;
 use crate::syntax::ast::Query;
@@ -590,9 +591,9 @@ impl SqlBinder<'_> {
                             .and_then(|scope| source_name(scope, *id)),
                         _ => None,
                     }
-                    .or(match e {
-                        SqlExpr::Identifier(id) => Some(id.value.as_str()),
-                        SqlExpr::CompoundIdentifier(ids) => ids.last().map(|id| id.value.as_str()),
+                    .or(match &e.kind {
+                        ExprKind::Identifier(id) => Some(id.value.as_str()),
+                        ExprKind::CompoundIdentifier(ids) => ids.last().map(|id| id.value.as_str()),
                         _ => None,
                     });
                     proj_exprs.push(match name {
@@ -659,7 +660,7 @@ impl SqlBinder<'_> {
 fn validate_select_shape(select: &Select) -> exn::Result<bool, SqlError> {
     let distinct = match &select.distinct {
         None | Some(ast::Distinct::All) => false,
-        Some(ast::Distinct::Distinct) => true,
+        Some(ast::Distinct::Rows) => true,
         Some(ast::Distinct::On(_)) => {
             exn::bail!(SqlError::invalid_sql("DISTINCT ON is not supported"));
         }
@@ -707,8 +708,8 @@ fn validate_select_clauses(
 }
 
 fn eval_usize_expr(expr: &SqlExpr) -> exn::Result<usize, SqlError> {
-    match expr {
-        SqlExpr::Value(v) => match &v.value {
+    match &expr.kind {
+        ExprKind::Value(v) => match &v.value {
             Value::Number(s) => s.parse::<usize>().map_err(|e| {
                 exn::Exn::new(SqlError::invalid_sql(format!(
                     "Invalid LIMIT/OFFSET number '{s}': {e}"
@@ -718,8 +719,8 @@ fn eval_usize_expr(expr: &SqlExpr) -> exn::Result<usize, SqlError> {
                 "Expected integer for LIMIT/OFFSET, got {other}"
             )))),
         },
-        _ => Err(exn::Exn::new(SqlError::invalid_sql(format!(
-            "Expected integer literal for LIMIT/OFFSET"
-        )))),
+        _ => Err(exn::Exn::new(SqlError::invalid_sql(
+            "Expected integer literal for LIMIT/OFFSET",
+        ))),
     }
 }

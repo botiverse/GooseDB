@@ -20,32 +20,39 @@ impl Grammar<'_> {
     }
     pub(super) fn prec(&mut self, min: u8) -> Result<Expr> {
         self.nested(|p| {
-            let mut expr = p.prefix()?;
+            let start = p.pos;
+            let mut kind = p.prefix()?;
             loop {
-                if min <= 5 && p.eat("IS") {
+                let expr = Expr {
+                    kind,
+                    location: Some(p.fragment(start)),
+                };
+                if min <= 3 && p.eat("IS") {
                     let neg = p.eat("NOT");
                     if p.eat("NULL") {
-                        expr = if neg {
-                            Expr::IsNotNull(Box::new(expr))
+                        kind = if neg {
+                            ExprKind::IsNotNull(Box::new(expr))
                         } else {
-                            Expr::IsNull(Box::new(expr))
+                            ExprKind::IsNull(Box::new(expr))
                         };
                         continue;
                     }
                     p.expect("DISTINCT")?;
                     p.expect("FROM")?;
-                    let right = Box::new(p.prec(6)?);
-                    expr = if neg {
-                        Expr::IsNotDistinctFrom(Box::new(expr), right)
+                    let right = Box::new(p.prec(4)?);
+                    kind = if neg {
+                        ExprKind::IsNotDistinctFrom(Box::new(expr), right)
                     } else {
-                        Expr::IsDistinctFrom(Box::new(expr), right)
+                        ExprKind::IsDistinctFrom(Box::new(expr), right)
                     };
                     continue;
                 }
                 let neg = min <= 5
                     && p.at("NOT")
                     && p.tokens.get(p.pos + 1).is_some_and(|t| {
-                        ["IN", "BETWEEN", "LIKE", "ILIKE"].iter().any(|k| t.word(k))
+                        t.word("IN")
+                            || t.word("BETWEEN")
+                            || (min <= 4 && (t.word("LIKE") || t.word("ILIKE")))
                     });
                 if neg {
                     p.pos += 1;
@@ -54,7 +61,7 @@ impl Grammar<'_> {
                     let low = Box::new(p.prec(6)?);
                     p.expect("AND")?;
                     let high = Box::new(p.prec(6)?);
-                    expr = Expr::Between {
+                    kind = ExprKind::Between {
                         expr: Box::new(expr),
                         negated: neg,
                         low,
@@ -70,24 +77,24 @@ impl Grammar<'_> {
                         InTarget::List(p.list(Self::expr)?)
                     };
                     p.expect(")")?;
-                    expr = Expr::In {
+                    kind = ExprKind::In {
                         expr: Box::new(expr),
                         negated: neg,
                         target,
                     };
                     continue;
                 }
-                if min <= 5 && (p.at("LIKE") || p.at("ILIKE")) {
+                if min <= 4 && (p.at("LIKE") || p.at("ILIKE")) {
                     let insensitive = p.at("ILIKE");
                     p.pos += 1;
-                    let pattern = Box::new(p.prec(6)?);
+                    let pattern = Box::new(p.prec(5)?);
                     let escape_char = if p.eat("ESCAPE") {
                         Some(Box::new(p.prec(6)?))
                     } else {
                         None
                     };
-                    expr = if insensitive {
-                        Expr::ILike {
+                    kind = if insensitive {
+                        ExprKind::ILike {
                             negated: neg,
 
                             expr: Box::new(expr),
@@ -95,7 +102,7 @@ impl Grammar<'_> {
                             escape_char,
                         }
                     } else {
-                        Expr::Like {
+                        ExprKind::Like {
                             negated: neg,
 
                             expr: Box::new(expr),
@@ -105,25 +112,25 @@ impl Grammar<'_> {
                     };
                     continue;
                 }
-                if p.eat("[") {
-                    let mut chain = vec![AccessExpr::Subscript(p.subscript()?)];
+                if p.at("[") || p.at(".") {
+                    let mut chain = Vec::new();
                     loop {
                         if p.eat("[") {
                             chain.push(AccessExpr::Subscript(p.subscript()?));
                         } else if p.eat(".") {
-                            chain.push(AccessExpr::Dot(Expr::Identifier(p.ident()?)));
+                            chain.push(AccessExpr::Dot(ExprKind::Identifier(p.ident()?).into()));
                         } else {
                             break;
                         }
                     }
-                    expr = Expr::CompoundFieldAccess {
+                    kind = ExprKind::CompoundFieldAccess {
                         root: Box::new(expr),
                         access_chain: chain,
                     };
                     continue;
                 }
                 if p.eat("::") {
-                    expr = Expr::Cast {
+                    kind = ExprKind::Cast {
                         kind: CastKind::DoubleColon,
                         expr: Box::new(expr),
                         data_type: p.ty()?,
@@ -131,20 +138,19 @@ impl Grammar<'_> {
                     continue;
                 }
                 let Some((strength, op)) = p.peek().and_then(|t| binary(t.text)) else {
-                    break;
+                    return Ok(expr);
                 };
                 if strength < min {
-                    break;
+                    return Ok(expr);
                 }
                 p.pos += 1;
                 let right = p.prec(strength + 1)?;
-                expr = Expr::BinaryOp {
+                kind = ExprKind::BinaryOp {
                     left: Box::new(expr),
                     op,
                     right: Box::new(right),
                 };
             }
-            Ok(expr)
         })
     }
     fn subscript(&mut self) -> Result<Subscript> {
@@ -152,7 +158,7 @@ impl Grammar<'_> {
             if p.at(":") || p.at("]") {
                 Ok(None)
             } else {
-                p.expr().map(Some)
+                p.expr().map(|e| Some(Box::new(e)))
             }
         };
         let lower_bound = bound(self)?;
@@ -166,13 +172,13 @@ impl Grammar<'_> {
             }
         } else {
             Subscript::Index {
-                index: lower_bound.ok_or_else(|| self.error("Expected an index"))?,
+                index: *lower_bound.ok_or_else(|| self.error("Expected an index"))?,
             }
         };
         self.expect("]")?;
         Ok(value)
     }
-    fn prefix(&mut self) -> Result<Expr> {
+    fn prefix(&mut self) -> Result<ExprKind> {
         let start = self.pos;
         let token = self
             .peek()
@@ -181,7 +187,7 @@ impl Grammar<'_> {
             if self.eat("EXISTS") {
                 return self.exists(true);
             }
-            return Ok(Expr::UnaryOp {
+            return Ok(ExprKind::UnaryOp {
                 op: UnaryOperator::Not,
                 expr: Box::new(self.prec(3)?),
             });
@@ -190,7 +196,7 @@ impl Grammar<'_> {
             return self.exists(false);
         }
         if self.eat("~") {
-            return Ok(Expr::UnaryOp {
+            return Ok(ExprKind::UnaryOp {
                 op: UnaryOperator::BitwiseNot,
                 expr: Box::new(self.prec(13)?),
             });
@@ -200,7 +206,7 @@ impl Grammar<'_> {
             if !minus {
                 self.pos += 1
             };
-            return Ok(Expr::UnaryOp {
+            return Ok(ExprKind::UnaryOp {
                 op: if minus {
                     UnaryOperator::Minus
                 } else {
@@ -213,14 +219,14 @@ impl Grammar<'_> {
             if self.query_start() {
                 let q = self.query()?;
                 self.expect(")")?;
-                return Ok(Expr::Subquery(Box::new(q)));
+                return Ok(ExprKind::Subquery(Box::new(q)));
             }
             let values = self.list(Self::expr)?;
             self.expect(")")?;
             return Ok(if values.len() == 1 {
-                Expr::Nested(Box::new(values.into_iter().next().unwrap()))
+                ExprKind::Nested(Box::new(values.into_iter().next().unwrap()))
             } else {
-                Expr::Tuple(values)
+                ExprKind::Tuple(values)
             });
         }
         let named_array =
@@ -234,20 +240,21 @@ impl Grammar<'_> {
                 self.expect("]")?;
                 items
             };
-            return Ok(Expr::Array(elem));
+            return Ok(ExprKind::Array(elem));
         }
-        if self.eat("POSITION") {
+        let call = self.tokens.get(self.pos + 1).is_some_and(|t| t.text == "(");
+        if call && self.eat("POSITION") {
             self.expect("(")?;
             let expr = Box::new(self.prec(6)?);
             self.expect("IN")?;
             let haystack = Box::new(self.expr()?);
             self.expect(")")?;
-            return Ok(Expr::Position {
+            return Ok(ExprKind::Position {
                 expr,
                 r#in: haystack,
             });
         }
-        if self.eat("TRIM") {
+        if call && self.eat("TRIM") {
             self.expect("(")?;
             let trim_where = if self.eat("BOTH") {
                 Some(TrimWhereField::Both)
@@ -277,14 +284,14 @@ impl Grammar<'_> {
                 None
             };
             self.expect(")")?;
-            return Ok(Expr::Trim {
+            return Ok(ExprKind::Trim {
                 expr,
                 trim_where,
                 trim_what,
                 trim_characters,
             });
         }
-        if self.at("FLOOR") || self.at("CEIL") {
+        if call && (self.at("FLOOR") || self.at("CEIL")) {
             let floor = self.eat("FLOOR");
             if !floor {
                 self.pos += 1;
@@ -298,28 +305,41 @@ impl Grammar<'_> {
             };
             self.expect(")")?;
             return Ok(if floor {
-                Expr::Floor { expr, field }
+                ExprKind::Floor { expr, field }
             } else {
-                Expr::Ceil { expr, field }
+                ExprKind::Ceil { expr, field }
             });
         }
         if self.eat("INTERVAL") {
             let value = Box::new(self.prec(13)?);
             let leading_field = if self.peek().is_some_and(|t| {
-                ["YEAR", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND"]
-                    .iter()
-                    .any(|k| t.word(k))
+                [
+                    "YEAR",
+                    "MONTH",
+                    "WEEK",
+                    "DAY",
+                    "HOUR",
+                    "MINUTE",
+                    "SECOND",
+                    "QUARTER",
+                    "MILLISECOND",
+                    "MICROSECOND",
+                    "MILLISECONDS",
+                    "MICROSECONDS",
+                ]
+                .iter()
+                .any(|k| t.word(k))
             }) {
                 Some(self.date_field()?)
             } else {
                 None
             };
-            return Ok(Expr::Interval(Interval {
+            return Ok(ExprKind::Interval(Interval {
                 value,
                 leading_field,
             }));
         }
-        if self.eat("EXTRACT") {
+        if call && self.eat("EXTRACT") {
             self.expect("(")?;
             let field = self.date_field()?;
             if !self.eat(",") {
@@ -327,9 +347,9 @@ impl Grammar<'_> {
             }
             let expr = Box::new(self.expr()?);
             self.expect(")")?;
-            return Ok(Expr::Extract { field, expr });
+            return Ok(ExprKind::Extract { field, expr });
         }
-        if self.at("SUBSTRING") || self.at("SUBSTR") {
+        if call && (self.at("SUBSTRING") || self.at("SUBSTR")) {
             let shorthand = self.eat("SUBSTR");
             if !shorthand {
                 self.pos += 1;
@@ -348,7 +368,7 @@ impl Grammar<'_> {
                 None
             };
             self.expect(")")?;
-            return Ok(Expr::Substring {
+            return Ok(ExprKind::Substring {
                 expr,
                 substring_from,
                 substring_for,
@@ -377,13 +397,13 @@ impl Grammar<'_> {
                 None
             };
             self.expect("END")?;
-            return Ok(Expr::Case {
+            return Ok(ExprKind::Case {
                 operand,
                 conditions,
                 else_result,
             });
         }
-        if self.at("CAST") || self.at("TRY_CAST") {
+        if self.at("CAST") || self.at("TRY_CAST") || self.at("SAFE_CAST") {
             let kind = if self.eat("CAST") {
                 CastKind::Cast
             } else {
@@ -395,26 +415,30 @@ impl Grammar<'_> {
             self.expect("AS")?;
             let data_type = self.ty()?;
             self.expect(")")?;
-            return Ok(Expr::Cast {
+            return Ok(ExprKind::Cast {
                 kind,
                 expr,
                 data_type,
             });
         }
-        if (self.at("DATE") || self.at("TIMESTAMP"))
-            && self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|t| t.kind == Kind::String)
-        {
-            let data_type = self.ty()?;
-            let value = self
-                .value()?
-                .ok_or_else(|| self.error("Expected a temporal literal"))?;
-            return Ok(Expr::TypedString(TypedString { data_type, value }));
+        if self.at("DATE") || self.at("TIMESTAMP") {
+            if let Some(data_type) = self.ty().ok().filter(|_| {
+                self.peek().is_some_and(|t| {
+                    matches!(
+                        t.kind,
+                        Kind::String | Kind::NationalString | Kind::EscapedString
+                    )
+                })
+            }) {
+                let value = self
+                    .value()?
+                    .ok_or_else(|| self.error("Expected a temporal literal"))?;
+                return Ok(ExprKind::TypedString(TypedString { data_type, value }));
+            }
+            self.pos = start;
         }
         if let Some(v) = self.value()? {
-            return Ok(Expr::Value(v));
+            return Ok(ExprKind::Value(v));
         }
         if !matches!(token.kind, Kind::Identifier | Kind::Word)
             || [
@@ -437,9 +461,6 @@ impl Grammar<'_> {
                 "DISTINCT",
                 "WITH",
                 "INTERVAL",
-                "EXTRACT",
-                "SUBSTRING",
-                "TRIM",
                 "OVER",
                 "WINDOW",
             ]
@@ -465,7 +486,7 @@ impl Grammar<'_> {
             .iter()
             .any(|k| token.word(k))
         {
-            return Ok(Expr::Function(Function {
+            return Ok(ExprKind::Function(Box::new(Function {
                 name: names.into(),
                 args: FunctionArguments::None,
 
@@ -473,8 +494,8 @@ impl Grammar<'_> {
                 filter: None,
                 null_treatment: None,
                 over: None,
-                text: self.fragment(start),
-            }));
+                window_name: String::new(),
+            })));
         }
         if self.eat("(") {
             let duplicate_treatment = if self.eat("DISTINCT") {
@@ -525,7 +546,17 @@ impl Grammar<'_> {
             } else {
                 None
             };
-            return Ok(Expr::Function(Function {
+            let over = if self.eat("OVER") {
+                Some(self.window()?)
+            } else {
+                None
+            };
+            let window_name = if over.is_some() {
+                window_output_name(&self.tokens[start..self.pos])
+            } else {
+                String::new()
+            };
+            return Ok(ExprKind::Function(Box::new(Function {
                 name: names.into(),
                 args: FunctionArguments::List(FunctionArgumentList {
                     duplicate_treatment,
@@ -536,18 +567,14 @@ impl Grammar<'_> {
                 within_group,
                 filter,
                 null_treatment,
-                over: if self.eat("OVER") {
-                    Some(self.window()?)
-                } else {
-                    None
-                },
-                text: self.fragment(start),
-            }));
+                over,
+                window_name,
+            })));
         }
         Ok(if names.len() == 1 {
-            Expr::Identifier(names.into_iter().next().unwrap())
+            ExprKind::Identifier(names.into_iter().next().unwrap())
         } else {
-            Expr::CompoundIdentifier(names)
+            ExprKind::CompoundIdentifier(names)
         })
     }
     pub(super) fn function_argument(&mut self) -> Result<FunctionArg> {
@@ -590,6 +617,11 @@ impl Grammar<'_> {
             "MINUTE" => D::Minute,
             "SECOND" => D::Second,
             "QUARTER" => D::Quarter,
+            "ISOWEEK" => D::IsoWeek,
+            "DAYOFYEAR" => D::DayOfYear,
+            "DAYOFWEEK" => D::DayOfWeek,
+            "MILLISECONDS" => D::Milliseconds,
+            "MICROSECONDS" => D::Microseconds,
             "DOW" => D::Dow,
             "ISODOW" => D::Isodow,
             "MILLISECOND" => D::Millisecond,
@@ -681,11 +713,11 @@ impl Grammar<'_> {
             Ok(WindowFrameBound::Following(n))
         }
     }
-    fn exists(&mut self, negated: bool) -> Result<Expr> {
+    fn exists(&mut self, negated: bool) -> Result<ExprKind> {
         self.expect("(")?;
         let subquery = Box::new(self.query()?);
         self.expect(")")?;
-        Ok(Expr::Exists { subquery, negated })
+        Ok(ExprKind::Exists { subquery, negated })
     }
     pub(super) fn value(&mut self) -> Result<Option<ValueWithSpan>> {
         let Some(t) = self.peek() else {
@@ -718,6 +750,8 @@ impl Grammar<'_> {
             }));
         }
         let value = match t.kind {
+            Kind::Hex => Value::HexStringLiteral(t.text[2..].to_owned()),
+            Kind::NationalString => Value::SingleQuotedString(t.value()),
             Kind::EscapedString => Value::EscapedStringLiteral(t.value()),
             Kind::Parameter => Value::Placeholder(t.text.to_owned()),
             Kind::Symbol if t.text == "?" => Value::Placeholder(t.text.to_owned()),
@@ -755,7 +789,32 @@ impl Grammar<'_> {
         } else {
             (None, None)
         };
+        let decimal = matches!(name.as_str(), "DECIMAL" | "DEC" | "NUMERIC");
+        let integer = matches!(
+            name.as_str(),
+            "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT"
+        );
+        let single_precision = matches!(
+            name.as_str(),
+            "TIMESTAMP"
+                | "TIME"
+                | "CHAR"
+                | "CHARACTER"
+                | "VARCHAR"
+                | "CHARACTER VARYING"
+                | "FLOAT"
+                | "BINARY"
+                | "VARBINARY"
+        );
+        if (precision.is_some() && !(decimal || integer || single_precision))
+            || (scale.is_some() && !decimal)
+        {
+            return Err(self.error("Invalid type parameters"));
+        }
         let unsigned = self.eat("UNSIGNED");
+        if unsigned && !integer {
+            return Err(self.error("UNSIGNED requires an integer type"));
+        }
         let time_zone = if name == "TIMESTAMP" && (self.at("WITH") || self.at("WITHOUT")) {
             let with = self.eat("WITH");
             if !with {
@@ -786,6 +845,29 @@ impl Grammar<'_> {
     }
 }
 
+/// The default window output name is part of a query's result schema. Format
+/// grammar keywords and punctuation consistently while retaining identifiers and literals.
+fn window_output_name(tokens: &[Token<'_>]) -> String {
+    const KEYWORDS: &str = "OVER PARTITION BY ORDER ASC DESC NULLS FIRST LAST ROWS RANGE GROUPS BETWEEN AND OR NOT CURRENT ROW PRECEDING FOLLOWING UNBOUNDED DISTINCT FILTER WHERE IGNORE RESPECT WITHIN GROUP CASE WHEN THEN ELSE END IS TRUE FALSE NULL AS";
+    let mut out = String::new();
+    let mut previous = "";
+    for token in tokens {
+        let word = KEYWORDS
+            .split_ascii_whitespace()
+            .find(|kw| token.word(kw))
+            .unwrap_or(token.text);
+        let attached = matches!(word, "," | ")" | "]" | "." | "::" | "[")
+            || matches!(previous, "" | "(" | "[" | "." | "::")
+            || (word == "(" && !matches!(previous, "OVER" | "FILTER" | "GROUP" | "BY" | "AS"));
+        if !attached {
+            out.push(' ');
+        }
+        out.push_str(word);
+        previous = word;
+    }
+    out
+}
+
 fn binary(t: &str) -> Option<(u8, BinaryOperator)> {
     use BinaryOperator as B;
     Some(match t {
@@ -804,16 +886,16 @@ fn binary(t: &str) -> Option<(u8, BinaryOperator)> {
         "|" => (6, B::BitwiseOr),
         "^" | "#" => (7, B::BitwiseXor),
         "&" => (8, B::BitwiseAnd),
-        "<<" => (8, B::PGBitwiseShiftLeft),
-        ">>" => (8, B::PGBitwiseShiftRight),
+        "<<" => (7, B::PGBitwiseShiftLeft),
+        ">>" => (7, B::PGBitwiseShiftRight),
         "+" => (9, B::Plus),
         "-" => (9, B::Minus),
         "*" => (10, B::Multiply),
         "/" => (10, B::Divide),
         "%" => (10, B::Modulo),
         "||" => (10, B::StringConcat),
-        "->" => (14, B::Arrow),
-        "->>" => (14, B::LongArrow),
+        "->" => (6, B::Arrow),
+        "->>" => (6, B::LongArrow),
         _ => return None,
     })
 }

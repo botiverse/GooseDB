@@ -106,7 +106,7 @@ impl ControlError {
 
     pub fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
         let code = err.code;
-        let message = err.message.clone();
+        let message = err.to_string();
         err.raise(Self::new(code, message))
     }
 

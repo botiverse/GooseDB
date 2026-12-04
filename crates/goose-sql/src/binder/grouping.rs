@@ -33,6 +33,7 @@ use super::scope::BindScope;
 use super::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::FunctionArg;
 use crate::syntax::ast::FunctionArgExpr;
 use crate::syntax::ast::FunctionArguments;
@@ -134,8 +135,8 @@ impl SetBuilder<'_, '_> {
         Ok(sets)
     }
     fn element(&mut self, e: &SqlExpr) -> exn::Result<Sets, SqlError> {
-        match e {
-            SqlExpr::GroupingSets(alternatives) => {
+        match &e.kind {
+            ExprKind::GroupingSets(alternatives) => {
                 self.extended = true;
                 let mut out = vec![];
                 for alternative in alternatives {
@@ -145,17 +146,17 @@ impl SetBuilder<'_, '_> {
                 }
                 return Ok(out);
             }
-            SqlExpr::Rollup(levels) => return self.levels(levels, false),
-            SqlExpr::Cube(levels) => return self.levels(levels, true),
-            SqlExpr::Tuple(elements) => {
+            ExprKind::Rollup(levels) => return self.levels(levels, false),
+            ExprKind::Cube(levels) => return self.levels(levels, true),
+            ExprKind::Tuple(elements) => {
                 if elements.is_empty() {
                     self.extended = true;
                 }
                 return self.list(elements);
             }
-            SqlExpr::Nested(inner) => return self.element(inner),
+            ExprKind::Nested(inner) => return self.element(inner),
             // The grammar represents nested ROLLUP/CUBE inside GROUPING SETS as function calls.
-            SqlExpr::Function(f)
+            ExprKind::Function(f)
                 if matches!(f.name.0.as_slice(), [part] if Some(part).is_some_and(|name|
                     name.quote_style.is_none()
                         && (name.value.eq_ignore_ascii_case("ROLLUP")
@@ -178,9 +179,10 @@ impl SetBuilder<'_, '_> {
                     .args
                     .iter()
                     .map(|arg| match arg {
-                        FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlExpr::Tuple(xs))) => {
-                            Ok(xs.clone())
-                        }
+                        FunctionArg::Unnamed(FunctionArgExpr::Expr(SqlExpr {
+                            kind: ExprKind::Tuple(xs),
+                            ..
+                        })) => Ok(xs.clone()),
                         FunctionArg::Unnamed(FunctionArgExpr::Expr(x)) => Ok(vec![x.clone()]),
                         _ => Err(exn::Exn::new(SqlError::invalid_sql(
                             "Invalid grouping-set argument",
@@ -194,8 +196,8 @@ impl SetBuilder<'_, '_> {
             }
             _ => {}
         }
-        let ordinal = match e {
-            SqlExpr::Value(v) => match &v.value {
+        let ordinal = match &e.kind {
+            ExprKind::Value(v) => match &v.value {
                 crate::syntax::ast::Value::Number(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
                     Some(n)
                 }

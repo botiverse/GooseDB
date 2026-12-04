@@ -13,20 +13,21 @@
 // limitations under the License.
 
 use std::fmt;
-use std::sync::Arc;
 
 use super::OrderByExpr;
 use super::Query;
 use crate::SourceSpan;
 
 /// Token offsets reference the immutable SQL owned by this parse.
+/// A source range and the input it refers to, retained until expression binding finishes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fragment {
-    pub source: Arc<str>,
+    pub source: std::sync::Arc<str>,
     pub span: SourceSpan,
 }
-impl fmt::Display for Fragment {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+
+impl std::fmt::Display for Fragment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.source[self.span.start..self.span.end])
     }
 }
@@ -277,14 +278,57 @@ pub enum Subscript {
         index: Expr,
     },
     Slice {
-        lower_bound: Option<Expr>,
-        upper_bound: Option<Expr>,
-        stride: Option<Expr>,
+        lower_bound: Option<Box<Expr>>,
+        upper_bound: Option<Box<Expr>>,
+        stride: Option<Box<Expr>>,
     },
 }
 
+#[derive(Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub location: Option<Fragment>,
+}
+
+impl Clone for Expr {
+    #[stacksafe::stacksafe]
+    fn clone(&self) -> Self {
+        Self {
+            kind: self.kind.clone(),
+            location: self.location.clone(),
+        }
+    }
+}
+
+// A flat sequence of infix operators builds a left-deep tree.
+impl Drop for Expr {
+    #[stacksafe::stacksafe]
+    fn drop(&mut self) {
+        drop(std::mem::replace(
+            &mut self.kind,
+            ExprKind::Tuple(Vec::new()),
+        ));
+    }
+}
+
+impl PartialEq for Expr {
+    #[stacksafe::stacksafe]
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
+impl From<ExprKind> for Expr {
+    fn from(kind: ExprKind) -> Self {
+        Self {
+            kind,
+            location: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub enum Expr {
+pub enum ExprKind {
     Identifier(Ident),
     CompoundIdentifier(Vec<Ident>),
     Value(ValueWithSpan),
@@ -375,7 +419,7 @@ pub enum Expr {
         substring_from: Option<Box<Expr>>,
         substring_for: Option<Box<Expr>>,
     },
-    Function(Function),
+    Function(Box<Function>),
     GroupingSets(Vec<Vec<Expr>>),
     Cube(Vec<Vec<Expr>>),
     Rollup(Vec<Vec<Expr>>),
@@ -429,7 +473,7 @@ pub struct Function {
     pub filter: Option<Box<Expr>>,
     pub null_treatment: Option<NullTreatment>,
     pub over: Option<WindowType>,
-    pub text: Fragment,
+    pub window_name: String,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum NullTreatment {
@@ -500,8 +544,3 @@ impl PartialEq for Function {
     }
 }
 impl Eq for Ident {}
-impl fmt::Display for Function {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        self.text.fmt(f)
-    }
-}

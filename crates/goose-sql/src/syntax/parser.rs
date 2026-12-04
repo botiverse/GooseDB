@@ -34,12 +34,61 @@ pub(crate) fn parse(sql: &str) -> Result<Statement> {
     grammar(sql)?.complete(Grammar::statement)
 }
 
-pub(crate) fn projection_list(sql: &str) -> Result<Vec<SelectItem>> {
-    grammar(sql)?.complete(|p| p.list(Grammar::item))
+pub(crate) fn parse_range(sql: &str, range: std::ops::Range<usize>) -> Result<Statement> {
+    grammar_range(sql, range)?.complete(Grammar::statement)
 }
 
-pub(crate) fn column_definitions(sql: &str) -> Result<Vec<ColumnDef>> {
-    grammar(sql)?.complete(|p| {
+pub(crate) fn projection_list<'a>(sql: &'a str, tokens: &[Token<'a>]) -> Result<Vec<SelectItem>> {
+    let end = tokens.last().map_or(sql.len(), |t| t.span.end);
+    from_tokens(sql, tokens.to_vec(), end).complete(|p| p.list(Grammar::item))
+}
+
+/// Prefix PIVOT/UNPIVOT/SUMMARIZE use the ordinary query grammar for their input.
+/// Inserted SELECT/FROM tokens occupy zero bytes; user expressions keep their original ranges.
+pub(crate) fn query_fragment<'a>(
+    sql: &'a str,
+    prefix: &[Token<'a>],
+    before: &'static str,
+    body: &[Token<'a>],
+    after: &'static str,
+) -> Result<Box<Query>> {
+    let mut tokens = prefix.to_vec();
+    let start = body.first().map_or(sql.len(), |t| t.span.start);
+    let end = body.last().map_or(start, |t| t.span.end);
+    let insert = |tokens: &mut Vec<Token<'a>>, text, at| -> Result<()> {
+        for mut token in lex(text)?.into_iter().filter(|t| t.kind != Kind::Trivia) {
+            token.span = SourceSpan { start: at, end: at };
+            tokens.push(token);
+        }
+        Ok(())
+    };
+    insert(&mut tokens, before, start)?;
+    tokens.extend_from_slice(body);
+    insert(&mut tokens, after, end)?;
+    from_tokens(sql, tokens, end)
+        .complete(Grammar::query)
+        .map(Box::new)
+}
+
+pub(crate) fn column_definitions(
+    sql: &str,
+    range: std::ops::Range<usize>,
+    omitted: &[SourceSpan],
+) -> Result<Vec<ColumnDef>> {
+    let mut grammar = grammar_range(sql, range)?;
+    let mut omitted = omitted.iter().peekable();
+    grammar.tokens.retain(|token| {
+        while omitted
+            .peek()
+            .is_some_and(|span| span.end <= token.span.start)
+        {
+            omitted.next();
+        }
+        omitted
+            .peek()
+            .is_none_or(|span| token.span.start < span.start)
+    });
+    grammar.complete(|p| {
         p.list(|p| {
             let name = p.ident()?;
             let data_type = p.ty()?;
@@ -64,15 +113,30 @@ pub(crate) fn column_definitions(sql: &str) -> Result<Vec<ColumnDef>> {
 }
 
 fn grammar(sql: &str) -> Result<Grammar<'_>> {
-    let mut tokens = lex(sql)?;
+    grammar_range(sql, 0..sql.len())
+}
+
+fn grammar_range(sql: &str, range: std::ops::Range<usize>) -> Result<Grammar<'_>> {
+    let mut tokens = lex(&sql[range.clone()]).map_err(|e| {
+        let err = (*e).clone().remap(sql, |s| s.offset(range.start));
+        e.raise(err)
+    })?;
     tokens.retain(|t| t.kind != Kind::Trivia);
-    Ok(Grammar {
+    for token in &mut tokens {
+        token.span = token.span.offset(range.start);
+    }
+    Ok(from_tokens(sql, tokens, range.end))
+}
+
+fn from_tokens<'a>(sql: &'a str, tokens: Vec<Token<'a>>, end: usize) -> Grammar<'a> {
+    Grammar {
+        end,
         sql,
         source: sql.into(),
         tokens,
         pos: 0,
         depth: 0,
-    })
+    }
 }
 
 struct Grammar<'a> {
@@ -81,6 +145,7 @@ struct Grammar<'a> {
     source: std::sync::Arc<str>,
     pos: usize,
     depth: usize,
+    end: usize,
 }
 
 impl<'a> Grammar<'a> {
@@ -131,8 +196,8 @@ impl<'a> Grammar<'a> {
     fn error(&self, msg: &str) -> exn::Exn<SqlError> {
         let span = self.peek().map_or(
             SourceSpan {
-                start: self.sql.len(),
-                end: self.sql.len(),
+                start: self.end,
+                end: self.end,
             },
             |t| t.span,
         );
@@ -140,6 +205,7 @@ impl<'a> Grammar<'a> {
             .at(self.sql, span)
             .into()
     }
+    #[stacksafe::stacksafe]
     fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.depth >= MAX_NESTING {
             return Err(self.error("SQL nesting limit exceeded"));
@@ -152,6 +218,9 @@ impl<'a> Grammar<'a> {
     fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
         let mut items = vec![item(self)?];
         while self.eat(",") {
+            if self.at(")") || self.at("]") {
+                break;
+            }
             items.push(item(self)?);
         }
         Ok(items)
@@ -229,7 +298,10 @@ mod tests {
             .projection
             .iter()
             .map(|item| match item {
-                SelectItem::UnnamedExpr(Expr::Value(v)) => v.clone().into_string().unwrap(),
+                SelectItem::UnnamedExpr(Expr {
+                    kind: ExprKind::Value(v),
+                    ..
+                }) => v.clone().into_string().unwrap(),
                 _ => panic!(),
             })
             .collect::<Vec<_>>();

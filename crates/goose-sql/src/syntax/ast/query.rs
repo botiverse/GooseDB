@@ -72,7 +72,7 @@ pub struct Select {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Distinct {
     All,
-    Distinct,
+    Rows,
     On(Vec<Expr>),
 }
 #[derive(Clone, Debug, PartialEq)]

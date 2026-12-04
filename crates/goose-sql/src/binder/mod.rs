@@ -247,7 +247,7 @@ impl<'a> SqlBinder<'a> {
                 self.bind_exploratory(stmt, explain, tail)
             }
             ParsedSql::Etl(etl) => self.bind_custom_etl(etl),
-            ParsedSql::Create(create) => self.bind_ctas_fallback(*create),
+            ParsedSql::Create(create) => self.bind_create_table(*create),
         }
     }
 
@@ -367,7 +367,7 @@ fn parse_goose_sql(sql: &str) -> exn::Result<ParsedSql, SqlError> {
     if let Some(etl) = SqlBinder::parse_custom_etl_sql(sql)? {
         return Ok(ParsedSql::Etl(etl));
     }
-    if let Some(create) = SqlBinder::parse_ctas_fallback(sql)? {
+    if let Some(create) = SqlBinder::parse_create_table(sql)? {
         return Ok(ParsedSql::Create(Box::new(create)));
     }
     parse_one_statement(sql).map(|stmt| ParsedSql::Etl(etl::CustomEtl::Statement(Box::new(stmt))))

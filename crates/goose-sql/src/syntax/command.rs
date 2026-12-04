@@ -63,6 +63,7 @@ pub(crate) fn spanned(sql: &str) -> exn::Result<Vec<TokenWithSpan>, SqlError> {
                     quote_style: (t.kind == Kind::Identifier).then(|| t.text.as_bytes()[0] as char),
                 }),
                 Kind::String if t.text.starts_with('\'') => Token::String(t.value()),
+                Kind::EscapedString | Kind::NationalString => Token::String(t.value()),
                 Kind::Number => Token::Number(t.value()),
                 _ => match t.text {
                     "(" => Token::LParen,

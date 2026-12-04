@@ -46,18 +46,64 @@ pub fn bind_positional_literals(
     sql: &str,
     mut literal: impl FnMut(usize) -> exn::Result<String, SqlError>,
 ) -> exn::Result<String, SqlError> {
-    rewrite(sql, |token, _| {
+    Ok(rewrite(sql, |token, _| {
         Ok(match positional_index(token, sql)? {
             Some(index) => Some((token.span.end, literal(index)?)),
             None => None,
         })
-    })
+    })?
+    .sql
+    .into_owned())
 }
 
 pub fn bind_named_literals(
     sql: &str,
-    mut literal: impl FnMut(&str) -> exn::Result<String, SqlError>,
+    literal: impl FnMut(&str) -> exn::Result<String, SqlError>,
 ) -> exn::Result<String, SqlError> {
+    Ok(bind_named_literals_mapped(sql, literal)?.sql.into_owned())
+}
+
+#[derive(Debug)]
+pub struct BoundSql<'a> {
+    pub sql: std::borrow::Cow<'a, str>,
+    edits: Vec<(crate::SourceSpan, crate::SourceSpan)>,
+}
+
+impl<'a> BoundSql<'a> {
+    pub fn borrowed(sql: &'a str) -> Self {
+        Self {
+            sql: sql.into(),
+            edits: Vec::new(),
+        }
+    }
+
+    pub fn original_span(&self, span: crate::SourceSpan) -> crate::SourceSpan {
+        let boundary = |pos, end| {
+            let mut from = 0;
+            let mut to = 0;
+            for &(generated, original) in &self.edits {
+                if pos <= generated.start {
+                    break;
+                }
+                if pos < generated.end {
+                    return if end { original.end } else { original.start };
+                }
+                from = generated.end;
+                to = original.end;
+            }
+            to + (pos - from)
+        };
+        crate::SourceSpan {
+            start: boundary(span.start, false),
+            end: boundary(span.end, true),
+        }
+    }
+}
+
+pub fn bind_named_literals_mapped(
+    sql: &str,
+    mut literal: impl FnMut(&str) -> exn::Result<String, SqlError>,
+) -> exn::Result<BoundSql<'_>, SqlError> {
     let mut brackets = Vec::new();
     let mut may_subscript = false;
     rewrite(sql, |t, rest| {
@@ -75,6 +121,8 @@ pub fn bind_named_literals(
         may_subscript = match t.kind {
             Kind::Identifier
             | Kind::String
+            | Kind::NationalString
+            | Kind::Hex
             | Kind::EscapedString
             | Kind::Number
             | Kind::Parameter => true,
@@ -118,7 +166,17 @@ pub fn bind_named_literals(
         if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Ok(None);
         }
-        Ok(Some((end, literal(name)?)))
+        let value = literal(name).map_err(|err| {
+            let diagnostic = (*err).clone().at(
+                sql,
+                crate::SourceSpan {
+                    start: t.span.start,
+                    end,
+                },
+            );
+            err.raise(diagnostic)
+        })?;
+        Ok(Some((end, value)))
     })
 }
 
@@ -128,21 +186,39 @@ fn rewrite<'a>(
         Token<'a>,
         &mut std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
     ) -> exn::Result<Option<(usize, String)>, SqlError>,
-) -> exn::Result<String, SqlError> {
-    let mut output = String::with_capacity(sql.len());
+) -> exn::Result<BoundSql<'a>, SqlError> {
+    let mut edits = Vec::new();
+    let mut output = String::new();
     let mut copied = 0;
     let mut tokens = lex(sql)?.into_iter().peekable();
     while let Some(token) = tokens.next() {
         if let Some((end, literal)) = replacement(token, &mut tokens)? {
             output.push_str(&sql[copied..token.span.start]);
+            let start = output.len();
             output.push(' ');
             output.push_str(&literal);
             output.push(' ');
+            edits.push((
+                crate::SourceSpan {
+                    start,
+                    end: output.len(),
+                },
+                crate::SourceSpan {
+                    start: token.span.start,
+                    end,
+                },
+            ));
             copied = end;
         }
     }
+    if edits.is_empty() {
+        return Ok(BoundSql::borrowed(sql));
+    }
     output.push_str(&sql[copied..]);
-    Ok(output)
+    Ok(BoundSql {
+        sql: output.into(),
+        edits,
+    })
 }
 
 #[cfg(test)]

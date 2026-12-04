@@ -500,7 +500,11 @@ pub(super) fn is_sample_table_function(name: &str) -> bool {
 }
 
 fn sample_string_arg(arg: &ast::FunctionArg, key: &str) -> exn::Result<String, SqlError> {
-    if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(ast::Expr::Value(value))) = arg {
+    if let ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(ast::Expr {
+        kind: ast::ExprKind::Value(value),
+        ..
+    })) = arg
+    {
         if let ast::Value::SingleQuotedString(name) = &value.value {
             return scan_component(name, key);
         }
@@ -517,12 +521,16 @@ fn scan_argument(arg: &ast::FunctionArg) -> exn::Result<(Option<&str>, &ast::Exp
             arg: ast::FunctionArgExpr::Expr(expr),
             operator: ast::FunctionArgOperator::Equals | ast::FunctionArgOperator::RightArrow,
         } if name.quote_style.is_none() => Ok((Some(&name.value), expr)),
-        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(ast::Expr::BinaryOp {
-            left,
-            op: ast::BinaryOperator::Eq,
-            right,
+        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(ast::Expr {
+            kind:
+                ast::ExprKind::BinaryOp {
+                    left,
+                    op: ast::BinaryOperator::Eq,
+                    right,
+                },
+            ..
         })) => {
-            if let ast::Expr::Identifier(name) = left.as_ref() {
+            if let ast::ExprKind::Identifier(name) = &left.kind {
                 if name.quote_style.is_none() {
                     return Ok((Some(&name.value), right));
                 }
@@ -537,18 +545,18 @@ fn scan_argument(arg: &ast::FunctionArg) -> exn::Result<(Option<&str>, &ast::Exp
 }
 
 fn scan_number_arg(expr: &ast::Expr, key: &str) -> exn::Result<String, SqlError> {
-    let (expr, negative) = match expr {
-        ast::Expr::UnaryOp {
+    let (expr, negative) = match &expr.kind {
+        ast::ExprKind::UnaryOp {
             op: ast::UnaryOperator::Plus,
             expr,
         } => (expr.as_ref(), false),
-        ast::Expr::UnaryOp {
+        ast::ExprKind::UnaryOp {
             op: ast::UnaryOperator::Minus,
             expr,
         } => (expr.as_ref(), true),
         _ => (expr, false),
     };
-    if let ast::Expr::Value(value) = expr {
+    if let ast::ExprKind::Value(value) = &expr.kind {
         if let ast::Value::Number(n) = &value.value {
             return Ok(if negative { format!("-{n}") } else { n.clone() });
         }

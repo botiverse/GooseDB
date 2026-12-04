@@ -364,7 +364,7 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(super) fn bind_ctas_fallback(
+    pub(super) fn bind_create_table(
         &mut self,
         create: ParsedCreate,
     ) -> exn::Result<SqlStatement, SqlError> {
@@ -590,10 +590,16 @@ fn align_insert_source(
     })
 }
 
-pub(super) fn bind_column_defs(columns: &[ColumnDef]) -> exn::Result<Vec<Field>, SqlError> {
+pub(super) fn bind_column_defs(
+    sql: &str,
+    columns: &[ColumnDef],
+) -> exn::Result<Vec<Field>, SqlError> {
     let mut fields = Vec::with_capacity(columns.len());
     for col in columns {
-        let field = bind_single_column_def(col)?;
+        let field = bind_single_column_def(col).map_err(|e| {
+            let err = (*e).clone().at(sql, col.data_type.span);
+            e.raise(err)
+        })?;
         if fields.iter().any(|other: &Field| other.name == field.name) {
             exn::bail!(SqlError::invalid_sql(format!(
                 "Duplicate column name '{}' in CREATE TABLE",

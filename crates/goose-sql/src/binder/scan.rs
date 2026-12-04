@@ -39,6 +39,7 @@ use super::SchemaProvider;
 use super::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::TableFactor;
 use crate::syntax::ast::Value;
 use crate::syntax::ast::{self};
@@ -129,14 +130,14 @@ impl SqlBinder<'_> {
         let start = left.map(endpoint).transpose()?.unwrap_or(0);
         let stop = endpoint(right)?;
         let (step, unit) = if temporal {
-            let interval = match args.get(2) {
+            let interval = match args.get(2).map(|expr| &expr.kind) {
                 None => None,
-                Some(SqlExpr::Interval(interval)) => Some((interval, false)),
-                Some(SqlExpr::UnaryOp {
+                Some(ExprKind::Interval(interval)) => Some((interval, false)),
+                Some(ExprKind::UnaryOp {
                     op: ast::UnaryOperator::Minus,
                     expr,
-                }) if matches!(expr.as_ref(), SqlExpr::Interval(_)) => {
-                    let SqlExpr::Interval(interval) = expr.as_ref() else {
+                }) if matches!(&expr.kind, ExprKind::Interval(_)) => {
+                    let ExprKind::Interval(interval) = &expr.kind else {
                         unreachable!()
                     };
                     Some((interval, true))
@@ -390,7 +391,7 @@ impl SqlBinder<'_> {
                 id as i64
             });
         let quantity = &sample.quantity;
-        let SqlExpr::Value(literal) = &quantity.value else {
+        let ExprKind::Value(literal) = &quantity.value.kind else {
             exn::bail!(SqlError::invalid_sql(
                 "Sample size must be a nonnegative number"
             ));
@@ -542,9 +543,9 @@ impl SqlBinder<'_> {
                     else {
                         exn::bail!(SqlError::invalid_sql("Expected a table and snapshot ID"));
                     };
-                    let name: ast::ObjectName = match table {
-                        SqlExpr::Identifier(id) => id.clone().into(),
-                        SqlExpr::CompoundIdentifier(parts) => parts.clone().into(),
+                    let name: ast::ObjectName = match &table.kind {
+                        ExprKind::Identifier(id) => id.clone().into(),
+                        ExprKind::CompoundIdentifier(parts) => parts.clone().into(),
                         _ => exn::bail!(SqlError::invalid_sql("Expected an Iceberg table name")),
                     };
                     if let [part] = ident_parts(&name).as_slice() {
@@ -762,9 +763,9 @@ impl SqlBinder<'_> {
                 table_with_joins,
                 alias: None,
             } => self.bind_table_with_joins(table_with_joins),
-            _ => Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                "Unsupported FROM table factor"
-            )))),
+            _ => Err(exn::Exn::new(SqlError::invalid_sql(
+                "Unsupported FROM table factor",
+            ))),
         }
     }
 }
@@ -785,8 +786,8 @@ fn percent_encode_scan_param(raw: &str) -> String {
 }
 
 fn extract_table_fn_string_arg(expr: &SqlExpr, func_name: &str) -> exn::Result<String, SqlError> {
-    match expr {
-        SqlExpr::Value(v) => match &v.value {
+    match &expr.kind {
+        ExprKind::Value(v) => match &v.value {
             Value::SingleQuotedString(s) => {
                 if s.trim().is_empty() {
                     exn::bail!(SqlError::invalid_sql(format!(
@@ -810,8 +811,8 @@ fn extract_table_fn_int_arg(
     func_name: &str,
     arg_name: &str,
 ) -> exn::Result<i64, SqlError> {
-    match expr {
-        SqlExpr::Value(v) => match &v.value {
+    match &expr.kind {
+        ExprKind::Value(v) => match &v.value {
             Value::Number(n) => n.parse::<i64>().map_err(|e| {
                 exn::Exn::new(SqlError::invalid_sql(format!(
                     "{func_name}() invalid integer for {arg_name}: '{n}' ({e})"
@@ -821,11 +822,11 @@ fn extract_table_fn_int_arg(
                 "{func_name}() expected integer for {arg_name}"
             )))),
         },
-        SqlExpr::UnaryOp {
+        ExprKind::UnaryOp {
             op: ast::UnaryOperator::Minus,
             expr: inner,
         } => {
-            if let SqlExpr::Value(value) = inner.as_ref() {
+            if let ExprKind::Value(value) = &inner.kind {
                 if let Value::Number(raw) = &value.value {
                     return format!("-{raw}").parse::<i64>().map_err(|error| {
                         let message = format!(
@@ -858,7 +859,7 @@ fn extract_table_fn_int_arg(
 }
 
 fn text_option_string<'a>(expr: &'a SqlExpr, key: &str) -> exn::Result<&'a str, SqlError> {
-    if let SqlExpr::Value(v) = expr {
+    if let ExprKind::Value(v) = &expr.kind {
         if let Value::SingleQuotedString(s) = &v.value {
             return Ok(s);
         }
@@ -960,14 +961,18 @@ fn build_table_function_scan_uri(
                 arg: ast::FunctionArgExpr::Expr(expr),
                 ..
             } => (Some(name.value.as_str()), expr),
-            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(SqlExpr::BinaryOp {
-                left,
-                op: ast::BinaryOperator::Eq,
-                right,
+            ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(SqlExpr {
+                kind:
+                    ExprKind::BinaryOp {
+                        left,
+                        op: ast::BinaryOperator::Eq,
+                        right,
+                    },
+                ..
             })) => {
-                let name = match left.as_ref() {
-                    SqlExpr::Identifier(id) => id.value.as_str(),
-                    SqlExpr::Value(v) if matches!(v.value, Value::Null) => "null",
+                let name = match &left.kind {
+                    ExprKind::Identifier(id) => id.value.as_str(),
+                    ExprKind::Value(v) if matches!(v.value, Value::Null) => "null",
                     _ => exn::bail!(SqlError::invalid_sql("Expected an option name before '='")),
                 };
                 (Some(name), right.as_ref())
@@ -1043,7 +1048,7 @@ fn build_table_function_scan_uri(
             ("csv" | "tsv" | "jsonl", "ignore_errors")
             | ("csv" | "tsv", "header" | "all_varchar" | "null_padding")
             | ("parquet" | "csv" | "tsv" | "jsonl", "filename") => {
-                let SqlExpr::Value(v) = expr else {
+                let ExprKind::Value(v) = &expr.kind else {
                     exn::bail!(SqlError::invalid_sql(format!("'{key}' requires a boolean")));
                 };
                 let Value::Boolean(value) = &v.value else {
@@ -1052,10 +1057,10 @@ fn build_table_function_scan_uri(
                 options.push((key.to_owned(), value.to_string()));
             }
             ("csv" | "tsv", "nullstr") => {
-                let values = match expr {
-                    SqlExpr::Array(array) => array.as_slice(),
-                    SqlExpr::Tuple(values) => values,
-                    e => std::slice::from_ref(e),
+                let values = match &expr.kind {
+                    ExprKind::Array(array) => array.as_slice(),
+                    ExprKind::Tuple(values) => values,
+                    _ => std::slice::from_ref(expr),
                 };
                 for value in values {
                     options.push((key.to_owned(), text_option_string(value, key)?.to_owned()));

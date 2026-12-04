@@ -34,6 +34,7 @@ use crate::binder::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::OrderByKind;
 use crate::syntax::ast::SelectItem;
 use crate::syntax::ast::Value;
@@ -108,7 +109,7 @@ impl SqlBinder<'_> {
 
             // 2. Unambiguous bare SELECT output alias/column name takes precedence over pre-alias
             //    input expressions (e.g. `SELECT a AS x, -a AS a ORDER BY a`).
-            if matches!(&oe.expr, SqlExpr::Identifier(_)) {
+            if matches!(&oe.expr.kind, ExprKind::Identifier(_)) {
                 if let Some(bound) = self.bind_order_output(&oe.expr, &prospective_out_scope)? {
                     if !bound.contains_aggregate()
                         && !bound.contains_window()
@@ -121,7 +122,7 @@ impl SqlBinder<'_> {
             }
 
             // 3. Exact AST match to a visible SELECT item
-            let projected = if has_star || matches!(&oe.expr, SqlExpr::Value(_)) {
+            let projected = if has_star || matches!(&oe.expr.kind, ExprKind::Value(_)) {
                 None
             } else {
                 projection_ast.iter().position(|item| match item {
@@ -354,7 +355,7 @@ fn parse_sort_options(options: &ast::OrderByOptions) -> (bool, bool) {
 }
 
 fn parse_order_ordinal(expr: &SqlExpr, len: usize) -> exn::Result<Option<usize>, SqlError> {
-    let SqlExpr::Value(v) = expr else {
+    let ExprKind::Value(v) = &expr.kind else {
         return Ok(None);
     };
     let Value::Number(raw) = &v.value else {
@@ -383,7 +384,7 @@ fn order_all_options(order: &ast::OrderBy) -> exn::Result<Option<(bool, bool)>, 
         OrderByKind::All(opts) => opts,
         // GenericDialect represents the unquoted ALL keyword as a bare identifier.
         OrderByKind::Expressions(exprs) => {
-            let is_all = |e: &ast::OrderByExpr| matches!(&e.expr, SqlExpr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("ALL"));
+            let is_all = |e: &ast::OrderByExpr| matches!(&e.expr.kind, ExprKind::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("ALL"));
             if !exprs.iter().any(is_all) {
                 return Ok(None);
             }

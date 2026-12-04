@@ -26,6 +26,7 @@ use super::SqlBinder;
 use super::SqlError;
 use crate::syntax::ast::BinaryOperator;
 use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::UnaryOperator;
 use crate::syntax::ast::{self};
 
@@ -238,7 +239,7 @@ impl SqlBinder<'_> {
         let expr = self.lower_expr(&iv.value, scope, aliases)?;
         if let Some(unit) = &iv.leading_field {
             let unit = unit.to_string();
-            if let SqlExpr::Value(v) = iv.value.as_ref() {
+            if let ExprKind::Value(v) = &iv.value.kind {
                 if let ast::Value::Number(value) = &v.value {
                     return Ok(Width::new(part(value, &unit)?));
                 }
@@ -283,21 +284,21 @@ impl SqlBinder<'_> {
         scope: &BindScope,
         aliases: &SelectAliases,
     ) -> exn::Result<Operand, SqlError> {
-        match expr {
-            SqlExpr::Interval(iv) => Ok(Operand::Width(self.lower_interval(iv, scope, aliases)?)),
-            SqlExpr::Nested(inner) => self.additive_operand(inner, scope, aliases),
-            SqlExpr::UnaryOp {
+        match &expr.kind {
+            ExprKind::Interval(iv) => Ok(Operand::Width(self.lower_interval(iv, scope, aliases)?)),
+            ExprKind::Nested(inner) => self.additive_operand(inner, scope, aliases),
+            ExprKind::UnaryOp {
                 op: UnaryOperator::Plus,
                 expr,
             } => self.additive_operand(expr, scope, aliases),
-            SqlExpr::UnaryOp {
+            ExprKind::UnaryOp {
                 op: UnaryOperator::Minus,
                 expr,
             } => Ok(match self.additive_operand(expr, scope, aliases)? {
                 Operand::Width(w) => Operand::Width(w.negated()),
                 Operand::Value(v) => Operand::Value(super::fold_unary_minus(expr, v)?),
             }),
-            SqlExpr::BinaryOp {
+            ExprKind::BinaryOp {
                 left,
                 op: op @ (BinaryOperator::Plus | BinaryOperator::Minus),
                 right,

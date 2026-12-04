@@ -24,8 +24,11 @@ use goose_ir::IrError;
 pub struct SqlError {
     pub code: ErrorCode,
     pub message: String,
-    /// Byte range in the original UTF-8 SQL, when available.
+    pub diagnostic: Option<goose_ir::TypeDiagnostic>,
+    /// Half-open byte range in the submitted UTF-8 SQL.
     pub span: Option<crate::SourceSpan>,
+    pub related_span: Option<crate::SourceSpan>,
+    display_location: String,
 }
 
 impl SqlError {
@@ -33,19 +36,43 @@ impl SqlError {
         Self {
             code,
             message: message.into(),
+            diagnostic: None,
             span: None,
+            related_span: None,
+            display_location: String::new(),
         }
     }
 
     pub fn at(mut self, sql: &str, span: crate::SourceSpan) -> Self {
-        if self.span.is_none() {
-            if let Some((line, column)) = span.line_column(sql) {
-                self.message
-                    .push_str(&format!(" at line {line}, column {column}"));
-                self.span = Some(span);
-            }
+        if self.span.is_none() && sql.get(span.start..span.end).is_some() {
+            self.span = Some(span);
+            self.locate(sql);
         }
         self
+    }
+
+    /// Translate a diagnostic from a statement or rewritten input into the submitted SQL.
+    pub fn remap(
+        mut self,
+        sql: &str,
+        map: impl Fn(crate::SourceSpan) -> crate::SourceSpan,
+    ) -> Self {
+        self.span = self.span.map(&map);
+        self.related_span = self.related_span.map(map);
+        self.locate(sql);
+        self
+    }
+
+    fn locate(&mut self, sql: &str) {
+        self.display_location.clear();
+        if let Some((line, column)) = self.span.and_then(|s| s.line_column(sql)) {
+            self.display_location = format!(" at line {line}, column {column}");
+            if let Some((line, column)) = self.related_span.and_then(|s| s.line_column(sql)) {
+                self.display_location.push_str(&format!(
+                    " (related expression at line {line}, column {column})"
+                ));
+            }
+        }
     }
 
     pub fn invalid_sql(message: impl Into<String>) -> Self {
@@ -60,6 +87,12 @@ impl SqlError {
         Self::new(ErrorCode::AmbiguousColumn, message)
     }
 
+    pub(crate) fn signature(message: impl Into<String>) -> Self {
+        let mut error = Self::invalid_sql(message);
+        error.diagnostic = Some(goose_ir::TypeDiagnostic::NoMatchingSignature);
+        error
+    }
+
     pub fn type_mismatch(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::TypeMismatch, message)
     }
@@ -72,10 +105,23 @@ impl SqlError {
         Self::new(ErrorCode::Internal, message)
     }
 
+    pub(crate) fn at_location(
+        err: Exn<Self>,
+        location: &crate::syntax::ast::Fragment,
+    ) -> Exn<Self> {
+        if err.span.is_some() {
+            return err;
+        }
+        let located = (*err).clone().at(&location.source, location.span);
+        err.raise(located)
+    }
+
     pub fn from_function(err: Exn<FunctionError>) -> Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self::new(code, message))
+        let mut result = Self::new(code, message);
+        result.diagnostic = err.diagnostic;
+        err.raise(result)
     }
 }
 
@@ -87,7 +133,12 @@ impl From<IrError> for SqlError {
 
 impl fmt::Display for SqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
+        if let Some(diagnostic) = self.diagnostic {
+            write!(f, "[{}] ", diagnostic.id())?;
+        }
+        f.write_str(&self.message)?;
+        f.write_str(&self.display_location)?;
+        Ok(())
     }
 }
 

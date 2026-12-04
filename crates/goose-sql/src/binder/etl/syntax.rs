@@ -31,7 +31,6 @@ use crate::binder::etl_options::validate_goose_sink;
 use crate::binder::etl_options::ColumnOverride;
 use crate::binder::etl_options::ColumnSetting;
 use crate::binder::etl_options::EtlOptionBuilder;
-use crate::binder::guardrails::parse_one_statement;
 use crate::binder::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast::Ident;
@@ -104,7 +103,7 @@ impl SqlBinder<'_> {
         Ok(Some(parse_copy(sql, &sig[start_idx..], explain)?))
     }
 
-    pub(in crate::binder) fn parse_ctas_fallback(
+    pub(in crate::binder) fn parse_create_table(
         sql: &str,
     ) -> exn::Result<Option<ParsedCreate>, SqlError> {
         let raw_tokens = crate::syntax::command::spanned(sql)?;
@@ -188,7 +187,7 @@ impl SqlBinder<'_> {
             ));
         }
 
-        // Optional column list `(<col> <type> [NOT NULL], ...)` for empty CREATE TABLE fallback.
+        // Optional column list `(<col> <type> [NOT NULL], ...)` for an empty CREATE TABLE.
         let mut empty_schema: Option<Schema> = None;
         let mut column_overrides = Vec::new();
         if tokens
@@ -198,9 +197,14 @@ impl SqlBinder<'_> {
             let close = find_matching_rparen(tokens, idx)
                 .ok_or_else(|| SqlError::invalid_sql("Unmatched CREATE TABLE column list"))?;
             let columns = &tokens[idx + 1..close];
-            let defs = strip_column_modifiers(columns, &mut column_overrides)?;
+            let omitted = column_modifiers(columns, &mut column_overrides)?;
             empty_schema = Some(Schema::new(bind_column_defs(
-                &crate::syntax::parser::column_definitions(&defs)?,
+                sql,
+                &crate::syntax::parser::column_definitions(
+                    sql,
+                    tokens[idx].span.end..tokens[close].span.start,
+                    &omitted,
+                )?,
             )?));
             idx = close + 1;
         }
@@ -221,7 +225,7 @@ impl SqlBinder<'_> {
         };
 
         let clause_start = idx;
-        let as_idx = parse_ctas_clauses(tokens, &mut idx, &mut etl_opts, &mut empty_schema)?;
+        let as_idx = parse_ctas_clauses(sql, tokens, &mut idx, &mut etl_opts, &mut empty_schema)?;
         if temporary {
             if !etl_opts.column_overrides.is_empty() {
                 exn::bail!(SqlError::invalid_sql(
@@ -271,7 +275,7 @@ impl SqlBinder<'_> {
                 "CREATE TABLE ... AS requires a query"
             ));
         }
-        let parsed_query = parse_one_statement(query_sql)?;
+        let parsed_query = crate::syntax::parser::parse_range(sql, query_start..sql.len())?;
         let Statement::Query(q) = parsed_query else {
             exn::bail!(SqlError::invalid_sql(
                 "CREATE TABLE ... AS expects a SELECT/VALUES query"
@@ -291,11 +295,11 @@ impl SqlBinder<'_> {
 
 /// Strip storage modifiers at column-definition depth, leaving types and nullability to the column
 /// grammar.
-fn strip_column_modifiers(
+fn column_modifiers(
     tokens: &[&TokenWithSpan],
     options: &mut Vec<ColumnOverride>,
-) -> exn::Result<String, SqlError> {
-    let mut sql = Vec::new();
+) -> exn::Result<Vec<crate::SourceSpan>, SqlError> {
+    let mut omitted = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
     let mut idx = 0usize;
@@ -333,6 +337,10 @@ fn strip_column_modifiers(
                         setting,
                         value: value.trim().to_ascii_lowercase(),
                     });
+                    omitted.push(crate::SourceSpan {
+                        start: tokens[idx].span.start,
+                        end: tokens[idx + 1].span.end,
+                    });
                     idx += 2;
                     continue;
                 }
@@ -344,10 +352,9 @@ fn strip_column_modifiers(
             Token::Comma if depth == 0 => start = idx + 1,
             _ => (),
         }
-        sql.push(token.to_string());
         idx += 1;
     }
-    Ok(sql.join(" "))
+    Ok(omitted)
 }
 
 fn parse_copy(
@@ -373,7 +380,10 @@ fn parse_copy(
         if inner_sql.is_empty() {
             exn::bail!(SqlError::invalid_sql("COPY () requires a non-empty query"));
         }
-        let stmt = parse_one_statement(inner_sql)?;
+        let stmt = crate::syntax::parser::parse_range(
+            sql,
+            tokens[idx].span.end..tokens[next_idx - 1].span.start,
+        )?;
         let Statement::Query(q) = stmt else {
             exn::bail!(SqlError::invalid_sql(
                 "COPY (<query>) expects a SELECT/VALUES query inside parentheses"
@@ -557,6 +567,7 @@ fn parse_copy_from_options(
 }
 
 fn parse_ctas_clauses(
+    sql: &str,
     tokens: &[&TokenWithSpan],
     idx: &mut usize,
     etl_opts: &mut EtlOptionBuilder,
@@ -616,13 +627,12 @@ fn parse_ctas_clauses(
             {
                 let inner = &tokens[open + 1..close];
                 if inner.get(1).is_some_and(|t| t.token != Token::Comma) {
-                    let defs = inner
-                        .iter()
-                        .map(|t| t.token.to_string())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let columns = crate::syntax::parser::column_definitions(&defs)?;
-                    let partition_fields = bind_column_defs(&columns)?;
+                    let columns = crate::syntax::parser::column_definitions(
+                        sql,
+                        tokens[open].span.end..tokens[close].span.start,
+                        &[],
+                    )?;
+                    let partition_fields = bind_column_defs(sql, &columns)?;
                     for (column, field) in columns.into_iter().zip(partition_fields) {
                         if let Some(schema) = schema.as_mut() {
                             if crate::binder::etl_options::resolve_partition_col(

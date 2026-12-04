@@ -12,24 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::syntax::command::tokens;
-use crate::syntax::command::Token;
+use crate::syntax::Kind;
+use crate::syntax::Token;
 use crate::SqlError;
 
-fn word(token: Option<&Token>, expected: &str) -> bool {
-    matches!(token, Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected))
-}
-
-fn display(tokens: &[Token]) -> String {
-    use std::fmt::Write;
-    let mut out = String::new();
-    for (i, token) in tokens.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        write!(out, "{token}").expect("write to String");
-    }
-    out
+fn word(token: Option<&Token<'_>>, expected: &str) -> bool {
+    token.is_some_and(|t| t.word(expected))
 }
 
 use std::collections::HashSet;
@@ -52,16 +40,15 @@ use goose_ir::Schema;
 use goose_ir::SortExpr;
 
 use super::declared_name;
-use super::guardrails::parse_one_statement;
 use super::query::allocate_cte_id;
 use super::scope::BindScope;
 use super::SqlBinder;
 use super::SqlStatement;
 use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::ExprWithAlias;
 use crate::syntax::ast::Query;
 use crate::syntax::ast::SelectItem;
-use crate::syntax::ast::Statement;
 use crate::syntax::ast::{self};
 
 const PIVOT_MAX_VALUES: usize = 1024;
@@ -95,35 +82,27 @@ impl Exploratory {
     }
 }
 
-fn top_level(tokens: &[Token], keyword: &str) -> Option<usize> {
+fn top_level(tokens: &[Token<'_>], keyword: &str) -> Option<usize> {
     top_level_where(tokens, |i| word(tokens.get(i), keyword))
 }
 
-fn top_level_where(tokens: &[Token], predicate: impl Fn(usize) -> bool) -> Option<usize> {
+fn top_level_where(tokens: &[Token<'_>], predicate: impl Fn(usize) -> bool) -> Option<usize> {
     let mut depth = 0usize;
     for (i, token) in tokens.iter().enumerate() {
         if depth == 0 && predicate(i) {
             return Some(i);
         }
-        match token {
-            Token::LParen | Token::LBracket => depth += 1,
-            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+        match token.text {
+            "(" | "[" => depth += 1,
+            ")" | "]" => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
     None
 }
 
-fn read_query(sql: &str) -> exn::Result<Box<Query>, SqlError> {
-    match parse_one_statement(sql)? {
-        Statement::Query(query) => Ok(query),
-        _ => Err(SqlError::invalid_sql("Expected a read query").into()),
-    }
-}
-
-fn read_expressions(tokens: &[Token]) -> exn::Result<Vec<ExprWithAlias>, SqlError> {
-    let sql = display(tokens);
-    let items = crate::syntax::parser::projection_list(&sql)?;
+fn read_expressions(sql: &str, tokens: &[Token<'_>]) -> exn::Result<Vec<ExprWithAlias>, SqlError> {
+    let items = crate::syntax::parser::projection_list(sql, tokens)?;
     items
         .into_iter()
         .map(|item| match item {
@@ -137,8 +116,8 @@ fn read_expressions(tokens: &[Token]) -> exn::Result<Vec<ExprWithAlias>, SqlErro
         .collect()
 }
 
-fn read_expression(tokens: &[Token]) -> exn::Result<SqlExpr, SqlError> {
-    let mut expressions = read_expressions(tokens)?;
+fn read_expression(sql: &str, tokens: &[Token<'_>]) -> exn::Result<SqlExpr, SqlError> {
+    let mut expressions = read_expressions(sql, tokens)?;
     if expressions.len() != 1 || expressions[0].alias.is_some() {
         exn::bail!(SqlError::invalid_sql("Expected one expression"));
     }
@@ -155,7 +134,8 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
     {
         return Ok(None);
     }
-    let syntax = tokens(sql)?;
+    let mut syntax = crate::syntax::lex(sql)?;
+    syntax.retain(|t| t.kind != Kind::Trivia);
     let mut start = 0;
     let mut explain = None;
     if word(syntax.first(), "EXPLAIN") {
@@ -180,8 +160,8 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
         let body = &syntax[start + 1..];
         let Some(index) = top_level_where(body, |i| {
             i > 0
-                && body[i - 1] == Token::RParen
-                && !matches!(body[i], Token::Comma)
+                && body[i - 1].text == ")"
+                && body[i].text != ","
                 && [
                     "SELECT",
                     "VALUES",
@@ -198,7 +178,7 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
         };
         start += 1 + index;
     }
-    let prefix = display(&syntax[prefix_start..start]);
+    let prefix = &syntax[prefix_start..start];
     let keyword = syntax.get(start);
     if !["SUMMARIZE", "PIVOT", "UNPIVOT"]
         .iter()
@@ -207,8 +187,12 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
         return Ok(None);
     }
     let rest = &syntax[start + 1..];
-    let rest = rest.strip_suffix(&[Token::SemiColon]).unwrap_or(rest);
-    if rest.is_empty() || rest.contains(&Token::SemiColon) {
+    let rest = if rest.last().is_some_and(|t| t.text == ";") {
+        &rest[..rest.len() - 1]
+    } else {
+        rest
+    };
+    if rest.is_empty() || rest.iter().any(|t| t.text == ";") {
         exn::bail!(SqlError::invalid_sql(
             "Expected a single exploratory statement"
         ));
@@ -232,19 +216,25 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
         if summary_query || i <= tail_start {
             return false;
         }
-        let operand_before = !matches!(rest[i - 1], Token::Comma | Token::Period)
+        let operand_before = !matches!(rest[i - 1].text, "," | ".")
             && !["BY", "AS", "ON", "USING"]
                 .iter()
                 .any(|kw| word(rest.get(i - 1), kw));
         operand_before
             && ((word(rest.get(i), "ORDER") && word(rest.get(i + 1), "BY"))
                 || ((word(rest.get(i), "LIMIT") || word(rest.get(i), "OFFSET"))
-                    && matches!(rest.get(i + 1), Some(Token::Number(..)))))
+                    && rest.get(i + 1).is_some_and(|t| t.kind == Kind::Number)))
     });
     let (rest, tail) = match tail_at {
         Some(at) => (
             &rest[..at],
-            Some(read_query(&format!("SELECT 1 {}", display(&rest[at..])))?),
+            Some(crate::syntax::parser::query_fragment(
+                sql,
+                &[],
+                "SELECT 1",
+                &rest[at..],
+                "",
+            )?),
         ),
         None => (rest, None),
     };
@@ -254,21 +244,25 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
             .any(|kw| word(rest.first(), kw))
         {
             if !prefix.is_empty() && word(rest.first(), "WITH") {
-                read_query(&format!(
-                    "{prefix} SELECT * FROM ({}) AS summary_input",
-                    display(rest)
-                ))?
+                crate::syntax::parser::query_fragment(
+                    sql,
+                    prefix,
+                    "SELECT * FROM (",
+                    rest,
+                    ") AS summary_input",
+                )?
             } else {
-                read_query(&format!("{prefix} {}", display(rest)))?
+                crate::syntax::parser::query_fragment(sql, prefix, "", rest, "")?
             }
         } else {
-            read_query(&format!("{prefix} SELECT * FROM {}", display(rest)))?
+            crate::syntax::parser::query_fragment(sql, prefix, "SELECT * FROM", rest, "")?
         };
         return Ok(Some((Exploratory::Summary(query), explain, tail)));
     }
     let on = top_level(rest, "ON")
         .ok_or_else(|| SqlError::invalid_sql("Expected ON after the input relation"))?;
-    let input = read_query(&format!("{prefix} SELECT * FROM {}", display(&rest[..on])))?;
+    let input =
+        crate::syntax::parser::query_fragment(sql, prefix, "SELECT * FROM", &rest[..on], "")?;
     let column_syntax = &rest[on + 1..];
     if word(keyword, "PIVOT") {
         let using = top_level(column_syntax, "USING")
@@ -276,22 +270,28 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
         let mut on = &column_syntax[..using];
         let mut values = None;
         if let Some(at) = top_level(on, "IN") {
-            let list = on[at + 1..]
-                .strip_prefix(&[Token::LParen])
-                .and_then(|items| items.strip_suffix(&[Token::RParen]))
-                .ok_or_else(|| SqlError::invalid_sql("PIVOT IN requires a parenthesized list"))?;
+            let [open, list @ .., close] = &on[at + 1..] else {
+                exn::bail!(SqlError::invalid_sql(
+                    "PIVOT IN requires a parenthesized list"
+                ));
+            };
+            if open.text != "(" || close.text != ")" {
+                exn::bail!(SqlError::invalid_sql(
+                    "PIVOT IN requires a parenthesized list"
+                ));
+            }
             if !(list.len() == 1 && word(list.first(), "ANY")) {
-                values = Some(read_expressions(list)?);
+                values = Some(read_expressions(sql, list)?);
             }
             on = &on[..at];
         }
-        let on = read_expression(on)?;
+        let on = read_expression(sql, on)?;
         let mut agg = &column_syntax[using + 1..];
         let group_by = top_level_where(agg, |i| {
             word(agg.get(i), "GROUP") && word(agg.get(i + 1), "BY")
         });
         let groups = if let Some(at) = group_by {
-            let groups = read_expressions(&agg[at + 2..])?
+            let groups = read_expressions(sql, &agg[at + 2..])?
                 .into_iter()
                 .map(|e| e.expr)
                 .collect();
@@ -300,7 +300,7 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
         } else {
             None
         };
-        let aggregate = read_expression(agg)?;
+        let aggregate = read_expression(sql, agg)?;
         Ok(Some((
             Exploratory::Pivot {
                 input,
@@ -324,17 +324,18 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
                     "Expected INTO NAME <column> VALUE <column>"
                 ));
             }
-            let (Some(Token::Word(key)), Some(Token::Word(value))) = (opts.get(1), opts.get(3))
-            else {
-                exn::bail!(SqlError::invalid_sql("Invalid UNPIVOT output names"));
+            let ident = |token: Option<&Token<'_>>| {
+                let t = token
+                    .filter(|t| matches!(t.kind, Kind::Identifier | Kind::Word))
+                    .ok_or_else(|| SqlError::invalid_sql("Invalid UNPIVOT output names"))?;
+                Ok::<_, exn::Exn<SqlError>>(ast::Ident {
+                    value: t.value(),
+                    quote_style: (t.kind == Kind::Identifier)
+                        .then(|| t.text.chars().next().unwrap()),
+                    span: Some(t.span),
+                })
             };
-            let ident = |word: &crate::syntax::command::Word| {
-                word.quote_style.map_or_else(
-                    || ast::Ident::new(word.value.clone()),
-                    |quote| ast::Ident::with_quote(quote, word.value.clone()),
-                )
-            };
-            names = (ident(key), ident(value));
+            names = (ident(opts.get(1))?, ident(opts.get(3))?);
             include_nulls = null_clause(&opts[4..])?;
             columns = &column_syntax[..into];
         }
@@ -342,7 +343,7 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
             include_nulls = null_clause(&columns[columns.len() - 2..])?;
             columns = &columns[..columns.len() - 2];
         }
-        let columns = read_expressions(columns)?;
+        let columns = read_expressions(sql, columns)?;
         Ok(Some((
             Exploratory::Unpivot {
                 input,
@@ -357,7 +358,7 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
     }
 }
 
-fn null_clause(tokens: &[Token]) -> exn::Result<bool, SqlError> {
+fn null_clause(tokens: &[Token<'_>]) -> exn::Result<bool, SqlError> {
     if tokens.is_empty() {
         return Ok(false);
     }
@@ -719,7 +720,7 @@ impl SqlBinder<'_> {
         else {
             exn::bail!(SqlError::invalid_sql("Expected UNPIVOT"));
         };
-        let SqlExpr::Identifier(value) = value else {
+        let ExprKind::Identifier(value) = &value.kind else {
             exn::bail!(SqlError::invalid_sql(
                 "Expected an UNPIVOT value column name"
             ));

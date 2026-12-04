@@ -40,6 +40,8 @@ pub(super) enum Kind {
     Identifier,
     String,
     EscapedString,
+    NationalString,
+    Hex,
     Number,
     Parameter,
     Symbol,
@@ -59,6 +61,9 @@ impl Token<'_> {
     }
 
     pub(super) fn value(self) -> String {
+        if self.kind == Kind::NationalString {
+            return self.text[2..self.text.len() - 1].replace("''", "'");
+        }
         if self.kind == Kind::EscapedString {
             let mut value = String::new();
             escape_literal(self.text, |c| value.push(c)).expect("validated escape literal");
@@ -242,6 +247,19 @@ pub(super) fn lex(sql: &str) -> exn::Result<Vec<Token<'_>>, SqlError> {
                 block_comment(input).ok_or_else(|| fail("Unterminated block comment"))?,
                 Kind::Trivia,
             )
+        } else if input.starts_with("0x") || input.starts_with("0X") {
+            let length = 2 + input[2..]
+                .bytes()
+                .take_while(|b| b.is_ascii_hexdigit())
+                .count();
+            if length == 2 {
+                return Err(fail("Expected hexadecimal digits").into());
+            }
+            (length, Kind::Hex)
+        } else if input.starts_with("N'") || input.starts_with("n'") {
+            let n =
+                quoted(&input[1..], '\'').ok_or_else(|| fail("Unterminated national string"))?;
+            (1 + n, Kind::NationalString)
         } else if input.starts_with("E'") || input.starts_with("e'") {
             (
                 escape_literal(input, |_| {})

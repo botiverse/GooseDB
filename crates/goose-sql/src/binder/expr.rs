@@ -33,6 +33,7 @@ use crate::syntax::ast;
 use crate::syntax::ast::BinaryOperator;
 use crate::syntax::ast::DateTimeField;
 use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::InTarget;
 use crate::syntax::ast::ObjectName;
 use crate::syntax::ast::UnaryOperator;
@@ -61,7 +62,18 @@ impl SqlBinder<'_> {
     ) -> exn::Result<Expr, SqlError> {
         let untyped = self.lower_expr(expr, scope, aliases)?;
         let schema = scope.schema();
-        goose_function::type_check(untyped, &schema).map_err(SqlError::from_function)
+        goose_function::type_check(untyped, &schema).map_err(|err| {
+            let span = err.span;
+            let related = err.related_span;
+            let err = SqlError::from_function(err);
+            if let (Some(location), Some(span)) = (&expr.location, span) {
+                let mut diagnostic = (*err).clone();
+                diagnostic.related_span = related;
+                err.raise(diagnostic.at(&location.source, span))
+            } else {
+                err
+            }
+        })
     }
 
     #[stacksafe]
@@ -71,25 +83,56 @@ impl SqlBinder<'_> {
         scope: &BindScope,
         aliases: &SelectAliases,
     ) -> exn::Result<UntypedExpr, SqlError> {
-        match expr {
-            SqlExpr::Identifier(id) => self.resolve_name_untyped(scope, None, id.into(), aliases),
-            SqlExpr::CompoundIdentifier(parts) => {
+        let result = self.lower_expr_kind(expr, scope, aliases);
+        let Some(location) = &expr.location else {
+            return result;
+        };
+        let inner = result.map_err(|err| SqlError::at_location(err, location))?;
+        // Literal and column leaves already have a type. Their original shape is also
+        // used by interval folding and by the aggregate argument checks.
+        Ok(match inner {
+            UntypedExpr::Literal(_)
+            | UntypedExpr::Column { .. }
+            | UntypedExpr::OuterColumn { .. } => inner,
+            _ => UntypedExpr::Located {
+                expr: Box::new(inner),
+                span: location.span,
+            },
+        })
+    }
+
+    fn lower_expr_kind(
+        &self,
+        expr: &SqlExpr,
+        scope: &BindScope,
+        aliases: &SelectAliases,
+    ) -> exn::Result<UntypedExpr, SqlError> {
+        match &expr.kind {
+            ExprKind::Identifier(id) => self.resolve_name_untyped(scope, None, id.into(), aliases),
+            ExprKind::CompoundIdentifier(parts) => {
                 self.lower_compound_identifier(parts, scope, aliases)
             }
-            SqlExpr::Subquery(query) => Ok(UntypedExpr::ScalarSubquery(
+            ExprKind::Subquery(query) => Ok(UntypedExpr::ScalarSubquery(
                 self.bind_expression_query(query, scope, true)?,
             )),
-            SqlExpr::Exists { subquery, negated } => Ok(UntypedExpr::Exists {
+            ExprKind::Exists { subquery, negated } => Ok(UntypedExpr::Exists {
                 subquery: self.bind_expression_query(subquery, scope, false)?,
                 negated: *negated,
             }),
-            SqlExpr::Interval(_) => exn::bail!(SqlError::invalid_sql(
+            ExprKind::Interval(_) => exn::bail!(SqlError::invalid_sql(
                 "An INTERVAL value requires temporal arithmetic, a bucket width or a series step"
             )),
-            SqlExpr::Nested(inner) => self.lower_expr(inner, scope, aliases),
-            SqlExpr::Value(val_span) => bind_value_untyped(&val_span.value),
-            SqlExpr::TypedString(ts) => bind_typed_string(ts),
-            SqlExpr::Trim {
+            ExprKind::Nested(inner) => self.lower_expr(inner, scope, aliases),
+            ExprKind::Value(val_span) => bind_value_untyped(&val_span.value),
+            ExprKind::TypedString(ts) => bind_typed_string(ts).map_err(|err| {
+                let mut diagnostic = (*err).clone();
+                diagnostic.diagnostic = Some(goose_ir::TypeDiagnostic::InvalidLiteral);
+                if let (Some(span), Some(location)) = (ts.value.span, &expr.location) {
+                    diagnostic = diagnostic.at(&location.source, span);
+                }
+                err.raise(diagnostic)
+            }),
+            ExprKind::Trim {
                 expr,
                 trim_where,
                 trim_what,
@@ -111,22 +154,22 @@ impl SqlBinder<'_> {
                     .collect::<Result<_, _>>()?;
                 Ok(UntypedExpr::ScalarFunction { func, args })
             }
-            SqlExpr::Position { expr, r#in } => Ok(UntypedExpr::ScalarFunction {
+            ExprKind::Position { expr, r#in } => Ok(UntypedExpr::ScalarFunction {
                 func: ScalarFunc::Strpos,
                 args: vec![
                     self.lower_expr(r#in, scope, aliases)?,
                     self.lower_expr(expr, scope, aliases)?,
                 ],
             }),
-            SqlExpr::Floor {
+            ExprKind::Floor {
                 expr: inner,
                 field: DateTimeField::NoDateTime,
             }
-            | SqlExpr::Ceil {
+            | ExprKind::Ceil {
                 expr: inner,
                 field: DateTimeField::NoDateTime,
             } => {
-                let func = if matches!(expr, SqlExpr::Floor { .. }) {
+                let func = if matches!(&expr.kind, ExprKind::Floor { .. }) {
                     ScalarFunc::Floor
                 } else {
                     ScalarFunc::Ceil
@@ -136,7 +179,7 @@ impl SqlBinder<'_> {
                     args: vec![self.lower_expr(inner, scope, aliases)?],
                 })
             }
-            SqlExpr::Substring {
+            ExprKind::Substring {
                 expr,
                 substring_from,
                 substring_for,
@@ -157,7 +200,7 @@ impl SqlBinder<'_> {
                     args,
                 })
             }
-            SqlExpr::Like {
+            ExprKind::Like {
                 expr,
                 pattern,
                 negated,
@@ -169,7 +212,7 @@ impl SqlBinder<'_> {
                 (*negated, false),
                 (scope, aliases),
             ),
-            SqlExpr::ILike {
+            ExprKind::ILike {
                 expr,
                 pattern,
                 negated,
@@ -181,11 +224,11 @@ impl SqlBinder<'_> {
                 (*negated, true),
                 (scope, aliases),
             ),
-            SqlExpr::BinaryOp { left, op, right } => {
+            ExprKind::BinaryOp { left, op, right } => {
                 self.lower_binary_op(left, op, right, scope, aliases)
             }
-            SqlExpr::IsDistinctFrom(left, right) | SqlExpr::IsNotDistinctFrom(left, right) => {
-                let op = if matches!(expr, SqlExpr::IsDistinctFrom(..)) {
+            ExprKind::IsDistinctFrom(left, right) | ExprKind::IsNotDistinctFrom(left, right) => {
+                let op = if matches!(&expr.kind, ExprKind::IsDistinctFrom(..)) {
                     BinaryOp::IsDistinctFrom
                 } else {
                     BinaryOp::IsNotDistinctFrom
@@ -196,11 +239,11 @@ impl SqlBinder<'_> {
                     right: Box::new(self.lower_expr(right, scope, aliases)?),
                 })
             }
-            SqlExpr::CompoundFieldAccess { root, access_chain } => {
+            ExprKind::CompoundFieldAccess { root, access_chain } => {
                 self.lower_compound_field_access(root, access_chain, scope, aliases)
             }
-            SqlExpr::UnaryOp { op, expr: inner } => self.lower_unary_op(op, inner, scope, aliases),
-            SqlExpr::Cast {
+            ExprKind::UnaryOp { op, expr: inner } => self.lower_unary_op(op, inner, scope, aliases),
+            ExprKind::Cast {
                 expr: inner,
                 data_type,
                 kind: ast::CastKind::Cast | ast::CastKind::DoubleColon,
@@ -209,7 +252,7 @@ impl SqlBinder<'_> {
                 expr: Box::new(self.lower_expr(inner, scope, aliases)?),
                 data_type: bind_data_type(data_type)?,
             }),
-            SqlExpr::Cast {
+            ExprKind::Cast {
                 expr: inner,
                 data_type,
                 kind: ast::CastKind::TryCast,
@@ -218,13 +261,13 @@ impl SqlBinder<'_> {
                 expr: Box::new(self.lower_expr(inner, scope, aliases)?),
                 data_type: bind_data_type(data_type)?,
             }),
-            SqlExpr::IsNull(inner) => Ok(UntypedExpr::IsNull(Box::new(
+            ExprKind::IsNull(inner) => Ok(UntypedExpr::IsNull(Box::new(
                 self.lower_expr(inner, scope, aliases)?,
             ))),
-            SqlExpr::IsNotNull(inner) => Ok(UntypedExpr::IsNotNull(Box::new(
+            ExprKind::IsNotNull(inner) => Ok(UntypedExpr::IsNotNull(Box::new(
                 self.lower_expr(inner, scope, aliases)?,
             ))),
-            SqlExpr::Between {
+            ExprKind::Between {
                 expr: inner,
                 negated,
                 low,
@@ -235,18 +278,30 @@ impl SqlBinder<'_> {
                 low: Box::new(self.lower_expr(low, scope, aliases)?),
                 high: Box::new(self.lower_expr(high, scope, aliases)?),
             }),
-            SqlExpr::In {
+            ExprKind::In {
                 expr: inner,
                 target,
                 negated,
                 ..
             } => self.lower_in(inner, target, *negated, scope, aliases),
-            SqlExpr::Case {
+            ExprKind::Case {
                 operand,
                 conditions,
                 else_result,
                 ..
             } => {
+                let lower_result = |e: &SqlExpr| {
+                    let inner = self.lower_expr(e, scope, aliases)?;
+                    Ok::<_, exn::Exn<SqlError>>(match &e.location {
+                        Some(location) if !matches!(&inner, UntypedExpr::Located { .. }) => {
+                            UntypedExpr::Located {
+                                expr: Box::new(inner),
+                                span: location.span,
+                            }
+                        }
+                        _ => inner,
+                    })
+                };
                 let op = operand
                     .as_ref()
                     .map(|o| self.lower_expr(o, scope, aliases).map(Box::new))
@@ -255,12 +310,12 @@ impl SqlBinder<'_> {
                 for cw in conditions {
                     when_then.push((
                         self.lower_expr(&cw.condition, scope, aliases)?,
-                        self.lower_expr(&cw.result, scope, aliases)?,
+                        lower_result(&cw.result)?,
                     ));
                 }
                 let el = else_result
                     .as_ref()
-                    .map(|e| self.lower_expr(e, scope, aliases).map(Box::new))
+                    .map(|e| lower_result(e).map(Box::new))
                     .transpose()?;
                 Ok(UntypedExpr::Case {
                     operand: op,
@@ -268,18 +323,20 @@ impl SqlBinder<'_> {
                     else_expr: el,
                 })
             }
-            SqlExpr::Extract { field, expr, .. } => self.lower_extract(field, expr, scope, aliases),
-            SqlExpr::Array(array) => Ok(UntypedExpr::ScalarFunction {
+            ExprKind::Extract { field, expr, .. } => {
+                self.lower_extract(field, expr, scope, aliases)
+            }
+            ExprKind::Array(array) => Ok(UntypedExpr::ScalarFunction {
                 func: ScalarFunc::MakeArray,
                 args: array
                     .iter()
                     .map(|element| self.lower_expr(element, scope, aliases))
                     .collect::<Result<_, _>>()?,
             }),
-            SqlExpr::Function(func) => self.lower_function(func, scope, aliases),
-            _ => Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                "Unsupported SQL expression"
-            )))),
+            ExprKind::Function(func) => self.lower_function(func, scope, aliases),
+            _ => Err(exn::Exn::new(SqlError::invalid_sql(
+                "Unsupported SQL expression",
+            ))),
         }
     }
 
@@ -445,7 +502,7 @@ impl SqlBinder<'_> {
                     upper_bound,
                     stride: None,
                 }) => {
-                    let bound = |e: &Option<SqlExpr>, default| {
+                    let bound = |e: &Option<Box<SqlExpr>>, default| {
                         e.as_ref()
                             .map(|e| self.lower_expr(e, scope, aliases))
                             .transpose()
@@ -457,10 +514,10 @@ impl SqlBinder<'_> {
                     };
                 }
                 ast::AccessExpr::Dot(dot_expr) => {
-                    let SqlExpr::Identifier(id) = dot_expr else {
-                        exn::bail!(SqlError::invalid_sql(format!(
+                    let ExprKind::Identifier(id) = &dot_expr.kind else {
+                        exn::bail!(SqlError::invalid_sql(
                             "Expected an identifier after the dot"
-                        )));
+                        ));
                     };
                     cur = UntypedExpr::ScalarFunction {
                         func: ScalarFunc::VariantGetField,
@@ -471,9 +528,9 @@ impl SqlBinder<'_> {
                     };
                 }
                 _ => {
-                    exn::bail!(SqlError::invalid_sql(format!(
+                    exn::bail!(SqlError::invalid_sql(
                         "Unsupported subscript/access expression"
-                    )));
+                    ));
                 }
             }
         }
@@ -522,14 +579,14 @@ impl SqlBinder<'_> {
                 "Only IN (list) is currently supported"
             ));
         };
-        if let SqlExpr::Tuple(keys) = inner {
+        if let ExprKind::Tuple(keys) = &inner.kind {
             let keys = keys
                 .iter()
                 .map(|k| self.lower_expr(k, scope, aliases))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut disjunction: Option<UntypedExpr> = None;
             for item in items {
-                let SqlExpr::Tuple(row) = item else {
+                let ExprKind::Tuple(row) = &item.kind else {
                     exn::bail!(SqlError::invalid_sql("Expected a row in tuple IN"));
                 };
                 if row.len() != keys.len() || row.is_empty() {
@@ -631,7 +688,7 @@ fn maybe_negate(expr: UntypedExpr, negated: bool) -> UntypedExpr {
 }
 
 fn fold_unary_minus(raw_expr: &SqlExpr, bound: UntypedExpr) -> exn::Result<UntypedExpr, SqlError> {
-    if let SqlExpr::Value(v) = raw_expr {
+    if let ExprKind::Value(v) = &raw_expr.kind {
         if let Value::Number(s) = &v.value {
             if s == "9223372036854775808" {
                 return Ok(UntypedExpr::Literal(ScalarValue::Int64(i64::MIN)));
@@ -705,7 +762,7 @@ pub(super) fn ensure_arity_untyped(
     expected: usize,
 ) -> exn::Result<(), SqlError> {
     if args.len() != expected {
-        exn::bail!(SqlError::invalid_sql(format!(
+        exn::bail!(SqlError::signature(format!(
             "Function {name} expects {expected} arguments, got {}",
             args.len()
         )));

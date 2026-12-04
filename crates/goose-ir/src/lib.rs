@@ -27,6 +27,7 @@ pub mod plan;
 pub mod properties;
 mod span;
 pub use span::SourceSpan;
+pub use span::TypeDiagnostic;
 pub mod stats;
 pub mod tenant;
 pub mod wfq;

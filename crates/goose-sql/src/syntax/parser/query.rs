@@ -52,24 +52,30 @@ impl Grammar<'_> {
                     },
                 })
             }
-            let limit = if p.eat("LIMIT") {
-                if p.eat("ALL") {
-                    None
+            let mut limit = None;
+            let mut offset = None;
+            let mut saw_limit = false;
+            loop {
+                if !saw_limit && p.eat("LIMIT") {
+                    saw_limit = true;
+                    if !p.eat("ALL") {
+                        let first = p.expr()?;
+                        if offset.is_none() && p.eat(",") {
+                            offset = Some(first);
+                            limit = Some(p.expr()?);
+                        } else {
+                            limit = Some(first);
+                        }
+                    }
+                } else if offset.is_none() && p.eat("OFFSET") {
+                    offset = Some(p.expr()?);
+                    if !p.eat("ROWS") {
+                        p.eat("ROW");
+                    }
                 } else {
-                    Some(p.expr()?)
+                    break;
                 }
-            } else {
-                None
-            };
-            let offset = if p.eat("OFFSET") {
-                let value = p.expr()?;
-                if !p.eat("ROWS") {
-                    p.eat("ROW");
-                }
-                Some(value)
-            } else {
-                None
-            };
+            }
             if limit.is_some() || offset.is_some() {
                 query.limit_clause = Some(LimitClause { limit, offset })
             }
@@ -168,7 +174,7 @@ impl Grammar<'_> {
                 self.expect(")")?;
                 Distinct::On(items)
             } else {
-                Distinct::Distinct
+                Distinct::Rows
             })
         } else if self.eat("ALL") {
             Some(Distinct::All)
@@ -207,21 +213,21 @@ impl Grammar<'_> {
         } else {
             None
         };
-        let named_window = if self.eat("WINDOW") {
-            self.list(|p| {
-                let name = p.ident()?;
-                p.expect("AS")?;
-                let value = p.window()?;
-                Ok(NamedWindowDefinition(name, value))
-            })?
-        } else {
-            vec![]
-        };
-        let qualify = if self.eat("QUALIFY") {
-            Some(self.expr()?)
-        } else {
-            None
-        };
+        let mut named_window = Vec::new();
+        let mut qualify = None;
+        loop {
+            if named_window.is_empty() && self.eat("WINDOW") {
+                named_window = self.list(|p| {
+                    let name = p.ident()?;
+                    p.expect("AS")?;
+                    Ok(NamedWindowDefinition(name, p.window()?))
+                })?;
+            } else if qualify.is_none() && self.eat("QUALIFY") {
+                qualify = Some(self.expr()?);
+            } else {
+                break;
+            }
+        }
         Ok(Select {
             projection,
             from,
@@ -252,11 +258,19 @@ impl Grammar<'_> {
             self.pos = start;
         }
         let expr = self.expr()?;
-        if self.eat("AS") || self.can_alias() {
-            Ok(SelectItem::ExprWithAlias {
-                expr,
-                alias: self.ident()?,
-            })
+        let quoted = |t: Token<'_>| t.kind == Kind::String && t.text.starts_with('\'');
+        if self.eat("AS") || self.can_alias() || self.peek().is_some_and(quoted) {
+            let alias = if let Some(t) = self.peek().filter(|t| quoted(*t)) {
+                self.pos += 1;
+                Ident {
+                    value: t.value(),
+                    quote_style: Some('\''),
+                    span: Some(t.span),
+                }
+            } else {
+                self.ident()?
+            };
+            Ok(SelectItem::ExprWithAlias { expr, alias })
         } else {
             Ok(SelectItem::UnnamedExpr(expr))
         }
@@ -359,7 +373,6 @@ impl Grammar<'_> {
                     "ON",
                     "USING",
                     "TABLESAMPLE",
-                    "VERSION",
                     "FOR",
                     "WITH",
                     "INTO",
@@ -454,11 +467,22 @@ impl Grammar<'_> {
                     sample: None,
                 });
             }
-            let table_with_joins = Box::new(self.nested(Self::joined)?);
+            let mut joined = self.nested(Self::joined)?;
             self.expect(")")?;
+            let alias = self.opt_alias()?;
+            if joined.joins.is_empty() {
+                if let TableFactor::Derived { alias: inner, .. } = &mut joined.relation {
+                    if inner.is_none() || alias.is_none() {
+                        if alias.is_some() {
+                            *inner = alias;
+                        }
+                        return Ok(joined.relation);
+                    }
+                }
+            }
             return Ok(TableFactor::NestedJoin {
-                table_with_joins,
-                alias: self.opt_alias()?,
+                table_with_joins: Box::new(joined),
+                alias,
             });
         }
         if self.eat("UNNEST") {
@@ -498,7 +522,11 @@ impl Grammar<'_> {
         } else {
             None
         };
-        if self.eat("VERSION") {
+        if self.at("VERSION")
+            && self.tokens.get(self.pos + 1).is_some_and(|t| t.word("AS"))
+            && self.tokens.get(self.pos + 2).is_some_and(|t| t.word("OF"))
+        {
+            self.pos += 1;
             self.expect("AS")?;
             self.expect("OF")?;
             let id = self
@@ -515,28 +543,31 @@ impl Grammar<'_> {
                 {
                     return Err(self.error("VERSION AS OF requires Iceberg"));
                 }
-                args.args.push(named(Expr::BinaryOp {
-                    left: Box::new(Expr::Identifier(Ident::new("snapshot_id"))),
-                    op: BinaryOperator::Eq,
-                    right: Box::new(Expr::Value(id)),
-                }));
+                args.args.push(named(
+                    ExprKind::BinaryOp {
+                        left: Box::new(ExprKind::Identifier(Ident::new("snapshot_id")).into()),
+                        op: BinaryOperator::Eq,
+                        right: Box::new(ExprKind::Value(id).into()),
+                    }
+                    .into(),
+                ));
             } else {
                 let mut parts: Vec<_> = name.0;
                 let target = if parts.len() == 1 {
                     let part = parts.pop().unwrap();
                     if part.quote_style == Some('\'') {
                         name = Ident::new("read_iceberg").into();
-                        Expr::Value(Value::SingleQuotedString(part.value).into())
+                        ExprKind::Value(Value::SingleQuotedString(part.value).into())
                     } else {
                         name = Ident::new("iceberg_snapshot").into();
-                        Expr::Identifier(part)
+                        ExprKind::Identifier(part)
                     }
                 } else {
                     name = Ident::new("iceberg_snapshot").into();
-                    Expr::CompoundIdentifier(parts)
+                    ExprKind::CompoundIdentifier(parts)
                 };
                 args = Some(TableFunctionArgs {
-                    args: vec![named(target), named(Expr::Value(id))],
+                    args: vec![named(target.into()), named(ExprKind::Value(id).into())],
                 });
             }
         }
@@ -565,9 +596,9 @@ impl Grammar<'_> {
                 | TableFactor::Table { alias, sample, .. } => (alias, sample),
                 _ => return Err(self.error("Expected a table or a subquery before TABLESAMPLE")),
             };
-            let name = if self.eat("BERNOULLI") {
+            let name = if self.eat("BERNOULLI") || self.eat("ROW") {
                 Some(TableSampleMethod::Bernoulli)
-            } else if self.eat("SYSTEM") {
+            } else if self.eat("SYSTEM") || self.eat("BLOCK") {
                 Some(TableSampleMethod::System)
             } else {
                 None
@@ -582,7 +613,7 @@ impl Grammar<'_> {
                 None
             };
             self.expect(")")?;
-            let seed = if self.eat("REPEATABLE") {
+            let seed = if self.eat("REPEATABLE") || self.eat("SEED") {
                 self.expect("(")?;
                 let value = self
                     .value()?
@@ -699,16 +730,17 @@ impl Grammar<'_> {
             ),
             (condition, on) => {
                 let expr = match (condition, on) {
-                    (Some(c), Some(o)) => Expr::BinaryOp {
+                    (Some(c), Some(o)) => ExprKind::BinaryOp {
                         left: Box::new(c),
                         op: BinaryOperator::And,
                         right: Box::new(o),
-                    },
+                    }
+                    .into(),
                     (Some(c), None) | (None, Some(c)) => c,
                     _ => return Err(self.error("ASOF requires a match condition")),
                 };
                 (
-                    Expr::Value(Value::Boolean(left).into()),
+                    ExprKind::Value(Value::Boolean(left).into()).into(),
                     JoinConstraint::On(expr),
                 )
             }
@@ -826,7 +858,7 @@ impl Grammar<'_> {
     fn group_key(&mut self) -> Result<Expr> {
         if self.at("(") && self.tokens.get(self.pos + 1).is_some_and(|t| t.text == ")") {
             self.pos += 2;
-            return Ok(Expr::Tuple(vec![]));
+            return Ok(ExprKind::Tuple(vec![]).into());
         }
         let group = self.at("GROUPING")
             && self
@@ -853,12 +885,13 @@ impl Grammar<'_> {
         })?;
         self.expect(")")?;
         Ok(if group {
-            Expr::GroupingSets(sets)
+            ExprKind::GroupingSets(sets)
         } else if cube {
-            Expr::Cube(sets)
+            ExprKind::Cube(sets)
         } else {
-            Expr::Rollup(sets)
-        })
+            ExprKind::Rollup(sets)
+        }
+        .into())
     }
     pub(super) fn order(&mut self) -> Result<OrderByExpr> {
         let expr = self.expr()?;

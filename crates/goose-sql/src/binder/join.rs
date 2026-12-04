@@ -39,6 +39,7 @@ use super::scope::ScopeCol;
 use super::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
 use crate::syntax::ast::JoinConstraint;
 use crate::syntax::ast::JoinOperator;
 use crate::syntax::ast::TableFactor;
@@ -149,8 +150,8 @@ impl SqlBinder<'_> {
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
         // The token normalizer uses a Boolean match condition for ON-clause ASOF syntax.
         // Native ASOF has a separate time inequality and defaults to left preservation.
-        let (kind, constraint) = match match_condition {
-            SqlExpr::Value(v) if matches!(v.value, Value::Boolean(_)) => {
+        let (kind, constraint) = match &match_condition.kind {
+            ExprKind::Value(v) if matches!(v.value, Value::Boolean(_)) => {
                 let kind = if v.value == Value::Boolean(true) {
                     JoinType::Left
                 } else {
@@ -161,14 +162,15 @@ impl SqlBinder<'_> {
                 }
                 (kind, constraint.clone())
             }
-            reference => {
+            _ => {
                 let expr = match constraint {
-                    JoinConstraint::On(extra) => SqlExpr::BinaryOp {
-                        left: Box::new(reference.clone()),
+                    JoinConstraint::On(extra) => ExprKind::BinaryOp {
+                        left: Box::new(match_condition.clone()),
                         op: ast::BinaryOperator::And,
                         right: Box::new(extra.clone()),
-                    },
-                    JoinConstraint::None => reference.clone(),
+                    }
+                    .into(),
+                    JoinConstraint::None => match_condition.clone(),
                     _ => exn::bail!(SqlError::invalid_sql("ASOF requires ON equality keys")),
                 };
                 (JoinType::Left, JoinConstraint::On(expr))

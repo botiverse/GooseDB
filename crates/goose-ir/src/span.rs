@@ -20,6 +20,13 @@ pub struct SourceSpan {
 }
 
 impl SourceSpan {
+    pub fn offset(self, base: usize) -> Self {
+        Self {
+            start: base + self.start,
+            end: base + self.end,
+        }
+    }
+
     /// Resolve on the error path only. Columns count Unicode scalar values.
     pub fn line_column(self, source: &str) -> Option<(usize, usize)> {
         source.get(self.start..self.end)?;
@@ -28,5 +35,23 @@ impl SourceSpan {
             prefix.bytes().filter(|&b| b == b'\n').count() + 1,
             prefix.rsplit('\n').next()?.chars().count() + 1,
         ))
+    }
+}
+
+/// Stable diagnostic categories within the existing SQL error classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeDiagnostic {
+    NoCommonType,
+    InvalidLiteral,
+    NoMatchingSignature,
+}
+
+impl TypeDiagnostic {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::NoCommonType => "T0101",
+            Self::InvalidLiteral => "T0103",
+            Self::NoMatchingSignature => "T0201",
+        }
     }
 }
