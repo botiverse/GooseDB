@@ -26,14 +26,6 @@ const MAX_METADATA_KEY_BYTES: usize = 8 * 1024;
 // Select the block with low hash bits and its three probes with disjoint high six-bit slices.
 const PROBE_SHIFTS: [u32; 3] = [46, 52, 58];
 
-// Each block has 64 bits. Four expected keys per block targets 16 bits per key;
-// the 512-byte minimum also bounds the tiny exact list used for metadata pruning.
-const TARGET_KEYS_PER_BLOCK: usize = 4;
-const MIN_BLOCKS: usize = 64;
-const MAX_METADATA_KEY_BYTES: usize = 8 * 1024;
-// Reuse three disjoint six-bit slices from the hash to probe one register.
-const PROBE_SHIFTS: [u32; 3] = [12, 18, 24];
-
 #[inline]
 fn probe_mask(hash: u64) -> u64 {
     let bit = |shift| 1u64 << ((hash >> shift) & u64::from(u64::BITS - 1));
