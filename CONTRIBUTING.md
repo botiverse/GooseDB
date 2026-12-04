@@ -2,6 +2,10 @@
 
 goose targets **Rust 1.98.0 (MSRV)** on edition `2021` with `unsafe_op_in_unsafe_fn = "deny"`, `allow_attributes = "deny"`, and `allow_attributes_without_reason = "deny"`. Linting runs stable Clippy (with `clippy.toml` disallowed primitives), nightly `rustfmt`, `taplo`, `typos`, `hawkeye`, `cargo-deny`, and workspace dependency/source policy checks (`xtask/src/policy.rs`).
 
+## Workspace
+
+The engine crates live in `crates/`. Public SQL contracts are exercised in `tests/sqllogictest/` and cross-crate execution tests in `crates/goose-test-utils/tests/`. The language clients live in `python/` and `sdks/`. Run `cargo x --help` at the repository root for the supported development commands. The implementation is in [xtask](xtask/src/main.rs).
+
 ## Tooling Setup
 
 ```sh
@@ -16,6 +20,7 @@ cargo install --locked hawkeye cargo-deny taplo-cli typos-cli
 Run all workspace checks before opening a pull request (CI runs these alongside C ABI packaging verification and quick benchmarks):
 
 ```sh
+cargo x policy
 cargo x check
 cargo x lint
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
@@ -51,6 +56,19 @@ Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 - `goose-control`: Must not depend on `goose-cli` or `IO_ONLY` crates.
 - `goose-cli`: Must not depend on `IO_ONLY` crates, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, or `parquet`.
 
+## Query engine design
+
+1. **General Optimization Only (Zero Overfitting)**: Every planner rule and execution optimization must derive from general relational properties (`LogicalProperties`), physical data layouts, and shared cost models. Never hardcode query templates, AST shapes, table names, or benchmark-specific shortcuts.
+2. **Correctness & Pure Declarative SQL First**: Preserve exact type/NULL/overflow/NaN/decimal semantics, deterministic cancellation, and crash-safe recovery across all execution modes. Keep SQL strictly pure (`SELECT`/DML/DDL/`COPY`/`OPTIMIZE`); session mounts, secrets, settings, and `stage_execution_mode` (`auto | interactive | batch`) belong exclusively in `WorkspaceSpec`, `JobRequest`, and SDKs—never imperative SQL `SET`.
+3. **Full Vectorization & Minimal Readable LOC**: Execute over 64-byte aligned vectors (`AlignedBuffer`, `SelectivityVector`, `GooseFrame`), compact width/macro-dispatched kernels (`macroweave`), and compiler auto-vectorization without hand-written CPU-specific intrinsics unless explicitly justified. Consolidate shared abstractions and prefer net-smaller, readable code over duplicated fast paths.
+4. **Strict Crate DAG (`cargo x policy`)**:
+   - `goose-ir` (`LogicalPlan`, `Expr`, `ErrorCode`, `Variant`, `GlobalContext`) -> `goose-vector` (columns, `GooseFrame`, storage traits) -> `goose-function` (registry, `type_check`, kernels) -> `goose-sql` | `goose-optimizer` | `goose-exec` (morsel engine, `MemoryPool`, WFQ, shuffle/AQE).
+   - `goose-io` exclusively owns `IO_ONLY` (`opendal`, `cache2`, `parquet`, `apache-avro`, `arrow-ipc`, codecs, `.goose`, LZ4 spill). Core crates and `goose-cli` never depend on `IO_ONLY`, `arrow-*`, or `parquet`.
+   - `goose-dataframe` exposes embedded `Database`/`Session` and the 11-symbol C11 ABI; `goose-control` runs stateless HTTP coordinators, active-active workers, and the single-file air-gapped Console; `goose-cli` provides the single `goose` binary.
+5. **Single Host Boundary & Foundational Stack**: Route all OS/env/clock/parallelism/cgroup reads through `goose_ir::GlobalContext` (`crates/goose-ir/src/global.rs`). Use `fastant::Instant`, `fastrace`, `logforth`, `exn::Result<T, CrateError>`, `asyncband`, `parking_lot`, and `cache2` (`std::time::Instant`, `tokio::sync::*`, library `println!`/`eprintln!`, `Result<_, String>`, and `#[allow(...)]` are denied; use `#[expect(..., reason = "...")]` only when unavoidable).
+6. **Strict Resource & Failure Governance**: Account every operator, exchange, and cache under `MemoryPool`, `ScanByteBudget`, `QueryDeadline`, 3-layer WFQ (`TenantTag`), and `DiskSpillRuntime`. Distinguish pipelined `interactive` pre-publication whole-query retry (`ScanCheckpoint`) from materialized `batch` stage-fragment replay.
+7. **Clean-Sheet Repository Discipline**: Keep source, docs, tests, and commit messages self-contained—zero external engine/product names, comparative wording, `"inspired"` phrasing, or `docs/rfcs`. Keep external cross-engine harnesses outside the repository.
+
 ## Nine-Pillar Engineering Charter
 
 | Pillar | Standard | Mechanical Gate |
@@ -65,6 +83,18 @@ Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 | 8. Multi-mode verification | Validate semantics across local, distributed, spill, and protocol modes and guard regressions with deterministic benchmarks. | Differential oracle (`goose-test-utils`), `.slt`, `cargo x bench --quick` in CI |
 | 9. Clean-sheet discipline | Keep code, docs, and commits self-contained without `docs/rfcs` or comparative wording. | `xtask/src/policy.rs` clean-sheet guard |
 
-## Pull Requests
+## Rust changes and regression tests
 
-Use conventional commits matching `.github/semantic.yml` (e.g. `fix(io): preserve null rows in dictionary scans`, `feat(sql): add iceberg_scan time-travel`). Include root-cause context, regression tests at the nearest layer, and `cargo x bench --compare-baseline` results for performance changes.
+Name types for their role. Use `Options` for unvalidated caller input and `Config` for resolved settings. Logical and physical query plans have distinct engine contracts. Keep module interfaces small, put imports at the top, and let [rustfmt.toml](rustfmt.toml) determine import grouping. Use the narrowest visibility that serves a production caller.
+
+Exercise the public entry point for observable behavior. Put a private invariant's regression next to the implementation. For a scheduling or clock boundary, use a barrier, notification, or controlled clock so the result is reproducible. For execution changes, cover single-thread, parallel, distributed, and spill paths where the behavior applies.
+
+## Documentation and release notes
+
+Describe observable results, errors, and resource ownership at the API boundary. Link to files with repository-relative paths. Keep setup and operating instructions current in [the guides](docs/). Put historical changes in [CHANGELOG.md](CHANGELOG.md).
+
+Maintain the Unreleased section against the last published version. Group related changes by their effect on callers. A performance entry names the workload and data scale; a breaking change describes what the caller must update. Fold fixes made during development into the final description of that feature. Internal tooling changes belong in the PR description.
+
+## Pull requests
+
+Use a semantic PR title matching [the configured types](.github/semantic.yml), such as `fix(io): preserve null rows in dictionary scans`. Summarize the observable change, its motivation, and the checks you ran. Include the input and expected result for a query fix. For performance changes, report the comparison method, scale, thread count, and mechanism measured. Include design notes when a reviewer needs to understand a tradeoff.
