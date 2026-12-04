@@ -454,9 +454,24 @@ pub trait TableSource: Send + Sync {
         None
     }
 
+    fn distinct_estimate(&self, column: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.column_stats(column)
+            .and_then(|s| s.distinct_count)
+            .or_else(|| {
+                self.estimated_distinct_count(column).map(|value| {
+                    goose_ir::stats::Estimate::Point {
+                        value,
+                        source: goose_ir::stats::Provenance::Unspecified,
+                    }
+                })
+            })
+    }
+
     /// Estimated number of different values, when the source has column statistics.
     fn estimated_distinct_count(&self, column: &str) -> Option<u64> {
-        self.column_stats(column)?.distinct_count
+        self.column_stats(column)?
+            .distinct_count
+            .map(goose_ir::stats::Estimate::costing_value)
     }
 
     /// Returns `true` when this `TableSource` can be serialized into a distributed stage scan

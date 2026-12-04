@@ -35,29 +35,36 @@ pub fn key_ndv_expr_with_ctes(
     stats: &dyn StatisticsProvider,
     ctes: &HashMap<u64, &LogicalPlan>,
 ) -> Option<u64> {
-    key_ndv(p, expr, ctes, |table, column| {
-        stats
-            .column_stats(table, column)
-            .and_then(|s| s.distinct_count)
-            .or_else(|| stats.column_distinct_count(table, column))
-    })
+    key_domain(p, expr, ctes, |t, c| stats.distinct_estimate(t, c))
+        .map(super::Estimate::costing_value)
 }
 
-/// Estimates the output domain through direct lineage and literal bounds.
-pub fn key_ndv(
+/// Propagate NDV evidence through direct column lineage. A literal predicate
+/// gives a hard cap even when the source only supplied a statistical interval.
+pub fn key_domain(
     p: &LogicalPlan,
     expr: &Expr,
     ctes: &HashMap<u64, &LogicalPlan>,
-    base_ndv: impl Fn(&str, &str) -> Option<u64>,
-) -> Option<u64> {
+    base: impl Fn(&str, &str) -> Option<super::Estimate<u64>>,
+) -> Option<super::Estimate<u64>> {
     let origin = expression_origin(p, expr, ctes)?;
     if origin.filtered && origin.domain.is_none() {
         return None;
     }
-    base_ndv(origin.table, &origin.column)
-        .into_iter()
-        .chain(origin.domain)
-        .min()
+    let source = base(origin.table, &origin.column);
+    match origin.domain {
+        None => source,
+        Some(cap) => {
+            let source_kind = super::Provenance::LiteralDomain;
+            Some(source.map_or(
+                super::Estimate::Upper {
+                    limit: cap,
+                    source: source_kind,
+                },
+                |value| value.restricted_to(cap, source_kind),
+            ))
+        }
+    }
 }
 
 /// Storage origin of a direct output column, including passthrough aliases and inner joins.

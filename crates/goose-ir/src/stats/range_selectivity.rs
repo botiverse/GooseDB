@@ -396,7 +396,7 @@ impl ColumnDistribution {
         };
         Self {
             bounds,
-            distinct: stats.distinct_count,
+            distinct: stats.distinct_count.map(super::Estimate::costing_value),
             null_fraction,
         }
     }
@@ -562,7 +562,10 @@ mod tests {
                         min_value: Some(lo.clone()),
                         max_value: Some(hi.clone()),
                         null_count: Some(null_count),
-                        distinct_count: Some(100),
+                        distinct_count: Some(crate::stats::Estimate::Exact {
+                            value: 100,
+                            source: crate::stats::Provenance::Catalog,
+                        }),
                     },
                     100.0,
                 ))

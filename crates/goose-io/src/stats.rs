@@ -123,7 +123,10 @@ pub(crate) fn planning_stats(
         min_value,
         max_value,
         null_count: nulls,
-        distinct_count,
+        distinct_count: distinct_count.map(|limit| goose_ir::stats::Estimate::Upper {
+            limit,
+            source: goose_ir::stats::Provenance::ColumnRange,
+        }),
     })
 }
 

@@ -13,6 +13,9 @@
 // limitations under the License.
 
 mod bounds;
+mod evidence;
+pub use evidence::Estimate;
+pub use evidence::Provenance;
 pub mod cardinality;
 mod scan;
 pub use scan::filter_selectivity;
@@ -44,11 +47,23 @@ pub struct ColumnStatistics {
     pub min_value: Option<ScalarValue>,
     pub max_value: Option<ScalarValue>,
     pub null_count: Option<u64>,
-    pub distinct_count: Option<u64>,
+    pub distinct_count: Option<Estimate<u64>>,
 }
 
 /// Read-only statistics provider used by cost-based optimization rules and physical planning.
 pub trait StatisticsProvider: Send + Sync {
+    fn distinct_estimate(&self, table: &str, column: &str) -> Option<Estimate<u64>> {
+        self.column_stats(table, column)
+            .and_then(|s| s.distinct_count)
+            .or_else(|| {
+                self.column_distinct_count(table, column)
+                    .map(|value| Estimate::Point {
+                        value,
+                        source: Provenance::Unspecified,
+                    })
+            })
+    }
+
     fn table_stats(&self, table_name: &str) -> Option<TableStatistics>;
     fn column_stats(&self, _table: &str, _column: &str) -> Option<ColumnStatistics> {
         None

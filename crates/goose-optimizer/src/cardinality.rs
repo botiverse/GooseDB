@@ -60,7 +60,10 @@ mod tests {
                     min_value: Some(ScalarValue::Int64(0)),
                     max_value: Some(ScalarValue::Int64(99)),
                     null_count: Some(0),
-                    distinct_count: Some(100),
+                    distinct_count: Some(goose_ir::stats::Estimate::Exact {
+                        value: 100,
+                        source: goose_ir::stats::Provenance::Catalog,
+                    }),
                 },
             )),
             ..MockStats::rows([("origin", 100)])

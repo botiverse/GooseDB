@@ -14,7 +14,7 @@
 
 //! Query-scoped estimates for deciding which side of a join can be replicated.
 use goose_ir::stats::cardinality as rows;
-use goose_ir::stats::cardinality::key_ndv;
+use goose_ir::stats::cardinality::key_domain;
 use goose_ir::stats::CardinalityEstimate;
 
 use super::*;
@@ -381,13 +381,14 @@ impl<'a> PlanSizer<'a> {
         self.cte_partitionings.get(&id).cloned().flatten()
     }
     fn ndv(&self, p: &LogicalPlan, e: &Expr) -> Option<u64> {
-        key_ndv(p, e, &HashMap::new(), |table, col| {
+        key_domain(p, e, &HashMap::new(), |table, col| {
             self.stats
                 .and_then(|s| s.column_stats(table, col))
                 .and_then(|s| s.distinct_count)
-                .or_else(|| self.catalog.get(table)?.estimated_distinct_count(col))
-                .or_else(|| self.stats?.column_distinct_count(table, col))
+                .or_else(|| self.catalog.get(table)?.distinct_estimate(col))
+                .or_else(|| self.stats?.distinct_estimate(table, col))
         })
+        .map(goose_ir::stats::Estimate::costing_value)
     }
 
     pub(super) fn preferred_positions(
@@ -775,7 +776,10 @@ mod tests {
                 min_value: Some(ScalarValue::Int64(0)),
                 max_value: Some(ScalarValue::Int64(99)),
                 null_count: Some(100),
-                distinct_count: Some(100),
+                distinct_count: Some(goose_ir::stats::Estimate::Exact {
+                    value: 100,
+                    source: goose_ir::stats::Provenance::Catalog,
+                }),
             })
         }
     }
