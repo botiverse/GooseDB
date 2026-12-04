@@ -17,6 +17,10 @@ use super::expr::*;
 pub struct Query {
     pub with: Option<With>,
     pub body: Box<SetExpr>,
+    pub modifiers: QueryModifiers,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueryModifiers {
     pub order_by: Option<OrderBy>,
     pub limit_clause: Option<LimitClause>,
     pub fetch: bool,
@@ -28,6 +32,8 @@ pub struct With {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cte {
+    /// The optimizer chooses a materialization strategy; retain explicit hints in the syntax tree.
+    pub materialized: Option<bool>,
     pub alias: TableAlias,
     pub query: Box<Query>,
 }
@@ -209,6 +215,7 @@ pub enum TableFactor {
     Table {
         name: ObjectName,
         args: Option<TableFunctionArgs>,
+        version: Option<ValueWithSpan>,
         alias: Option<TableAlias>,
         sample: Option<Box<TableSample>>,
     },

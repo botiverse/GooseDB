@@ -1,0 +1,246 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Pratt expression parser. A left-associative operator consumes a right operand
+//! with strictly higher precedence. Parentheses start a fresh expression.
+use super::*;
+
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Precedence {
+    Root,
+    Or,
+    And,
+    Is,
+    Like,
+    Comparison,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Sum,
+    Product,
+    Prefix,
+    Postfix,
+}
+
+enum Operator {
+    Binary(BinaryOperator),
+    Is,
+    Between(bool),
+    In(bool),
+    Like { negated: bool, insensitive: bool },
+    Access,
+    Cast,
+}
+
+fn operator(i: Grammar<'_>) -> Option<(Precedence, Operator, usize)> {
+    let t = i.peek()?;
+    let negated = t.word("NOT");
+    let op = if negated {
+        *i.tokens.get(i.pos + 1)?
+    } else {
+        t
+    };
+    let len = 1 + usize::from(negated);
+    if op.word("BETWEEN") {
+        return Some((Precedence::Comparison, Operator::Between(negated), len));
+    }
+    if op.word("IN") {
+        return Some((Precedence::Comparison, Operator::In(negated), len));
+    }
+    if op.word("LIKE") || op.word("ILIKE") {
+        return Some((
+            Precedence::Like,
+            Operator::Like {
+                negated,
+                insensitive: op.word("ILIKE"),
+            },
+            len,
+        ));
+    }
+    if negated {
+        return None;
+    }
+    if op.word("IS") {
+        return Some((Precedence::Is, Operator::Is, 1));
+    }
+    match op.text {
+        "." | "[" => Some((Precedence::Postfix, Operator::Access, 0)),
+        "::" => Some((Precedence::Postfix, Operator::Cast, 1)),
+        text => binary(text).map(|(p, op)| (p, Operator::Binary(op), 1)),
+    }
+}
+
+impl Grammar<'_> {
+    pub(super) fn expr(&mut self) -> Result<Expr> {
+        self.subexpr(Precedence::Root)
+    }
+
+    pub(super) fn subexpr(&mut self, floor: Precedence) -> Result<Expr> {
+        self.expr_until(floor, false)
+    }
+
+    /// At the top level of a prefix PIVOT key, IN introduces the output domain.
+    /// Nested expressions (parentheses, function arguments, CASE arms) own their IN.
+    pub(super) fn pivot_key(&mut self) -> Result<Expr> {
+        self.expr_until(Precedence::Root, true)
+    }
+
+    fn expr_until(&mut self, floor: Precedence, pivot_key: bool) -> Result<Expr> {
+        self.nested(|p| {
+            let start = p.pos;
+            let mut kind = p.accept(expression::prefix)?;
+            loop {
+                let left = Expr {
+                    kind,
+                    span: Some(p.span_from(start)),
+                };
+                let Some((binding, op, len)) = operator(*p).filter(|(b, _, _)| *b > floor) else {
+                    return Ok(left);
+                };
+                if pivot_key && matches!(op, Operator::In(false)) {
+                    return Ok(left);
+                }
+                p.pos += len;
+                kind = p.apply_operator(left, binding, op, pivot_key)?;
+            }
+        })
+    }
+
+    fn apply_operator(
+        &mut self,
+        left: Expr,
+        binding: Precedence,
+        op: Operator,
+        pivot_key: bool,
+    ) -> Result<ExprKind> {
+        let left = Box::new(left);
+        Ok(match op {
+            Operator::Binary(op) => ExprKind::BinaryOp {
+                left,
+                op,
+                right: Box::new(self.expr_until(binding, pivot_key)?),
+            },
+            Operator::Cast => ExprKind::Cast {
+                kind: CastKind::DoubleColon,
+                expr: left,
+                data_type: self.accept(expression::ty)?,
+            },
+            Operator::Access => {
+                let subscript = expression::subscript;
+                let index = rule! {"[" ~ ^#subscript}.map(|(_, v)| AccessExpr::Subscript(v));
+                let dot = rule! {"." ~ ^#ident}
+                    .map(|(_, id)| AccessExpr::Dot(ExprKind::Identifier(id).into()));
+                let access_chain = self.accept(rule! {(#index | #dot)+})?;
+                ExprKind::CompoundFieldAccess {
+                    root: left,
+                    access_chain,
+                }
+            }
+            Operator::Is => {
+                let right = production(|p| p.expr_until(binding, pivot_key).map(Box::new));
+                let distinct = rule! {"DISTINCT" ~ ^"FROM" ~ ^#right}.map(|(_, _, e)| Some(e));
+                let null = rule! {"NULL"}.map(|_| None);
+                let (not, rhs) = self.accept(rule! {"NOT"? ~ ^(#null | #distinct)})?;
+                match (not.is_some(), rhs) {
+                    (false, None) => ExprKind::IsNull(left),
+                    (true, None) => ExprKind::IsNotNull(left),
+                    (false, Some(right)) => ExprKind::IsDistinctFrom(left, right),
+                    (true, Some(right)) => ExprKind::IsNotDistinctFrom(left, right),
+                }
+            }
+            Operator::Between(negated) => {
+                let term = |p: &mut Self| p.expr_until(binding, pivot_key).map(Box::new);
+                let (low, _, high) =
+                    self.accept(rule! {#production(term) ~ ^"AND" ~ ^#production(term)})?;
+                ExprKind::Between {
+                    expr: left,
+                    low,
+                    high,
+                    negated,
+                }
+            }
+            Operator::In(negated) => {
+                let query = query::query;
+                let sub =
+                    rule! {&#query_start ~ ^#query}.map(|(_, q)| InTarget::Subquery(Box::new(q)));
+                let list = comma1(expr, true).map(InTarget::List);
+                let (_, target, _) = self.accept(rule! {"(" ~ ^(#sub | #list) ~ ^")"})?;
+                ExprKind::In {
+                    expr: left,
+                    target,
+                    negated,
+                }
+            }
+            Operator::Like {
+                negated,
+                insensitive,
+            } => {
+                let pattern = Box::new(self.expr_until(binding, pivot_key)?);
+                let escape = production(|p| {
+                    p.expr_until(Precedence::Comparison, pivot_key)
+                        .map(Box::new)
+                });
+                let escape_char = self.accept(rule! {("ESCAPE" ~ ^#escape)?})?.map(|(_, v)| v);
+                if insensitive {
+                    ExprKind::ILike {
+                        negated,
+                        expr: left,
+                        pattern,
+                        escape_char,
+                    }
+                } else {
+                    ExprKind::Like {
+                        negated,
+                        expr: left,
+                        pattern,
+                        escape_char,
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn binary(t: &str) -> Option<(Precedence, BinaryOperator)> {
+    use BinaryOperator as B;
+    use Precedence::*;
+    Some(match t {
+        _ if t.eq_ignore_ascii_case("OR") => (Or, B::Or),
+        _ if t.eq_ignore_ascii_case("AND") => (And, B::And),
+        "=" => (Comparison, B::Eq),
+        "<>" | "!=" => (Comparison, B::NotEq),
+        "<" => (Comparison, B::Lt),
+        "<=" => (Comparison, B::LtEq),
+        ">" => (Comparison, B::Gt),
+        ">=" => (Comparison, B::GtEq),
+        "~" => (Comparison, B::PGRegexMatch),
+        "~*" => (Comparison, B::PGRegexIMatch),
+        "!~" => (Comparison, B::PGRegexNotMatch),
+        "!~*" => (Comparison, B::PGRegexNotIMatch),
+        "|" => (BitOr, B::BitwiseOr),
+        "^" | "#" => (BitXor, B::BitwiseXor),
+        "&" => (BitAnd, B::BitwiseAnd),
+        "<<" => (BitXor, B::PGBitwiseShiftLeft),
+        ">>" => (BitXor, B::PGBitwiseShiftRight),
+        "+" => (Sum, B::Plus),
+        "-" => (Sum, B::Minus),
+        "*" => (Product, B::Multiply),
+        "/" => (Product, B::Divide),
+        "%" => (Product, B::Modulo),
+        "||" => (Product, B::StringConcat),
+        "->" => (BitOr, B::Arrow),
+        "->>" => (BitOr, B::LongArrow),
+        _ => return None,
+    })
+}

@@ -22,101 +22,135 @@ use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
 
 use super::scope::IdentRef;
-use crate::error::SqlError;
-use crate::syntax::ast::{self};
-use crate::syntax::command::Token;
-use crate::syntax::command::TokenWithSpan;
+use crate::syntax::ast;
+use crate::syntax::ddl::ColumnOverride;
+use crate::syntax::ddl::ColumnSetting;
+use crate::syntax::ddl::OptionAtom;
+use crate::syntax::ddl::OptionValue;
+use crate::syntax::ddl::SqlOption;
+use crate::SourceSpan;
+use crate::SqlError;
 
-pub(super) fn is_word_ci(tok: &Token, expected: &str) -> bool {
-    matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected))
-}
-
-pub(super) fn token_as_ident(tok: &Token) -> Option<String> {
-    match tok {
-        Token::Word(w) => Some(w.value.clone()),
-        _ => None,
+impl EtlOptionBuilder {
+    pub(super) fn new(
+        format: SinkFormat,
+        format_explicit: bool,
+        write_mode: SinkWriteMode,
+    ) -> Self {
+        Self {
+            column_overrides: vec![],
+            format,
+            format_explicit,
+            write_mode,
+            location: None,
+            partition_by: vec![],
+            options: SinkOptions::default(),
+            unknown_options: BTreeMap::new(),
+        }
     }
-}
-
-pub(super) fn token_as_string_or_ident(tok: &Token) -> Option<String> {
-    match tok {
-        Token::String(s) => Some(s.clone()),
-        Token::Word(w) => Some(w.value.clone()),
-        _ => None,
-    }
-}
-
-fn partition_identifier(token: &Token) -> Option<ast::Ident> {
-    match token {
-        Token::Word(word) => Some(match word.quote_style {
-            Some(quote) => ast::Ident::with_quote(quote, &word.value),
-            None => ast::Ident::new(&word.value),
-        }),
-        Token::String(value) => Some(ast::Ident::new(value)),
-        _ => None,
-    }
-}
-
-pub(super) fn parse_partition_list_tokens(
-    tokens: &[&TokenWithSpan],
-    mut idx: usize,
-    out: &mut Vec<ast::Ident>,
-) -> exn::Result<usize, SqlError> {
-    if tokens
-        .get(idx)
-        .is_some_and(|t| matches!(t.token, Token::LParen))
-    {
-        let close_idx = find_matching_rparen(tokens, idx)
-            .ok_or_else(|| SqlError::invalid_sql("Unmatched '(' in PARTITION_BY list"))?;
-        let inner = &tokens[idx + 1..close_idx];
-        let mut i = 0usize;
-        while i < inner.len() {
-            let col_name = partition_identifier(&inner[i].token).ok_or_else(|| {
-                SqlError::invalid_sql(format!(
-                    "Expected column name in PARTITION_BY list, got '{}'",
-                    inner[i].token
-                ))
+    pub(crate) fn resolve_columns(&mut self, schema: &Schema) -> exn::Result<(), SqlError> {
+        if !self.column_overrides.is_empty()
+            && matches!(
+                self.format,
+                SinkFormat::Csv | SinkFormat::Jsonl | SinkFormat::Memory
+            )
+        {
+            exn::bail!(SqlError::invalid_sql(format!(
+                "{} does not support column ENCODING/COMPRESSION",
+                self.format
+            )));
+        }
+        for entry in self.column_overrides.drain(..) {
+            let value = entry.value.trim().to_ascii_lowercase();
+            if entry.column.value.is_empty() || value.is_empty() {
+                let mut error =
+                    SqlError::invalid_sql("Column option name and value must be nonempty");
+                error.span = Some(entry.span);
+                exn::bail!(error);
+            }
+            let name = IdentRef::from(&entry.column);
+            let mut matches = schema
+                .fields
+                .iter()
+                .filter(|field| name.matches(&field.name));
+            let field = matches.next().ok_or_else(|| {
+                SqlError::invalid_sql(format!("Unknown column '{}' in write options", name.value))
             })?;
-            out.push(col_name);
-            i += 1;
-            if i < inner.len() {
-                if matches!(inner[i].token, Token::Comma) {
-                    i += 1;
-                } else {
-                    return Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                        "Expected ',' in PARTITION_BY list, got '{}'",
-                        inner[i].token
-                    ))));
-                }
+            if matches.next().is_some() {
+                exn::bail!(SqlError::ambiguous_column(format!(
+                    "Ambiguous column '{}' in write options",
+                    name.value
+                )));
+            }
+            let opts = self
+                .options
+                .column_options
+                .entry(field.name.clone())
+                .or_default();
+            let slot = match entry.setting {
+                ColumnSetting::Encoding => &mut opts.encoding,
+                ColumnSetting::Compression => &mut opts.compression,
+            };
+            if slot.replace(value).is_some() {
+                let mut error = SqlError::invalid_sql(format!(
+                    "Duplicate column write option for '{}'",
+                    field.name
+                ));
+                error.span = Some(entry.span);
+                exn::bail!(error);
             }
         }
-        return Ok(close_idx + 1);
+        Ok(())
     }
+}
 
-    match tokens.get(idx).map(|t| &t.token) {
-        Some(Token::String(s)) => {
-            for part in s.split(',') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() {
-                    out.push(ast::Ident::new(trimmed));
-                }
-            }
-            idx += 1;
-            Ok(idx)
-        }
-        other => {
-            let name = other.and_then(partition_identifier).ok_or_else(|| {
-                SqlError::invalid_sql(format!(
-                    "Expected column name or (col1, col2) for PARTITION_BY, got {other:?}"
-                ))
-            })?;
-            out.push(name);
-            Ok(idx + 1)
+fn partition_identifier(value: OptionAtom) -> exn::Result<ast::Ident, SqlError> {
+    match value {
+        OptionAtom::Identifier(id) => Ok(id),
+        OptionAtom::String(name) => Ok(ast::Ident::new(name)),
+        OptionAtom::Number(_) => {
+            Err(SqlError::invalid_sql("Expected a column name in PARTITION_BY").into())
         }
     }
 }
 
-pub(super) fn validate_goose_sink(
+pub(crate) fn resolve_partition_col<'s>(
+    name: IdentRef<'_>,
+    fields: &'s [Field],
+) -> exn::Result<Option<&'s Field>, SqlError> {
+    let mut matches = fields.iter().filter(|field| name.matches(&field.name));
+    let matched = matches.next();
+    if matches.next().is_some() {
+        exn::bail!(SqlError::ambiguous_column(format!(
+            "Ambiguous PARTITION_BY column '{}'",
+            name.value
+        )));
+    }
+    Ok(matched)
+}
+
+pub(crate) fn normalize_partition_cols<'a>(
+    raw: impl IntoIterator<Item = IdentRef<'a>>,
+    schema: &Schema,
+) -> exn::Result<Vec<String>, SqlError> {
+    let mut out = Vec::new();
+    for name in raw {
+        let matched = resolve_partition_col(name, &schema.fields)?.ok_or_else(|| {
+            let avail: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+            SqlError::invalid_sql(format!(
+                "PARTITION_BY column '{}' not found in query output schema [{}]",
+                name.value,
+                avail.join(", ")
+            ))
+        })?;
+        if !out.contains(&matched.name) {
+            out.push(matched.name.clone());
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn validate_goose_sink(
     format: &SinkFormat,
     target: &str,
     partitions: &[ast::Ident],
@@ -141,7 +175,7 @@ pub(super) fn validate_goose_sink(
     Ok(())
 }
 
-pub(super) fn infer_copy_format_from_target(target_path: &str) -> SinkFormat {
+pub(crate) fn infer_copy_format_from_target(target_path: &str) -> SinkFormat {
     let clean = target_path
         .trim()
         .trim_end_matches('/')
@@ -160,39 +194,25 @@ pub(super) fn infer_copy_format_from_target(target_path: &str) -> SinkFormat {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum ColumnSetting {
-    Encoding,
-    Compression,
-}
-
-impl ColumnSetting {
-    pub(super) fn parse(name: &str) -> Option<Self> {
-        if name.eq_ignore_ascii_case("encoding") {
-            Some(Self::Encoding)
-        } else if name.eq_ignore_ascii_case("compression") {
-            Some(Self::Compression)
-        } else {
-            None
-        }
+fn column_setting(name: &str) -> Option<ColumnSetting> {
+    if name.eq_ignore_ascii_case("encoding") {
+        Some(ColumnSetting::Encoding)
+    } else if name.eq_ignore_ascii_case("compression") {
+        Some(ColumnSetting::Compression)
+    } else {
+        None
     }
 }
-
-pub(super) struct ColumnOverride {
-    pub(super) column: ast::Ident,
-    pub(super) setting: ColumnSetting,
-    pub(super) value: String,
-}
-
-pub(super) struct EtlOptionBuilder {
-    pub(super) column_overrides: Vec<ColumnOverride>,
-    pub(super) format: SinkFormat,
-    pub(super) format_explicit: bool,
-    pub(super) write_mode: SinkWriteMode,
-    pub(super) location: Option<String>,
-    pub(super) partition_by: Vec<ast::Ident>,
-    pub(super) options: SinkOptions,
-    pub(super) unknown_options: BTreeMap<String, String>,
+#[derive(Debug)]
+pub(crate) struct EtlOptionBuilder {
+    pub(crate) column_overrides: Vec<ColumnOverride>,
+    pub(crate) format: SinkFormat,
+    pub(crate) format_explicit: bool,
+    pub(crate) write_mode: SinkWriteMode,
+    pub(crate) location: Option<String>,
+    pub(crate) partition_by: Vec<ast::Ident>,
+    pub(crate) options: SinkOptions,
+    unknown_options: BTreeMap<String, (String, SourceSpan)>,
 }
 
 fn parse_positive_u64_str(raw: &str, opt_name: &str) -> exn::Result<u64, SqlError> {
@@ -210,17 +230,42 @@ fn parse_positive_u64_str(raw: &str, opt_name: &str) -> exn::Result<u64, SqlErro
 }
 
 impl EtlOptionBuilder {
-    pub(super) fn set_format(&mut self, format: &str) -> exn::Result<(), SqlError> {
+    pub(crate) fn set_format(&mut self, format: &str) -> exn::Result<(), SqlError> {
         self.format = SinkFormat::from_str_or_custom(format).map_err(SqlError::from)?;
         self.format_explicit = true;
         Ok(())
     }
 
-    /// Unified ETL option dispatcher shared across `COPY`, `CREATE TABLE AS`, and token-fallback
-    /// statements so all sink option names, aliases, and bounds stay strictly in sync.
-    fn apply_scalar(&mut self, key: &str, raw: &str, ctx_name: &str) -> exn::Result<(), SqlError> {
+    fn column_option(
+        &mut self,
+        ident: ast::Ident,
+        setting: ColumnSetting,
+        raw: &str,
+        span: SourceSpan,
+    ) -> exn::Result<(), SqlError> {
+        if ident.value.is_empty() || raw.trim().is_empty() {
+            exn::bail!(SqlError::invalid_sql(
+                "Column option name and value must be nonempty"
+            ));
+        }
+        self.column_overrides.push(ColumnOverride {
+            column: ident,
+            setting,
+            value: raw.to_owned(),
+            span,
+        });
+        Ok(())
+    }
+
+    fn apply_scalar(
+        &mut self,
+        key: &str,
+        raw: &str,
+        ctx_name: &str,
+        span: SourceSpan,
+    ) -> exn::Result<(), SqlError> {
         if let Some((prefix, column)) = key.split_once('.') {
-            if let Some(setting) = ColumnSetting::parse(prefix) {
+            if let Some(setting) = column_setting(prefix) {
                 let ident = if let Some(quoted) = column.strip_prefix('"') {
                     let inner = quoted.strip_suffix('"').ok_or_else(|| {
                         SqlError::invalid_sql("Unclosed quoted column option name")
@@ -233,17 +278,7 @@ impl EtlOptionBuilder {
                 } else {
                     ast::Ident::new(column)
                 };
-                if ident.value.is_empty() || raw.trim().is_empty() {
-                    exn::bail!(SqlError::invalid_sql(
-                        "Column option name and value must be nonempty"
-                    ));
-                }
-                self.column_overrides.push(ColumnOverride {
-                    column: ident,
-                    setting,
-                    value: raw.trim().to_ascii_lowercase(),
-                });
-                return Ok(());
+                return self.column_option(ident, setting, raw, span);
             }
         }
         let folded = key.to_ascii_lowercase();
@@ -318,7 +353,7 @@ impl EtlOptionBuilder {
             other => {
                 if self
                     .unknown_options
-                    .insert(other.to_owned(), raw.to_owned())
+                    .insert(other.to_owned(), (raw.to_owned(), span))
                     .is_some()
                 {
                     exn::bail!(SqlError::invalid_sql(format!(
@@ -330,59 +365,16 @@ impl EtlOptionBuilder {
         Ok(())
     }
 
-    pub(super) fn resolve_columns(&mut self, schema: &Schema) -> exn::Result<(), SqlError> {
-        if !self.column_overrides.is_empty()
-            && matches!(
-                self.format,
-                SinkFormat::Csv | SinkFormat::Jsonl | SinkFormat::Memory
-            )
-        {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "{} does not support column ENCODING/COMPRESSION",
-                self.format
-            )));
-        }
-        for entry in self.column_overrides.drain(..) {
-            let name = IdentRef::from(&entry.column);
-            let mut matches = schema
-                .fields
-                .iter()
-                .filter(|field| name.matches(&field.name));
-            let field = matches.next().ok_or_else(|| {
-                SqlError::invalid_sql(format!("Unknown column '{}' in write options", name.value))
-            })?;
-            if matches.next().is_some() {
-                exn::bail!(SqlError::ambiguous_column(format!(
-                    "Ambiguous column '{}' in write options",
-                    name.value
-                )));
-            }
-            let opts = self
-                .options
-                .column_options
-                .entry(field.name.clone())
-                .or_default();
-            let slot = match entry.setting {
-                ColumnSetting::Encoding => &mut opts.encoding,
-                ColumnSetting::Compression => &mut opts.compression,
-            };
-            if slot.replace(entry.value).is_some() {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "Duplicate column write option for '{}'",
-                    field.name
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn finish_format_options(&mut self, context: &str) -> exn::Result<(), SqlError> {
+    pub(crate) fn finish_format_options(&mut self, context: &str) -> exn::Result<(), SqlError> {
         if self.format.custom_driver().is_some() {
-            self.options.format_options = std::mem::take(&mut self.unknown_options);
-        } else if let Some((name, _)) = self.unknown_options.first_key_value() {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "Unsupported {context} option '{name}'"
-            )));
+            self.options.format_options = std::mem::take(&mut self.unknown_options)
+                .into_iter()
+                .map(|(k, (value, _))| (k, value))
+                .collect();
+        } else if let Some((name, (_, span))) = self.unknown_options.first_key_value() {
+            let mut error = SqlError::invalid_sql(format!("Unsupported {context} option '{name}'"));
+            error.span = Some(*span);
+            exn::bail!(error);
         }
         self.options
             .validate_format_options(&self.format)
@@ -390,145 +382,66 @@ impl EtlOptionBuilder {
         Ok(())
     }
 
-    pub(super) fn apply_tokens(
+    pub(super) fn apply(
         &mut self,
-        tokens: &[&TokenWithSpan],
-        ctx_name: &str,
+        options: Vec<SqlOption>,
+        statement: &str,
     ) -> exn::Result<(), SqlError> {
-        let mut idx = 0usize;
-        while idx < tokens.len() {
-            let mut key = token_as_string_or_ident(&tokens[idx].token).ok_or_else(|| {
-                SqlError::invalid_sql(format!(
-                    "Expected option name in {ctx_name} options, got '{}'",
-                    tokens[idx].token
-                ))
-            })?;
-            idx += 1;
-            if tokens
-                .get(idx)
-                .is_some_and(|token| token.token == Token::Period)
-            {
-                let Some(Token::Word(word)) = tokens.get(idx + 1).map(|token| &token.token) else {
-                    exn::bail!(SqlError::invalid_sql(
-                        "Missing column after dotted option prefix"
-                    ));
-                };
-                key = format!("{key}.{word}");
-                idx += 2;
-            }
-            if !key.contains('.') {
-                key.make_ascii_lowercase();
-            }
-
-            if key == "overwrite"
-                && tokens
-                    .get(idx)
-                    .is_none_or(|token| matches!(token.token, Token::Comma))
-            {
-                self.apply_scalar(&key, "true", ctx_name)?;
-                idx += usize::from(idx < tokens.len());
-                continue;
-            }
-            if key == "partition" && tokens.get(idx).is_some_and(|t| is_word_ci(&t.token, "BY")) {
-                key = "partition_by".to_string();
-                idx += 1;
-            }
-            if tokens
-                .get(idx)
-                .is_some_and(|t| matches!(t.token, Token::Eq))
-            {
-                idx += 1;
-            }
-            if idx >= tokens.len() {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "Missing value for {ctx_name} option '{key}'"
-                )));
-            }
-
-            if key == "partition_by" || key == "partition" {
-                idx = parse_partition_list_tokens(tokens, idx, &mut self.partition_by)?;
-            } else {
-                let raw = scalar_option_token(&tokens[idx].token, &key)?;
-                self.apply_scalar(&key, &raw, ctx_name)?;
-                idx += 1;
-            }
-
-            if idx < tokens.len() {
-                if matches!(tokens[idx].token, Token::Comma) {
-                    idx += 1;
-                } else {
-                    return Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                        "Expected ',' between {ctx_name} options, got '{}'",
-                        tokens[idx].token
-                    ))));
+        for option in options {
+            let key = option.key_text().into_owned();
+            let binding = (|| {
+                if let (Some(member), Some(setting)) = (option.member, column_setting(&option.key))
+                {
+                    let OptionValue::Scalar(value) = option.value else {
+                        exn::bail!(SqlError::invalid_sql(format!(
+                            "Option '{key}' expects a scalar value"
+                        )));
+                    };
+                    return self.column_option(member, setting, &value.into_text(), option.span);
                 }
-            }
+                if key.eq_ignore_ascii_case("partition_by") || key.eq_ignore_ascii_case("partition")
+                {
+                    match option.value {
+                        OptionValue::List(values) => {
+                            for value in values {
+                                self.partition_by.push(partition_identifier(value)?);
+                            }
+                        }
+                        OptionValue::Scalar(OptionAtom::String(value)) => self.partition_by.extend(
+                            value
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ast::Ident::new),
+                        ),
+                        OptionValue::Scalar(value) => {
+                            self.partition_by.push(partition_identifier(value)?)
+                        }
+                        OptionValue::Flag => {
+                            exn::bail!(SqlError::invalid_sql("Expected partition columns"))
+                        }
+                    }
+                    return Ok(());
+                }
+                match option.value {
+                    OptionValue::Scalar(value) => {
+                        self.apply_scalar(&key, &value.into_text(), statement, option.span)
+                    }
+                    OptionValue::Flag if key.eq_ignore_ascii_case("overwrite") => {
+                        self.apply_scalar(&key, "true", statement, option.span)
+                    }
+                    _ => Err(SqlError::invalid_sql(format!(
+                        "Option '{key}' expects a scalar value"
+                    ))
+                    .into()),
+                }
+            })();
+            binding.map_err(|e: exn::Exn<SqlError>| {
+                let mut diag = (*e).clone();
+                diag.span.get_or_insert(option.span);
+                e.raise(diag)
+            })?;
         }
         Ok(())
     }
-}
-
-pub(super) fn scalar_option_token(token: &Token, key: &str) -> exn::Result<String, SqlError> {
-    match token {
-        Token::Number(s) => Ok(s.clone()),
-        other => token_as_string_or_ident(other).ok_or_else(|| {
-            SqlError::invalid_sql(format!(
-                "Option '{key}' expects a literal or identifier, got '{other}'"
-            ))
-            .into()
-        }),
-    }
-}
-
-pub(super) fn resolve_partition_col<'s>(
-    name: IdentRef<'_>,
-    fields: &'s [Field],
-) -> exn::Result<Option<&'s Field>, SqlError> {
-    let mut matches = fields.iter().filter(|field| name.matches(&field.name));
-    let matched = matches.next();
-    if matches.next().is_some() {
-        exn::bail!(SqlError::ambiguous_column(format!(
-            "Ambiguous PARTITION_BY column '{}'",
-            name.value
-        )));
-    }
-    Ok(matched)
-}
-
-pub(super) fn normalize_partition_cols<'a>(
-    raw: impl IntoIterator<Item = IdentRef<'a>>,
-    schema: &Schema,
-) -> exn::Result<Vec<String>, SqlError> {
-    let mut out = Vec::new();
-    for name in raw {
-        let matched = resolve_partition_col(name, &schema.fields)?.ok_or_else(|| {
-            let avail: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
-            SqlError::invalid_sql(format!(
-                "PARTITION_BY column '{}' not found in query output schema [{}]",
-                name.value,
-                avail.join(", ")
-            ))
-        })?;
-        if !out.contains(&matched.name) {
-            out.push(matched.name.clone());
-        }
-    }
-    Ok(out)
-}
-
-pub(super) fn find_matching_rparen(tokens: &[&TokenWithSpan], open_idx: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, tok) in tokens.iter().enumerate().skip(open_idx) {
-        match tok.token {
-            Token::LParen => depth += 1,
-            Token::RParen => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }

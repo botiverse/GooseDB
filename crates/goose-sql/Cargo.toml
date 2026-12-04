@@ -32,4 +32,8 @@ exn = { workspace = true }
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
 nom = { workspace = true }
+nom-rule = { workspace = true }
 stacksafe = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }

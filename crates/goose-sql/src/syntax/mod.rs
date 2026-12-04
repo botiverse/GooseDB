@@ -16,8 +16,11 @@
 
 pub use goose_ir::SourceSpan;
 pub(crate) mod ast;
-pub(crate) mod command;
+pub(crate) mod catalog;
+pub(crate) mod ddl;
+pub(crate) mod exploratory;
 pub(crate) mod parser;
+pub(crate) mod sample;
 
 use nom::branch::alt;
 use nom::bytes::complete::tag;
@@ -33,6 +36,21 @@ use nom::IResult;
 use nom::Parser;
 
 use crate::SqlError;
+
+/// Keeps a quoted, single-component filename distinct from a catalog identifier.
+pub(crate) fn quoted_location(name: &str) -> exn::Result<String, SqlError> {
+    let name = name.trim();
+    if name.is_empty() {
+        exn::bail!(SqlError::invalid_sql(
+            "Expected a non-empty quoted path or URI"
+        ));
+    }
+    if name == "-" || name.contains('/') || std::path::Path::new(name).is_absolute() {
+        Ok(name.to_owned())
+    } else {
+        Ok(format!("./{name}"))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -55,9 +73,28 @@ pub(super) struct Token<'a> {
     pub span: SourceSpan,
 }
 
+/// Original source and its significant tokens. Nested queries borrow a range
+/// of these tokens, so diagnostics remain relative to the submitted statement.
+pub(super) fn grammar_tokens(sql: &str) -> exn::Result<Vec<Token<'_>>, SqlError> {
+    let mut tokens = lex(sql)?;
+    tokens.retain(|t| t.kind != Kind::Trivia);
+    Ok(tokens)
+}
+
 impl Token<'_> {
     pub(super) fn word(self, word: &str) -> bool {
         self.kind == Kind::Word && self.text.eq_ignore_ascii_case(word)
+    }
+
+    fn is_identifier(self) -> bool {
+        matches!(self.kind, Kind::Word | Kind::Identifier)
+    }
+
+    // Storage and CALL options accept quoted SQL literals, including E and N forms.
+    // Dollar-quoted text belongs to query expressions.
+    fn is_option_string(self) -> bool {
+        matches!(self.kind, Kind::EscapedString | Kind::NationalString)
+            || (self.kind == Kind::String && self.text.starts_with('\''))
     }
 
     pub(super) fn value(self) -> String {
@@ -78,6 +115,12 @@ impl Token<'_> {
             return self.text[1..self.text.len() - 1].replace(&quote.repeat(2), quote);
         }
         self.text.to_owned()
+    }
+}
+
+impl std::fmt::Display for Token<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text)
     }
 }
 

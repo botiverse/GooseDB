@@ -12,174 +12,154 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::query::query;
 use super::*;
 
-impl Grammar<'_> {
-    pub(super) fn statement(&mut self) -> Result<Statement> {
-        if self.query_start() || self.at("(") {
-            return Ok(Statement::Query(Box::new(self.query()?)));
-        }
-        if self.eat("EXPLAIN") {
-            let mut analyze = false;
-            let mut verbose = false;
-            loop {
-                if self.eat("ANALYZE") && !analyze {
-                    analyze = true;
-                } else if self.eat("VERBOSE") && !verbose {
-                    verbose = true;
-                } else {
-                    break;
-                }
-            }
-            let statement = Box::new(self.nested(Self::statement)?);
-            return Ok(Statement::Explain {
-                statement,
-                analyze,
-                verbose,
-            });
-        }
-        if self.eat("INSERT") {
-            let overwrite = self.eat("OVERWRITE");
-            if !overwrite {
-                self.expect("INTO")?;
-            }
-            self.eat("TABLE");
-            let table = self.name()?.into();
-            let columns = if self.at("(")
-                && self.tokens.get(self.pos + 1).is_some_and(|t| {
-                    !t.word("SELECT") && !t.word("WITH") && !t.word("VALUES") && t.text != "("
-                }) {
-                self.pos += 1;
-                let items = self.list(|p| p.name().map(ObjectName::from))?;
-                self.expect(")")?;
-                items
+const ROW_WRITE: &str = "Row-level DELETE, UPDATE and MERGE are not supported; rewrite partitions or tables with INSERT OVERWRITE or CREATE OR REPLACE TABLE";
+const TRANSACTION: &str =
+    "Multi-statement transactions are not supported; each statement commits atomically";
+
+pub(super) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    rule! {#explain | #statement_body}.parse(i)
+}
+
+fn explain(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    fn flags(i: Grammar<'_>) -> Parsed<'_, ExplainOptions> {
+        let (rest, flags) = rule! {("ANALYZE"|"VERBOSE")*}.parse(i)?;
+        let mut options = ExplainOptions::default();
+        for t in flags {
+            let flag = if t.word("ANALYZE") {
+                &mut options.analyze
             } else {
-                vec![]
+                &mut options.verbose
             };
-            let source = Box::new(self.query()?);
-            return Ok(Statement::Insert {
-                table,
-                columns,
-                source,
-                overwrite,
-            });
+            if std::mem::replace(flag, true) {
+                return Err(nom::Err::Failure(SyntaxError::at_span(
+                    t.span,
+                    "Duplicate EXPLAIN option",
+                )));
+            }
         }
-        if self.eat("DROP") {
-            let temporary = self.eat("TEMPORARY") || self.eat("TEMP");
-            self.expect("TABLE")?;
-            let if_exists = self.eat("IF");
-            if if_exists {
-                self.expect("EXISTS")?;
-            }
-            let names = self.list(|p| p.name().map(ObjectName::from))?;
-            let purge = self.eat("PURGE");
-            return Ok(Statement::Drop {
-                names,
-                temporary,
-                if_exists,
-                purge,
-            });
-        }
-        if self.eat("DESCRIBE") || self.eat("DESC") {
-            self.eat("TABLE");
-            return Ok(Statement::Describe(self.name()?.into()));
-        }
-        if self.eat("SHOW") {
-            if self.eat("TABLES") {
-                return Ok(Statement::ShowTables);
-            }
-            if self.eat("COLUMNS") || self.eat("FIELDS") {
-                if !self.eat("FROM") {
-                    self.expect("IN")?;
-                }
-                return Ok(Statement::Describe(self.name()?.into()));
-            }
-            self.name()?;
-            while self.peek().is_some_and(|t| t.kind == Kind::Word) {
-                self.pos += 1;
-            }
-            return Ok(Statement::Unsupported("Unsupported SQL statement: SHOW"));
-        }
-        if self.at("CREATE")
-            && self
-                .tokens
-                .get(self.pos + 1)
-                .is_some_and(|t| t.word("VIEW"))
-        {
-            self.pos += 2;
-            self.name()?;
-            self.expect("AS")?;
-            self.query()?;
-            return Ok(Statement::Unsupported("Unsupported SQL statement: CREATE"));
-        }
-        let row_write = "Row-level DELETE, UPDATE and MERGE are not supported; rewrite partitions or tables with INSERT OVERWRITE or CREATE OR REPLACE TABLE";
-        let message = if self.eat("DELETE") {
-            self.eat("FROM");
-            self.name()?;
-            if self.can_alias() {
-                self.ident()?;
-            }
-            if self.eat("WHERE") {
-                self.expr()?;
-            }
-            row_write
-        } else if self.eat("UPDATE") {
-            self.name()?;
-            self.expect("SET")?;
-            self.list(|p| {
-                p.name()?;
-                p.expect("=")?;
-                p.expr()
-            })?;
-            if self.eat("WHERE") {
-                self.expr()?;
-            }
-            row_write
-        } else if self.eat("MERGE") {
-            self.expect("INTO")?;
-            self.name()?;
-            self.expect("USING")?;
-            self.name()?;
-            self.expect("ON")?;
-            self.expr()?;
-            self.expect("WHEN")?;
-            self.expect("MATCHED")?;
-            self.expect("THEN")?;
-            self.expect("UPDATE")?;
-            self.expect("SET")?;
-            self.list(|p| {
-                p.name()?;
-                p.expect("=")?;
-                p.expr()
-            })?;
-            row_write
-        } else if self.eat("ALTER") {
-            self.expect("TABLE")?;
-            self.name()?;
-            self.expect("ADD")?;
-            self.eat("COLUMN");
-            self.ident()?;
-            self.ty()?;
-            "ALTER DDL is not supported; recreate the table with CREATE OR REPLACE TABLE"
-        } else if self.eat("TRUNCATE") {
-            self.eat("TABLE");
-            self.name()?;
-            "TRUNCATE is not supported; replace the table with INSERT OVERWRITE or CREATE OR REPLACE TABLE"
-        } else {
-            if self.eat("BEGIN") || self.eat("COMMIT") || self.eat("ROLLBACK") {
-                self.eat("TRANSACTION");
-            } else if self.eat("START") {
-                self.expect("TRANSACTION")?;
-            } else if self.eat("SAVEPOINT") {
-                self.ident()?;
-            } else if self.eat("RELEASE") {
-                self.eat("SAVEPOINT");
-                self.ident()?;
-            } else {
-                return Err(self.error("Expected a GooseDB statement"));
-            }
-            "Multi-statement transactions are not supported; each statement commits atomically"
-        };
-        Ok(Statement::Unsupported(message))
+        Ok((rest, options))
     }
+    let (rest, (keyword, options, _, body)) =
+        rule! {"EXPLAIN" ~ #flags ~ ^!"EXPLAIN" ~ ^#statement_body}.parse(i)?;
+    Ok((
+        rest,
+        Statement::Explain {
+            keyword: keyword.span,
+            options,
+            statement: Box::new(body),
+        },
+    ))
+}
+
+fn statement_body(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let exploratory = exploratory::statement;
+    let select =
+        rule! {&(#query_start | "(") ~ ^#query}.map(|(_, q)| Statement::Query(Box::new(q)));
+    let catalog = catalog::command.map(|cmd| Statement::Catalog(Box::new(cmd)));
+    let (create, copy, call) = (storage::create, storage::copy, storage::call);
+    rule! { #exploratory | #select | #catalog | #create | #copy | #call | #insert | #drop_table | #describe | #show | #unsupported }.parse(i)
+}
+
+fn names(i: Grammar<'_>) -> Parsed<'_, Vec<ObjectName>> {
+    comma1(name, true)(i)
+}
+
+fn insert(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    // A parenthesized query starts the source, whereas a name starts the optional column list.
+    let query_start = rule! { "WITH" | "SELECT" | "VALUES" | "(" };
+    let columns = rule! { "(" ~ !#query_start ~ #names ~ ^")" }.map(|(_, _, names, _)| names);
+    let (rest, (_, mode, _, table, columns, source)) = rule! {
+        "INSERT" ~ ^("INTO" | "OVERWRITE") ~ "TABLE"? ~ ^#name ~ #columns? ~ ^#query : "INSERT"
+    }
+    .parse(i)?;
+    Ok((
+        rest,
+        Statement::Insert {
+            table,
+            columns: columns.unwrap_or_default(),
+            source: Box::new(source),
+            overwrite: mode.word("OVERWRITE"),
+        },
+    ))
+}
+
+fn drop_table(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let (rest, (_, temporary, _, if_exists, names, purge)) = rule! {
+        "DROP" ~ ("TEMP" | "TEMPORARY")? ~ ^"TABLE" ~ ("IF" ~ ^"EXISTS")? ~ ^#names ~ "PURGE"? : "DROP TABLE"
+    }
+    .parse(i)?;
+    Ok((
+        rest,
+        Statement::Drop {
+            names,
+            temporary: temporary.is_some(),
+            if_exists: if_exists.is_some(),
+            purge: purge.is_some(),
+        },
+    ))
+}
+
+fn describe(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let path = spanned(
+        token_if(
+            |t| t.kind == Kind::String && t.text.starts_with('\''),
+            "Expected a quoted path",
+        )
+        .map(|t| t.value()),
+    )
+    .map(Statement::DescribeLocation);
+    let named = name.map(Statement::Describe);
+    rule! { ("DESCRIBE" | "DESC") ~ "TABLE"? ~ ^(#path | #named) }
+        .map(|(_, _, statement)| statement)
+        .parse(i)
+}
+
+fn show(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let tables = rule! { "TABLES" }.map(|_| Statement::ShowTables);
+    let columns = rule! { ("COLUMNS" | "FIELDS") ~ ^("FROM" | "IN") ~ ^#name }
+        .map(|(_, _, n)| Statement::Describe(n));
+    let other =
+        rule! { #name ~ #word* }.map(|_| Statement::Unsupported("Unsupported SQL statement: SHOW"));
+    rule! { "SHOW" ~ ^(#tables | #columns | #other) }
+        .map(|(_, s)| s)
+        .parse(i)
+}
+
+fn unsupported(i: Grammar<'_>) -> Parsed<'_, Statement> {
+    let alias = name_token(NameRole::ImplicitAlias);
+    let assignment = || rule! {#name ~ ^"=" ~ ^#expr};
+    let assignments = || comma1(assignment(), true);
+    let delete =
+        rule! { "DELETE" ~ "FROM"? ~ ^#name ~ #alias? ~ ("WHERE" ~ ^#expr)? }.map(|_| ROW_WRITE);
+    let update = rule! { "UPDATE" ~ ^#name ~ ^"SET" ~ ^#assignments() ~ ("WHERE" ~ ^#expr)? }
+        .map(|_| ROW_WRITE);
+    let merge = rule! {
+        "MERGE" ~ ^"INTO" ~ ^#name ~ ^"USING" ~ ^#name ~ ^"ON" ~ ^#expr
+        ~ ^"WHEN" ~ ^"MATCHED" ~ ^"THEN" ~ ^"UPDATE" ~ ^"SET" ~ ^#assignments()
+    }
+    .map(|_| ROW_WRITE);
+    fn unsupported_schema(i: Grammar<'_>) -> Parsed<'_, &'static str> {
+        let (_, (_, schema)) = rule! {"CREATE" ~ "SCHEMA"}.parse(i)?;
+        Err(nom::Err::Failure(SyntaxError::at_span(
+            schema.span,
+            "Unsupported SQL statement: CREATE SCHEMA",
+        )))
+    }
+    let create = rule! { "CREATE" ~ ("OR" ~ "REPLACE")? ~ ("TEMP" | "TEMPORARY")? ~ "VIEW" ~ ^#name ~ ^"AS" ~ ^#query }
+        .map(|_| "Unsupported SQL statement: CREATE");
+    let ty = expression::ty;
+    let alter = rule! { "ALTER" ~ ^"TABLE" ~ ^#name ~ ^"ADD" ~ "COLUMN"? ~ ^#ident ~ ^#ty }
+        .map(|_| "ALTER DDL is not supported; recreate the table with CREATE OR REPLACE TABLE");
+    let truncate = rule! { "TRUNCATE" ~ "TABLE"? ~ ^#name }.map(|_| {
+        "TRUNCATE is not supported; replace the table with INSERT OVERWRITE or CREATE OR REPLACE TABLE"
+    });
+    let simple = rule! { ("BEGIN" | "COMMIT" | "ROLLBACK") ~ "TRANSACTION"? }.map(|_| TRANSACTION);
+    let start = rule! { "START" ~ ^"TRANSACTION" }.map(|_| TRANSACTION);
+    let savepoint = rule! { "SAVEPOINT" ~ ^#ident }.map(|_| TRANSACTION);
+    let release = rule! { "RELEASE" ~ "SAVEPOINT"? ~ ^#ident }.map(|_| TRANSACTION);
+    rule! { #delete | #update | #merge | #unsupported_schema | #create | #alter | #truncate | #simple | #start | #savepoint | #release }
+        .map(Statement::Unsupported).parse(i)
 }

@@ -17,13 +17,26 @@ mod query;
 pub(crate) use expr::*;
 pub(crate) use query::*;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExplainOptions {
+    pub(crate) analyze: bool,
+    pub(crate) verbose: bool,
+}
+
 #[derive(Debug)]
 pub(crate) enum Statement {
     Query(Box<Query>),
+    Sample(super::sample::SampleCall),
+    Catalog(Box<super::catalog::CatalogCommand>),
+    DescribeLocation((String, crate::SourceSpan)),
+    Exploratory(Box<super::exploratory::ParsedExploratory>),
+    Copy(Box<super::ddl::ParsedCopy>),
+    CopyFrom(Box<super::ddl::ParsedCopyFrom>),
+    Create(Box<super::ddl::ParsedCreate>),
     Explain {
+        keyword: crate::SourceSpan,
         statement: Box<Statement>,
-        analyze: bool,
-        verbose: bool,
+        options: ExplainOptions,
     },
     Insert {
         table: ObjectName,

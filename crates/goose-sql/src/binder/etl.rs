@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod syntax;
-
 use goose_ir::cast;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -27,10 +25,9 @@ use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
 use syntax::CopySource;
 use syntax::CreateSource;
-pub(super) use syntax::CustomEtl;
 use syntax::ParsedCopy;
 use syntax::ParsedCopyFrom;
-pub(super) use syntax::ParsedCreate;
+use syntax::ParsedCreate;
 
 use super::declared_name;
 use super::etl_options::infer_copy_format_from_target;
@@ -48,6 +45,15 @@ use super::SqlStatement;
 use crate::error::SqlError;
 use crate::syntax::ast::ColumnDef;
 use crate::syntax::ast::ObjectName;
+use crate::syntax::ddl as syntax;
+use crate::syntax::ddl::OptionValue;
+
+fn copy_location((path, span): (String, crate::SourceSpan)) -> exn::Result<String, SqlError> {
+    if path.trim().is_empty() {
+        exn::bail!(SqlError::invalid_sql("COPY path cannot be empty").with_span(span));
+    }
+    Ok(path)
+}
 
 impl SqlBinder<'_> {
     pub(super) fn bind_drop_table(
@@ -291,24 +297,42 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(super) fn bind_custom_etl(
-        &mut self,
-        etl: CustomEtl,
-    ) -> exn::Result<SqlStatement, SqlError> {
+    pub(super) fn bind_copy(&mut self, copy: ParsedCopy) -> exn::Result<SqlStatement, SqlError> {
         let ParsedCopy {
             source,
             target_path,
-            mut options,
-            explain,
-        } = match etl {
-            CustomEtl::Statement(statement) => return self.bind_statement_inner(&statement),
-            CustomEtl::Copy(copy) => *copy,
-            CustomEtl::CopyFrom(copy) => return self.bind_copy_from(*copy),
-        };
+            options: raw_options,
+        } = copy;
+        let target_path = copy_location(target_path)?;
+        let mut options = EtlOptionBuilder::new(
+            infer_copy_format_from_target(&target_path),
+            false,
+            SinkWriteMode::Overwrite,
+        );
+        options.apply(raw_options, "COPY")?;
+        options.finish_format_options("COPY")?;
+        if options.format == SinkFormat::Memory {
+            exn::bail!(SqlError::invalid_sql(
+                "COPY requires a persistent output format. Use CREATE TEMP TABLE AS for memory"
+            ));
+        }
+        if options.options.goose_table.is_some() && options.format != SinkFormat::Goose {
+            exn::bail!(SqlError::invalid_sql(
+                "COPY TABLE option requires FORMAT GOOSE"
+            ));
+        }
+        validate_goose_sink(
+            &options.format,
+            &target_path,
+            &options.partition_by,
+            &options.options,
+        )?;
         self.validate_registered_format(&options.format)?;
         let input = match source {
             CopySource::Query(query) => self.bind_query(&query)?,
-            CopySource::Table { name, folded } => {
+            CopySource::Table(id) => {
+                let name = super::expr::object_name_str(&id);
+                let folded = super::scope::fold_unquoted_parts(&id);
                 let (table, schema) = self.schema_for_etl(&name, &folded)?.ok_or_else(|| {
                     SqlError::table_not_found(self.provider.missing_table_message(&name))
                 })?;
@@ -332,51 +356,109 @@ impl SqlBinder<'_> {
                 options: options.options,
             },
         };
-        Ok(match explain {
-            Some((analyze, verbose)) => SqlStatement::Explain {
-                plan,
-                analyze,
-                verbose,
-            },
-            None => SqlStatement::Query(plan),
-        })
+        Ok(SqlStatement::Query(plan))
     }
 
-    fn bind_copy_from(&self, copy: ParsedCopyFrom) -> exn::Result<SqlStatement, SqlError> {
-        self.validate_registered_format(&copy.format)?;
-        let table_name = self.resolve_table_reference_parts(copy.name, copy.folded)?;
+    pub(super) fn bind_copy_from(
+        &self,
+        copy: ParsedCopyFrom,
+    ) -> exn::Result<SqlStatement, SqlError> {
+        let mut options = std::collections::BTreeMap::new();
+        let location = copy_location(copy.location)?;
+        for opt in copy.options {
+            let key = opt.key_text().to_ascii_lowercase();
+            let OptionValue::Scalar(value) = opt.value else {
+                exn::bail!(SqlError::invalid_sql(
+                    "COPY FROM options require a name and a scalar value"
+                ));
+            };
+            if options.insert(key.clone(), value.into_text()).is_some() {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "Duplicate COPY FROM option '{}'",
+                    key
+                )));
+            }
+        }
+        let format = options
+            .remove("format")
+            .ok_or_else(|| SqlError::invalid_sql("COPY FROM requires an explicit custom FORMAT"))?;
+        let format = SinkFormat::from_str_or_custom(&format).map_err(SqlError::from)?;
+        if format.custom_driver().is_none() {
+            exn::bail!(SqlError::invalid_sql("COPY FROM requires a custom FORMAT"));
+        }
+        self.validate_registered_format(&format)?;
+        let table_name = self.resolve_table_reference(&copy.name)?;
         let target = self.resolve_insert_target(&table_name)?;
         self.provider.validate_source_read()?;
-        let source = custom_scan_uri(copy.format.as_str(), &copy.location, &copy.options)?;
+        let source = custom_scan_uri(format.as_str(), &location, &options)?;
         let schema = self
             .provider
             .table_schema_checked(&source)?
             .ok_or_else(|| SqlError::table_not_found("Could not resolve COPY FROM source"))?;
         let input = LogicalPlan::TableScan(TableScanSpec::new(source, schema.with_global_ids()));
         let plan = self.plan_insert_into(table_name, target, input, &[], SinkWriteMode::Append)?;
-        Ok(match copy.explain {
-            Some((analyze, verbose)) => SqlStatement::Explain {
-                plan,
-                analyze,
-                verbose,
-            },
-            None => SqlStatement::Query(plan),
-        })
+        Ok(SqlStatement::Query(plan))
     }
 
     pub(super) fn bind_create_table(
         &mut self,
         create: ParsedCreate,
+        explaining: bool,
     ) -> exn::Result<SqlStatement, SqlError> {
+        let declared = create.declared_schema()?;
         let ParsedCreate {
             temporary,
             table_name,
             source,
-            mut options,
+            partition_columns: _,
+            storage_span,
+            options: raw_options,
+            iceberg,
+            column_overrides,
             or_replace,
             if_not_exists,
-            explain,
         } = create;
+        let span = table_name.0.first().and_then(|id| id.span);
+        let table_name = super::scope::fold_unquoted_parts(&table_name);
+        if table_name.is_empty() {
+            exn::bail!(
+                SqlError::invalid_sql("CREATE TABLE requires a non-empty table name")
+                    .with_span(span)
+            );
+        }
+        let format = if iceberg {
+            SinkFormat::Iceberg
+        } else {
+            SinkFormat::Parquet
+        };
+        let mode = if or_replace {
+            SinkWriteMode::Overwrite
+        } else {
+            SinkWriteMode::ErrorIfExists
+        };
+        let mut options = EtlOptionBuilder::new(format, iceberg, mode);
+        if temporary {
+            if let Some(column) = column_overrides.first() {
+                let mut err =
+                    SqlError::invalid_sql("TEMP tables do not support ENCODING/COMPRESSION");
+                err.span = Some(column.span);
+                exn::bail!(err);
+            }
+            if iceberg || storage_span.is_some() {
+                let mut err = SqlError::invalid_sql(
+                    "TEMP tables do not support storage or partition options",
+                );
+                err.span = storage_span;
+                exn::bail!(err);
+            }
+        }
+        options.column_overrides = column_overrides;
+        options.apply(raw_options, "CREATE TABLE")?;
+        if temporary {
+            options.format = SinkFormat::Memory;
+        } else if matches!(source, CreateSource::Columns(_)) && !options.format_explicit {
+            options.format = SinkFormat::Iceberg;
+        }
         self.provider.validate_table_write(&table_name, temporary)?;
         if !temporary
             && !options.format_explicit
@@ -386,7 +468,7 @@ impl SqlBinder<'_> {
         }
         options.finish_format_options("CREATE TABLE")?;
         let already_exists = self.provider.catalog_table_exists(&table_name)?;
-        if temporary && if_not_exists && already_exists && explain.is_none() {
+        if temporary && if_not_exists && already_exists && !explaining {
             return Ok(SqlStatement::NoOp {
                 message: format!("Table '{table_name}' already exists; skipped"),
             });
@@ -396,8 +478,8 @@ impl SqlBinder<'_> {
                 "Table '{table_name}' already exists"
             )));
         }
-        let (query, declared) = match source {
-            CreateSource::Columns(schema) if temporary => {
+        let (query, declared) = match (source, declared) {
+            (CreateSource::Columns(_), Some(schema)) if temporary => {
                 return Ok(SqlStatement::CreateTable {
                     location: format!("memory://{table_name}"),
                     name: table_name,
@@ -411,7 +493,7 @@ impl SqlBinder<'_> {
                     if_not_exists,
                 });
             }
-            CreateSource::Columns(schema) => {
+            (CreateSource::Columns(_), Some(schema)) => {
                 return self.bind_empty_create_table(
                     table_name,
                     schema,
@@ -420,11 +502,12 @@ impl SqlBinder<'_> {
                     options,
                 );
             }
-            CreateSource::Query(query, declared) => (query, declared),
+            (CreateSource::Query(query, _), declared) => (query, declared),
+            (CreateSource::Columns(_), None) => unreachable!("empty CREATE has column definitions"),
         };
         self.validate_registered_format(&options.format)?;
         if if_not_exists && already_exists {
-            if explain.is_some() {
+            if explaining {
                 exn::bail!(SqlError::invalid_sql(
                     "EXPLAIN on skipped CTAS IF NOT EXISTS is not supported"
                 ));
@@ -454,14 +537,7 @@ impl SqlBinder<'_> {
             input: Box::new(input),
             spec,
         };
-        Ok(match explain {
-            Some((analyze, verbose)) => SqlStatement::Explain {
-                plan,
-                verbose,
-                analyze,
-            },
-            None => SqlStatement::Query(plan),
-        })
+        Ok(SqlStatement::Query(plan))
     }
 }
 
@@ -590,16 +666,32 @@ fn align_insert_source(
     })
 }
 
-pub(super) fn bind_column_defs(
-    sql: &str,
-    columns: &[ColumnDef],
-) -> exn::Result<Vec<Field>, SqlError> {
+impl ParsedCreate {
+    pub(super) fn declared_schema(&self) -> exn::Result<Option<Schema>, SqlError> {
+        let columns = match &self.source {
+            CreateSource::Columns(c) => Some(c.as_slice()),
+            CreateSource::Query(_, c) => c.as_deref(),
+        };
+        let mut declared = columns.map(bind_column_defs).transpose()?.map(Schema::new);
+        let fields = bind_column_defs(&self.partition_columns)?;
+        if let Some(schema) = declared.as_mut() {
+            for (column, field) in self.partition_columns.iter().zip(fields) {
+                if super::etl_options::resolve_partition_col((&column.name).into(), &schema.fields)?
+                    .is_none()
+                {
+                    schema.fields.push(field);
+                }
+            }
+        }
+        Ok(declared)
+    }
+}
+
+fn bind_column_defs(columns: &[ColumnDef]) -> exn::Result<Vec<Field>, SqlError> {
     let mut fields = Vec::with_capacity(columns.len());
     for col in columns {
-        let field = bind_single_column_def(col).map_err(|e| {
-            let err = (*e).clone().at(sql, col.data_type.span);
-            e.raise(err)
-        })?;
+        let field =
+            bind_single_column_def(col).map_err(|e| SqlError::at_span(e, col.data_type.span))?;
         if fields.iter().any(|other: &Field| other.name == field.name) {
             exn::bail!(SqlError::invalid_sql(format!(
                 "Duplicate column name '{}' in CREATE TABLE",

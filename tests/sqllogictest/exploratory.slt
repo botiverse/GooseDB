@@ -298,3 +298,100 @@ true 0
 
 statement error InvalidSql Sample percentage must be between 0 and 100
 SELECT * FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE SYSTEM(101 PERCENT)
+
+# The input join owns the first ON. The second ON introduces the pivot key.
+query III
+PIVOT (VALUES (1,'blue'),(2,'red')) l(a,k)
+JOIN (VALUES (1,7),(2,11)) r(b,v) ON a=b
+ON k IN ('blue','red') USING SUM(v) GROUP BY a ORDER BY a
+----
+1 7 NULL
+2 NULL 11
+
+# CASE owns its membership test. The outer IN names the two pivot columns.
+query II
+PIVOT (VALUES ('x',2),('y',3)) t(k,v)
+ON CASE WHEN k IN ('x') THEN 'left' ELSE 'right' END
+IN ('left','right') USING SUM(v)
+----
+2 3
+
+# JOIN owns the first ON (including its IN predicate). UNPIVOT owns the second.
+query IITI nosort
+UNPIVOT (VALUES (1,10,11),(2,20,22)) l(id,a,b)
+JOIN (VALUES (1),(2)) r(allowed) ON l.id=r.allowed AND r.allowed IN (2)
+ON a,b INTO NAME k VALUE v ORDER BY v
+----
+2 2 a 20
+2 2 b 22
+
+# Limit the input to two groups, discover the keys, then limit the pivoted output.
+query TII nosort
+PIVOT (VALUES ('a','x',1),('b','y',2),('c','z',3)) t(g,k,n)
+ORDER BY g LIMIT 2 ON k IN (ANY) USING SUM(n) GROUP BY g
+ORDER BY g DESC LIMIT 1
+----
+b NULL 2
+
+query TTTTIRRRRRIR
+WITH t AS (SELECT 1 AS a)
+SUMMARIZE (WITH t AS (SELECT 9 AS a) SELECT a FROM t) s
+----
+a Int64 9 9 1 9 NULL 9 9 9 1 0
+
+# The offset applies after ordering, including when the limit is unbounded.
+query I nosort
+SELECT x FROM (VALUES (3),(1),(2)) t(x) ORDER BY x LIMIT ALL OFFSET 1 ROWS
+----
+2
+3
+
+query I
+SELECT x FROM (VALUES (3),(1),(2)) t(x) ORDER BY x OFFSET 1 ROW LIMIT 1
+----
+2
+
+query TTTTIRRRRRIR
+SUMMARIZE SELECT l.k FROM (VALUES (2),(9)) l(k) JOIN (VALUES (2),(2)) r(k) ON l.k=r.k
+----
+k Int64 2 2 1 2 0 2 2 2 2 0
+
+statement ok
+CREATE TEMP TABLE column_info (n BIGINT NOT NULL)
+
+query TTTT
+SHOW COLUMNS FROM column_info
+----
+n INT64 false false
+
+query II
+SELECT "end", end FROM (VALUES (7)) AS t("end")
+----
+7 7
+
+query I nosort
+SELECT * FROM (((SELECT 1 AS k) UNION SELECT 2 INTERSECT SELECT 3)) s ORDER BY k
+----
+1
+
+query I nosort
+FROM (VALUES (2),(1),(2)) t(x) DISTINCT ORDER BY x
+----
+1
+2
+
+statement ok
+INSERT INTO column_info VALUES (2),(2),(1)
+
+query I nosort
+FROM column_info DISTINCT ORDER BY n
+----
+1
+2
+
+query I nosort
+FROM column_info ALL ORDER BY n
+----
+1
+2
+2

@@ -385,6 +385,89 @@ mod tests {
     }
 
     #[test]
+    fn syntax_is_independent_of_catalogs_and_option_support() {
+        let sql = "SELECT l_orderkey FROM lineitem";
+        let mut missing = test_catalog();
+        missing.tables.remove("lineitem");
+        validate_sql_syntax(sql).unwrap();
+        validate_read_only_sql(sql).unwrap();
+        assert!(matches!(
+            sql_to_plan(sql, &test_catalog()).unwrap(),
+            SqlStatement::Query(_)
+        ));
+        assert_eq!(
+            sql_to_plan(sql, &missing).unwrap_err().code,
+            ErrorCode::TableNotFound
+        );
+
+        for (sql, offending) in [
+            ("COPY (SELECT '雪') TO\n  ''", "''"),
+            ("COPY lineitem FROM\n  '  ' (format bcol)", "'  '"),
+            ("DESCRIBE\n  ' '", "' '"),
+            ("CALL load_sample('dataset?seed=3')", "'dataset?seed=3'"),
+            ("  EXPLAIN CALL dbgen()", "EXPLAIN"),
+            ("\nEXPLAIN CREATE TABLE t (x INT)", "EXPLAIN"),
+            ("CALL tpch(0)", "0"),
+            ("CALL tpch()", "()"),
+            ("CALL sample_query()", "()"),
+            ("CALL tpch(1, 3)", "3"),
+            (r#"CREATE TABLE "" (a INT)"#, r#""""#),
+            ("CALL sample_query('tpch', 1.25)", "1.25"),
+            ("CREATE TEMP TABLE t (id INT) OPTIONS ()", "OPTIONS ()"),
+            ("CALL dbgen(prefix = 'ok', sf = 1001)", "sf = 1001"),
+            (
+                "COPY (SELECT '雪') TO 't.parquet' (marker 'x')",
+                "marker 'x'",
+            ),
+            (
+                "CREATE TABLE t (a INT) USING parquet OPTIONS (row_group_rows = 0)",
+                "row_group_rows = 0",
+            ),
+            (
+                "CREATE TABLE t (a INT ENCODING '  ') USING goose",
+                "ENCODING '  '",
+            ),
+            (
+                "CREATE TABLE t (a INT COMPRESSION 'lz4' COMPRESSION 'zstd') USING goose",
+                "COMPRESSION 'zstd'",
+            ),
+            (
+                "COPY (SELECT 1 AS n) TO 't.parquet' (partition_by (42))",
+                "partition_by (42)",
+            ),
+            (
+                "OPTIMIZE TABLE t (dry_run true, dry_run false)",
+                "dry_run false",
+            ),
+        ] {
+            validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let error = sql_to_plan(sql, &test_catalog()).unwrap_err();
+            let span = error.span.unwrap_or_else(|| panic!("{sql}: {error}"));
+            assert_eq!(&sql[span.start..span.end], offending, "{sql}: {error}");
+        }
+        let sql = "OPTIMIZE TABLE t (dry_run true,\n  dry_run false)";
+        let err = parse_context_sql(sql).unwrap_err();
+        assert!(err.to_string().contains("line 2, column 3"), "{err}");
+        for sql in [
+            "CREATE TEMP VIEW v AS SELECT 1",
+            "CREATE OR REPLACE VIEW v AS SELECT 1",
+            "EXPLAIN CREATE TABLE t (a INT)",
+        ] {
+            validate_sql_syntax(sql).unwrap();
+            let error = sql_to_plan(sql, &test_catalog()).unwrap_err();
+            assert!(error.message.contains("CREATE"), "{error}");
+        }
+        let sql = r#"COPY (SELECT 1 AS n) TO 't.bcol' ("a"."b" = 'v', format bcol)"#;
+        let stmt = sql_to_plan(sql, &custom_catalog()).unwrap();
+        assert_eq!(sink(&stmt).1.options.format_options["a.b"], "v");
+        let sql = "COPY (SELECT 1 AS n) TO 't.bcol' (marker 'x', format bcol)";
+        validate_sql_syntax(sql).unwrap();
+        assert!(sql_to_plan(sql, &test_catalog()).is_err());
+        let stmt = sql_to_plan(sql, &custom_catalog()).unwrap();
+        assert_eq!(sink(&stmt).1.options.format_options["marker"], "x");
+    }
+
+    #[test]
     fn syntax_validation_shares_custom_forms_without_catalog_resolution() {
         for sql in [
             "",
