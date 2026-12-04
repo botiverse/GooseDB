@@ -455,10 +455,6 @@ pub struct JobOptions {
     pub cluster_auth: Option<BearerToken>,
 }
 impl JobOptions {
-    pub(crate) fn cluster_credential(&self) -> Option<&BearerToken> {
-        self.cluster_auth.as_ref().or(self.auth.as_ref())
-    }
-
     pub fn requires_auth(&self) -> bool {
         self.auth.is_some() || self.authenticator.is_some()
     }

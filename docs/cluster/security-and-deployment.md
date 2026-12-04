@@ -16,7 +16,7 @@ goose stores no user database; every Bearer token resolves to `(subject, tenant,
 ### Internal Cluster Token (`--cluster-token-file`)
 
 - `/api/v1/internal/worker/*` HTTP routes, direct worker TCP RPCs, and distributed `OPTIMIZE` accept only `--cluster-token-file <PATH>` (`GOOSE_CLUSTER_TOKEN_FILE` or `[auth].cluster_token_file`).
-- Client credentials are rejected on worker endpoints, and cluster credentials return `401` on `/api/v1/*` and `/metrics` (legacy single `--token*` falls back when `--cluster-token-file` is unset; multi-client modes generate an unprinted 256-bit internal secret).
+- Client credentials are rejected on worker endpoints, and cluster credentials return `401` on `/api/v1/*` and `/metrics`. When client authentication is enabled without a cluster credential, the coordinator generates an unprinted internal secret.
 - Token files (`<= 32 KiB`, trims trailing `\r`/`\n`, printable ASCII `0x21..=0x7E`) compare with constant-time SHA-256 without echoing secrets.
 
 ### Bind Policy & Client AuthN Modes

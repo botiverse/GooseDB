@@ -653,7 +653,7 @@ impl ControlPlane {
         store: Arc<dyn JobStore>,
         mut options: JobOptions,
     ) -> exn::Result<Self, ControlError> {
-        if options.authenticator.is_some() && options.cluster_credential().is_none() {
+        if options.requires_auth() && options.cluster_auth.is_none() {
             // No worker secret was provisioned. Keep the internal listeners inaccessible.
             let secret = goose_io::auth::generate_dev_token().map_err(ControlError::from_io)?;
             options.cluster_auth = Some(BearerToken::new(secret)?);
@@ -662,7 +662,8 @@ impl ControlPlane {
             self.history.resume_after(last.job_id);
         }
         let auth = options
-            .cluster_credential()
+            .cluster_auth
+            .as_ref()
             .map(|token| goose_exec::distributed::transport::RpcAuthToken::new(token.as_str()));
         self.coordinator.set_rpc_auth(auth.clone());
         self.cluster.set_rpc_auth(auth);

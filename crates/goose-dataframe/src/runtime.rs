@@ -946,6 +946,9 @@ mod tests {
             .fixture_output("SELECT another.main.events.id FROM report.main.events")
             .is_err());
         assert!(session
+            .fixture_output("SELECT unknown.e.id FROM report.main.events AS e")
+            .is_err());
+        assert!(session
             .fixture_output("SELECT report.main.events.id FROM report.main.events AS e")
             .is_err());
         session

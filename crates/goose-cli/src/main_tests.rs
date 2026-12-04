@@ -566,17 +566,9 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
     };
     assert!(crate::serve::resolve_serve_config(&serve_bare, &file).is_err());
 
-    let Command::Worker(worker_bare) =
-        Cli::try_parse_from(["goose", "worker", "--join", "http://127.0.0.1:8080"])
-            .unwrap()
-            .command
-    else {
-        panic!("expected worker");
-    };
-    assert!(crate::worker::resolve_worker_token(&worker_bare, &file).is_err());
     drop(_g);
 
-    // Explicit --token beats stale config token_file for both serve and worker.
+    // Explicit --token beats stale config token_file for the server.
     let Command::Serve(serve_cli) =
         Cli::try_parse_from(["goose", "serve", "--token", "cli-secret"])
             .unwrap()
@@ -587,39 +579,18 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
     let resolved = crate::serve::resolve_serve_config(&serve_cli, &file).unwrap();
     assert_eq!(resolved.bearer.as_deref(), Some("cli-secret"));
 
-    let Command::Worker(worker_cli) = Cli::try_parse_from([
-        "goose",
-        "worker",
-        "--join",
-        "http://127.0.0.1:8080",
-        "--token",
-        "cli-secret",
-    ])
-    .unwrap()
-    .command
-    else {
-        panic!("expected worker");
-    };
-    assert_eq!(
-        crate::worker::resolve_worker_token(&worker_cli, &file)
-            .unwrap()
-            .as_deref(),
-        Some("cli-secret")
-    );
+    assert!(Cli::try_parse_from(["goose", "worker", "--token", "cli-secret"]).is_err());
 
-    // GOOSE_TOKEN env beats stale config token_file for both serve and worker.
+    // GOOSE_TOKEN env beats stale config token_file for the server.
     let host_env = goose_ir::GlobalContext::isolated()
         .env("GOOSE_TOKEN", "env-secret")
         .build();
     let _g_env = host_env.enter();
     let resolved_env = crate::serve::resolve_serve_config(&serve_bare, &file).unwrap();
     assert_eq!(resolved_env.bearer.as_deref(), Some("env-secret"));
-    assert_eq!(
-        crate::worker::resolve_worker_token(&worker_bare, &file)
-            .unwrap()
-            .as_deref(),
-        Some("env-secret")
-    );
+    assert!(crate::config::cluster_credential(None, &file.auth)
+        .unwrap()
+        .is_none());
 }
 
 #[test]

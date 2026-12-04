@@ -241,7 +241,7 @@ async fn route_with_cors(
     let authority = req.headers.get("host").and_then(|v| Authority::parse(v));
     let internal = req.path.starts_with("/api/v1/internal/worker/");
     let public_without_auth = if internal {
-        control.jobs.options.cluster_credential().is_none()
+        control.jobs.options.cluster_auth.is_none()
     } else {
         !control.jobs.options.requires_auth()
     };
@@ -299,7 +299,8 @@ async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane
     let internal = req.path.starts_with("/api/v1/internal/worker/");
     let principal = if internal {
         options
-            .cluster_credential()
+            .cluster_auth
+            .as_ref()
             .map_or(!options.requires_auth(), |token| token.authenticate(header))
             .then(|| (goose_io::auth::Principal::operator(), None))
     } else if req.path.starts_with("/api/v1/") || req.path == "/metrics" {
