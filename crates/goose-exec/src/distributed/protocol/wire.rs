@@ -982,11 +982,11 @@ fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedE
 }
 
 /// Current worker RPC envelope version.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Exchange keys use XXH3-64, including one 16-byte digest for a pair of key words.
-/// A peer must agree before reporting itself ready or admitting the job.
-const EXCHANGE_HASH_CONTRACT: u32 = u32::from_le_bytes(*b"X3P1");
+/// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
+/// X3C1 identifies XXH3 pair hashing with an encoded optional CTE identifier.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3C1");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1002,7 +1002,7 @@ fn read_stage_snapshot(r: &mut BufReader<'_>) -> exn::Result<[u64; 5], Distribut
 }
 
 impl WireMessage {
-    fn carries_hash_contract(&self) -> bool {
+    fn carries_layout(&self) -> bool {
         matches!(
             self,
             Self::Ping { .. } | Self::Pong { .. } | Self::OpenJob { .. }
@@ -1536,8 +1536,8 @@ impl WireMessage {
                 w.u32(*retry_micros);
             }
         }
-        if self.carries_hash_contract() {
-            w.u32(EXCHANGE_HASH_CONTRACT);
+        if self.carries_layout() {
+            w.u32(WORKER_LAYOUT);
         }
         w.buf
     }
@@ -1863,11 +1863,11 @@ impl WireMessage {
                 "Unknown WireMessage tag {t}"
             )))),
         }?;
-        if message.carries_hash_contract()
-            && (r.remaining() < size_of::<u32>() || r.u32()? != EXCHANGE_HASH_CONTRACT)
+        if message.carries_layout()
+            && (r.remaining() < size_of::<u32>() || r.u32()? != WORKER_LAYOUT)
         {
             exn::bail!(DistributedError::data_corruption(
-                "Incompatible exchange hash contract"
+                "Incompatible worker layout"
             ));
         }
         if r.remaining() != 0 {

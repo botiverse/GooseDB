@@ -862,7 +862,7 @@ fn a_repeated_job_open_keeps_one_read_limit_per_worker() {
 }
 
 #[test]
-fn mixed_exchange_hashes_are_rejected_before_job_admission() {
+fn incompatible_worker_layouts_are_rejected_before_job_admission() {
     use std::io::Write;
     use std::net::TcpListener;
     use std::net::TcpStream;
@@ -895,10 +895,7 @@ fn mixed_exchange_hashes_are_rejected_before_job_admission() {
         write_payload(&mut socket, &pong);
     });
     let error = probe_worker(&address).unwrap_err();
-    assert!(
-        error.to_string().contains("exchange hash contract"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("worker layout"), "{error}");
     old_peer.join().unwrap();
 
     let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
@@ -906,7 +903,7 @@ fn mixed_exchange_hashes_are_rejected_before_job_admission() {
     let mut open = vec![24];
     open.extend(job.to_le_bytes());
     open.extend([0, 0]); // no credit endpoint or read limits
-    for marker in [None, Some(*b"DIFF")] {
+    for marker in [None, Some(*b"DIFF"), Some(*b"X3P1")] {
         let mut bytes = open.clone();
         if let Some(marker) = marker {
             bytes.extend(marker);
@@ -914,7 +911,7 @@ fn mixed_exchange_hashes_are_rejected_before_job_admission() {
         assert!(WireMessage::decode(&bytes)
             .unwrap_err()
             .to_string()
-            .contains("exchange hash contract"));
+            .contains("worker layout"));
         let mut socket = TcpStream::connect(worker.addr()).unwrap();
         socket
             .set_read_timeout(Some(std::time::Duration::from_secs(2)))

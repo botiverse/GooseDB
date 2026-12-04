@@ -39,10 +39,10 @@ The included manifests enforce:
 
 ## 3. Zero-Downtime Upgrades & Worker Protocol Compatibility
 
-goose's internal worker wire protocol is strictly versioned (currently **v1**; incompatible peers fail fast at handshake rather than corrupting shuffle streams).
+The worker protocol is **v1**. Handshake and job admission check the layout marker for exchange hashes and CTE profile identifiers.
 
-- **Within the same protocol version**: Roll `goose-coordinator` (`RollingUpdate`), then roll `goose-worker`.
-- **Across a protocol version bump**:
+- **Within the same protocol version and layout**: Roll `goose-coordinator` (`RollingUpdate`), then roll `goose-worker`.
+- **Across a protocol version or layout change**:
   1. Ensure client traffic uses sticky routing on `X-Goose-Coordinator-Id` (or run a brief blue/green coordinator+worker pair).
   2. Roll workers and coordinator together to the matching image tag; verify all workers report `HEALTHY` in Console **Cluster** or via `goose_healthy_workers == goose_desired_workers`.
 
