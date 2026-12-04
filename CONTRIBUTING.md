@@ -123,6 +123,16 @@ Name types for their role. Use `Options` for unvalidated caller input and `Confi
 
 Exercise the public entry point for observable behavior. Put a private invariant's regression next to the implementation. For a scheduling or clock boundary, use a barrier, notification, or controlled clock so the result is reproducible. For execution changes, cover single-thread, parallel, distributed, and spill paths where the behavior applies.
 
+### Optimizer plan snapshots
+
+SQL fixtures in `tests/optimizer/` run through the public EXPLAIN entry point and snapshot
+both logical and physical plans. Run `cargo test -p goose-dataframe sql_optimizer_plans`.
+Focused optimizer rule tests compare the full indented plan, including scan projections,
+pushed predicates and join keys. Run `cargo test -p goose-optimizer`. On a mismatch,
+inspect the diff and the adjacent `.snap.new` file. To accept an intentional plan
+change, run the affected test with `INSTA_UPDATE=always`, review the resulting
+`.snap` diff, and commit it with the optimizer change.
+
 ## Documentation and release notes
 
 Describe observable results, errors, and resource ownership at the API boundary. Link to files with repository-relative paths. Keep setup and operating instructions current in [the guides](docs/). Put historical changes in [CHANGELOG.md](CHANGELOG.md).

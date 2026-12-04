@@ -1,0 +1,30 @@
+---
+source: crates/goose-dataframe/tests/it/optimizer_plans.rs
+---
+== Optimized Logical Plan ==
+TopN: fetch=1, sort=[amount DESC NULLS LAST]
+  Project: [id, amount]
+    Join (Inner): on=[id = id]
+      SubqueryAlias: o
+        Project: [column1 AS id, column2 AS amount]
+          Filter: (column2 > 15)
+            Values: 2 rows, schema=[column1: Int64, column2: Int64]
+      SubqueryAlias: c
+        Project: [column1 AS id]
+          Filter: column2
+            Values: 2 rows, schema=[column1: Int64, column2: Boolean]
+
+== Physical Plan ==
+TopNExec: fetch=1, [amount DESC NULLS LAST]
+  HashJoinExec (Inner): on=[id = id], pruned_cols=(2+0)
+    ProjectExec: [column1 AS id, column2 AS amount]
+      FilterExec: (column2 > 15)
+        ValuesExec: 2 rows
+    ProjectExec: [column1 AS id]
+      FilterExec: column2
+        ValuesExec: 2 rows
+
+== Physical alternatives ==
+required distribution=Single order=[amount DESC NULLS LAST]
+ordered LIMIT (retained bytes): OrderedLimit=ineligible, ColumnarSort=ineligible, BoundedHeap=(exchange=0B work=0B state=320B) -> BoundedHeap
+delivered distribution=Single order=[slot 1 DESC NULLS LAST] global_keys=UniqueKeySet([[]]) local_keys=UniqueKeySet([]) lineage=[]

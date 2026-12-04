@@ -1,0 +1,16 @@
+---
+source: crates/goose-optimizer/src/lib.rs
+expression: res.plan.display_tree()
+---
+Project: [d_year, lo_revenue]
+  Join (Inner): on=[lo_orderdate = d_datekey]
+    Project: [lo_orderdate, lo_revenue]
+      Join (Inner): on=[lo_suppkey = s_suppkey]
+        Project: [lo_orderdate, lo_suppkey, lo_revenue]
+          Join (Inner): on=[lo_partkey = p_partkey]
+            TableScan: lineorder projection=[*]
+            Filter: (p_brand1 = 'MFGR#2239')
+              TableScan: part projection=[*], filters=[(p_brand1 = 'MFGR#2239')]
+        Filter: (s_region = 'EUROPE')
+          TableScan: supplier projection=[*], filters=[(s_region = 'EUROPE')]
+    TableScan: ddate projection=[*]
