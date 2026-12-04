@@ -88,3 +88,18 @@ EXPLAIN ANALYZE VERBOSE CALL sample_query('market', 1);
 
 - `CALL tpch(1..=22)` runs TPC-H; `CALL sample_query('telemetry'|'market', 1..=4)` exercises `Variant`/`UNNEST`/`PIVOT` and `LEFT ASOF JOIN`/`QUALIFY`.
 - Unqualified names resolve in the active namespace first, then fall back to `sample.<dataset>.<table>` (allowed read-only; `CALL dbgen`/`load_sample` are blocked).
+
+## Generate local TPC-H Parquet files
+
+From the repository root, run the Rust generator with a fresh output directory.
+
+```sh
+cargo x tpchgen --sf 1 --out /tmp/tpch-sf1
+cargo x tpchgen --sf 1 --zipf 1.2 --seed 42 --correlate --out /tmp/tpch-skew
+```
+
+Each directory contains the eight tables as Zstandard Parquet files and a JSON manifest with the settings and row counts. Mount it as a directory to run SQL. The default preserves the base generator's rows. A positive `--zipf s` draws the customer for each order from all customer keys with probability proportional to `rank^-s`. The seed permutes customer ranks across the key space and selects the order assignments. Adding `--correlate` assigns five equally sized customer rank bands (within one row) to market segments. The most popular fifth belongs to BUILDING, so a dimension filter can select a much larger share of orders.
+
+The supported scale range is 0.001 through 1000. Some very small fractional scales produce duplicate part/supplier pairs in the base data and are rejected. SF0.01 is suitable for a small fixture.
+
+For parallel generation, run one process per shard with the same settings, a distinct output directory and `--part 1 --parts N` through `--part N --parts N`. Read each table across all shard directories. Shard 1 owns the nation and region rows. The combined rows match single-process generation with the same settings.

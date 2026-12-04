@@ -27,6 +27,7 @@ mod runs;
 #[cfg(test)]
 mod scaling_tests;
 mod shared;
+mod shifted_sum;
 mod slot;
 pub(crate) mod spill;
 mod table;
