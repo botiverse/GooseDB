@@ -725,11 +725,11 @@ impl JobManager {
                 attempt: None,
                 live: (req.result_mode.as_deref() == Some("stream_arrow"))
                     .then(|| Arc::new(live::LiveArrow::new(flag.clone()))),
+                budget: brisk_vector::ScanByteBudget::tracked_with_cancellation(
+                    ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes),
+                    Some(flag.clone()),
+                ),
                 flag,
-                budget: brisk_vector::ScanByteBudget::tracked(ceiling(
-                    req.max_scan_bytes,
-                    self.options.default_max_scan_bytes,
-                )),
                 reason: None,
                 done: Arc::default(),
                 timer: None,
