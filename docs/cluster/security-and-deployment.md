@@ -1,21 +1,21 @@
 # Security & Deployment
 
-Brisk enforces fail-closed authentication, tenant isolation, path confinement, and outbound SSRF protections across multi-tenant clusters.
+goose enforces fail-closed authentication, tenant isolation, path confinement, and outbound SSRF protections across multi-tenant clusters.
 
 ## Isolation & Confinement
 
-- **Two-scope runtime**: Coordinator startup builds a host baseline from `<WAREHOUSE>` and `-w` / `--workspace <Briskfile>` (hot-reloaded atomically on Unix `SIGHUP`). Each `POST /api/v1/jobs` request clones that baseline into an ephemeral per-job session dropped on completion — no persistent job/secret files on disk, no secrets in SQL or logs, and no cross-job `TEMP TABLE`.
-- **Local path confinement**: Local `.brisk` and `directory` mounts in the startup baseline define allowed local roots. Out-of-root paths, dangling symlinks, write symlinks, and `..` globs fail with HTTP `403` unless `--allow-local-paths` is passed (which never relaxes SSRF or credential checks).
+- **Two-scope runtime**: Coordinator startup builds a host baseline from `<WAREHOUSE>` and `-w` / `--workspace <Goosefile>` (hot-reloaded atomically on Unix `SIGHUP`). Each `POST /api/v1/jobs` request clones that baseline into an ephemeral per-job session dropped on completion — no persistent job/secret files on disk, no secrets in SQL or logs, and no cross-job `TEMP TABLE`.
+- **Local path confinement**: Local `.goose` and `directory` mounts in the startup baseline define allowed local roots. Out-of-root paths, dangling symlinks, write symlinks, and `..` globs fail with HTTP `403` unless `--allow-local-paths` is passed (which never relaxes SSRF or credential checks).
 - **Ambient isolation**: Object stores disable host env and cloud IMDS lookups; remote job `workspace` JSON rejects `env(...)`, `file(...)`, `aws_chain(...)`, `token_file`, `credential_path`, local mounts, and operator secret names, allowing only literal secrets, `auth.passthrough`, and `auth.oidc_sts`.
 - **Outbound HTTP / SSRF checks**: OIDC JWKS fetches (`https://` or loopback `http://`, no userinfo, 0 redirects) block link-local (`169.254.0.0/16`, `fe80::/10`), AWS IPv6 IMDS (`fd00:ec2::254`), Alibaba metadata (`100.100.100.200`), and `metadata.google.internal`. Remote job workspaces additionally block loopback (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, `0.0.0.0`, `::`), RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`), benchmark (`198.18.0.0/15`), IPv6 ULA (`fc00::/7`), doc/multicast/broadcast ranges, and IPv4-mapped IPv6 across URL parsing, custom DNS resolution, disabled proxies, and up to 10 redirects.
 
 ## Stateless Authentication (AuthN)
 
-Brisk stores no user database; every Bearer token resolves to `(subject, tenant, roles, scopes, quota)`.
+goose stores no user database; every Bearer token resolves to `(subject, tenant, roles, scopes, quota)`.
 
 ### Internal Cluster Token (`--cluster-token-file`)
 
-- `/api/v1/internal/worker/*` HTTP routes, direct worker TCP RPCs, and distributed `OPTIMIZE` accept only `--cluster-token-file <PATH>` (`BRISK_CLUSTER_TOKEN_FILE` or `[auth].cluster_token_file`).
+- `/api/v1/internal/worker/*` HTTP routes, direct worker TCP RPCs, and distributed `OPTIMIZE` accept only `--cluster-token-file <PATH>` (`GOOSE_CLUSTER_TOKEN_FILE` or `[auth].cluster_token_file`).
 - Client credentials are rejected on worker endpoints, and cluster credentials return `401` on `/api/v1/*` and `/metrics` (legacy single `--token*` falls back when `--cluster-token-file` is unset; multi-client modes generate an unprinted 256-bit internal secret).
 - Token files (`<= 32 KiB`, trims trailing `\r`/`\n`, printable ASCII `0x21..=0x7E`) compare with constant-time SHA-256 without echoing secrets.
 
@@ -24,15 +24,15 @@ Brisk stores no user database; every Bearer token resolves to `(subject, tenant,
 Loopback `--http` (`127.0.0.1`, `::1`, `localhost`) runs unauthenticated with `Host`/`Origin`/`415` defenses; non-loopback `--http` fails startup unless configured with one exclusive mode:
 
 1. **Client AuthN mode** via CLI/env or `--config` TOML (`[auth]`):
-   - **Single static token**: `--token` / `--token-file` (`BRISK_TOKEN`, `BRISK_TOKEN_FILE`, `[auth].token*`) granting `query:read`, `query:write`, `cluster:admin`.
+   - **Single static token**: `--token` / `--token-file` (`GOOSE_TOKEN`, `GOOSE_TOKEN_FILE`, `[auth].token*`) granting `query:read`, `query:write`, `cluster:admin`.
    - **Scoped tokens (`[[auth.tokens]]`)**: `subject`, `tenant`, `token` or 64-hex `sha256` (no empty/duplicate digests), optional `roles`, `scopes` (subset of `query:read`, `query:write`, `cluster:admin`; empty `scopes = []` grants zero; omitting `scopes` intersects `roles` or defaults to full scopes when `roles` is empty), and optional `quota`.
-   - **HMAC (`HS256`) / OIDC + JWKS (`RS256`, `ES256`)**: `[auth].hmac_secret*` (`>= 32` B) + `hmac_issuer`/`hmac_audience` (`BRISK_HMAC_*`); or `oidc_jwks_uri`, `oidc_issuer`, `oidc_audience` (`BRISK_OIDC_*`, rejects `alg: none`/`crit`/`b64`, caches keys `300 s` TTL, `5 s` cooldown, `256 KiB`/`128`-key cap). Validates `iss`, `aud`, `exp`/`nbf` (`60 s` skew), `sub`, `tenant_claim` (`BRISK_TENANT_CLAIM`, default `"tenant"`, fails closed when custom claim is missing), `roles`/`scope`/`scp`, and optional quota claims.
+   - **HMAC (`HS256`) / OIDC + JWKS (`RS256`, `ES256`)**: `[auth].hmac_secret*` (`>= 32` B) + `hmac_issuer`/`hmac_audience` (`GOOSE_HMAC_*`); or `oidc_jwks_uri`, `oidc_issuer`, `oidc_audience` (`GOOSE_OIDC_*`, rejects `alg: none`/`crit`/`b64`, caches keys `300 s` TTL, `5 s` cooldown, `256 KiB`/`128`-key cap). Validates `iss`, `aud`, `exp`/`nbf` (`60 s` skew), `sub`, `tenant_claim` (`GOOSE_TENANT_CLAIM`, default `"tenant"`, fails closed when custom claim is missing), `roles`/`scope`/`scp`, and optional quota claims.
 2. **`--dev-token`**: Prints one ephemeral 256-bit Bearer token to `stderr` only.
-3. **`--insecure-no-auth`** (`BRISK_INSECURE_NO_AUTH=true`): Allows unauthenticated non-loopback with a `WARN` banner.
+3. **`--insecure-no-auth`** (`GOOSE_INSECURE_NO_AUTH=true`): Allows unauthenticated non-loopback with a `WARN` banner.
 
 ```toml
 [auth]
-cluster_token_file = "/etc/brisk-auth/cluster-token"
+cluster_token_file = "/etc/goose-auth/cluster-token"
 [[auth.tokens]] # Option A: Scoped static tokens (exclusive with hmac_* and oidc_*)
 sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 subject = "svc:analytics-reader"
@@ -40,7 +40,7 @@ tenant = "acme"
 scopes = ["query:read"]
 quota = { max_memory_bytes = 1073741824, max_timeout_ms = 30000, max_scan_bytes = 5368709120, max_concurrency = 4 }
 # Option B: oidc_jwks_uri = "https://idp.example.com/.well-known/jwks.json"
-#           oidc_issuer = "https://idp.example.com/", oidc_audience = "brisk-prod", tenant_claim = "org_id"
+#           oidc_issuer = "https://idp.example.com/", oidc_audience = "goose-prod", tenant_claim = "org_id"
 ```
 
 ## Outbound Catalog & S3 Delegation
@@ -63,15 +63,15 @@ Scopes are independent (`cluster:admin` does not grant `query:read`/`query:write
 ## Container Image & Kubernetes (`deploy/k8s/`)
 
 ```sh
-docker build -t brisk:local .
-docker run --rm -p 8080:8080 brisk:local serve --http 0.0.0.0:8080 --dev-token
-docker build --target cabi --output dist .   # export Linux libbrisk_dataframe.{so,a} and brisk.h
+docker build -t goose:local .
+docker run --rm -p 8080:8080 goose:local serve --http 0.0.0.0:8080 --dev-token
+docker build --target cabi --output dist .   # export Linux libgoose_dataframe.{so,a} and goose.h
 ```
 
-The `debian:bookworm-slim` image runs as UID `10001` exposing `8080` (coordinator HTTP) and `9001` (worker RPC). Shipped Kubernetes manifests run `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `/healthz`/`/readyz` probes, `ConfigMap/brisk-workspace` (`/etc/brisk/Briskfile`), and separated secrets:
+The `debian:bookworm-slim` image runs as UID `10001` exposing `8080` (coordinator HTTP) and `9001` (worker RPC). Shipped Kubernetes manifests run `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `/healthz`/`/readyz` probes, `ConfigMap/goose-workspace` (`/etc/goose/Goosefile`), and separated secrets:
 
 ```sh
-kubectl create secret generic brisk-auth \
+kubectl create secret generic goose-auth \
   --from-file=token=/secure/path/to/client-token \
   --from-file=cluster-token=/secure/path/to/cluster-token
 kubectl apply -f deploy/k8s/coordinator.yaml

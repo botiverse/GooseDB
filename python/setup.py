@@ -26,30 +26,32 @@ from setuptools.errors import SetupError
 
 
 LIBRARY = {
-    "darwin": "libbrisk_dataframe.dylib",
-    "win32": "libbrisk_dataframe.dll",
-}.get(sys.platform, "libbrisk_dataframe.so")
-BUNDLE = os.environ.get("BRISK_NO_BUNDLE_LIB") != "1"
+    "darwin": "libgoose_dataframe.dylib",
+    "win32": "libgoose_dataframe.dll",
+}.get(sys.platform, "libgoose_dataframe.so")
+BUNDLE = os.environ.get("GOOSE_NO_BUNDLE_LIB") != "1"
 
 
 def find_library():
-    if "BRISK_LIB_PATH" in os.environ:
-        override = os.environ["BRISK_LIB_PATH"]
+    if "GOOSE_LIB_PATH" not in os.environ and os.environ.get("BRISK_LIB_PATH"):
+        raise SetupError("Replace BRISK_LIB_PATH with GOOSE_LIB_PATH pointing to the new Goose shared library")
+    if "GOOSE_LIB_PATH" in os.environ:
+        override = os.environ["GOOSE_LIB_PATH"]
         if not override:
-            raise SetupError("BRISK_LIB_PATH is empty")
+            raise SetupError("GOOSE_LIB_PATH is empty")
         path = Path(override).expanduser()
         if path.is_file():
             return path
-        raise SetupError(f"BRISK_LIB_PATH must name a shared library file: {path}")
+        raise SetupError(f"GOOSE_LIB_PATH must name a shared library file: {path}")
     target = Path(__file__).resolve().parents[1] / "target"
     for profile in ("release", "debug"):
         path = target / profile / LIBRARY
         if path.is_file():
             return path
-    raise SetupError(f"Build {LIBRARY} with Cargo or set BRISK_LIB_PATH to its location")
+    raise SetupError(f"Build {LIBRARY} with Cargo or set GOOSE_LIB_PATH to its location")
 
 
-class BriskDistribution(Distribution):
+class GooseDistribution(Distribution):
     def has_ext_modules(self):
         # The ctypes library belongs in platlib even though it is not a Python extension.
         return BUNDLE
@@ -60,7 +62,7 @@ class BuildPython(build_py):
         super().run()
         if self.editable_mode:
             return
-        destination = Path(self.build_lib) / "brisk" / "_lib" / LIBRARY
+        destination = Path(self.build_lib) / "goose" / "_lib" / LIBRARY
         if BUNDLE:
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(find_library(), destination)
@@ -71,9 +73,9 @@ class BuildPython(build_py):
 class BuildWheel(bdist_wheel):
     def get_tag(self):
         if BUNDLE:
-            platform = os.environ.get("BRISK_WHEEL_PLAT_NAME") or super().get_tag()[2]
+            platform = os.environ.get("GOOSE_WHEEL_PLAT_NAME") or super().get_tag()[2]
             return "py3", "none", platform
         return super().get_tag()
 
 
-setup(distclass=BriskDistribution, cmdclass={"build_py": BuildPython, "bdist_wheel": BuildWheel})
+setup(distclass=GooseDistribution, cmdclass={"build_py": BuildPython, "bdist_wheel": BuildWheel})

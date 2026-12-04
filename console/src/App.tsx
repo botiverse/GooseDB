@@ -45,7 +45,7 @@ import type {
   QueryRecord,
 } from "./types";
 
-const PALETTE_KEY = "brisk_console_palette";
+const PALETTE_KEY = "goose_console_palette";
 const TABS_KEY = "brisk_console_sql_tabs";
 
 const PAGE_TITLES: Record<PageId, { title: string; crumb: string }> = {
@@ -482,7 +482,7 @@ export function App() {
             {!sidebarCollapsed && (
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-[14.5px] font-black tracking-tight">BRISK</span>
+                  <span className="text-[14.5px] font-black tracking-tight">goose</span>
                   <span className="pill !py-0 !text-[9.5px]">{cluster?.mode ?? "serve"}</span>
                 </div>
                 <div className="mono text-[10px]" style={{ color: "var(--ink-3)" }}>

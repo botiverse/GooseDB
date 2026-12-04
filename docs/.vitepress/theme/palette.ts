@@ -20,7 +20,7 @@ export const palettes = [
 
 export type Palette = (typeof palettes)[number]['id']
 
-export const paletteKey = 'brisk-docs-palette'
+export const paletteKey = 'goose-docs-palette'
 export const defaultPalette: Palette = 'paper'
 
 export function isPalette(value: string | undefined): value is Palette {

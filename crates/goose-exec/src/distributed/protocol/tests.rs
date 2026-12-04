@@ -1,0 +1,818 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+use crate::config::StageSplitPolicy;
+use crate::metrics::ExecutionProfileNode;
+use crate::planner::PhysicalPlan;
+use crate::ProfileHashAggMode;
+use crate::ProfileOperatorKind;
+use crate::ProfileRuntimeFilterMeta;
+
+#[test]
+fn owned_committed_response_keeps_its_socket_buffer_through_forwarding() {
+    let frame = vec![60, 3, 0, 0, 0, 11, 13, 17];
+    let original_body = frame[5..].as_ptr();
+    let message = WireMessage::decode_owned(frame).unwrap();
+    let forwarded = message.clone();
+    drop(message);
+    let (header, body) = forwarded.payload_parts();
+    assert_eq!(header, [60, 3, 0, 0, 0]);
+    assert_eq!(body, [11, 13, 17]);
+    assert_eq!(body.as_ptr(), original_body);
+}
+
+#[test]
+fn builtin_sink_formats_keep_the_legacy_wire_layout() {
+    use goose_ir::SinkFormat;
+    use goose_ir::SinkSpec;
+    use goose_ir::SinkWriteMode;
+
+    for (tag, format) in [
+        (0, SinkFormat::Parquet),
+        (1, SinkFormat::Iceberg),
+        (3, SinkFormat::Jsonl),
+        (4, SinkFormat::Csv),
+        (5, SinkFormat::Goose),
+        (6, SinkFormat::Memory),
+    ] {
+        for encoding in [None, Some("plain")] {
+            let mut spec = SinkSpec::new("out", format.clone(), SinkWriteMode::Overwrite);
+            if let Some(enc) = encoding {
+                spec.options = spec.options.with_column_encoding("a", enc);
+            }
+
+            let mut expected = vec![3, 0, 0, 0, b'o', b'u', b't', 0];
+            expected.push(tag | if encoding.is_some() { 0x80 } else { 0 });
+            expected.extend([0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+            if format == SinkFormat::Goose {
+                expected.push(0);
+            }
+            if let Some(encoding) = encoding {
+                expected.extend([1, 0, 0, 0, 1, 0, 0, 0, b'a', 1]);
+                expected.extend([encoding.len() as u8, 0, 0, 0]);
+                expected.extend(encoding.bytes());
+                expected.push(0);
+            }
+            let mut writer = BufWriter::new();
+            encode_sink_spec(&mut writer, &spec);
+            assert_eq!(writer.buf, expected, "{format}");
+            assert_eq!(
+                decode_sink_spec(&mut BufReader::new(&expected)).unwrap(),
+                spec
+            );
+        }
+    }
+    let mut retired = BufWriter::new();
+    encode_sink_spec(
+        &mut retired,
+        &SinkSpec::new("out", SinkFormat::Parquet, SinkWriteMode::Overwrite),
+    );
+    retired.buf[8] = 2;
+    assert_eq!(
+        decode_sink_spec(&mut BufReader::new(&retired.buf))
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::DataCorruption
+    );
+}
+
+#[test]
+fn column_options_reject_invalid_counts_lengths_and_duplicates() {
+    use goose_ir::ErrorCode;
+    use goose_ir::SinkFormat;
+    use goose_ir::SinkSpec;
+    use goose_ir::SinkWriteMode;
+    let spec = SinkSpec::new("out", SinkFormat::Parquet, SinkWriteMode::Append);
+    let mut prefix = BufWriter::new();
+    encode_sink_spec(&mut prefix, &spec);
+    prefix.buf[8] |= 0x80;
+
+    let reject = |count, entries: &[(&str, Option<&str>, Option<&str>)]| {
+        let mut payload = BufWriter::new();
+        payload.buf.extend_from_slice(&prefix.buf);
+        payload.u32(count);
+        for (column, enc, codec) in entries {
+            payload.str(column);
+            payload.opt_str(*enc);
+            payload.opt_str(*codec);
+        }
+        assert_eq!(
+            decode_sink_spec(&mut BufReader::new(&payload.buf))
+                .unwrap_err()
+                .code,
+            ErrorCode::DataCorruption
+        );
+    };
+    let mut invalid_utf8 = BufWriter::new();
+    invalid_utf8.buf.extend_from_slice(&prefix.buf);
+    invalid_utf8.u32(1);
+    invalid_utf8.u32(1);
+    invalid_utf8.u8(0xff);
+    invalid_utf8.opt_str(Some("plain"));
+    invalid_utf8.opt_str(None);
+    assert_eq!(
+        decode_sink_spec(&mut BufReader::new(&invalid_utf8.buf))
+            .unwrap_err()
+            .code,
+        ErrorCode::DataCorruption
+    );
+    reject(0, &[]);
+    let oversized: Vec<_> = (0..4097).map(|i| format!("column{i}")).collect();
+    let entries: Vec<_> = oversized
+        .iter()
+        .map(|s| (s.as_str(), Some("plain"), None))
+        .collect();
+    reject(4097, &entries);
+    let names: Vec<_> = (0..1024).map(|i| format!("{i:01024}")).collect();
+    let entries: Vec<_> = names
+        .iter()
+        .map(|s| (s.as_str(), Some("plain"), None))
+        .collect();
+    reject(1024, &entries);
+    reject(1, &[("", Some("plain"), None)]);
+    reject(1, &[(&"x".repeat(1025), Some("plain"), None)]);
+    reject(1, &[("id", None, None)]);
+    reject(1, &[("id", Some(""), None)]);
+    reject(1, &[("id", None, Some(&"x".repeat(129)))]);
+    reject(
+        2,
+        &[("id", None, Some("none")), ("id", Some("plain"), None)],
+    );
+}
+
+#[test]
+fn custom_sink_format_roundtrips_and_rejects_invalid_wire_data() {
+    use goose_ir::ErrorCode;
+    use goose_ir::SinkFormat;
+    use goose_ir::SinkSpec;
+    use goose_ir::SinkWriteMode;
+
+    let format = SinkFormat::from_str_or_custom(" BCOL-2 ").unwrap();
+    assert_eq!(format.custom_driver(), Some("bcol-2"));
+    let mut spec = SinkSpec::new("out", format, SinkWriteMode::Append);
+    spec.options = spec
+        .options
+        .with_column_encoding("a", "custom")
+        .with_column_compression("a", "none")
+        .with_column_compression("b", "zstd");
+    spec.options.format_options =
+        [("alpha".into(), "1".into()), ("gamma".into(), "二".into())].into();
+    let mut writer = BufWriter::new();
+    encode_sink_spec(&mut writer, &spec);
+    assert_eq!(writer.buf[8], 0xc7);
+    let mut reader = BufReader::new(&writer.buf);
+    assert_eq!(decode_sink_spec(&mut reader).unwrap(), spec);
+    assert_eq!(reader.remaining(), 0);
+    for len in 0..writer.buf.len() {
+        assert!(decode_sink_spec(&mut BufReader::new(&writer.buf[..len])).is_err());
+    }
+
+    let duplicate = writer
+        .buf
+        .windows(5)
+        .position(|window| window == b"gamma")
+        .unwrap();
+    writer.buf[duplicate..duplicate + 5].copy_from_slice(b"alpha");
+    assert_eq!(
+        decode_sink_spec(&mut BufReader::new(&writer.buf))
+            .unwrap_err()
+            .code,
+        ErrorCode::DataCorruption
+    );
+
+    for invalid_name in [
+        "",
+        "BCOL",
+        "bad/name",
+        "parquet",
+        "json",
+        "tsv",
+        "range",
+        "generate_series",
+        &"x".repeat(65),
+    ] {
+        spec.format = SinkFormat::Custom(invalid_name.into());
+        let mut writer = BufWriter::new();
+        encode_sink_spec(&mut writer, &spec);
+        assert_eq!(
+            decode_sink_spec(&mut BufReader::new(&writer.buf))
+                .unwrap_err()
+                .code,
+            ErrorCode::DataCorruption,
+            "{invalid_name:?}"
+        );
+    }
+}
+
+#[test]
+fn custom_sink_options_enforce_wire_limits() {
+    use goose_ir::ErrorCode;
+    use goose_ir::SinkFormat;
+    use goose_ir::SinkSpec;
+    use goose_ir::SinkWriteMode;
+
+    let mut spec = SinkSpec::new(
+        "out",
+        SinkFormat::Custom("bcol".into()),
+        SinkWriteMode::Append,
+    );
+    let roundtrip = |spec: &SinkSpec| {
+        let mut writer = BufWriter::new();
+        encode_sink_spec(&mut writer, spec);
+        decode_sink_spec(&mut BufReader::new(&writer.buf))
+    };
+    let mut writer = BufWriter::new();
+    encode_sink_spec(&mut writer, &spec);
+    writer.buf[8] |= 0x40;
+    writer.u32(0);
+    assert_eq!(
+        decode_sink_spec(&mut BufReader::new(&writer.buf))
+            .unwrap_err()
+            .code,
+        ErrorCode::DataCorruption
+    );
+
+    spec.options.format_options = [("x".repeat(1024), "x".repeat(64 * 1024))].into();
+    assert_eq!(roundtrip(&spec).unwrap(), spec);
+    for options in [
+        [(String::new(), "valid".into())].into_iter().collect(),
+        [("x".repeat(1025), String::new())].into_iter().collect(),
+        [("valid".into(), "x".repeat(64 * 1024 + 1))]
+            .into_iter()
+            .collect(),
+        (0..129).map(|i| (i.to_string(), String::new())).collect(),
+        (0..16)
+            .map(|i| (i.to_string(), "x".repeat(64 * 1024)))
+            .collect(),
+    ] {
+        spec.options.format_options = options;
+        assert_eq!(
+            roundtrip(&spec).unwrap_err().code,
+            ErrorCode::DataCorruption
+        );
+    }
+
+    spec.format = SinkFormat::Parquet;
+    spec.options.format_options = [("valid".into(), "value".into())].into();
+    assert_eq!(
+        roundtrip(&spec).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+}
+
+#[test]
+fn sink_plan_displays_sorted_keys_without_option_values() {
+    use goose_ir::LogicalPlan;
+    use goose_ir::Schema;
+    use goose_ir::SinkFormat;
+    use goose_ir::SinkSpec;
+    use goose_ir::SinkWriteMode;
+
+    let mut spec = SinkSpec::new(
+        "out",
+        SinkFormat::Custom("bcol".into()),
+        SinkWriteMode::Append,
+    );
+    spec.options.format_options = [
+        ("mode".into(), "private-setting".into()),
+        ("access".into(), "opaque-setting".into()),
+    ]
+    .into();
+    let logical = LogicalPlan::Sink {
+        input: Box::new(LogicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Schema::empty(),
+        }),
+        spec: spec.clone(),
+    };
+    let physical = PhysicalPlan::Sink {
+        input: Box::new(PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Schema::empty(),
+        }),
+        spec,
+    };
+    for tree in [logical.display_tree(), physical.display_tree()] {
+        assert!(tree.contains("format=bcol"));
+        assert!(tree.contains("format_options=[\"access\", \"mode\"]"));
+        assert!(!tree.contains("setting"));
+    }
+}
+
+#[cfg(test)]
+mod scan_projection_tests {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_ir::TableScanSpec;
+
+    use super::*;
+
+    #[test]
+    fn stage_requests_roundtrip_split_policy() {
+        let plan = PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Schema::new(vec![]),
+        };
+        let policy = |all_loopback, replay_off_owner| {
+            Some(StageSplitPolicy {
+                worker_ring: vec![101, 83].into(),
+                replay_off_owner,
+                all_loopback,
+                base_morsel_size: 3072,
+                target_morsel_bytes: 7 << 20,
+                target_drivers: 6,
+            })
+        };
+        for split_policy in [
+            None,
+            policy(false, false),
+            policy(true, false),
+            policy(false, true),
+            policy(true, true),
+        ] {
+            for tag in [
+                goose_ir::TenantTag::default(),
+                goose_ir::TenantTag::new("default", 300).unwrap(),
+                goose_ir::TenantTag::new("ops/team", 90).unwrap(),
+            ] {
+                let _scope = tag.enter();
+                let requests = [
+                    WireMessage::RunStage {
+                        stream_results: false,
+                        job_id: 12,
+                        stage_id: 1,
+                        worker_id: 0,
+                        num_workers: 2,
+                        plan: plan.clone(),
+                        stage_scans: vec![],
+                        incoming_shuffle: None,
+                        incoming_exchanges: vec![],
+                        split_policy: split_policy.clone(),
+                        memory_limit_bytes: Some(17),
+                        deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
+                        tenant: goose_ir::TenantTag::current(),
+                        max_scan_bytes: None,
+                        outgoing: None,
+                    },
+                    WireMessage::RunSinkStage {
+                        job_id: 12,
+                        stage_id: 1,
+                        worker_id: 0,
+                        num_workers: 2,
+                        plan: plan.clone(),
+                        stage_scans: vec![],
+                        incoming_shuffle: None,
+                        incoming_exchanges: vec![],
+                        split_policy: split_policy.clone(),
+                        memory_limit_bytes: Some(17),
+                        deadline: goose_vector::QueryDeadline::after_ms(Some(37)),
+                        tenant: goose_ir::TenantTag::current(),
+                        max_scan_bytes: None,
+                        run_id: "test".into(),
+                        sink_credentials: vec![],
+                    },
+                ];
+                for request in requests {
+                    let data = request.encode();
+                    let decoded = WireMessage::decode(&data).unwrap();
+                    assert_eq!(decoded.stage_tenant(), tag);
+                    if !tag.is_default() {
+                        let end = data.len() - 8 - tag.id().len();
+                        assert_eq!(
+                            WireMessage::decode(&data[..end]).unwrap_err().code,
+                            goose_ir::ErrorCode::DataCorruption
+                        );
+                        let mut invalid = data.clone();
+                        let at = invalid.len() - 4;
+                        invalid[at..].copy_from_slice(&0u32.to_le_bytes());
+                        assert_eq!(
+                            WireMessage::decode(&invalid).unwrap_err().code,
+                            goose_ir::ErrorCode::DataCorruption
+                        );
+                    }
+                    match &decoded {
+                        WireMessage::RunStage {
+                            split_policy: actual,
+                            ..
+                        }
+                        | WireMessage::RunSinkStage {
+                            split_policy: actual,
+                            ..
+                        } => assert_eq!(actual, &split_policy),
+                        _ => panic!("unexpected stage request"),
+                    }
+                    assert!(decoded
+                        .stage_deadline()
+                        .remaining_ms()
+                        .is_some_and(|ms| ms <= 37));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_physical_plan_rejects_oob_scan_projection() {
+        let plan = PhysicalPlan::Scan {
+            spec: TableScanSpec {
+                table_name: "t".into(),
+                schema: Schema::new(vec![Field::new("a", DataType::Int64, false)]),
+                projection: Some(vec![3]),
+                filters: vec![],
+                key_set: None,
+                limit: None,
+            },
+        };
+        let mut w = BufWriter::new();
+        encode_physical_plan(&mut w, &plan);
+        let mut reader = BufReader::new(&w.buf);
+        let err = decode_physical_plan(&mut reader).unwrap_err();
+        assert!(err.message.contains("Invalid TableScan projection index 3"));
+    }
+
+    #[test]
+    fn null_safe_join_wire_preserves_legacy_and_extended_tags() {
+        use goose_ir::binary;
+        use goose_ir::lit;
+        use goose_ir::BinaryOp;
+        use goose_ir::Expr;
+        use goose_ir::JoinType;
+
+        let empty = || {
+            Box::new(PhysicalPlan::EmptyRelation {
+                produce_one_row: true,
+                schema: Schema::empty(),
+            })
+        };
+        for (flags, tag) in [(Vec::new(), 6), (vec![false], 6), (vec![true], 25)] {
+            let plan = PhysicalPlan::HashJoin {
+                build_side: Default::default(),
+                left: empty(),
+                right: empty(),
+                join_type: JoinType::Inner,
+                on: vec![(lit(3i64), lit(3i64))],
+                filter: Some(Expr::Try(Box::new(binary(
+                    lit(1i64),
+                    BinaryOp::IsDistinctFrom,
+                    lit(2i64),
+                )))),
+                schema: Schema::empty(),
+                output_projection: None,
+                null_equals_null: flags,
+            };
+            let mut w = BufWriter::new();
+            encode_physical_plan(&mut w, &plan);
+            assert_eq!(w.buf[0], tag);
+            let decoded = decode_physical_plan(&mut BufReader::new(&w.buf)).unwrap();
+            let PhysicalPlan::HashJoin {
+                null_equals_null,
+                filter,
+                ..
+            } = decoded
+            else {
+                panic!("expected decoded HashJoin");
+            };
+            assert_eq!(
+                null_equals_null,
+                if tag == 25 { vec![true] } else { Vec::new() }
+            );
+            assert!(
+                matches!(filter, Some(Expr::Try(ref inner)) if matches!(inner.as_ref(),
+                    Expr::BinaryExpr { op: BinaryOp::IsDistinctFrom, .. }
+                ))
+            );
+            if tag == 25 {
+                let last = w.buf.len() - 1;
+                w.buf[last] = 0;
+                assert!(decode_physical_plan(&mut BufReader::new(&w.buf)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_scalar_functions_roundtrip_with_stable_tags() {
+        use goose_ir::lit;
+        use goose_ir::Expr;
+        use goose_ir::ScalarFunc;
+
+        for (func, tag, args, data_type) in [
+            (
+                ScalarFunc::DateParse,
+                67,
+                vec![lit("2024-04-28"), lit("%Y-%m-%d")],
+                DataType::TimestampMicros,
+            ),
+            (
+                ScalarFunc::FromUnixtime,
+                68,
+                vec![lit(123i64)],
+                DataType::TimestampMicros,
+            ),
+            (
+                ScalarFunc::JsonExtractScalar,
+                69,
+                vec![lit(r#"{"a":42}"#), lit("$.a")],
+                DataType::Utf8,
+            ),
+        ] {
+            let expr = Expr::ScalarFunction {
+                func,
+                args,
+                data_type,
+            };
+            let mut writer = BufWriter::new();
+            encode_expr(&mut writer, &expr);
+            assert_eq!(&writer.buf[..2], &[7, tag]);
+            let decoded = decode_expr(&mut BufReader::new(&writer.buf)).unwrap();
+            assert_eq!(decoded, expr);
+        }
+    }
+
+    #[test]
+    fn asof_join_wire_preserves_match_direction_and_rejects_invalid_projection() {
+        use goose_ir::lit;
+        use goose_ir::AsofJoinType;
+        use goose_ir::AsofMatchOp;
+
+        let left = Field::new("left", DataType::Int64, false);
+        let right = Field::new("right", DataType::Int64, false);
+        let leaf = |field| {
+            Box::new(PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: Schema::new(vec![field]),
+            })
+        };
+        for op in [
+            AsofMatchOp::GtEq,
+            AsofMatchOp::Gt,
+            AsofMatchOp::LtEq,
+            AsofMatchOp::Lt,
+        ] {
+            for valid in [true, false] {
+                let mut projected = right.clone();
+                projected.nullable = true;
+                let plan = PhysicalPlan::AsofJoin {
+                    left: leaf(left.clone()),
+                    right: leaf(right.clone()),
+                    join_type: AsofJoinType::Left,
+                    on: vec![(lit(0_i64), lit(0_i64))],
+                    left_time: lit(17_i64),
+                    right_time: lit(23_i64),
+                    match_op: op,
+                    schema: Schema::new(vec![projected]),
+                    output_projection: Some((vec![], vec![usize::from(!valid)])),
+                };
+                let mut encoded = BufWriter::new();
+                encode_physical_plan(&mut encoded, &plan);
+                assert_eq!(encoded.buf[0], 24);
+                let decoded = decode_physical_plan(&mut BufReader::new(&encoded.buf));
+                if valid {
+                    let mut roundtrip = BufWriter::new();
+                    encode_physical_plan(&mut roundtrip, &decoded.unwrap());
+                    assert_eq!(roundtrip.buf, encoded.buf);
+                } else {
+                    assert_eq!(
+                        decoded.unwrap_err().code,
+                        goose_ir::ErrorCode::DataCorruption
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shuffle_mux_tags_roundtrip_all_stream_fields() {
+        use WireMessage::*;
+
+        use crate::distributed::protocol::ShuffleStreamId;
+        let stream = ShuffleStreamId {
+            job: u64::MAX,
+            exchange: 300,
+            producer: 257,
+        };
+        let messages = [
+            OpenShuffleMux,
+            OpenShuffleMuxAck,
+            MuxStreamOpen {
+                stream,
+                producers: 3,
+            },
+            MuxShuffleChunk {
+                stream,
+                sequence: 900,
+                bucket: 17,
+                bytes: vec![4, 3, 2, 1],
+            },
+            MuxStreamFinish {
+                stream,
+                sequence: 901,
+            },
+            MuxStreamAbort { stream },
+            MuxGrantCredit {
+                stream,
+                credit_bytes: 10_000,
+                acked_seq: 901,
+            },
+            MuxStreamFinishAck { stream },
+            MuxStreamReset {
+                stream,
+                code: goose_ir::ErrorCode::Cancelled,
+            },
+            MuxPing,
+            MuxPong,
+        ];
+        for (tag, msg) in (65..=75).zip(messages) {
+            let bytes = msg.encode();
+            assert_eq!(bytes[0], tag);
+            assert_eq!(WireMessage::decode(&bytes).unwrap().encode(), bytes);
+        }
+    }
+
+    #[test]
+    fn round_trips_exchange_v2_wire_messages() {
+        let msgs = vec![
+            WireMessage::OpenStreamExchange {
+                job_id: 99,
+                exchange_id: 7,
+                expected_producers: 4,
+                credit_window_bytes: 32 * 1024 * 1024,
+            },
+            WireMessage::FinishShuffleStream {
+                job_id: 99,
+                exchange_id: 7,
+                producer_id: 2,
+            },
+            WireMessage::PushShuffleBackpressure { retry_micros: 500 },
+            WireMessage::TakeExchangeChunks {
+                job_id: 99,
+                exchange_id: 7,
+            },
+            WireMessage::ExchangeChunks {
+                chunks: vec![(3, vec![1, 2, 3]), (17, vec![4, 5])],
+            },
+        ];
+        for msg in msgs {
+            let decoded = WireMessage::decode(&msg.encode()).unwrap();
+            assert_eq!(decoded.encode(), msg.encode());
+        }
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn profile_identity_survives_the_wire() {
+        for kind in [
+            ProfileOperatorKind::Scan {
+                table_name: "quoted / split".into(),
+            },
+            ProfileOperatorKind::Distinct { partial: true },
+            ProfileOperatorKind::HashAgg(ProfileHashAggMode::Final),
+            ProfileOperatorKind::AsofJoin,
+            ProfileOperatorKind::ExchangeSource {
+                exchange_id: 0x123456789,
+            },
+        ] {
+            let node = ExecutionProfileNode {
+                kind,
+                rf_meta: ProfileRuntimeFilterMeta {
+                    join_id: 19,
+                    elided_exact_rf: false,
+                    applied_producer_join_ids: vec![3, 8],
+                },
+                operator: "presentation only".into(),
+                metrics: Default::default(),
+                children: vec![],
+            };
+            let mut w = BufWriter::new();
+            encode_profile_node(&mut w, &node);
+            let mut measured = node.clone();
+            measured.metrics.scan_timing.cpu_samples = 1;
+            measured.metrics.scan_timing.sampled_cpu_ns = 15;
+            let mut measured_wire = BufWriter::new();
+            encode_profile_node(&mut measured_wire, &measured);
+            assert_eq!(measured_wire.buf, w.buf);
+            let read = decode_profile_node(&mut BufReader::new(&w.buf)).unwrap();
+            assert!(!read.metrics.scan_timing.recorded());
+            assert_eq!(read.kind, node.kind);
+            assert_eq!(read.rf_meta, node.rf_meta);
+            assert_eq!(read.operator, node.operator);
+        }
+    }
+}
+
+#[test]
+fn ordered_set_without_sort_key_is_rejected_before_execution() {
+    use goose_ir::AggFunc;
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_ir::ScalarValue;
+    for func in [AggFunc::Mode, AggFunc::PercentileDisc] {
+        let mut args = vec![Expr::Literal(ScalarValue::Int64(10))];
+        if func == AggFunc::PercentileDisc {
+            args.push(Expr::Literal(ScalarValue::Float64(0.9)));
+        }
+        let expr = Expr::Aggregate {
+            func,
+            args,
+            distinct: false,
+            order_by: vec![],
+            filter: None,
+            data_type: DataType::Int64,
+        };
+        let mut writer = BufWriter::new();
+        encode_expr(&mut writer, &expr);
+        assert!(decode_expr(&mut BufReader::new(&writer.buf)).is_err());
+    }
+}
+
+#[test]
+fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_ir::TableScanSpec;
+    for last in [None, Some(810_i64), Some(i64::MAX)] {
+        let mut key = KeyRange {
+            words: vec![0; KeyRange::MAX_WORDS],
+            ..Default::default()
+        };
+        if let Some(last) = last {
+            for v in [-73, 0, last] {
+                key.insert(v, None);
+            }
+        }
+        let stats = vec![BucketStat {
+            key_range: Some(key.clone()),
+            bucket_id: 0,
+            rows: 3,
+            bytes: 24,
+            digest: 0,
+            output: None,
+        }];
+        let msg = WireMessage::StageResult {
+            progress: [0; 5],
+            batches_bytes: vec![],
+            profile: ExecutionProfileNode {
+                kind: ProfileOperatorKind::Other,
+                rf_meta: Default::default(),
+                operator: "source".into(),
+                metrics: Default::default(),
+                children: vec![],
+            },
+            peak_memory_bytes: 0,
+            bucket_stats: stats,
+        };
+        let encoded = msg.encode();
+        if last != Some(i64::MAX) {
+            assert!(encoded.len() < 1024);
+        }
+        let WireMessage::StageResult {
+            mut bucket_stats, ..
+        } = WireMessage::decode(&encoded).unwrap()
+        else {
+            unreachable!()
+        };
+        let range = bucket_stats[0].key_range.take().unwrap();
+        assert_eq!(range, key);
+        let Some(last) = last else { continue };
+        let mut spec = TableScanSpec::new(
+            "t",
+            Schema::new(vec![Field::new("k", DataType::Int64, true)]),
+        );
+        spec.key_set = range.into_scan_set(0);
+        let mut wire = BufWriter::new();
+        encode_physical_plan(&mut wire, &PhysicalPlan::Scan { spec });
+        let PhysicalPlan::Scan { spec } =
+            decode_physical_plan(&mut BufReader::new(&wire.buf)).unwrap()
+        else {
+            unreachable!()
+        };
+        let rf = goose_vector::RuntimeFilter::from_exchange_keys(
+            spec.schema.field(0),
+            spec.key_set.as_deref().unwrap(),
+        );
+        let keys = goose_vector::Vector::from_scalars(
+            &DataType::Int64,
+            &[-73, 0, last].map(ScalarValue::Int64),
+        )
+        .unwrap();
+        assert_eq!(rf.eval_on_vector(&keys, None).active_count(), 3);
+        assert_eq!(rf.is_exact(), last != i64::MAX);
+    }
+}

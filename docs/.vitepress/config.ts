@@ -16,23 +16,23 @@ import { defineConfig } from 'vitepress'
 import { paletteInitScript } from './theme/palette'
 
 export default defineConfig({
-  title: 'Brisk',
+  title: 'goose',
   description: 'Lighter, faster, stronger open-data SQL engine — one zero-dependency Rust binary and Python package, scaling to stateless workers',
   cleanUrls: true,
   lastUpdated: false,
   appearance: true,
-  head: [['script', { id: 'brisk-docs-palette' }, paletteInitScript]],
+  head: [['script', { id: 'goose-docs-palette' }, paletteInitScript]],
   markdown: {
     theme: { light: 'github-light', dark: 'github-dark' },
   },
   themeConfig: {
     siteTitle: false,
     search: { provider: 'local' },
-    socialLinks: [{ icon: 'github', link: 'https://github.com/leiysky/brisk' }],
+    socialLinks: [{ icon: 'github', link: 'https://github.com/leiysky/GooseDB' }],
     nav: [
       { text: 'Guide', link: '/guide/overview', activeMatch: '^/guide/' },
       { text: 'SQL', link: '/sql/data-types', activeMatch: '^/sql/' },
-      { text: 'Storage', link: '/storage/brisk-format', activeMatch: '^/storage/' },
+      { text: 'Storage', link: '/storage/goose-format', activeMatch: '^/storage/' },
       { text: 'Cluster', link: '/cluster/coordinator-and-workers', activeMatch: '^/cluster/' },
       { text: 'Embed', link: '/embed/python', activeMatch: '^/embed/' },
       { text: 'Architecture', link: '/architecture/overview', activeMatch: '^/architecture/' },
@@ -59,7 +59,7 @@ export default defineConfig({
       {
         text: 'Storage',
         items: [
-          { text: '.brisk format', link: '/storage/brisk-format' },
+          { text: '.goose format', link: '/storage/goose-format' },
           { text: 'Open formats', link: '/storage/open-formats' },
           { text: 'Caching and spill', link: '/storage/caching-and-spill' },
         ],

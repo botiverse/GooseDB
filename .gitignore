@@ -6,7 +6,7 @@
 *.pyc
 .brisk-lock-*
 .brisk-tmp-*
-.brisk-commit-*
+.goose-commit-*
 
 /python/dist/
 /python/build/

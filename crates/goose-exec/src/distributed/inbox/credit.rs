@@ -1,0 +1,396 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Exchange-specific grants return after the owning inbox or spill handoff.
+use super::*;
+use crate::distributed::protocol::ShuffleStreamId;
+
+pub(in crate::distributed) struct ReceiveWindow {
+    pub(in crate::distributed) id: ShuffleStreamId,
+    pub(in crate::distributed) window: usize,
+    pub(in crate::distributed) cancelled: Arc<AtomicBool>,
+    backing: Option<Mutex<Backing>>,
+    remaining: std::sync::atomic::AtomicI64,
+    consumed: Box<dyn Fn(usize) + Send + Sync>,
+}
+
+// Nonspill grants are reserved on the receiver before the sender may put bytes on the socket.
+struct Backing {
+    pool: Arc<MemoryPool>,
+    grant: MemoryReservation,
+    hot: usize,
+    pending: Option<Demand>,
+    streaming: bool,
+}
+struct Demand {
+    first: usize,
+    queued: usize,
+    deadline: fastant::Instant,
+    generation: Option<u64>,
+}
+impl ReceiveWindow {
+    pub(in crate::distributed) fn initial(&self) -> usize {
+        if self.backing.is_some() {
+            0
+        } else {
+            self.window
+        }
+    }
+    pub(in crate::distributed) fn request(
+        &self,
+        first: u64,
+        queued: u64,
+    ) -> Result<(), DistributedError> {
+        let Some(b) = &self.backing else {
+            return Err(DistributedError::data_corruption(
+                "Unexpected shuffle credit request",
+            ));
+        };
+        let mut b = b.lock();
+        let first = usize::try_from(first).unwrap_or(usize::MAX);
+        let queued = usize::try_from(queued).unwrap_or(usize::MAX);
+        if first == 0
+            || first > queued
+            || queued > super::super::transport::MAX_FRAME_BYTES
+            || b.pending.is_some()
+            || b.grant.bytes() != 0
+        {
+            return Err(DistributedError::data_corruption(
+                "Invalid shuffle credit request",
+            ));
+        }
+        if first > b.pool.limit_bytes() {
+            return Err(DistributedError::memory_limit(
+                "Indivisible shuffle frame exceeds worker inbox limit",
+            ));
+        }
+        b.pending = Some(Demand {
+            first,
+            queued,
+            deadline: fastant::Instant::now() + super::super::transport::FRAME_TIMEOUT,
+            generation: None,
+        });
+        Ok(())
+    }
+    pub(in crate::distributed) fn fund(
+        &self,
+        inbox: &WorkerInbox,
+    ) -> Result<bool, DistributedError> {
+        let Some(b) = &self.backing else {
+            return Ok(false);
+        };
+        let mut b = b.lock();
+        let Some(&Demand {
+            first,
+            queued,
+            deadline,
+            generation,
+        }) = b.pending.as_ref()
+        else {
+            return Ok(false);
+        };
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(DistributedError::cancelled(
+                "Shuffle job cancelled while awaiting credit",
+            ));
+        }
+        // Each grant ends at a known frame boundary. A partly funded frame cannot drain
+        // and would strand capacity needed by another producer's indivisible frame.
+        let nominal = self
+            .window
+            .min((b.pool.limit_bytes() / 8).clamp(1, 4 << 20));
+        let ceiling = if b.hot == 0 {
+            nominal.max(first)
+        } else {
+            nominal.saturating_sub(b.hot)
+        };
+        let available = ceiling.min(b.pool.available_bytes());
+        let grow = if queued <= available { queued } else { first };
+        if grow <= available && b.grant.try_grow(grow).is_ok() {
+            b.pending = None;
+            drop(b);
+            (self.consumed)(grow);
+            return Ok(false);
+        }
+        if b.streaming {
+            // Restart the idle interval whenever another stream publishes or
+            // releases a frame. A single empty snapshot cannot prove a stall.
+            let current = inbox.cv.drivers.generation();
+            if generation != Some(current) {
+                let demand = b.pending.as_mut().expect("pending demand");
+                demand.generation = Some(current);
+                demand.deadline = fastant::Instant::now() + super::super::transport::FRAME_TIMEOUT;
+                return Ok(true);
+            }
+        }
+        if fastant::Instant::now() >= deadline {
+            if b.streaming {
+                // A slow consumer may keep a frame alive arbitrarily long. A
+                // sealed replay run, however, cannot free space by draining a
+                // live inbox. Observe all local streams, including other peers.
+                let has_ingress = b.hot != 0;
+                b.pending.as_mut().expect("pending demand").deadline =
+                    fastant::Instant::now() + super::super::transport::FRAME_TIMEOUT;
+                drop(b);
+                if has_ingress || inbox.has_live_frames() {
+                    return Ok(true);
+                }
+            }
+            return Err(DistributedError::memory_limit(
+                "Shuffle frame cannot be funded from available memory; configure a scratch directory",
+            ));
+        }
+        Ok(true)
+    }
+    pub(in crate::distributed) fn ingress(
+        &self,
+        inbox: &WorkerInbox,
+        size: usize,
+    ) -> Result<MemoryReservation, DistributedError> {
+        let cost = wire_chunk_cost(size);
+        if let Some(b) = &self.backing {
+            let mut b = b.lock();
+            if b.grant.bytes() < cost {
+                return Err(DistributedError::data_corruption(
+                    "Shuffle producer exceeded funded credit",
+                ));
+            }
+            let mut charge = MemoryReservation::new(Some(b.pool.clone()), "Shuffle wire ingress");
+            charge
+                .take_charge(&mut b.grant, cost)
+                .map_err(|e| DistributedError::from_exec_value(&e))?;
+            b.hot += cost;
+            return Ok(charge);
+        }
+        let n = self.remaining.load(Ordering::Relaxed);
+        if n < cost as i64 && n != self.window as i64 {
+            return Err(DistributedError::data_corruption(
+                "Shuffle producer exceeded its grant",
+            ));
+        }
+        inbox.ingress(cost)
+    }
+}
+
+pub(super) struct CreditReturn {
+    window: std::sync::Weak<ReceiveWindow>,
+    bytes: usize,
+    pub(super) ingress: Option<MemoryReservation>,
+}
+impl Drop for CreditReturn {
+    fn drop(&mut self) {
+        self.ingress = None;
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if let Some(b) = &window.backing {
+            b.lock().hot -= self.bytes;
+            return;
+        }
+        window
+            .remaining
+            .fetch_add(self.bytes as i64, Ordering::Relaxed);
+        (window.consumed)(self.bytes);
+    }
+}
+
+impl WorkerInbox {
+    fn has_live_frames(&self) -> bool {
+        self.inner.lock().jobs.values().any(|job| {
+            job.exchanges.values().any(|exchange| {
+                exchange.streaming_open && exchange.hot_bytes.load(Ordering::Acquire) != 0
+            })
+        })
+    }
+
+    pub(in crate::distributed) fn mux_open(
+        &self,
+        id: ShuffleStreamId,
+        producers: u16,
+        configured: usize,
+        consumed: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Result<Arc<ReceiveWindow>, DistributedError> {
+        if producers == 0 {
+            return Err(DistributedError::data_corruption("No shuffle producers"));
+        }
+        let mut inner = self.inner.lock();
+        let cancelled = inner.pipeline_flag(id.job)?;
+        let pool = inner.ledger.lock().pool.clone();
+        let job = inner.jobs.get_mut(&id.job).expect("open job");
+        let seen = job.mux_producers.entry(id.exchange).or_default();
+        let ex = job.exchanges.entry(id.exchange).or_default();
+        let owners = if ex.streaming_open {
+            ex.expected_producers
+        } else {
+            producers
+        };
+        if seen.len() >= usize::from(owners) || !seen.insert(id.producer) {
+            return Err(DistributedError::data_corruption(
+                "Duplicate or excessive shuffle producers",
+            ));
+        }
+        let total = if ex.streaming_open {
+            ex.credit_window_bytes
+        } else {
+            configured
+        };
+        let window =
+            (total / usize::from(owners.max(1))).clamp(1, super::super::transport::MAX_FRAME_BYTES);
+        Ok(Arc::new(ReceiveWindow {
+            id,
+            window,
+            cancelled,
+            backing: pool.filter(|_| job.spill_runtime.is_none()).map(|pool| {
+                Mutex::new(Backing {
+                    grant: MemoryReservation::new(Some(pool.clone()), "Advertised shuffle credit"),
+                    pool,
+                    hot: 0,
+                    pending: None,
+                    streaming: ex.streaming_open,
+                })
+            }),
+            remaining: std::sync::atomic::AtomicI64::new(window as i64),
+            consumed: Box::new(consumed),
+        }))
+    }
+
+    pub(in crate::distributed) fn mux_push(
+        &self,
+        window: &Arc<ReceiveWindow>,
+        bucket: u16,
+        bytes: super::ReceivedChunk,
+        limit: usize,
+        ingress: MemoryReservation,
+    ) -> Result<(), DistributedError> {
+        if bytes.wire_len() < 4 {
+            return Err(DistributedError::data_corruption("Truncated shuffle chunk"));
+        }
+        let cost = wire_chunk_cost(bytes.wire_len());
+        if window.backing.is_none() {
+            let remaining =
+                window
+                    .remaining
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n >= cost as i64 || n == window.window as i64).then_some(n - cost as i64)
+                    });
+            if remaining.is_err() {
+                return Err(DistributedError::data_corruption(
+                    "Shuffle producer exceeded its grant",
+                ));
+            }
+        }
+        let credit = CreditReturn {
+            window: Arc::downgrade(window),
+            bytes: cost,
+            ingress: Some(ingress),
+        };
+        if bytes.stored() != [0, 0, 0, 0] || matches!(bytes, super::ReceivedChunk::Frame(_)) {
+            self.admit(
+                window.id.job,
+                window.id.exchange,
+                bucket,
+                HotChunk::WireBytes(bytes),
+                limit,
+                &window.cancelled,
+                Some(credit),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::distributed) fn ingress(
+        &self,
+        bytes: usize,
+    ) -> Result<MemoryReservation, DistributedError> {
+        let pool = self.inner.lock().ledger.lock().pool.clone();
+        let mut charge = MemoryReservation::new(pool, "Shuffle wire ingress");
+        if charge.try_grow(bytes).is_err() {
+            charge = MemoryReservation::new(
+                Some(crate::ExecGlobalContext::current().receive_pool()),
+                "Shuffle spill ingress",
+            );
+            charge
+                .try_grow(bytes)
+                .map_err(|e| DistributedError::from_exec_value(&e))?;
+        }
+        Ok(charge)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::distributed::retained::RetainedFrames;
+
+    #[test]
+    fn credit_wait_distinguishes_live_consumers_from_sealed_frames() {
+        let pool = MemoryPool::new(1024);
+        let inbox = WorkerInbox::with_pool(pool.clone());
+        inbox.open(1);
+        inbox.open_stream_exchange(1, 2, 1, 1024).unwrap();
+        let stream = inbox
+            .mux_open(
+                ShuffleStreamId {
+                    job: 1,
+                    exchange: 2,
+                    producer: 0,
+                },
+                1,
+                1024,
+                |_| {},
+            )
+            .unwrap();
+        let frames = RetainedFrames::new(pool.clone());
+        frames
+            .write(
+                1,
+                (1, 0, 0),
+                Arc::new(vec![1; 800]),
+                None,
+                &inbox.flag(1).unwrap(),
+            )
+            .unwrap();
+        stream.request(256, 256).unwrap();
+        let expire = || {
+            stream
+                .backing
+                .as_ref()
+                .unwrap()
+                .lock()
+                .pending
+                .as_mut()
+                .unwrap()
+                .deadline = fastant::Instant::now();
+        };
+        assert!(stream.fund(&inbox).unwrap());
+        inbox.open(9);
+        inbox.open_stream_exchange(9, 3, 1, 1024).unwrap();
+        inbox.push_wire(9, 3, 0, vec![1; 16], 1024).unwrap();
+        expire();
+        assert!(stream.fund(&inbox).unwrap());
+        expire();
+        assert!(stream.fund(&inbox).unwrap());
+        inbox.clear(9).unwrap();
+        assert!(stream.fund(&inbox).unwrap());
+        expire();
+        assert_eq!(
+            stream.fund(&inbox).unwrap_err().code,
+            goose_ir::ErrorCode::MemoryLimitExceeded
+        );
+        frames.clear(1);
+        assert!(!stream.fund(&inbox).unwrap());
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}

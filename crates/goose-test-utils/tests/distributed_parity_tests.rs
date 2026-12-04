@@ -1,0 +1,1627 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use goose_dataframe::SessionContext;
+use goose_exec::ExecutionConfig;
+use goose_exec::ExecutionMode;
+use goose_io::write_parquet_file;
+use goose_ir::DataType;
+use goose_ir::Field;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_test_utils::eval_oracle;
+use goose_test_utils::fixtures::*;
+use goose_test_utils::sql_fixture::SqlFixture;
+use goose_test_utils::write_tpch_parquet_and_iceberg;
+use goose_vector::RowVector;
+use goose_vector::Vector;
+
+fn tcp_with_catalog(
+    base: &SessionContext,
+    workers: &TestWorkerCluster,
+    count: usize,
+) -> SessionContext {
+    let config = base
+        .config()
+        .clone()
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: workers.addresses()[..count].to_vec(),
+        });
+    let mut ctx = SessionContext::with_config(config);
+    for (name, source) in base.catalog() {
+        ctx.register_table(name, source.clone());
+    }
+    ctx
+}
+
+#[test]
+fn having_reads_both_contributions_after_spill_replay() {
+    let dir = TestDir::new("having_spill");
+    let config = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_batch_size(256)
+        .with_memory_limit_bytes(Some(2 * 1024 * 1024));
+    let ctx = SessionContext::with_config(config).with_spill_dir(dir.path());
+    let sql = "SELECT range % 65537 AS k, SUM(range) AS s FROM range(131074)
+               GROUP BY k HAVING SUM(range) >= 196609";
+    let query = ctx.fixture_query(sql).unwrap();
+    let (batches, profile) = query.collect_with_profile().unwrap();
+    let rows = concat_batches_to_rows(Arc::new(query.schema()), &batches).unwrap();
+    assert_eq!(format_rows(rows), [["65536", "196609"]]);
+    let tree = profile.format_tree();
+    assert!(tree.contains("[final groups]"), "{tree}");
+    assert!(profile.aggregate_spilled_bytes() > 0, "{tree}");
+}
+
+#[test]
+fn unpartitioned_window_keeps_peer_frames_across_parallel_merge_stripes() {
+    let sql = "WITH events AS (SELECT range AS v, NULLIF(range % 17, 5) AS k FROM range(50003))
+               SELECT COUNT(*), SUM(v * r), SUM(v * s) FROM
+                 (SELECT v, DENSE_RANK() OVER (ORDER BY k DESC NULLS FIRST) AS r,
+                         SUM(v) OVER (ORDER BY k DESC NULLS FIRST
+                           RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS s
+                  FROM events) t";
+    let run = |drivers| {
+        let ctx = SessionContext::with_config(
+            ExecutionConfig::default()
+                .with_num_drivers(drivers)
+                .with_batch_size(257),
+        );
+        collect_formatted(&ctx, sql)
+    };
+    assert_eq!(run(1), run(6));
+}
+
+#[test]
+fn unordered_numbering_preserves_both_dense_ordinals_and_observable_source_identity() {
+    let one = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+    let many = SessionContext::with_config(
+        ExecutionConfig::default()
+            .with_num_drivers(4)
+            .with_morsel_size(128)
+            .with_batch_size(31),
+    );
+    for sql in [
+        "SELECT SUM(rn), COUNT(*), MIN(rn), MAX(rn) FROM (SELECT ROW_NUMBER() OVER () AS rn FROM range(20000) WHERE range % 3 <> 0) t",
+        "SELECT SUM(rn * value) FROM (SELECT ROW_NUMBER() OVER () AS rn, range AS value FROM range(20000) WHERE range % 3 <> 0) t",
+        "SELECT COUNT(*), SUM(value) FROM (SELECT ROW_NUMBER() OVER () AS rn, range AS value FROM range(20000)) t WHERE rn % 5 = 0",
+    ] {
+        assert_eq!(collect_formatted(&one, sql), collect_formatted(&many, sql), "{sql}");
+    }
+}
+
+#[test]
+fn scalar_oracle_checks_signed_arithmetic_and_null_logic() {
+    let ctx = SessionContext::new();
+    let sql = "SELECT CAST(-2 AS INT8) << CAST(1 AS INT8), CAST(7 AS UINT16) & CAST(3 AS UINT16),
+                      TRY_CAST('bad' AS INTEGER), FALSE AND CAST(NULL AS BOOLEAN),
+                      CAST(5 AS INTEGER) NOT BETWEEN CAST(NULL AS INTEGER) AND CAST(4 AS INTEGER)";
+    let frame = ctx.fixture_query(sql).unwrap();
+    let rows = eval_oracle(frame.logical_plan(), &ctx).unwrap();
+    let actual =
+        concat_batches_to_rows(Arc::new(frame.schema()), &frame.collect().unwrap()).unwrap();
+    assert_eq!(rows, actual);
+    assert_eq!(
+        rows,
+        vec![vec![
+            ScalarValue::Int64(-4),
+            ScalarValue::UInt16(3),
+            ScalarValue::Null(DataType::Int32),
+            ScalarValue::Boolean(false),
+            ScalarValue::Boolean(true),
+        ]]
+    );
+    let frame = ctx
+        .fixture_query(
+            "SELECT v + CAST(1 AS BIGINT) FROM (VALUES (CAST(9223372036854775807 AS BIGINT))) t(v)",
+        )
+        .unwrap();
+    let err = eval_oracle(frame.logical_plan(), &ctx).unwrap_err();
+    assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
+}
+
+#[test]
+fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
+    let dir = TestDir::new("diff_oracle");
+    let paths = write_tpch_parquet_and_iceberg(&dir, 5_000, 1_000).unwrap();
+
+    let reg_parquet = |ctx: &mut SessionContext| {
+        ctx.register_parquet("lineitem", vec![paths.lineitem_parquet.clone()])
+            .unwrap();
+        ctx.register_parquet("orders", vec![paths.orders_parquet.clone()])
+            .unwrap();
+        ctx.register_parquet("customer", vec![paths.customer_parquet.clone()])
+            .unwrap();
+    };
+    let reg_iceberg = |ctx: &mut SessionContext| {
+        ctx.register_iceberg("lineitem", &paths.lineitem_iceberg, None)
+            .unwrap();
+        ctx.register_iceberg("orders", &paths.orders_iceberg, None)
+            .unwrap();
+        ctx.register_iceberg("customer", &paths.customer_iceberg, None)
+            .unwrap();
+    };
+
+    let mut ctx_1t = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+    reg_parquet(&mut ctx_1t);
+
+    let mut ctx_8t = SessionContext::with_config(
+        ExecutionConfig::default()
+            .with_num_drivers(8)
+            .with_batch_size(31)
+            .with_morsel_size(512),
+    );
+    reg_parquet(&mut ctx_8t);
+
+    let mut ctx_ice = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(4));
+    reg_iceberg(&mut ctx_ice);
+
+    let mut ctx_inproc = SessionContext::with_config(
+        ExecutionConfig::default()
+            .with_num_drivers(2)
+            .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 2 }),
+    );
+    reg_iceberg(&mut ctx_inproc);
+
+    let worker_cfg = ExecutionConfig::default().with_num_drivers(2);
+    let workers = TestWorkerCluster::with_storage(2, &worker_cfg, &goose_io::io_storage_provider());
+    let mut ctx_tcp = SessionContext::with_config(
+        ExecutionConfig::default()
+            .with_num_drivers(2)
+            .with_execution_mode(ExecutionMode::DistributedTcp {
+                worker_addrs: workers.addresses(),
+            }),
+    );
+    reg_iceberg(&mut ctx_tcp);
+
+    let queries = [
+        // Q6: High-selectivity filter + pruning + global agg
+        "SELECT SUM(l_extendedprice * l_discount) AS revenue, COUNT(*) AS cnt
+         FROM lineitem
+         WHERE l_shipdate >= DATE '1994-01-01'
+           AND l_shipdate < DATE '1995-01-01'
+           AND l_discount BETWEEN 0.05 AND 0.07
+           AND l_quantity < 24",
+        // Q1: Multi-key grouped agg with AVG/MIN/MAX/SUM/COUNT
+        "SELECT l_returnflag, l_linestatus,
+                SUM(l_quantity) AS sum_qty,
+                SUM(l_extendedprice * (1.0 - l_discount)) AS sum_disc_price,
+                AVG(l_quantity) AS avg_qty,
+                MIN(l_discount) AS min_disc,
+                MAX(l_discount) AS max_disc,
+                COUNT(*) AS cnt
+         FROM lineitem
+         WHERE l_shipdate <= DATE '1998-09-02'
+         GROUP BY l_returnflag, l_linestatus
+         ORDER BY l_returnflag, l_linestatus",
+        // Q3: 3-way join + filter + group by + TopN
+        "SELECT l.l_orderkey,
+                SUM(l.l_extendedprice * (1.0 - l.l_discount)) AS revenue,
+                o.o_orderdate,
+                o.o_shippriority
+         FROM customer c
+         JOIN orders o ON c.c_custkey = o.o_custkey
+         JOIN lineitem l ON l.l_orderkey = o.o_orderkey
+         WHERE c.c_mktsegment = 'BUILDING'
+           AND o.o_orderdate < DATE '1995-03-15'
+           AND l.l_shipdate > DATE '1995-03-15'
+         GROUP BY l.l_orderkey, o.o_orderdate, o.o_shippriority
+         ORDER BY revenue DESC, o.o_orderdate ASC
+         LIMIT 10",
+        // Decimal wire values, distinct sums and multi-column variance partial states.
+        "SELECT o_orderstatus, SUM(DISTINCT CAST(o_shippriority AS DECIMAL(12,2))), AVG(DISTINCT o_custkey), STDDEV_SAMP(o_custkey) FROM orders GROUP BY o_orderstatus",
+        "SELECT STDDEV_SAMP(o_custkey), AVG(CAST(o_shippriority AS DECIMAL(10,3))), SUM(CAST(o_custkey AS DECIMAL(18,4))) FROM orders",
+        "SELECT o_orderstatus, COUNT(*) FROM orders GROUP BY o_orderstatus ORDER BY SUM(o_custkey) DESC",
+        "SELECT l.l_orderkey, o.o_orderkey FROM lineitem l FULL OUTER JOIN orders o ON CAST(l.l_orderkey AS DECIMAL(14,2))=CAST(o.o_orderkey AS DECIMAL(15,3)) AND o.o_shippriority=1",
+        "SELECT CAST(o_shippriority AS DECIMAL(10,2)) FROM orders INTERSECT ALL SELECT CAST(l_quantity AS DECIMAL(10,2)) FROM lineitem",
+        "SELECT o_shippriority FROM orders UNION SELECT o_shippriority FROM orders",
+        "SELECT l.l_orderkey, o.o_orderkey FROM lineitem l JOIN orders o ON CAST(l.l_orderkey AS DECIMAL(14,2))=o.o_orderkey",
+        "SELECT o_custkey FROM orders EXCEPT ALL SELECT c_custkey FROM customer",
+        "WITH c(k, name) AS (SELECT c_custkey,c_mktsegment FROM customer) SELECT SUBSTR(name,1,2), CONCAT('x',NULL,name), ROUND(CAST(k AS DECIMAL(10,1)),0), NULLIF(k,1) FROM c WHERE name LIKE '%U%' AND (k,1) IN ((1,1),(2,1),(3,1))",
+        "SELECT o_orderkey, DATEADD(month,1,o_orderdate), o_orderdate - INTERVAL 1 DAY, EXTRACT(MONTH FROM o_orderdate), EXTRACT(DAY FROM o_orderdate), o_orderstatus || o_orderstatus FROM orders ORDER BY o_orderkey LIMIT 10",
+        "WITH l AS (SELECT o_orderkey AS k, o_shippriority AS v FROM orders WHERE o_orderkey<8), r(x,y) AS (VALUES (1,2),(2,NULL),(4,4)) SELECT k, v IN (SELECT y FROM r WHERE x=k), v NOT IN (SELECT y FROM r), EXISTS(SELECT 1 FROM r WHERE x=k AND y<>v), (SELECT MAX(y) FROM r WHERE x=k), (SELECT COUNT(*)+2 FROM r WHERE x=k) FROM l ORDER BY k",
+        "WITH r(x) AS (VALUES (2),(4),(NULL)) SELECT CASE WHEN EXISTS(SELECT 1 FROM r WHERE x IN (SELECT 4)) THEN (SELECT COUNT(*) FROM r) ELSE 0 END",
+        "SELECT COUNT(*),COUNT(DISTINCT o_custkey) FROM orders WHERE o_orderkey<0 GROUP BY GROUPING SETS ((),(),(),(),(),(),(),())",
+        // Default totals must appear once across the two hash-exchange owners,
+        // even when the partial workers see no rows or all real keys are NULL.
+        "SELECT o_orderstatus,o_shippriority,GROUPING(o_orderstatus,o_shippriority),GROUPING(o_shippriority,o_orderstatus),COUNT(*),SUM(o_custkey) FROM orders GROUP BY CUBE(o_orderstatus,o_shippriority)",
+        "SELECT COUNT(*),COUNT(DISTINCT o_custkey),SUM(o_custkey),AVG(o_custkey),MIN(o_orderkey),MAX(o_orderkey) FROM orders WHERE o_orderkey<0 GROUP BY ROLLUP(o_shippriority)",
+        "SELECT GROUPING(o_orderstatus,o_shippriority),COUNT(*),SUM(o_custkey) FROM orders WHERE o_orderkey<0 GROUP BY CUBE(o_orderstatus,o_shippriority)",
+        "SELECT COUNT(*),SUM(o_custkey) FROM orders WHERE o_orderkey<0 GROUP BY GROUPING SETS ((),())",
+        "SELECT COUNT(*) FROM orders WHERE o_orderkey<0 GROUP BY GROUPING SETS ((o_orderstatus))",
+        "SELECT COUNT(*) FROM orders WHERE o_orderkey<0 GROUP BY () HAVING COUNT(*)=0",
+        "SELECT COUNT(*) FROM orders WHERE o_orderkey<0 GROUP BY ROLLUP(o_orderstatus) HAVING COUNT(*)>0",
+        "SELECT o_orderstatus,o_shippriority,GROUPING(o_orderstatus,o_shippriority),COUNT(*) FROM orders GROUP BY o_orderstatus,ROLLUP(o_shippriority)",
+        "SELECT o_orderstatus,COUNT(*) FROM orders GROUP BY GROUPING SETS ((o_orderstatus),(o_orderstatus),(),())",
+        "SELECT a,GROUPING(a),COUNT(*) FROM (SELECT NULLIF(o_shippriority,0) AS a FROM orders) t GROUP BY ROLLUP(a)",
+        "SELECT o_orderstatus AS status, COUNT(*) AS n, RANK() OVER (PARTITION BY GROUPING(o_orderstatus) ORDER BY COUNT(*) DESC) AS r FROM orders GROUP BY ROLLUP(o_orderstatus) HAVING GROUPING(o_orderstatus)=1 OR COUNT(*)>1 ORDER BY GROUPING(o_orderstatus)+n,r,status",
+        // Multiple physical window stages over hash-partitioned and gathered rows.
+        "SELECT o_orderkey, COUNT(*) OVER (), SUM(CAST(o_custkey AS DECIMAL(16,2))) OVER (PARTITION BY o_orderstatus ORDER BY o_orderkey ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING), DENSE_RANK() OVER (PARTITION BY o_orderstatus ORDER BY o_shippriority DESC) FROM orders WHERE o_orderkey<100",
+        "SELECT * FROM (SELECT o_orderkey, RANK() OVER (PARTITION BY o_orderstatus ORDER BY o_shippriority) AS r FROM orders) x WHERE r<=3",
+        "SELECT o_orderstatus, AVG(SUM(o_custkey)) OVER (), ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC,o_orderstatus) FROM orders GROUP BY o_orderstatus HAVING COUNT(*)>1",
+        "SELECT o_orderkey, SUM(o_custkey) OVER (PARTITION BY o_orderstatus ORDER BY o_shippriority RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM orders WHERE o_orderkey<80",
+        // Left outer join with left-side filter and post-join right-side filter
+        "SELECT o.o_orderstatus, COUNT(*) AS cnt
+         FROM orders o
+         LEFT JOIN customer c ON o.o_custkey = c.c_custkey
+         WHERE o.o_shippriority >= 1
+         GROUP BY o.o_orderstatus
+         ORDER BY o.o_orderstatus",
+    ];
+
+    for sql in queries {
+        compare_with_oracle(
+            &ctx_1t,
+            &[&ctx_1t, &ctx_8t, &ctx_ice, &ctx_inproc, &ctx_tcp],
+            sql,
+        )
+        .unwrap();
+    }
+
+    // Direct IR can give the two operands and their output three distinct sets of names.
+    // SQL binding normally aligns the labels before either pruning or exchange planning.
+    for ctx in [&ctx_1t, &ctx_inproc, &ctx_tcp] {
+        let left = ctx
+            .fixture_query("SELECT o_custkey AS left_key FROM orders")
+            .unwrap();
+        let right = ctx
+            .fixture_query("SELECT c_custkey AS right_key FROM customer")
+            .unwrap();
+        let field = left.schema().fields[0].clone().with_name("set_key");
+        let plan = goose_ir::LogicalPlan::SetOperation {
+            inputs: vec![left.logical_plan().clone(), right.logical_plan().clone()],
+            op: goose_ir::SetOp::Intersect,
+            all: true,
+            schema: Schema::new(vec![field]),
+        };
+        let actual = ctx
+            .execute_logical_plan(plan)
+            .map(|(batches, _)| batches)
+            .unwrap();
+        let rows = actual
+            .iter()
+            .flat_map(|batch| (0..batch.num_rows).map(|i| batch.get_row(i)))
+            .collect();
+        let expected = collect_formatted(
+            &ctx_1t,
+            "SELECT o_custkey FROM orders INTERSECT ALL SELECT c_custkey FROM customer",
+        );
+        assert!(!expected.is_empty());
+        assert_eq!(normalize_rows(rows), expected);
+    }
+
+    // Verify Q6 actually pruned row groups on Parquet and files on Iceberg!
+    let (_, prof_pq) = ctx_8t
+        .fixture_query(queries[0])
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let (_, prof_ice) = ctx_ice
+        .fixture_query(queries[0])
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    assert!(
+        prof_pq.aggregate_pruned_row_groups() > 0,
+        "Expected Parquet row-group pruning on Q6"
+    );
+    assert!(
+        prof_ice.aggregate_pruned_files() > 0,
+        "Expected Iceberg partition/bounds file pruning on Q6"
+    );
+}
+
+#[test]
+fn shared_cte_reads_once_per_query_locally_and_on_two_workers() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_io::IoMorsel;
+    use goose_io::MemoryTableSource;
+    use goose_io::ScanPlanStats;
+    use goose_io::TableSource;
+    use goose_ir::Expr;
+    struct CountReads {
+        inner: MemoryTableSource,
+        reads: AtomicUsize,
+    }
+    impl TableSource for CountReads {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn encode_stage_source(
+            &self,
+            _filters: &[Expr],
+        ) -> exn::Result<Option<Vec<u8>>, goose_io::IoError> {
+            Ok(Some(Vec::new()))
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn plan_morsels(
+            &self,
+            p: Option<&[usize]>,
+            f: &[Expr],
+            n: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
+            self.inner.plan_morsels(p, f, n)
+        }
+        fn read_morsel(
+            &self,
+            m: &IoMorsel,
+            n: usize,
+        ) -> exn::Result<Vec<RowVector>, goose_io::IoError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_morsel(m, n)
+        }
+    }
+    struct CountReadsStorage(Arc<CountReads>);
+    impl goose_vector::SinkRuntime for CountReadsStorage {
+        fn new_run_id(&self) -> String {
+            String::new()
+        }
+        fn staging_dir_for(&self, _target_path: &str, _run_id: &str) -> std::path::PathBuf {
+            std::path::PathBuf::new()
+        }
+        fn validate_run_id(&self, _run_id: &str) -> exn::Result<(), goose_io::IoError> {
+            Ok(())
+        }
+        fn cleanup_staging_dir(&self, _staging_dir: &std::path::Path) {}
+        fn open_driver_writer(
+            &self,
+            _spec: &goose_ir::SinkSpec,
+            _input_schema: &Schema,
+            _staging_dir: &std::path::Path,
+            _worker_id: usize,
+            _driver_id: usize,
+        ) -> exn::Result<Box<dyn goose_vector::SinkDriverWriter>, goose_io::IoError> {
+            exn::bail!(goose_io::IoError::internal("unsupported"))
+        }
+        fn commit_sink_local(
+            &self,
+            _spec: &goose_ir::SinkSpec,
+            _input_schema: &Schema,
+            _staged_outcomes: &[Vec<u8>],
+        ) -> exn::Result<goose_vector::SinkCommitInfo, goose_io::IoError> {
+            exn::bail!(goose_io::IoError::internal("unsupported"))
+        }
+        fn commit_sink_distributed(
+            &self,
+            _spec: &goose_ir::SinkSpec,
+            _input_schema: &Schema,
+            _staging_dir: &std::path::Path,
+            _worker_outcomes: &[(usize, Vec<u8>)],
+        ) -> exn::Result<goose_vector::SinkCommitInfo, goose_io::IoError> {
+            exn::bail!(goose_io::IoError::internal("unsupported"))
+        }
+        fn encode_worker_outcomes(
+            &self,
+            _staged_outcomes: &[Vec<u8>],
+        ) -> exn::Result<Vec<u8>, goose_io::IoError> {
+            exn::bail!(goose_io::IoError::internal("unsupported"))
+        }
+    }
+    impl goose_vector::WorkerStorageProvider for CountReadsStorage {
+        fn decode_stage_source(
+            &self,
+            _name: &str,
+            _schema: &Schema,
+            _payload: &[u8],
+            _credentials: Vec<goose_vector::WireGrantEntry>,
+        ) -> exn::Result<Arc<dyn TableSource>, goose_io::IoError> {
+            Ok(Arc::clone(&self.0) as Arc<dyn TableSource>)
+        }
+        fn execute_compaction_task_json(
+            &self,
+            _task_json: &[u8],
+        ) -> exn::Result<Vec<u8>, goose_io::IoError> {
+            exn::bail!(goose_io::IoError::internal("unsupported"))
+        }
+    }
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Int64, &[1i64, 1, 2, 3].map(ScalarValue::Int64))
+                .unwrap(),
+        )],
+    )
+    .unwrap();
+    let table = Arc::new(CountReads {
+        inner: MemoryTableSource::new("numbers", schema, vec![batch]),
+        reads: AtomicUsize::new(0),
+    });
+    let config = ExecutionConfig::default().with_num_drivers(2);
+    let mut local = SessionContext::with_config(config.clone());
+    local.register_table("numbers", table.clone());
+    let storage: Arc<dyn goose_vector::WorkerStorageProvider> =
+        Arc::new(CountReadsStorage(Arc::clone(&table)));
+    let workers = TestWorkerCluster::with_storage(2, &config, &storage);
+    let mut tcp =
+        SessionContext::with_config(config.with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: workers.addresses()[..2].to_vec(),
+        }));
+    tcp.register_table("numbers", table.clone());
+    let single = tcp_with_catalog(&local, &workers, 1);
+    let sql = "WITH c AS (SELECT k,COUNT(*) n FROM numbers GROUP BY k) SELECT k FROM c WHERE n=2 UNION ALL SELECT k FROM c WHERE n=1";
+    let before = table.reads.load(Ordering::Relaxed);
+    let (batches, profile) = single
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    assert_eq!(batches.iter().map(RowVector::active_rows).sum::<usize>(), 3);
+    assert_eq!(table.reads.load(Ordering::Relaxed) - before, 1);
+    assert!(profile.exchange_profiles.is_empty());
+    assert_eq!(profile.stage_telemetry.len(), 1);
+    for ctx in [&local, &tcp] {
+        let sql="WITH c AS (SELECT k,COUNT(*) n FROM numbers GROUP BY k) SELECT k FROM c WHERE n=2 UNION ALL SELECT k FROM c WHERE n=1";
+        for _ in 0..2 {
+            let previous = table.reads.load(Ordering::Relaxed);
+            assert_eq!(
+                collect_formatted(ctx, sql),
+                vec![vec!["1"], vec!["2"], vec!["3"]]
+            );
+            assert_eq!(table.reads.load(Ordering::Relaxed) - previous, 1);
+        }
+        let implicit="SELECT k FROM (SELECT k,COUNT(*) n FROM numbers GROUP BY k) x WHERE n=2 UNION ALL SELECT k FROM (SELECT k,COUNT(*) n FROM numbers GROUP BY k) y WHERE n=1";
+        assert!(ctx
+            .fixture_query(implicit)
+            .unwrap()
+            .optimized_plan()
+            .unwrap()
+            .display_tree()
+            .contains("CTE "));
+        let previous = table.reads.load(Ordering::Relaxed);
+        assert_eq!(
+            collect_formatted(ctx, implicit),
+            vec![vec!["1"], vec!["2"], vec!["3"]]
+        );
+        assert_eq!(table.reads.load(Ordering::Relaxed) - previous, 1);
+        let text = ctx
+            .fixture_query("WITH c AS (SELECT k FROM numbers) SELECT k FROM c WHERE k>1")
+            .unwrap()
+            .optimized_plan()
+            .unwrap()
+            .display_tree();
+        assert!(!text.contains("CTE "));
+        assert!(text.contains("filters="));
+        let err = ctx
+            .fixture_query("SELECT (SELECT k FROM numbers)")
+            .unwrap()
+            .collect()
+            .unwrap_err();
+        assert!(
+            err.message
+                .contains("Scalar subquery returned more than one row"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn optimizer_reductions_keep_bags_nulls_and_scalar_errors_on_two_workers() {
+    let config = ExecutionConfig::default().with_num_drivers(2);
+    let mut local = SessionContext::with_config(config.clone());
+    let types = [DataType::Int64, DataType::Decimal(12, 2)];
+    for (table, n) in [("f", 5120), ("d", 10)] {
+        let schema = Schema::new(vec![
+            Field::new(format!("{table}k"), types[0].clone(), true),
+            Field::new(format!("{table}v"), types[1].clone(), true),
+            Field::new(format!("{table}_date"), DataType::Date32, true),
+            Field::new(format!("{table}_wide"), DataType::Decimal(38, 0), false),
+        ]);
+        let vals = (0..n)
+            .map(|i| {
+                if i % 5 == 0 {
+                    ScalarValue::Null(types[0].clone())
+                } else {
+                    ScalarValue::Int64((i % 7) as i64)
+                }
+            })
+            .collect::<Vec<_>>();
+        let amounts = (0..n)
+            .map(|i| {
+                if i % 3 == 0 {
+                    ScalarValue::Null(types[1].clone())
+                } else {
+                    ScalarValue::Decimal128((i % 5) as i128, 12, 2)
+                }
+            })
+            .collect::<Vec<_>>();
+        let days = (0..n)
+            .map(|i| {
+                if i % 4 == 0 {
+                    ScalarValue::Null(DataType::Date32)
+                } else {
+                    ScalarValue::Date32((i % 7 - 3) * 1_000_000)
+                }
+            })
+            .collect::<Vec<_>>();
+        // Key 5 occurs only on the fact side. Its partial sum exceeds 38 digits.
+        let wide: Vec<_> = vals
+            .iter()
+            .map(|k| {
+                let v = if *k == ScalarValue::Int64(5) {
+                    10i128.pow(38) - 1
+                } else {
+                    1
+                };
+                ScalarValue::Decimal128(v, 38, 0)
+            })
+            .collect();
+        let batch = row_batch(&schema, &[vals, amounts, days, wide]);
+        local.register_memory(table, schema, vec![batch]);
+    }
+    let workers = TestWorkerCluster::start(2, &config);
+    let tcp = tcp_with_catalog(&local, &workers, 2);
+    let queries = [
+        "WITH c AS (SELECT fk,fv FROM f) SELECT fk FROM c WHERE fk=1 UNION ALL SELECT fk FROM c WHERE fk=2",
+        "WITH c AS (SELECT fk,fv FROM f) SELECT COUNT(*) FROM c UNION ALL SELECT COUNT(*) FROM c WHERE fk=1",
+        "SELECT dk,fv FROM d LEFT JOIN f ON dk=fk WHERE fk IS NULL",
+        "SELECT fk,dk FROM f LEFT JOIN d ON fk=dk WHERE fk IN (4,5)",
+        "SELECT DISTINCT a.dk FROM d a JOIN d b ON a.dk=b.dk AND a.dv<>b.dv",
+        "SELECT COUNT(*) FROM d WHERE dk IN (SELECT fk FROM f)",
+        "SELECT COUNT(*) FROM d WHERE NOT EXISTS (SELECT 1 FROM f WHERE fk=dk AND fv<>dv)",
+        "SELECT dk FROM d WHERE dk=(SELECT DISTINCT fk FROM f WHERE fk=2)",
+        "SELECT dv,SUM(fv),COUNT(*),COUNT(fv),AVG(fv),MIN(fv),MAX(fv) FROM f JOIN d ON fk=dk GROUP BY dv",
+        "SELECT fk,fv,COUNT(*),AVG(fv) FROM f GROUP BY ROLLUP(fk,fv)",
+        "SELECT fk,fv,COUNT(*),AVG(fv) FROM f WHERE fk<0 GROUP BY ROLLUP(fk,fv)",
+        "SELECT dk FROM d WHERE dk=(SELECT DISTINCT fk FROM f WHERE fk=-1)",
+        "SELECT dk FROM d WHERE dk=(SELECT DISTINCT fk FROM f WHERE fk IS NULL)",
+        "SELECT dk,fv FROM d LEFT JOIN f ON dk=fk WHERE fv IS NULL AND dk=2",
+        "SELECT COUNT(*) FROM d a JOIN d b ON a.dk=b.dk AND a.dv<>b.dv",
+        "SELECT COUNT(*) FROM d WHERE NOT EXISTS (SELECT 1 FROM f WHERE f_date=d_date AND fv<>dv)",
+        "SELECT dv,SUM(CASE WHEN fv IS NULL THEN CAST(0 AS DECIMAL(38,2)) ELSE CAST(fv AS DECIMAL(38,2)) END),COUNT(*),AVG(fv) FROM f JOIN d ON fk=dk GROUP BY dv",
+        "WITH c AS (SELECT fk k,fv v,1 t FROM f UNION ALL SELECT dk,dv,2 FROM d) SELECT k FROM c WHERE (t=1 AND k=2) OR (t=2 AND v IS NULL) UNION ALL SELECT k FROM c WHERE t=2 AND k=1",
+    ];
+    for sql in queries {
+        compare_with_oracle(&local, &[&local, &tcp], sql).unwrap();
+    }
+    // Exercise the planner through SQL and both execution modes. Compare bags
+    // with the row interpreter on the bound input, before applying the rewrites.
+    for sql in [
+        "SELECT DISTINCT a.dk,a.d_date FROM d a JOIN d b ON a.dk=b.dk AND a.d_date=b.d_date AND a.dv<b.dv",
+        "SELECT DISTINCT a.dk,b.dv,a.dv FROM d a JOIN d b ON a.dk=b.dk AND a.dv>b.dv",
+        "SELECT x,y,z FROM (SELECT COUNT(*) AS x FROM f JOIN d ON fk=dk WHERE NOT (dv+0.01>0.04)) p CROSS JOIN (SELECT dk AS y FROM d) q CROSS JOIN (SELECT SUM(fv) AS z FROM f JOIN d ON fk=dk WHERE dv IS NULL) r",
+        "WITH c AS (SELECT dk AS k,dv FROM d) SELECT x FROM (SELECT k AS x FROM c WHERE k>0) q WHERE NOT(x=3) UNION ALL SELECT k FROM c WHERE k IS NULL",
+        "SELECT fk,dk FROM f RIGHT JOIN (SELECT dk FROM d WHERE dk IS NOT NULL) b ON fk=dk WHERE dk=1",
+        "SELECT v,r,s FROM (SELECT dv AS v,DENSE_RANK() OVER(ORDER BY dv NULLS FIRST) AS r,SUM(dk) OVER(ORDER BY dv NULLS FIRST) AS s FROM d) a WHERE r BETWEEN 1 AND 3",
+        "SELECT v,r,s FROM (SELECT dv AS v,RANK() OVER(ORDER BY dv NULLS FIRST) AS r,SUM(dk) OVER(ORDER BY dv NULLS FIRST ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) AS s FROM d) a WHERE r IN (1,3)",
+        "SELECT k FROM (SELECT a.dk AS k,b.dv+0.01 AS payload FROM d a JOIN d b ON a.dk=b.dk) q WHERE NOT EXISTS (SELECT 1 FROM f WHERE f.fk=q.k)",
+    ] {
+        compare_with_oracle(&local, &[&local, &tcp], sql).unwrap();
+    }
+    let cte = local
+        .fixture_query(queries.last().unwrap())
+        .unwrap()
+        .optimized_plan()
+        .unwrap();
+    assert_eq!(
+        local
+            .optimizer()
+            .optimize_with_stats(cte.clone(), Some(&local))
+            .unwrap(),
+        cte
+    );
+    let explain = |i: usize| local.fixture_query(queries[i]).unwrap().explain().unwrap();
+    assert!(explain(2).contains("Join (LeftAnti)"));
+    assert!(!explain(13).contains("Join (LeftAnti)"));
+    assert!(explain(4).contains("MIN("));
+    assert!(!explain(14).contains("MIN("));
+    assert!(explain(8).contains("HashAggExec (Partial): keys=[fk]"));
+    assert!(explain(16).contains("HashAggExec (Partial): keys=[fk]"));
+    let grouping = explain(9);
+    assert!(grouping.find("ExpandExec").unwrap() < grouping.find("HashAggExec (Partial)").unwrap());
+    assert!(local
+        .fixture_query(queries[15])
+        .unwrap()
+        .explain_analyze()
+        .unwrap()
+        .contains("build scan filtered=true"));
+    let plan = local
+        .fixture_query(queries[0])
+        .unwrap()
+        .optimized_plan()
+        .unwrap();
+    assert_eq!(
+        local
+            .optimizer()
+            .optimize_with_stats(plan.clone(), Some(&local))
+            .unwrap(),
+        plan
+    );
+    assert!(plan.display_tree().contains("projection=[fk]"));
+    let dims="SELECT group_a,group_b,SUM(fv) FROM (SELECT x.dv+0.01 AS group_a,y.d_date AS group_b,f.fv FROM f JOIN d x ON f.fk=x.dk JOIN d y ON f.fk=y.dk) q GROUP BY group_a,group_b";
+    let explanation = local.fixture_query(dims).unwrap().explain().unwrap();
+    assert!(
+        explanation.contains("HashAggExec (Partial)"),
+        "{explanation}"
+    );
+    compare_with_oracle(&local, &[&local, &tcp], dims).unwrap();
+    // Both dimensions are selective here. Keep the partial above their filters,
+    // even if reordering collects them into a single dimension-side join.
+    let filtered_dims = "SELECT x.dv,y.d_date,SUM(f.fv) FROM f
+        JOIN d x ON f.fk=x.dk JOIN d y ON f.fk=y.dk
+        WHERE x.dv IS NOT NULL AND y.d_date IS NOT NULL GROUP BY x.dv,y.d_date";
+    let frame = local.fixture_query(filtered_dims).unwrap();
+    let explanation = frame.explain().unwrap();
+    assert!(
+        !explanation.contains("HashAggExec (Partial): keys=[fk]"),
+        "{explanation}"
+    );
+    compare_with_oracle(&local, &[&local, &tcp], filtered_dims).unwrap();
+    let union="SELECT COUNT(*) FROM (SELECT fk AS k FROM f UNION ALL SELECT dk AS other FROM d) u JOIN (SELECT dk AS selected FROM d WHERE dv IS NULL) pick ON u.k=pick.selected";
+    let profile = local
+        .fixture_query(union)
+        .unwrap()
+        .explain_analyze()
+        .unwrap();
+    for name in [
+        "MorselScanExec (f) [runtime filters: fk exact",
+        "MorselScanExec (d) [runtime filters: dk exact",
+    ] {
+        assert!(profile.contains(name), "{profile}");
+    }
+    compare_with_oracle(&local, &[&local, &tcp], union).unwrap();
+    // DISTINCT suppresses duplicate branches (including NULL), but an enclosing
+    // UNION ALL must retain duplicates from each operand.
+    for sql in [
+        "SELECT fk k FROM f UNION SELECT dk FROM d UNION SELECT fk FROM f",
+        "SELECT fk k FROM f UNION SELECT dk FROM d UNION ALL SELECT fk FROM f",
+        "SELECT DISTINCT k FROM (SELECT DISTINCT fk k FROM f UNION ALL SELECT dk FROM d) x",
+        "SELECT k FROM (SELECT fk k FROM f GROUP BY fk UNION ALL SELECT dk FROM d) x GROUP BY k",
+    ] {
+        compare_with_oracle(&local, &[&local, &tcp], sql).unwrap();
+    }
+    let cancellation = "SELECT SUM(x),AVG(x) FROM (SELECT f_wide x FROM f WHERE fk=5 UNION ALL SELECT -f_wide x FROM f WHERE fk=5) s";
+    for ctx in [&local, &tcp] {
+        assert_eq!(
+            collect_formatted(ctx, cancellation),
+            normalize_rows(vec![vec![
+                ScalarValue::Decimal128(0, 38, 0),
+                ScalarValue::Float64(0.)
+            ]])
+        );
+    }
+    let wide_join = "SELECT dv,SUM(f_wide),COUNT(*) FROM f JOIN d ON fk=dk GROUP BY dv";
+    assert!(local
+        .fixture_query(wide_join)
+        .unwrap()
+        .explain()
+        .unwrap()
+        .contains("HashAggExec (Partial): keys=[fk]"));
+    for ctx in [&local, &tcp] {
+        let rows = collect_formatted(ctx, wide_join);
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|r| r[1] == r[2]));
+        assert!(ctx
+            .fixture_query("SELECT SUM(f_wide) FROM f")
+            .unwrap()
+            .collect()
+            .unwrap_err()
+            .message
+            .contains("overflow"));
+        assert!(ctx
+            .fixture_query("SELECT fk,fv,SUM(f_wide) FROM f GROUP BY ROLLUP(fk,fv)")
+            .unwrap()
+            .collect()
+            .unwrap_err()
+            .message
+            .contains("overflow"));
+        let err = ctx
+            .fixture_query("SELECT dk FROM d WHERE dk=(SELECT fk FROM f WHERE fk=2)")
+            .unwrap()
+            .collect()
+            .unwrap_err();
+        assert!(err.message.contains("more than one row"), "{err}");
+    }
+}
+
+#[test]
+fn decimal_scans_windows_rollups_and_join_reductions_match_on_two_workers() {
+    let config = ExecutionConfig::default().with_num_drivers(2);
+    let mut oracle = SessionContext::with_config(config.clone());
+    let mut local = SessionContext::with_config(config.clone());
+    let dir = TestDir::new("decimal_rollup");
+    let types = [
+        DataType::Int32,
+        DataType::Int64,
+        DataType::Decimal(6, 2),
+        DataType::Decimal(14, 2),
+        DataType::Decimal(38, 2),
+    ];
+    let names = ["id", "k", "small_amt", "medium_amt", "large_amt"];
+    let schema = Schema::new(
+        names
+            .iter()
+            .zip(&types)
+            .map(|(&name, ty)| Field::new(name, ty.clone(), true))
+            .collect(),
+    );
+    let cols = types
+        .iter()
+        .enumerate()
+        .map(|(pos, ty)| {
+            let values = (0..97)
+                .map(|i| {
+                    if pos > 0 && i % (pos + 3) == 0 {
+                        return ScalarValue::Null(ty.clone());
+                    }
+                    match ty {
+                        DataType::Int32 => ScalarValue::Int32(i as i32),
+                        DataType::Int64 => ScalarValue::Int64((i % 11) as i64),
+                        DataType::Decimal(p, s) => {
+                            ScalarValue::Decimal128(((i % 13) as i128 - 6) * 25, *p, *s)
+                        }
+                        _ => unreachable!(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            Arc::new(Vector::from_scalars(ty, &values).unwrap())
+        })
+        .collect();
+    let batch = RowVector::new(Arc::new(schema.clone()), cols).unwrap();
+    let paths = (0..2)
+        .map(|i| {
+            let path = dir.join(format!("part-{i}.parquet"));
+            let rows = (i..batch.num_rows)
+                .step_by(2)
+                .map(|r| r as u32)
+                .collect::<Vec<_>>();
+            write_parquet_file(&path, &schema, &[batch.take(&rows)], 17).unwrap();
+            path
+        })
+        .collect();
+    oracle.register_memory("t", schema, vec![batch]);
+    local.register_parquet("t", paths).unwrap();
+    let workers = TestWorkerCluster::with_storage(4, &config, &goose_io::io_storage_provider());
+    let tcp = tcp_with_catalog(&local, &workers, 2);
+    let four = tcp_with_catalog(&local, &workers, 4);
+    let rollup="SELECT k,small_amt,GROUPING(k,small_amt) AS gid,SUM(large_amt) AS total,COUNT(*) AS n,AVG(medium_amt) AS av,MIN(small_amt) AS lo,MAX(large_amt) AS hi FROM t";
+    let mut queries=vec![
+        "SELECT id,large_amt FROM t WHERE small_amt BETWEEN -0.75 AND 1.00 AND medium_amt IN (0.25,-0.50)".to_owned(),
+        "SELECT k,COUNT(DISTINCT CAST(k AS INT)),COUNT(DISTINCT k),COUNT(DISTINCT medium_amt) FROM t GROUP BY k".to_owned(),
+        "SELECT id, RANK() OVER(PARTITION BY k ORDER BY medium_amt DESC NULLS FIRST), DENSE_RANK() OVER(PARTITION BY k ORDER BY medium_amt DESC NULLS FIRST), SUM(large_amt) OVER(PARTITION BY k ORDER BY medium_amt DESC NULLS FIRST) FROM t".to_owned(),
+        "SELECT id, ROW_NUMBER() OVER(PARTITION BY k ORDER BY id), AVG(medium_amt) OVER(PARTITION BY k ORDER BY id ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING), MIN(small_amt) OVER(PARTITION BY k ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 PRECEDING), COUNT(k) OVER(PARTITION BY k ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM t".to_owned(),
+        "SELECT a.id,b.id FROM t a LEFT JOIN t b ON a.id=b.k WHERE b.medium_amt>0.01".to_owned(),
+        "SELECT a.id,b.id FROM t a FULL JOIN t b ON a.id=b.k WHERE a.k IS NULL OR b.medium_amt>0.01".to_owned(),
+        "SELECT a.id,b.id FROM t a FULL JOIN t b ON a.id=b.k INNER JOIN t c ON c.id=b.id WHERE c.id<7".to_owned(),
+    ];
+    for sql in [
+        "SELECT x,y,z FROM (SELECT COUNT(*) x FROM t WHERE k IS NULL) a CROSS JOIN (SELECT COUNT(DISTINCT small_amt) y,SUM(1/id) z FROM t WHERE id>0) b",
+        "SELECT x,y,z FROM (SELECT COUNT(*) x FROM t WHERE id<0) a CROSS JOIN (SELECT COUNT(DISTINCT small_amt) y,SUM(1/id) z FROM t WHERE id<0) b",
+        "SELECT a.c,b.c FROM (SELECT COUNT(*) c FROM t WHERE id<3) a CROSS JOIN (SELECT COUNT(*) c FROM t WHERE id>8) b",
+        "SELECT id,small_amt,medium_amt,large_amt,r FROM (SELECT t.*,RANK() OVER (PARTITION BY k ORDER BY small_amt) r FROM t) q WHERE r<=1",
+        "SELECT x FROM (SELECT k x FROM t UNION ALL SELECT CAST(id AS BIGINT) z FROM t) u JOIN (SELECT k kk FROM t WHERE id<3) d ON x=kk",
+        "SELECT id,small_amt FROM t WHERE small_amt IS NULL OR (large_amt IS NOT NULL AND k IS NULL)",
+    ] {queries.push(sql.into());}
+    let fused="SELECT x,y FROM (SELECT COUNT(*) x FROM t WHERE id<3) a CROSS JOIN (SELECT COUNT(DISTINCT k) y FROM t WHERE id>3) b";
+    assert_eq!(
+        local
+            .fixture_query(fused)
+            .unwrap()
+            .optimized_plan()
+            .unwrap()
+            .display_tree()
+            .matches("TableScan: t")
+            .count(),
+        1
+    );
+    queries.push(fused.into());
+    for filter in ["", " WHERE id<0"] {
+        let sql = format!("{rollup}{filter} GROUP BY ROLLUP(k,small_amt)");
+        assert!(local
+            .fixture_query(&sql)
+            .unwrap()
+            .explain()
+            .unwrap()
+            .contains("HashAggExec (Rollup)"));
+        for ctx in [&tcp, &four] {
+            let tree = ctx.fixture_query(&sql).unwrap().explain().unwrap();
+            assert!(
+                tree.contains("HashAggExec (RollupPartial)")
+                    && tree.contains("ShuffleExchangeExec: Hash")
+                    && !tree.contains("ShuffleExchangeExec: Single"),
+                "{tree}"
+            );
+            assert_eq!(
+                collect_formatted(ctx, &sql),
+                collect_formatted(&local, &sql)
+            );
+        }
+        queries.push(format!(
+            "SELECT gid,n FROM ({sql}) u UNION ALL SELECT gid,n FROM ({sql}) v"
+        ));
+        queries.push(sql);
+        let short = format!(
+            "SELECT k,GROUPING(k),COUNT(*),SUM(large_amt) FROM t{filter} GROUP BY ROLLUP(k)"
+        );
+        assert!(local
+            .fixture_query(&short)
+            .unwrap()
+            .explain()
+            .unwrap()
+            .contains("HashAggExec (Rollup)"));
+        queries.push(short);
+    }
+    for exists in ["EXISTS", "NOT EXISTS"] {
+        queries.push(format!("SELECT kept.x,dim.z FROM (SELECT a.id x FROM t a WHERE {exists}(SELECT 1 FROM t b WHERE a.id=b.k AND a.small_amt<>b.medium_amt)) kept JOIN (SELECT c.k z FROM t c WHERE c.id<8) dim ON kept.x=dim.z"));
+    }
+    for sql in queries {
+        compare_with_oracle(&oracle, &[&local, &tcp], &sql).unwrap();
+    }
+    let deviation="SELECT k,GROUPING(k),STDDEV_SAMP(id),AVG(id),AVG(medium_amt),SUM(large_amt) FROM t WHERE id<=2 GROUP BY ROLLUP(k)";
+    assert!(local
+        .fixture_query(deviation)
+        .unwrap()
+        .explain()
+        .unwrap()
+        .contains("HashAggExec (Rollup)"));
+    compare_with_oracle(&oracle, &[&local, &tcp, &four], deviation).unwrap();
+    for ctx in [&local, &tcp] {
+        let rows = collect_formatted(
+            ctx,
+            "SELECT SUM(NULL) OVER(), AVG(NULL) OVER(), COUNT(NULL) OVER() FROM t",
+        );
+        assert_eq!(rows, vec![vec!["NULL", "NULL", "0"]; 97]);
+    }
+}
+
+#[test]
+fn typed_groups_frames_cases_and_membership_match_on_two_workers() {
+    use DataType::*;
+    let config = ExecutionConfig::default().with_num_drivers(2);
+    let mut local = SessionContext::with_config(config.clone());
+    let fields = [
+        ("id", Int32),
+        ("k", Int32),
+        ("flag", Boolean),
+        ("day", Date32),
+        ("ts", TimestampMicros),
+        ("name", Utf8),
+        ("single_val", Float32),
+        ("double_val", Float64),
+        ("amt", Decimal(38, 0)),
+    ];
+    let schema = Schema::new(
+        fields
+            .iter()
+            .map(|(n, t)| Field::new(*n, t.clone(), true))
+            .collect(),
+    );
+    let mut batches = vec![];
+    for pass in 0..3 {
+        let cols = fields
+            .iter()
+            .enumerate()
+            .map(|(c, (_, t))| {
+                let vals = (0..5003)
+                    .map(|k| {
+                        let id = pass * 5003 + k;
+                        if c >= 2 && id % 23 == 0 {
+                            return ScalarValue::Null(t.clone());
+                        }
+                        match c {
+                            0 => ScalarValue::Int32(id),
+                            1 => ScalarValue::Int32(k),
+                            2 => ScalarValue::Boolean(k % 2 == 0),
+                            3 => ScalarValue::Date32(k % 5 - 2),
+                            4 => ScalarValue::TimestampMicros(i64::from(k % 7 - 3)),
+                            5 => ScalarValue::Utf8(
+                                ["longer than an inline string", "second", ""][k as usize % 3]
+                                    .into(),
+                            ),
+                            6 => ScalarValue::Float32(
+                                [0., -0., f32::NAN, f32::from_bits(0x7f800001), -1.]
+                                    [id as usize % 5],
+                            ),
+                            7 => ScalarValue::Float64(
+                                [0., -0., f64::NAN, f64::from_bits(0x7ff0000000000001), -1.]
+                                    [id as usize % 5],
+                            ),
+                            _ => ScalarValue::Decimal128(
+                                [1, -1, 1, -1][id as usize % 4] * (10i128.pow(38) - 1),
+                                38,
+                                0,
+                            ),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                Arc::new(Vector::from_scalars(t, &vals).unwrap())
+            })
+            .collect();
+        batches.push(RowVector::new(Arc::new(schema.clone()), cols).unwrap());
+    }
+    local.register_memory(
+        "dim",
+        schema.clone(),
+        vec![batches[0].take(&[1, 4, 11, 23])],
+    );
+    local.register_memory("facts", schema, batches);
+    let workers = TestWorkerCluster::start(2, &config);
+    let tcp = tcp_with_catalog(&local, &workers, 2);
+    for sql in [
+        "SELECT k,day,COUNT(*) FROM facts GROUP BY k,day",
+        "SELECT k,ts,flag,COUNT(*) FROM facts GROUP BY k,ts,flag",
+        "SELECT flag,COUNT(DISTINCT name),COUNT(DISTINCT flag),COUNT(DISTINCT single_val),COUNT(DISTINCT double_val) FROM facts GROUP BY flag",
+        "SELECT id, MIN(name) OVER(ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), MAX(day) OVER(ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), MIN(flag) OVER(ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING), MAX(k) OVER(ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM dim",
+        "SELECT id,CASE k WHEN 1 THEN name WHEN 4 THEN 'four' ELSE 'other' END,CASE WHEN k=1 THEN 0 WHEN k<>4 THEN 1/(k-4) ELSE k END FROM dim",
+        "SELECT d.id FROM dim d WHERE EXISTS(SELECT 1 FROM facts f WHERE f.name=d.name AND f.ts=d.ts)",
+        "SELECT d.id FROM dim d WHERE NOT EXISTS(SELECT 1 FROM facts f WHERE f.name=d.name AND f.ts=d.ts)",
+    ] {
+        compare_with_oracle(&local, &[&local, &tcp], sql).unwrap();
+    }
+    let sql="SELECT SUM(amt) OVER(ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM facts WHERE id BETWEEN 1 AND 5 ORDER BY id";
+    let max = (10i128.pow(38) - 1).to_string();
+    let mut expected = vec![vec![format!("-{max}")]];
+    expected.extend(vec![vec!["0".to_string()]; 4]);
+    expected.sort();
+    for ctx in [&local, &tcp] {
+        assert_eq!(collect_formatted(ctx, sql), expected);
+    }
+}
+
+#[test]
+fn grouped_approx_distinct_preserves_explicit_precision_over_tcp_and_raw_spill() {
+    let dir = TestDir::new("approx_distinct_precision");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("bucket", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let cardinality = 12_000i64;
+    let buckets = (0..4 * cardinality)
+        .map(|row| ScalarValue::Int64(row % 4))
+        .collect::<Vec<_>>();
+    let values = (0..4 * cardinality)
+        .map(|row| ScalarValue::Int64(row / 4))
+        .collect::<Vec<_>>();
+    let columns = [&buckets, &values]
+        .map(|values| Arc::new(Vector::from_scalars(&DataType::Int64, values).unwrap()));
+    let batch = RowVector::new(schema.clone(), columns.into()).unwrap();
+    let rows_per_file = batch.num_rows / 2;
+    let paths = (0..2)
+        .map(|split| {
+            let path = dir.join(format!("values-{split}.parquet"));
+            let batch = batch.slice(split * rows_per_file, rows_per_file);
+            write_parquet_file(&path, &schema, &[batch], 512).unwrap();
+            path
+        })
+        .collect::<Vec<_>>();
+
+    let config = ExecutionConfig::default().with_num_drivers(1);
+    let mut local = SessionContext::with_config(config.clone());
+    local.register_parquet("t", paths.clone()).unwrap();
+    let agg = "SELECT bucket, APPROX_DISTINCT(value, 0.0040625) FROM t GROUP BY bucket";
+    let expected = collect_formatted(&local, agg);
+    assert_eq!(expected.len(), 4);
+    for row in &expected {
+        let estimate = row[1].parse::<i64>().unwrap();
+        assert!((estimate - cardinality).abs() <= cardinality / 50);
+    }
+
+    let workers = TestWorkerCluster::with_storage(2, &config, &goose_io::io_storage_provider());
+    let mut tcp = SessionContext::with_config(config.clone().with_execution_mode(
+        ExecutionMode::DistributedTcp {
+            worker_addrs: workers.addresses(),
+        },
+    ));
+    tcp.register_parquet("t", paths.clone()).unwrap();
+    let frame = tcp.fixture_query(agg).unwrap();
+    assert!(frame.explain().unwrap().contains("HashAggExec (Partial)"));
+    let actual = collect_formatted(&tcp, agg);
+    assert_eq!(actual.len(), expected.len());
+    for (tcp_row, local_row) in actual.iter().zip(&expected) {
+        assert_eq!(tcp_row[0], local_row[0]);
+        let estimate = tcp_row[1].parse::<i64>().unwrap();
+        assert!((estimate - cardinality).abs() <= cardinality / 50);
+    }
+
+    // Overlapping distinct values and filtered samples must merge exactly across scan drivers.
+    let mixed_parallel = "SELECT bucket, COUNT(DISTINCT value % 37),
+                                  MEDIAN(value) FILTER (WHERE value % 3 = 1)
+                           FROM t GROUP BY bucket";
+    let mut parallel = SessionContext::with_config(
+        config
+            .clone()
+            .with_num_drivers(4)
+            .with_memory_limit_bytes(Some(32 * 1024 * 1024)),
+    )
+    .with_spill_dir(dir.join("roomy"));
+    parallel.register_parquet("t", paths.clone()).unwrap();
+    let frame = parallel.fixture_query(mixed_parallel).unwrap();
+    let (batches, profile) = frame.collect_with_profile().unwrap();
+    assert_eq!(profile.aggregate_spilled_bytes(), 0);
+    let rows = concat_batches_to_rows(Arc::new(frame.schema()), &batches).unwrap();
+    assert_eq!(
+        normalize_rows(rows),
+        collect_formatted(&local, mixed_parallel)
+    );
+
+    let mut spilled = SessionContext::with_config(config.with_memory_limit_bytes(Some(512 * 1024)))
+        .with_spill_dir(dir.join("spill"));
+    spilled.register_parquet("t", paths).unwrap();
+    let mixed = "SELECT bucket, APPROX_DISTINCT(value, 0.0040625), COUNT(DISTINCT value)
+                 FROM t GROUP BY bucket";
+    let frame = spilled.fixture_query(mixed).unwrap();
+    let (batches, profile) = frame.collect_with_profile().unwrap();
+    assert!(profile.aggregate_spilled_bytes() > 0);
+    let rows = concat_batches_to_rows(Arc::new(frame.schema()), &batches).unwrap();
+    let actual = normalize_rows(rows);
+    let expected = expected
+        .into_iter()
+        .map(|mut row| {
+            row.push(cardinality.to_string());
+            row
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn distributed_rollup_finalizes_wide_decimal_only_after_merging_workers() {
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+    let mut local = SessionContext::with_config(cfg.clone());
+    let decimal = DataType::Decimal(38, 0);
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", decimal.clone(), false),
+    ]);
+    let max = 10i128.pow(38) - 1;
+    // Each key in an input batch has a signed sum beyond i128, but all output groups cancel.
+    let batches = [1, -1, 1, -1]
+        .into_iter()
+        .map(|sign| {
+            let keys = [
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(1),
+            ];
+            let vals = vec![ScalarValue::Decimal128(sign * max, 38, 0); 4];
+            row_batch(&schema, &[keys.to_vec(), vals])
+        })
+        .collect();
+    local.register_memory("t", schema, batches);
+    let workers = TestWorkerCluster::start(4, &cfg);
+    let sql = "SELECT k,GROUPING(k),SUM(v),AVG(v),COUNT(*) FROM t GROUP BY ROLLUP(k)";
+    let good = collect_formatted(&local, sql);
+    assert_eq!(good.len(), 3);
+    let bad = "SELECT k,SUM(v) FROM t WHERE v>0 GROUP BY ROLLUP(k)";
+    assert!(local.fixture_query(bad).unwrap().collect().is_err());
+    for w in [2, 4] {
+        let tcp = tcp_with_catalog(&local, &workers, w);
+        assert!(tcp
+            .fixture_query(sql)
+            .unwrap()
+            .explain()
+            .unwrap()
+            .contains("HashAggExec (RollupPartial)"));
+        assert_eq!(collect_formatted(&tcp, sql), good);
+        assert!(tcp.fixture_query(bad).unwrap().collect().is_err());
+        assert_eq!(collect_formatted(&tcp, sql), good);
+    }
+}
+
+#[test]
+fn shared_distributed_sink_keeps_its_root_and_writes_all_shards() {
+    let dir = TestDir::new("cte_inlining_distributed");
+    let mut ctx = SessionContext::with_config(
+        ExecutionConfig::default()
+            .with_num_drivers(2)
+            .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 2 }),
+    );
+    let items = dir.join("items.parquet");
+    let seed = format!(
+        "COPY (SELECT * FROM (VALUES (1,10),(2,20),(3,30)) t(id,val)) TO '{}' (FORMAT PARQUET)",
+        items.display()
+    );
+    SessionContext::new()
+        .fixture_query(&seed)
+        .unwrap()
+        .collect()
+        .unwrap();
+    ctx.register_parquet("items", vec![items]).unwrap();
+    let path = dir.join("copied.parquet");
+    let copy=format!("COPY (WITH c AS (SELECT id,val FROM items) SELECT * FROM c UNION ALL SELECT * FROM c) TO '{}' (FORMAT PARQUET)",path.display());
+    let frame = ctx.fixture_query(&copy).unwrap();
+    assert!(matches!(
+        frame.optimized_plan().unwrap(),
+        goose_ir::LogicalPlan::Sink { .. }
+    ));
+    frame.collect().unwrap();
+    ctx.register_parquet("copied", vec![path]).unwrap();
+    assert_eq!(
+        collect_formatted(&ctx, "SELECT id, val FROM copied ORDER BY id"),
+        [
+            ["1", "10"],
+            ["1", "10"],
+            ["2", "20"],
+            ["2", "20"],
+            ["3", "30"],
+            ["3", "30"]
+        ]
+    );
+}
+
+fn join_domain_catalog(cfg: ExecutionConfig) -> SessionContext {
+    let mut local = SessionContext::with_config(cfg);
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let ints = |xs: Vec<i64>| xs.into_iter().map(ScalarValue::Int64).collect::<Vec<_>>();
+    let mut dim = ints((0..32).collect());
+    dim.extend([ScalarValue::Int64(2048), ScalarValue::Null(DataType::Int64)]);
+    let dim_vals = ints((0..34).map(|v| i64::from(v == 1 || v >= 32)).collect());
+    let dim = row_batch(&schema, &[dim, dim_vals]);
+    let fact = row_batch(
+        &schema,
+        &[
+            ints((0..16384).map(|v| v % 2048).collect()),
+            ints((0..16384).map(|v| v % 2048).collect()),
+        ],
+    );
+    local.register_memory("dim", schema.clone(), vec![dim]);
+    local.register_memory("fact", schema, vec![fact]);
+    local
+}
+
+#[test]
+fn committed_groups_prune_partial_input_without_hiding_errors_or_unmatched_rows() {
+    let cfg = ExecutionConfig {
+        broadcast_threshold_bytes: 0,
+        ..ExecutionConfig::default().with_num_drivers(2)
+    };
+    let local = join_domain_catalog(cfg.clone());
+    let workers = TestWorkerCluster::start(2, &cfg);
+    let tcp = tcp_with_catalog(&local, &workers, 2);
+    let sql = "SELECT d.k, g.m FROM dim d LEFT JOIN
+        (SELECT k, MAX(v) AS m FROM fact GROUP BY k) g ON d.k=g.k
+        WHERE d.v=1 ORDER BY d.k";
+    let wanted = collect_formatted(&local, sql);
+    let frame = tcp.fixture_query(sql).unwrap();
+    let (batches, profile) = frame.collect_with_profile().unwrap();
+    assert_eq!(
+        format_rows(concat_batches_to_rows(Arc::new(frame.schema()), &batches).unwrap()),
+        wanted
+    );
+    assert!(
+        profile
+            .exchange_profiles
+            .values()
+            .any(|n| n.operator.contains("HashAggExec (Partial)") && n.metrics.rows_in == 8),
+        "{:?}",
+        profile.exchange_profiles
+    );
+    let bad = sql.replace("MAX(v)", "MAX(1 / v)");
+    assert!(tcp.fixture_query(&bad).unwrap().collect().is_err());
+}
+
+#[test]
+fn committed_broadcast_filters_only_eligible_earlier_probe_stages() {
+    use goose_exec::PhysicalPlan;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::BinaryOp;
+    use goose_ir::JoinType;
+    use goose_ir::Partitioning;
+    use goose_ir::TableScanSpec;
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+    let local = join_domain_catalog(cfg.clone());
+    let workers = TestWorkerCluster::start(2, &cfg);
+    let tcp = tcp_with_catalog(&local, &workers, 2);
+    let schema = local.catalog()["fact"].schema().clone();
+    let scan = |name| TableScanSpec::new(name, schema.clone());
+    let dim = PhysicalPlan::Filter {
+        predicate: binary(col("v"), BinaryOp::Eq, lit(1i64)),
+        input: Box::new(PhysicalPlan::Scan { spec: scan("dim") }),
+    };
+    let exchanged = |input, partitioning| {
+        Box::new(PhysicalPlan::Exchange {
+            input: Box::new(input),
+            partitioning,
+        })
+    };
+    for (kind, wanted, scanned) in [
+        (JoinType::LeftSemi, 8, 8),
+        (JoinType::LeftAnti, 16376, 16384),
+    ] {
+        let plan = PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::HashJoin {
+                build_side: Default::default(),
+                left: exchanged(
+                    PhysicalPlan::Scan { spec: scan("fact") },
+                    Partitioning::RoundRobin(2),
+                ),
+                right: exchanged(dim.clone(), Partitioning::Broadcast),
+                join_type: kind,
+                on: vec![(col("k"), col("k"))],
+                null_equals_null: vec![],
+                filter: None,
+                schema: schema.clone(),
+                output_projection: None,
+            }),
+            partitioning: Partitioning::Single,
+        };
+        let (rows, profile) =
+            goose_exec::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
+        assert_eq!(
+            rows.iter().map(RowVector::active_rows).sum::<usize>(),
+            wanted
+        );
+        assert!(
+            profile
+                .exchange_profiles
+                .values()
+                .any(|n| (n.operator.contains("ScanExec (fact)")
+                    || n.children
+                        .iter()
+                        .any(|c| c.operator.contains("ScanExec (fact)")))
+                    && n.metrics.rows_out == scanned),
+            "{:?}",
+            profile.exchange_profiles
+        );
+    }
+}
+
+#[test]
+fn small_probe_prunes_nested_broadcast_build_without_losing_unmatched_rows() {
+    use goose_exec::PhysicalPlan;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::BinaryOp;
+    use goose_ir::JoinType;
+    use goose_ir::Partitioning;
+    use goose_ir::TableScanSpec;
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    cfg.aqe_target_stage_bytes_per_worker = 1024;
+    let local = join_domain_catalog(cfg.clone());
+    let workers = TestWorkerCluster::start(2, &cfg);
+    let tcp = tcp_with_catalog(&local, &workers, 2);
+    let schema = local.catalog()["fact"].schema().clone();
+    let scan = |name| PhysicalPlan::Scan {
+        spec: TableScanSpec::new(name, schema.clone()),
+    };
+    let exchange = |input, partitioning| {
+        Box::new(PhysicalPlan::Exchange {
+            input: Box::new(input),
+            partitioning,
+        })
+    };
+    let probe = PhysicalPlan::Filter {
+        input: Box::new(scan("dim")),
+        predicate: binary(col("v"), BinaryOp::Eq, lit(1i64)),
+    };
+    let build = exchange(scan("fact"), Partitioning::Hash(vec![col("k")], 2));
+    let fallible_probe = PhysicalPlan::Project {
+        input: Box::new(probe.clone()),
+        exprs: vec![col("k"), binary(col("v"), BinaryOp::Div, col("v"))],
+        schema: schema.clone(),
+    };
+    for (kind, probe, expected, shuffled) in [
+        (JoinType::LeftSemi, &probe, vec![vec!["1", "1"]], 8),
+        (
+            JoinType::LeftAnti,
+            &probe,
+            vec![vec!["2048", "1"], vec!["NULL", "1"]],
+            8,
+        ),
+        (
+            JoinType::LeftSemi,
+            &fallible_probe,
+            vec![vec!["1", "1"]],
+            16384,
+        ),
+    ] {
+        let plan = PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(probe.clone()),
+            right: exchange(*build.clone(), Partitioning::Broadcast),
+            on: vec![(col("k"), col("k"))],
+            null_equals_null: vec![],
+            join_type: kind,
+            filter: None,
+            output_projection: None,
+            schema: schema.clone(),
+        };
+        let (batches, profile) =
+            goose_exec::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
+        let mut values =
+            format_rows(concat_batches_to_rows(Arc::new(schema.clone()), &batches).unwrap());
+        values.sort();
+        assert_eq!(values, expected);
+        assert!(
+            profile
+                .exchange_profiles
+                .values()
+                .any(|p| (p.operator.contains("ScanExec (fact)")
+                    || p.children
+                        .iter()
+                        .any(|node| node.operator.contains("ScanExec (fact)")))
+                    && p.metrics.rows_out == shuffled),
+            "{:?}",
+            profile.exchange_profiles
+        );
+    }
+}
+
+#[test]
+fn reduced_partitioned_inputs_prune_the_peer_before_shuffle() {
+    use goose_exec::PhysicalPlan;
+    use goose_ir::binary;
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::BinaryOp;
+    use goose_ir::JoinType;
+    use goose_ir::Partitioning;
+    use goose_ir::TableScanSpec;
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    cfg.aqe_target_stage_bytes_per_worker = 1024;
+    let mut local = join_domain_catalog(cfg.clone());
+    let schema = local.catalog()["fact"].schema().clone();
+    let keys: Vec<_> = (0..8192).map(ScalarValue::Int64).collect();
+    local.register_memory(
+        "peer",
+        schema.clone(),
+        vec![row_batch(&schema, &[keys.clone(), keys])],
+    );
+    local.register_memory(
+        "keys",
+        schema.clone(),
+        vec![row_batch(
+            &schema,
+            &[
+                vec![ScalarValue::Int64(100), ScalarValue::Int64(1025)],
+                vec![ScalarValue::Int64(1), ScalarValue::Int64(1)],
+            ],
+        )],
+    );
+    let workers = TestWorkerCluster::start(2, &cfg);
+    let tcp = tcp_with_catalog(&local, &workers, 2);
+    let scan = |name| PhysicalPlan::Scan {
+        spec: TableScanSpec::new(name, schema.clone()),
+    };
+    let hash = |p| PhysicalPlan::Exchange {
+        input: Box::new(p),
+        partitioning: Partitioning::Hash(vec![col("k")], 2),
+    };
+    let join = |left, right| PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(left),
+        right: Box::new(right),
+        on: vec![(col("k"), col("k"))],
+        null_equals_null: vec![],
+        join_type: JoinType::Inner,
+        filter: None,
+        output_projection: Some((vec![0], vec![1])),
+        schema: schema.clone(),
+    };
+    for reduced_left in [true, false] {
+        let reduced = PhysicalPlan::Filter {
+            input: Box::new(hash(scan("dim"))),
+            predicate: binary(col("v"), BinaryOp::Eq, lit(1i64)),
+        };
+        let target = hash(scan("fact"));
+        let (left, right) = if reduced_left {
+            (reduced, target)
+        } else {
+            (target, reduced)
+        };
+        let plan = join(left, right);
+        for threshold in [0, 16 << 20] {
+            let mut config = tcp.config().clone();
+            config.aqe_broadcast_join_threshold_bytes = threshold;
+            let (rows, profile) =
+                goose_exec::Coordinator::execute(&plan, &config, tcp.catalog()).unwrap();
+            let values = concat_batches_to_rows(Arc::new(schema.clone()), &rows).unwrap();
+            assert_eq!(format_rows(values), vec![vec!["1", "1"]; 8]);
+            // One stage scatters the dimension, one publishes its filtered keys.
+            // Only the committed small broadcast can elide the fact exchange.
+            assert_eq!(
+                profile.exchange_profiles.len(),
+                if reduced_left || threshold == 0 { 3 } else { 2 }
+            );
+        }
+    }
+
+    // The cold nested estimate is half the peer. Its required probe exchange
+    // actually emits sixteen rows across just two peer keys.
+    let dimension = PhysicalPlan::Filter {
+        input: Box::new(scan("keys")),
+        predicate: binary(col("v"), BinaryOp::Eq, lit(1i64)),
+    };
+    let nested = join(hash(scan("fact")), hash(dimension));
+    let plan = join(hash(nested), hash(scan("peer")));
+    let mut config = tcp.config().clone();
+    config.aqe_broadcast_join_threshold_bytes = 0;
+    let (rows, profile) = goose_exec::Coordinator::execute(&plan, &config, tcp.catalog()).unwrap();
+    let values = format_rows(concat_batches_to_rows(Arc::new(schema), &rows).unwrap());
+    assert_eq!(values.len(), 16);
+    for key in ["100", "1025"] {
+        assert_eq!(values.iter().filter(|row| **row == [key, key]).count(), 8);
+    }
+    assert!(
+        profile
+            .exchange_profiles
+            .values()
+            .any(|node| (node.operator.contains("ScanExec (peer)")
+                || node
+                    .children
+                    .iter()
+                    .any(|c| c.operator.contains("ScanExec (peer)")))
+                && node.metrics.rows_out == 2),
+        "{:?}",
+        profile.exchange_profiles
+    );
+    assert_eq!(profile.exchange_profiles.len(), 4);
+}
+
+#[test]
+fn committed_scan_membership_prunes_the_next_shuffle_on_a_different_key() {
+    use goose_exec::PhysicalPlan;
+    use goose_ir::col;
+    use goose_ir::JoinType;
+    use goose_ir::Partitioning;
+    use goose_ir::ScanKeySet;
+    use goose_ir::TableScanSpec;
+    let mut cfg = ExecutionConfig::default().with_num_drivers(2);
+    cfg.pipeline_overlap_enabled = false;
+    cfg.aqe_broadcast_join_threshold_bytes = 0;
+    let mut local = join_domain_catalog(cfg.clone());
+    let schema = local.catalog()["fact"].schema().clone();
+    let dir = TestDir::new("committed_scan_membership");
+    let path = dir.join("lookup.parquet");
+    let keys = (0..16384).map(ScalarValue::Int64).collect();
+    let values = (2..16386).map(ScalarValue::Int64).collect();
+    write_parquet_file(&path, &schema, &[row_batch(&schema, &[keys, values])], 1024).unwrap();
+    local.register_parquet("lookup", vec![path]).unwrap();
+    let path = dir.join("fact.parquet");
+    let keys: Vec<_> = (0..16384).map(|v| ScalarValue::Int64(v % 2048)).collect();
+    write_parquet_file(
+        &path,
+        &schema,
+        &[row_batch(&schema, &[keys.clone(), keys])],
+        1024,
+    )
+    .unwrap();
+    local.register_parquet("fact", vec![path]).unwrap();
+    let workers = TestWorkerCluster::with_storage(2, &cfg, &goose_io::io_storage_provider());
+    let tcp = tcp_with_catalog(&local, &workers, 2);
+    let exchange = |spec, key| {
+        Box::new(PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::Scan { spec }),
+            partitioning: Partitioning::Hash(vec![col(key)], 2),
+        })
+    };
+    let mut lookup = TableScanSpec::new("lookup", schema.clone());
+    lookup.key_set = Some(Box::new(ScanKeySet {
+        slot: 0,
+        base: 0,
+        max: 257,
+        words: Arc::new(vec![2, 0, 0, 0, 2]),
+    }));
+    let join = |lookup| PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: exchange(lookup, "v"),
+        right: exchange(TableScanSpec::new("fact", schema.clone()), "k"),
+        on: vec![(col("v"), col("k"))],
+        null_equals_null: vec![],
+        join_type: JoinType::Inner,
+        filter: None,
+        output_projection: Some((vec![0, 1], vec![])),
+        schema: schema.clone(),
+    };
+    let plan = join(lookup);
+    let (batches, profile) =
+        goose_exec::Coordinator::execute(&plan, tcp.config(), tcp.catalog()).unwrap();
+    let mut rows = format_rows(concat_batches_to_rows(Arc::new(schema.clone()), &batches).unwrap());
+    rows.sort();
+    assert_eq!(
+        rows,
+        [vec![["1", "3"]; 8], vec![["257", "259"]; 8]].concat()
+    );
+    assert!(
+        profile
+            .exchange_profiles
+            .values()
+            .any(|p| (p.operator.contains("ScanExec (fact)")
+                || p.children
+                    .iter()
+                    .any(|n| n.operator.contains("ScanExec (fact)")))
+                && p.metrics.rows_out == 16),
+        "{:?}",
+        profile.exchange_profiles
+    );
+    let chain = |source| PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(join(TableScanSpec::new("lookup", schema.clone()))),
+        right: Box::new(PhysicalPlan::Exchange {
+            input: Box::new(source),
+            partitioning: Partitioning::Broadcast,
+        }),
+        on: vec![(col("k"), col("k"))],
+        null_equals_null: vec![],
+        join_type: JoinType::Inner,
+        filter: None,
+        output_projection: Some((vec![0, 1], vec![])),
+        schema: schema.clone(),
+    };
+    for (selected, count) in [(1i64, 8), (-1, 0)] {
+        let chain = chain(PhysicalPlan::Filter {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("dim", schema.clone()),
+            }),
+            predicate: goose_ir::binary(col("k"), goose_ir::BinaryOp::Eq, goose_ir::lit(selected)),
+        });
+        let (batches, profile) =
+            goose_exec::Coordinator::execute(&chain, tcp.config(), tcp.catalog()).unwrap();
+        assert_eq!(
+            batches.iter().map(RowVector::active_rows).sum::<usize>(),
+            count
+        );
+        assert!(
+            profile.exchange_profiles.values().any(|node| (node
+                .operator
+                .contains("ScanExec (fact)")
+                || node
+                    .children
+                    .iter()
+                    .any(|c| c.operator.contains("ScanExec (fact)")))
+                && node.metrics.rows_out == count as u64),
+            "{:?}",
+            profile.exchange_profiles
+        );
+    }
+    // The incoming range can also cover the entire probe. In that case the
+    // conventional right build may fit broadcast and elide the probe exchange.
+    let source = (0..4).fold(
+        PhysicalPlan::Scan {
+            spec: TableScanSpec::new("lookup", schema.clone()),
+        },
+        |input, _| PhysicalPlan::Filter {
+            input: Box::new(input),
+            predicate: goose_ir::binary(col("k"), goose_ir::BinaryOp::GtEq, goose_ir::lit(0i64)),
+        },
+    );
+    let config = ExecutionConfig {
+        aqe_broadcast_join_threshold_bytes: 16 << 20,
+        ..tcp.config().clone()
+    };
+    let (rows, profile) =
+        goose_exec::Coordinator::execute(&chain(source), &config, tcp.catalog()).unwrap();
+    assert_eq!(
+        rows.iter().map(RowVector::active_rows).sum::<usize>(),
+        (2048 - 2) * 8
+    );
+    assert_eq!(
+        profile.exchange_profiles.len(),
+        2,
+        "{:?}",
+        profile.exchange_profiles
+    );
+}

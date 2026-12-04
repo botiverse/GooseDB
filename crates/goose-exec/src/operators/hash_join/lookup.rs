@@ -1,0 +1,1679 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Shared equijoin and correlated-domain lookup. Chains retain original build
+//! row IDs so residual predicates and payload gathers see the same row.
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
+
+use goose_ir::DataType;
+use goose_vector::hash_vector;
+use goose_vector::Bitmap;
+use goose_vector::FlatVector;
+use goose_vector::MutableBitmap;
+use goose_vector::StringView;
+use goose_vector::Vector;
+use parking_lot::Mutex;
+
+use super::alloc_empty_atomic_buckets;
+use super::hash_bucket_count;
+use super::splitmix64;
+use super::EMPTY_BUCKET;
+use crate::error::ExecError;
+use crate::pool::MorselThreadPool;
+
+/// Default upper cap on direct-mapped integer bucket table bytes when query memory is unbounded.
+pub(crate) const DEFAULT_MAX_DIRECT_BYTES: usize = 256 * 1024 * 1024;
+
+/// Per-column domain compression metadata for multi-key integer joins.
+/// Every build value `v` in `[min, min + span]` maps bijectively via
+/// `delta = (v as u64).wrapping_sub(min as u64)` into `0..=span`, occupying
+/// `bits` bits at offset `shift` in a packed `u64` or `u128` word.
+#[derive(Clone, Copy)]
+struct DomainField {
+    min: i64,
+    span: u64,
+    shift: u32,
+}
+
+/// Proven injective layouts for the same eight-byte probe kernel.
+enum NarrowDomain {
+    Integer(Vec<DomainField>),
+    Text(ShortText),
+    Scalar,
+    Decimal(i8),
+}
+
+#[derive(Clone, Copy)]
+struct ShortText {
+    prefix: Option<u32>,
+}
+
+/// Injective encodings for a single non-null key. Ordinary equality never matches NaN.
+fn pack_scalar(key: &FlatVector, start: usize, out: &mut [u64], probing: bool) {
+    macro_rules! encode {
+        ($values:expr, $convert:expr) => {
+            for (dst, &value) in out.iter_mut().zip(&$values.as_slice()[start..]) {
+                *dst = ($convert)(value);
+            }
+        };
+    }
+    match key {
+        FlatVector::Int8 { values, .. } => encode!(values, |v| v as u64),
+        FlatVector::Int16 { values, .. } => encode!(values, |v| v as u64),
+        FlatVector::UInt8 { values, .. } => encode!(values, |v| v as u64),
+        FlatVector::UInt16 { values, .. } => encode!(values, |v| v as u64),
+        FlatVector::UInt32 { values, .. } => encode!(values, |v| v as u64),
+        FlatVector::UInt64 { values, .. } => {
+            out.copy_from_slice(&values.as_slice()[start..start + out.len()])
+        }
+        FlatVector::Boolean { values, .. } => {
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = u64::from(values.is_set(start + i));
+            }
+        }
+        FlatVector::Float32 { values, .. } => encode!(values, |v: f32| {
+            if v.is_nan() {
+                u64::MAX - u64::from(probing)
+            } else if v == 0.0 {
+                0
+            } else {
+                u64::from(v.to_bits())
+            }
+        }),
+        FlatVector::Float64 { values, .. } => encode!(values, |v: f64| {
+            if v.is_nan() {
+                u64::MAX - u64::from(probing)
+            } else if v == 0.0 {
+                0
+            } else {
+                v.to_bits()
+            }
+        }),
+        _ => unreachable!(),
+    }
+}
+
+/// Map only exactly representable probe coefficients into the build-side decimal scale.
+fn pack_decimal_probe(
+    key: &FlatVector,
+    target: i8,
+    out: &mut [u64],
+    valid: Option<Bitmap>,
+) -> Option<Bitmap> {
+    let FlatVector::Decimal128 { values, scale, .. } = key else {
+        unreachable!()
+    };
+    let factor = 10i128.checked_pow(u32::from(scale.abs_diff(target)));
+    let mut rejected = None;
+    let rows = out.len();
+    for (row, (&value, dst)) in values.as_slice().iter().zip(out).enumerate() {
+        let scaled = match scale.cmp(&target) {
+            std::cmp::Ordering::Equal => Some(value),
+            _ if value == 0 => Some(0),
+            std::cmp::Ordering::Less => factor.and_then(|n| value.checked_mul(n)),
+            std::cmp::Ordering::Greater => factor.filter(|n| value % n == 0).map(|n| value / n),
+        };
+        if let Some(v) = scaled.and_then(|n| i64::try_from(n).ok()) {
+            *dst = v as u64;
+        } else {
+            rejected
+                .get_or_insert_with(|| MutableBitmap::new_all_set(rows))
+                .unset(row);
+        }
+    }
+    match rejected {
+        None => valid,
+        Some(bits) => {
+            let representable = bits.freeze();
+            Some(valid.map_or_else(|| representable.clone(), |v| v.bitwise_and(&representable)))
+        }
+    }
+}
+
+fn short_text_domain<'a>(mut views: impl Iterator<Item = &'a StringView>) -> Option<ShortText> {
+    let first = views.next()?;
+    let prefix = first.prefix_u32_le();
+    let mut short = true;
+    let mut common_prefix = true;
+    for v in std::iter::once(first).chain(views) {
+        short &= v.len <= 7;
+        common_prefix &= (4..=11).contains(&v.len) && v.prefix_u32_le() == prefix;
+        if !short && !common_prefix {
+            return None;
+        }
+    }
+    Some(ShortText {
+        prefix: (!short).then_some(prefix),
+    })
+}
+
+fn pack_short_text(views: &[StringView], prefix: Option<u32>, output: &mut [u64]) {
+    for (key, v) in output.iter_mut().zip(views) {
+        let (size, bytes) = match prefix {
+            None if v.len <= 7 => (
+                v.len,
+                u64::from(v.prefix_u32_le()) | (v.payload_u64_le() << 32),
+            ),
+            Some(p) if (4..=11).contains(&v.len) && v.prefix_u32_le() == p => {
+                (v.len - 4, v.payload_u64_le())
+            }
+            _ => {
+                *key = u64::MAX; // Outside the build domain, including long probe values.
+                continue;
+            }
+        };
+        // The marker distinguishes trailing NUL bytes, independently of inline padding.
+        let marker = 1u64 << (size * 8);
+        *key = marker | (bytes & (marker - 1));
+    }
+}
+
+enum Storage {
+    All,
+    Empty,
+    Direct {
+        min: i64,
+        max: i64,
+        distinct: usize,
+    },
+    PackedU64(Vec<u64>),
+    DomainU64 {
+        values: Vec<u64>,
+        layout: NarrowDomain,
+    },
+    DomainU128 {
+        values: Vec<u128>,
+        fields: Vec<DomainField>,
+    },
+    Generic(Vec<u64>),
+}
+
+impl Storage {
+    fn bucket(&self, row: usize, slots: usize) -> usize {
+        match self {
+            Self::PackedU64(values) | Self::DomainU64 { values, .. } => {
+                splitmix64(values[row]) as usize & (slots - 1)
+            }
+            Self::DomainU128 { values, .. } => hash_wide(values[row]) as usize & (slots - 1),
+            Self::Generic(hashes) => hashes[row] as usize & (slots - 1),
+            Self::All | Self::Empty | Self::Direct { .. } => unreachable!(),
+        }
+    }
+}
+
+pub(crate) struct Lookup {
+    pub keys: Vec<FlatVector>,
+    null_equals_null: Vec<bool>,
+    storage: Storage,
+    buckets: Vec<u32>,
+    next: Vec<u32>,
+    rows: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct KeyScratch {
+    narrow: Vec<u64>,
+    wide: Vec<u128>,
+}
+
+impl KeyScratch {
+    pub(crate) fn buffers(&mut self) -> (&mut Vec<u64>, &mut Vec<u128>) {
+        (&mut self.narrow, &mut self.wide)
+    }
+}
+
+fn width(t: &DataType) -> Option<u32> {
+    match t {
+        DataType::Int32 | DataType::Date32 => Some(32),
+        DataType::Int64 | DataType::TimestampMicros => Some(64),
+        _ => None,
+    }
+}
+
+// Append fields in build-layout order for single-key integer packing.
+fn pack_single_u64(key: &FlatVector, start: usize, out: &mut [u64]) {
+    match key {
+        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
+            for (dst, &v) in out.iter_mut().zip(&values.as_slice()[start..]) {
+                *dst = v as i64 as u64;
+            }
+        }
+        FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
+            for (dst, &v) in out.iter_mut().zip(&values.as_slice()[start..]) {
+                *dst = v as u64;
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Computes per-column `(min, max)` across all rows where every key column is non-null.
+/// Returns `None` when zero valid tuples exist.
+fn compute_domain_bounds(
+    keys: &[FlatVector],
+    valid: Option<&Bitmap>,
+    rows: usize,
+    workers: usize,
+) -> Option<Vec<(i64, i64)>> {
+    if rows == 0 {
+        return None;
+    }
+    let k = keys.len();
+    let scan_chunk = |start: usize, end: usize| -> (Vec<i64>, Vec<i64>, bool) {
+        let mut mins = vec![i64::MAX; k];
+        let mut maxs = vec![i64::MIN; k];
+        let mut any = false;
+        match valid {
+            None => {
+                any = start < end;
+                for (ci, key) in keys.iter().enumerate() {
+                    let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+                    match key {
+                        FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
+                            for &v in &values.as_slice()[start..end] {
+                                let v = v as i64;
+                                lo = lo.min(v);
+                                hi = hi.max(v);
+                            }
+                        }
+                        FlatVector::Int64 { values, .. }
+                        | FlatVector::TimestampMicros { values, .. } => {
+                            for &v in &values.as_slice()[start..end] {
+                                lo = lo.min(v);
+                                hi = hi.max(v);
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    mins[ci] = lo;
+                    maxs[ci] = hi;
+                }
+            }
+            Some(bm) => {
+                for r in start..end {
+                    if !bm.is_set(r) {
+                        continue;
+                    }
+                    any = true;
+                    for (ci, key) in keys.iter().enumerate() {
+                        let v = match key {
+                            FlatVector::Int32 { values, .. }
+                            | FlatVector::Date32 { values, .. } => values.as_slice()[r] as i64,
+                            FlatVector::Int64 { values, .. }
+                            | FlatVector::TimestampMicros { values, .. } => values.as_slice()[r],
+                            _ => unreachable!(),
+                        };
+                        mins[ci] = mins[ci].min(v);
+                        maxs[ci] = maxs[ci].max(v);
+                    }
+                }
+            }
+        }
+        (mins, maxs, any)
+    };
+
+    if workers <= 1 {
+        let (mins, maxs, any) = scan_chunk(0, rows);
+        return any.then(|| mins.into_iter().zip(maxs).collect());
+    }
+    let chunk = rows.div_ceil(workers);
+    let num_chunks = rows.div_ceil(chunk);
+    let partials = MorselThreadPool::global().map(num_chunks, workers, |c| {
+        let start = c * chunk;
+        let end = (start + chunk).min(rows);
+        scan_chunk(start, end)
+    });
+    let mut mins = vec![i64::MAX; k];
+    let mut maxs = vec![i64::MIN; k];
+    let mut any = false;
+    for (pmin, pmax, pany) in partials {
+        if !pany {
+            continue;
+        }
+        any = true;
+        for ci in 0..k {
+            mins[ci] = mins[ci].min(pmin[ci]);
+            maxs[ci] = maxs[ci].max(pmax[ci]);
+        }
+    }
+    any.then(|| mins.into_iter().zip(maxs).collect())
+}
+
+fn build_domain_fields(bounds: &[(i64, i64)]) -> (Vec<DomainField>, u32) {
+    let mut fields = Vec::with_capacity(bounds.len());
+    let mut shift = 0u32;
+    for &(min, max) in bounds {
+        let span = (max as u64).wrapping_sub(min as u64);
+        let bits = if span == 0 {
+            0
+        } else {
+            64 - span.leading_zeros()
+        };
+        fields.push(DomainField { min, span, shift });
+        shift = shift.saturating_add(bits);
+    }
+    (fields, shift)
+}
+
+/// Packs build-side integer keys (all valid rows are guaranteed within `[min, min + span]`).
+fn pack_domain_build<T>(keys: &[FlatVector], fields: &[DomainField], start: usize, out: &mut [T])
+where
+    T: From<u64> + Copy + std::ops::Shl<u32, Output = T> + std::ops::BitOrAssign + Default,
+{
+    out.fill(T::default());
+    for (key, field) in keys.iter().zip(fields) {
+        if field.span == 0 {
+            continue;
+        }
+        let min = field.min as u64;
+        let shift = field.shift;
+        match key {
+            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
+                for (dst, &v) in out.iter_mut().zip(&values.as_slice()[start..]) {
+                    let delta = (v as i64 as u64).wrapping_sub(min);
+                    *dst |= T::from(delta) << shift;
+                }
+            }
+            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
+                for (dst, &v) in out.iter_mut().zip(&values.as_slice()[start..]) {
+                    let delta = (v as u64).wrapping_sub(min);
+                    *dst |= T::from(delta) << shift;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Packs probe-side integer keys and returns an optional validity bitmap excluding any
+/// row whose key falls outside the build domain `[min, min + span]`.
+fn pack_domain_probe<T>(
+    keys: &[FlatVector],
+    fields: &[DomainField],
+    out: &mut [T],
+    base_valid: Option<Bitmap>,
+) -> Option<Bitmap>
+where
+    T: From<u64> + Copy + std::ops::Shl<u32, Output = T> + std::ops::BitOrAssign + Default,
+{
+    let n = out.len();
+    out.fill(T::default());
+    let mut oob: Option<MutableBitmap> = None;
+    for (key, field) in keys.iter().zip(fields) {
+        let min = field.min as u64;
+        let span = field.span;
+        let shift = field.shift;
+        macro_rules! scan_col {
+            ($slice:expr, $conv:expr) => {{
+                let slice = &$slice[..n];
+                if span == 0 {
+                    for (r, &v) in slice.iter().enumerate() {
+                        if ($conv(v)).wrapping_sub(min) != 0 {
+                            oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
+                                .unset(r);
+                        }
+                    }
+                } else if span == u64::MAX {
+                    for (dst, &v) in out.iter_mut().zip(slice) {
+                        let delta = ($conv(v)).wrapping_sub(min);
+                        *dst |= T::from(delta) << shift;
+                    }
+                } else {
+                    for (r, (dst, &v)) in out.iter_mut().zip(slice).enumerate() {
+                        let delta = ($conv(v)).wrapping_sub(min);
+                        if delta > span {
+                            oob.get_or_insert_with(|| MutableBitmap::new_all_set(n))
+                                .unset(r);
+                        } else {
+                            *dst |= T::from(delta) << shift;
+                        }
+                    }
+                }
+            }};
+        }
+        match key {
+            FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
+                scan_col!(values.as_slice(), |v: i32| v as i64 as u64);
+            }
+            FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
+                scan_col!(values.as_slice(), |v: i64| v as u64);
+            }
+            _ => unreachable!(),
+        }
+    }
+    match (base_valid, oob.map(MutableBitmap::freeze)) {
+        (Some(a), Some(b)) => Some(a.bitwise_and(&b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+fn hash_wide(v: u128) -> u64 {
+    splitmix64(
+        v as u64
+            ^ ((v >> 64) as u64)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .rotate_left(29),
+    )
+}
+
+fn hashed(keys: &[FlatVector], start: usize, out: &mut [u64]) {
+    for (i, v) in keys.iter().enumerate() {
+        hash_vector(&Vector::Flat(v.slice(start, out.len())), out, i > 0);
+    }
+}
+
+fn fill_chunks<T: Copy + Default + Send>(
+    rows: usize,
+    workers: usize,
+    fill: impl Fn(usize, &mut [T]) + Sync,
+) -> Vec<T> {
+    let mut out = vec![T::default(); rows];
+    if workers == 1 || rows == 0 {
+        fill(0, &mut out);
+        return out;
+    }
+    let size = rows.div_ceil(workers);
+    let parts = out.chunks_mut(size).map(Mutex::new).collect::<Vec<_>>();
+    MorselThreadPool::global().scope(parts.len(), &|i| fill(i * size, &mut parts[i].lock()));
+    out
+}
+
+/// A direct slot identifies the full key. Unique builds need only a row id per slot;
+/// duplicate builds additionally link matching row ids in insertion order.
+fn build_direct<T: Copy + Sync + Into<i64>>(
+    values: &[T],
+    valid: Option<&Bitmap>,
+    min: i64,
+    slots: usize,
+    workers: usize,
+    valid_rows: usize,
+) -> (Vec<u32>, Vec<u32>, usize) {
+    // Scatter an injective domain in parallel. Uniqueness is established from
+    // actual inserts. Rebuild collision chains in row order if a key repeats.
+    let mut heads = if workers > 1 && slots >= valid_rows && values.len() >= 65536 {
+        let heads = alloc_empty_atomic_buckets(slots);
+        let chunk = values.len().div_ceil(workers);
+        let inserted = MorselThreadPool::global().map(workers, workers, |worker| {
+            let start = worker * chunk;
+            let mut count = 0;
+            for (row, &value) in values.iter().enumerate().skip(start).take(chunk) {
+                if valid.is_none_or(|v| v.is_set(row)) {
+                    let slot = value.into().wrapping_sub(min) as usize;
+                    count += usize::from(
+                        heads[slot].swap(row as u32, Ordering::Relaxed) == EMPTY_BUCKET,
+                    );
+                }
+            }
+            count
+        });
+        let mut heads: Vec<_> = heads.into_iter().map(AtomicU32::into_inner).collect();
+        if inserted.iter().sum::<usize>() == valid_rows {
+            return (heads, Vec::new(), valid_rows);
+        }
+        heads.fill(EMPTY_BUCKET);
+        heads
+    } else {
+        vec![EMPTY_BUCKET; slots]
+    };
+    let mut links = Vec::new();
+    let mut distinct = 0;
+    for (row, &value) in values.iter().enumerate() {
+        if valid.is_some_and(|v| !v.is_set(row)) {
+            continue;
+        }
+        let slot = value.into().wrapping_sub(min) as usize;
+        let previous = std::mem::replace(&mut heads[slot], row as u32);
+        if previous == EMPTY_BUCKET {
+            distinct += 1;
+        } else {
+            if links.is_empty() {
+                links.resize(values.len(), EMPTY_BUCKET);
+            }
+            links[row] = previous;
+        }
+    }
+    (heads, links, distinct)
+}
+
+/// Partition build rows by bucket range. Each range has a single writer, including for skewed
+/// duplicate keys. Links are stored by original build row and shared with the normal probe path.
+fn build_sharded(
+    storage: &Storage,
+    valid: Option<&Bitmap>,
+    rows: usize,
+    slots: usize,
+    workers: usize,
+) -> (Vec<u32>, Vec<u32>) {
+    let pool = MorselThreadPool::global();
+    let chunk = rows.div_ceil(workers);
+    let width = slots.div_ceil(workers);
+    let shards = slots.div_ceil(width);
+    let partitioned = pool.map(rows.div_ceil(chunk), workers, |task| {
+        let start = task * chunk;
+        let end = (start + chunk).min(rows);
+        let mut counts = vec![0; shards];
+        let visit = |row| valid.is_none_or(|bitmap| bitmap.is_set(row));
+        for row in (start..end).filter(|&r| visit(r)) {
+            counts[storage.bucket(row, slots) / width] += 1;
+        }
+        let mut parts: Vec<_> = counts.into_iter().map(Vec::with_capacity).collect();
+        for row in (start..end).filter(|&r| visit(r)) {
+            parts[storage.bucket(row, slots) / width].push(row as u32);
+        }
+        parts
+    });
+    let mut buckets = vec![EMPTY_BUCKET; slots];
+    let next = alloc_empty_atomic_buckets(rows);
+    let pieces: Vec<_> = buckets.chunks_mut(width).map(Mutex::new).collect();
+    pool.scope(shards, &|shard| {
+        let mut heads = pieces[shard].lock();
+        for task in &partitioned {
+            for &row in &task[shard] {
+                let slot = storage.bucket(row as usize, slots) - shard * width;
+                let previous = std::mem::replace(&mut heads[slot], row);
+                next[row as usize].store(previous, Ordering::Relaxed);
+            }
+        }
+    });
+    (
+        buckets,
+        next.into_iter().map(AtomicU32::into_inner).collect(),
+    )
+}
+
+fn validity(keys: &[FlatVector], null_equals_null: &[bool]) -> Option<Bitmap> {
+    keys.iter()
+        .enumerate()
+        .filter_map(|(idx, key)| {
+            if null_equals_null.get(idx) == Some(&true) {
+                None
+            } else {
+                key.nulls()
+            }
+        })
+        .cloned()
+        .reduce(|a, b| a.bitwise_and(&b))
+}
+
+impl Lookup {
+    #[cfg(test)]
+    pub(crate) fn build(
+        keys: Vec<FlatVector>,
+        rows: usize,
+        drivers: usize,
+    ) -> exn::Result<Self, ExecError> {
+        Self::build_with_budget(keys, rows, drivers, DEFAULT_MAX_DIRECT_BYTES)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_with_budget(
+        keys: Vec<FlatVector>,
+        rows: usize,
+        drivers: usize,
+        max_direct_bytes: usize,
+    ) -> exn::Result<Self, ExecError> {
+        Self::build_reserved(keys, rows, drivers, max_direct_bytes, &[], |_| Ok(()))
+    }
+
+    pub(crate) fn build_reserved(
+        keys: Vec<FlatVector>,
+        rows: usize,
+        drivers: usize,
+        max_direct_bytes: usize,
+        null_equals_null: &[bool],
+        mut reserve: impl FnMut(usize) -> exn::Result<(), ExecError>,
+    ) -> exn::Result<Self, ExecError> {
+        if rows > EMPTY_BUCKET as usize {
+            return Err(exn::Exn::new(ExecError::overflow(
+                "Join build exceeds vector row limit",
+            )));
+        }
+        if !null_equals_null.is_empty() && null_equals_null.len() != keys.len() {
+            exn::bail!(ExecError::internal(
+                "Null-safe join key flags do not match the key count"
+            ));
+        }
+        if keys.is_empty() {
+            return Ok(Self {
+                keys,
+                null_equals_null: Vec::new(),
+                storage: Storage::All,
+                buckets: vec![],
+                next: vec![],
+                rows,
+            });
+        }
+        let workers = MorselThreadPool::effective_workers(rows, 8, drivers);
+        let all_int = !null_equals_null.iter().any(|&flag| flag)
+            && keys.iter().all(|v| width(&v.data_type()).is_some());
+        let valid = validity(&keys, null_equals_null);
+        let mut allocations = ahash::AHashSet::default();
+        let mut key_bytes = null_equals_null.len();
+        let mut visit = |id, bytes| {
+            if allocations.insert(id) {
+                key_bytes = key_bytes.saturating_add(bytes);
+            }
+        };
+        for key in &keys {
+            key.visit_allocations(&mut visit);
+        }
+        if let Some(bits) = &valid {
+            bits.visit_allocation(&mut visit);
+        }
+        let hashed_slots = hash_bucket_count(rows)?;
+        let cost = |slots: usize, packed: usize| {
+            key_bytes
+                .saturating_add(rows.saturating_mul(packed + 4))
+                .saturating_add(slots.saturating_mul(4))
+        };
+        let storage = if keys.len() == 1 && all_int {
+            let valid_cnt = valid.as_ref().map_or(rows, |bits| bits.count_ones());
+            let single_stats = compute_domain_bounds(&keys, valid.as_ref(), rows, workers)
+                .map(|bounds| (bounds[0].0, bounds[0].1, valid_cnt));
+            let Some((min, max, valid_cnt)) = single_stats else {
+                return Ok(Self {
+                    keys,
+                    null_equals_null: null_equals_null.to_vec(),
+                    storage: Storage::Empty,
+                    buckets: Vec::new(),
+                    next: Vec::new(),
+                    rows,
+                });
+            };
+            let direct = (|| {
+                let span = i128::from(max) - i128::from(min);
+                let num_slots = (span as u128).checked_add(1)?;
+                let direct_bytes = num_slots.checked_mul(std::mem::size_of::<u32>() as u128)?;
+                if direct_bytes > max_direct_bytes as u128 {
+                    return None;
+                }
+                let hash_buckets = hash_bucket_count(valid_cnt).ok()? as u128;
+                let hash_bytes = hash_buckets
+                    .saturating_mul(std::mem::size_of::<u32>() as u128)
+                    .saturating_add(
+                        (valid_cnt as u128).saturating_mul(std::mem::size_of::<u64>() as u128),
+                    );
+                // Prefer direct array unconditionally when L1-sized (<= 16 KiB), up to 8x hash
+                // footprint when L2-sized (<= 1 MiB), and up to 2x hash footprint above L2.
+                let use_direct = direct_bytes <= 16_384
+                    || (direct_bytes <= 1_048_576 && direct_bytes <= hash_bytes.saturating_mul(8))
+                    || direct_bytes <= hash_bytes.saturating_mul(2);
+                use_direct.then_some(num_slots as usize)
+            })();
+            if let Some(slots) = direct {
+                // Budget the duplicate links before attempting this layout. Return the unused
+                // portion once uniqueness has been established from the input itself.
+                match reserve(cost(slots, 0)) {
+                    Ok(()) => {
+                        let (buckets, next, distinct) = match &keys[0] {
+                            FlatVector::Int32 { values, .. }
+                            | FlatVector::Date32 { values, .. } => build_direct(
+                                values.as_slice(),
+                                valid.as_ref(),
+                                min,
+                                slots,
+                                workers,
+                                valid_cnt,
+                            ),
+                            FlatVector::Int64 { values, .. }
+                            | FlatVector::TimestampMicros { values, .. } => build_direct(
+                                values.as_slice(),
+                                valid.as_ref(),
+                                min,
+                                slots,
+                                workers,
+                                valid_cnt,
+                            ),
+                            _ => unreachable!(),
+                        };
+                        if next.is_empty() {
+                            reserve(key_bytes.saturating_add(slots.saturating_mul(4)))?;
+                        }
+                        return Ok(Self {
+                            keys,
+                            null_equals_null: null_equals_null.to_vec(),
+                            storage: Storage::Direct { min, max, distinct },
+                            buckets,
+                            next,
+                            rows,
+                        });
+                    }
+                    Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            reserve(cost(hashed_slots, 8))?;
+            Storage::PackedU64(fill_chunks(rows, workers, |start, out| {
+                pack_single_u64(&keys[0], start, out)
+            }))
+        } else if keys.len() >= 2 && all_int {
+            match compute_domain_bounds(&keys, valid.as_ref(), rows, workers) {
+                None => {
+                    return Ok(Self {
+                        keys,
+                        null_equals_null: Vec::new(),
+                        storage: Storage::Empty,
+                        buckets: vec![],
+                        next: vec![],
+                        rows,
+                    });
+                }
+                Some(bounds) => {
+                    let (fields, total_bits) = build_domain_fields(&bounds);
+                    reserve(cost(
+                        hashed_slots,
+                        if total_bits > 64 && total_bits <= 128 {
+                            16
+                        } else {
+                            8
+                        },
+                    ))?;
+                    if total_bits <= 64 {
+                        let values: Vec<u64> = fill_chunks(rows, workers, |start, out| {
+                            pack_domain_build(&keys, &fields, start, out)
+                        });
+                        Storage::DomainU64 {
+                            values,
+                            layout: NarrowDomain::Integer(fields),
+                        }
+                    } else if total_bits <= 128 {
+                        let values: Vec<u128> = fill_chunks(rows, workers, |start, out| {
+                            pack_domain_build(&keys, &fields, start, out)
+                        });
+                        Storage::DomainU128 { values, fields }
+                    } else {
+                        let hashes =
+                            fill_chunks(rows, workers, |start, out| hashed(&keys, start, out));
+                        Storage::Generic(hashes)
+                    }
+                }
+            }
+        } else {
+            reserve(cost(hashed_slots, 8))?;
+            let layout = match &keys[..] {
+                [_] if null_equals_null.contains(&true) => None,
+                [FlatVector::Utf8 { views, .. }] => match &valid {
+                    Some(bits) => short_text_domain(bits.iter_set_bits().map(|row| &views[row])),
+                    None => short_text_domain(views.as_slice().iter()),
+                }
+                .map(NarrowDomain::Text),
+                [FlatVector::Decimal128 { values, scale, .. }]
+                    if values.as_slice().iter().all(|&v| i64::try_from(v).is_ok()) =>
+                {
+                    Some(NarrowDomain::Decimal(*scale))
+                }
+                [key]
+                    if matches!(
+                        key.data_type(),
+                        DataType::Boolean
+                            | DataType::Int8
+                            | DataType::Int16
+                            | DataType::UInt8
+                            | DataType::UInt16
+                            | DataType::UInt32
+                            | DataType::UInt64
+                            | DataType::Float32
+                            | DataType::Float64
+                    ) =>
+                {
+                    Some(NarrowDomain::Scalar)
+                }
+                _ => None,
+            };
+            if let Some(layout) = layout {
+                let values = fill_chunks(rows, workers, |start, out| match (&layout, &keys[0]) {
+                    (NarrowDomain::Text(text), FlatVector::Utf8 { views, .. }) => {
+                        pack_short_text(&views.as_slice()[start..], text.prefix, out)
+                    }
+                    (NarrowDomain::Decimal(_), FlatVector::Decimal128 { values, .. }) => {
+                        for (dst, &v) in out.iter_mut().zip(&values.as_slice()[start..]) {
+                            *dst = v as u64;
+                        }
+                    }
+                    (NarrowDomain::Scalar, key) => pack_scalar(key, start, out, false),
+                    _ => unreachable!(),
+                });
+                Storage::DomainU64 { values, layout }
+            } else {
+                let hashes = fill_chunks(rows, workers, |start, out| hashed(&keys, start, out));
+                Storage::Generic(hashes)
+            }
+        };
+        let slots = hashed_slots;
+        let packed_width = if matches!(storage, Storage::DomainU128 { .. }) {
+            16
+        } else {
+            8
+        };
+        let retained = cost(slots, packed_width);
+        let shard_workers = workers.min(16);
+        let sharded = if rows > 131_072 && shard_workers > 1 && slots >= shard_workers {
+            let workspace = rows.saturating_mul(size_of::<u32>()).saturating_add(
+                shard_workers.pow(2) * (size_of::<Vec<u32>>() + size_of::<usize>()),
+            );
+            match reserve(retained.saturating_add(workspace)) {
+                Ok(()) => true,
+                Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => false,
+                Err(e) => return Err(e),
+            }
+        } else {
+            false
+        };
+        let (buckets, next) = if sharded {
+            let table = build_sharded(&storage, valid.as_ref(), rows, slots, shard_workers);
+            reserve(retained)?;
+            table
+        } else {
+            let atomic_buckets = alloc_empty_atomic_buckets(slots);
+            let next = fill_chunks(rows, workers, |start, out| {
+                for (offset, link) in out.iter_mut().enumerate() {
+                    let row = start + offset;
+                    if valid.as_ref().is_some_and(|v| !v.is_set(row)) {
+                        *link = EMPTY_BUCKET;
+                    } else {
+                        let bucket = storage.bucket(row, slots);
+                        *link = atomic_buckets[bucket].swap(row as u32, Ordering::Relaxed);
+                    }
+                }
+            });
+            let buckets = atomic_buckets
+                .into_iter()
+                .map(AtomicU32::into_inner)
+                .collect();
+            (buckets, next)
+        };
+        Ok(Self {
+            keys,
+            null_equals_null: null_equals_null.to_vec(),
+            storage,
+            rows,
+            next,
+            buckets,
+        })
+    }
+
+    pub(crate) fn is_null_safe_key(&self, idx: usize) -> bool {
+        self.null_equals_null.get(idx) == Some(&true)
+    }
+
+    pub(crate) fn unique_direct_info(&self) -> Option<(u64, &[u32], DataType)> {
+        match self.storage {
+            Storage::Direct { min, .. } if self.next.is_empty() => {
+                Some((min as u64, &self.buckets, self.keys[0].data_type()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Prove uniqueness of matching integer keys. Hash collisions do not imply
+    /// duplicate keys; abandon this optional proof if comparisons exceed O(rows).
+    pub(crate) fn unique_integer_type(&self) -> Option<DataType> {
+        if matches!(self.storage, Storage::Direct { .. }) {
+            return self.next.is_empty().then(|| self.keys[0].data_type());
+        }
+        let Storage::PackedU64(values) = &self.storage else {
+            return None;
+        };
+        let mut remaining = self.rows;
+        for (row, &link) in self.next.iter().enumerate() {
+            let mut other = link;
+            while other != EMPTY_BUCKET {
+                remaining = remaining.checked_sub(1)?;
+                let i = other as usize;
+                if values[row] == values[i] {
+                    return None;
+                }
+                other = self.next[i];
+            }
+        }
+        Some(self.keys[0].data_type())
+    }
+
+    pub(crate) fn hashed_u64_info(&self) -> Option<(&[u64], &[u32], &[u32])> {
+        match &self.storage {
+            Storage::DomainU64 { values, .. } | Storage::PackedU64(values) => Some((
+                values.as_slice(),
+                self.buckets.as_slice(),
+                self.next.as_slice(),
+            )),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_direct_int(&self) -> bool {
+        matches!(self.storage, Storage::Direct { .. })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_unique_direct(&self) -> bool {
+        self.unique_direct_info().is_some()
+    }
+
+    pub(crate) fn is_all_null_single_int(&self) -> bool {
+        self.keys.len() == 1 && matches!(self.storage, Storage::Empty)
+    }
+
+    pub(crate) fn approx_memory_bytes(&self) -> usize {
+        let mut seen = ahash::AHashSet::default();
+        let mut keys_bytes = self.null_equals_null.capacity();
+        let mut visit = |id: usize, bytes: usize| {
+            if seen.insert(id) {
+                keys_bytes = keys_bytes.saturating_add(bytes);
+            }
+        };
+        for key in &self.keys {
+            key.visit_allocations(&mut visit);
+        }
+        let storage_bytes = match &self.storage {
+            Storage::All | Storage::Empty | Storage::Direct { .. } => 0,
+            Storage::PackedU64(values) | Storage::DomainU64 { values, .. } => {
+                values.capacity().saturating_mul(std::mem::size_of::<u64>())
+            }
+            Storage::DomainU128 { values, .. } => values
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u128>()),
+            Storage::Generic(v) => v.capacity().saturating_mul(std::mem::size_of::<u64>()),
+        };
+        let buckets_bytes = self
+            .buckets
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u32>());
+        let next_bytes = self
+            .next
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u32>());
+        keys_bytes
+            .saturating_add(storage_bytes)
+            .saturating_add(buckets_bytes)
+            .saturating_add(next_bytes)
+    }
+
+    pub(crate) fn direct_domain(&self) -> Option<(i64, i64, usize)> {
+        match self.storage {
+            Storage::Direct { min, max, distinct } => Some((min, max, distinct)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn probe<'a>(
+        &'a self,
+        keys: &'a [FlatVector],
+        rows: usize,
+        scratch: (&'a mut Vec<u64>, &'a mut Vec<u128>),
+    ) -> Probe<'a> {
+        let exact = keys.len() == self.keys.len()
+            && keys
+                .iter()
+                .zip(&self.keys)
+                .all(|(p, b)| p.data_type() == b.data_type());
+        let compatible = exact
+            || match &self.storage {
+                Storage::DomainU64 {
+                    layout: NarrowDomain::Decimal(_),
+                    ..
+                } => {
+                    matches!(keys, [FlatVector::Decimal128 { .. }])
+                }
+                Storage::Direct { .. }
+                | Storage::PackedU64(_)
+                | Storage::DomainU64 { .. }
+                | Storage::DomainU128 { .. } => {
+                    keys.len() == self.keys.len()
+                        && keys.iter().zip(&self.keys).all(|(p, b)| {
+                            let (pt, bt) = (p.data_type(), b.data_type());
+                            pt == bt
+                                || matches!(
+                                    (pt, bt),
+                                    (DataType::Int32, DataType::Int64)
+                                        | (DataType::Int64, DataType::Int32)
+                                )
+                        })
+                }
+                Storage::Generic(_) => {
+                    keys.len() == self.keys.len()
+                        && keys.iter().zip(&self.keys).all(|(p, b)| {
+                            let (pt, bt) = (p.data_type(), b.data_type());
+                            pt == bt
+                                || matches!(
+                                    (pt, bt),
+                                    (DataType::Int32, DataType::Int64)
+                                        | (DataType::Int64, DataType::Int32)
+                                        | (DataType::Decimal(..), DataType::Decimal(..))
+                                )
+                        })
+                }
+                Storage::All | Storage::Empty => false,
+            };
+        let mut probe_valid = validity(keys, &self.null_equals_null);
+        if compatible {
+            match &self.storage {
+                Storage::All | Storage::Empty => {}
+                Storage::Direct { .. } | Storage::PackedU64(_) => {
+                    scratch.0.resize(rows, 0);
+                    pack_single_u64(&keys[0], 0, scratch.0);
+                }
+                Storage::DomainU64 {
+                    layout: NarrowDomain::Scalar,
+                    ..
+                } => {
+                    scratch.0.resize(rows, 0);
+                    pack_scalar(&keys[0], 0, scratch.0, true);
+                }
+                Storage::DomainU64 {
+                    layout: NarrowDomain::Decimal(scale),
+                    ..
+                } => {
+                    scratch.0.resize(rows, 0);
+                    probe_valid = pack_decimal_probe(&keys[0], *scale, scratch.0, probe_valid);
+                }
+                Storage::DomainU64 {
+                    layout: NarrowDomain::Text(layout),
+                    ..
+                } => {
+                    let FlatVector::Utf8 { views, .. } = &keys[0] else {
+                        unreachable!()
+                    };
+                    scratch.0.resize(rows, 0);
+                    pack_short_text(views.as_slice(), layout.prefix, scratch.0);
+                }
+                Storage::DomainU64 {
+                    layout: NarrowDomain::Integer(fields),
+                    ..
+                } => {
+                    scratch.0.resize(rows, 0);
+                    probe_valid = pack_domain_probe(keys, fields, scratch.0, probe_valid);
+                }
+                Storage::DomainU128 { fields, .. } => {
+                    scratch.1.resize(rows, 0);
+                    probe_valid = pack_domain_probe(keys, fields, scratch.1, probe_valid);
+                }
+                Storage::Generic(_) => {
+                    scratch.0.resize(rows, 0);
+                    hashed(keys, 0, scratch.0);
+                }
+            }
+        }
+        Probe {
+            index: self,
+            keys,
+            narrow: scratch.0,
+            wide: scratch.1,
+            compatible,
+            valid: probe_valid,
+        }
+    }
+}
+
+pub(crate) struct Probe<'a> {
+    index: &'a Lookup,
+    keys: &'a [FlatVector],
+    narrow: &'a [u64],
+    wide: &'a [u128],
+    compatible: bool,
+    valid: Option<Bitmap>,
+}
+
+impl Probe<'_> {
+    pub(crate) fn hashed_u64_slices(&self) -> Option<(&[u64], Option<&Bitmap>)> {
+        if self.compatible
+            && matches!(
+                self.index.storage,
+                Storage::DomainU64 { .. } | Storage::PackedU64(_)
+            )
+        {
+            Some((self.narrow, self.valid.as_ref()))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn visit(&self, row: usize, mut visit: impl FnMut(u32) -> bool) {
+        let index = self.index;
+        if matches!(index.storage, Storage::Empty) {
+            return;
+        }
+        if self.valid.as_ref().is_some_and(|v| !v.is_set(row)) {
+            return;
+        }
+        let equal = |br: usize| {
+            self.keys
+                .iter()
+                .zip(&index.keys)
+                .enumerate()
+                .all(|(idx, (p, b))| {
+                    equal_value_with_nulls(p, row, b, br, index.is_null_safe_key(idx))
+                })
+        };
+        if !self.compatible || matches!(index.storage, Storage::All) {
+            for br in 0..index.rows {
+                if equal(br) && !visit(br as u32) {
+                    break;
+                }
+            }
+            return;
+        }
+        macro_rules! chain {
+            ($slot:expr,$equal:expr) => {{
+                let mut cur = index.buckets[$slot];
+                while cur != EMPTY_BUCKET {
+                    let br = cur as usize;
+                    if $equal(br) && !visit(cur) {
+                        break;
+                    }
+                    cur = index.next[br];
+                }
+            }};
+        }
+        let mask = index.buckets.len() - 1;
+        match &index.storage {
+            Storage::Direct { min, .. } => {
+                let offset = self.narrow[row].wrapping_sub(*min as u64);
+                if offset < index.buckets.len() as u64 {
+                    let head = index.buckets[offset as usize];
+                    if head != EMPTY_BUCKET && visit(head) && !index.next.is_empty() {
+                        let mut cur = index.next[head as usize];
+                        while cur != EMPTY_BUCKET && visit(cur) {
+                            cur = index.next[cur as usize];
+                        }
+                    }
+                }
+            }
+            Storage::PackedU64(values) | Storage::DomainU64 { values, .. } => {
+                let k = self.narrow[row];
+                let slot = splitmix64(k) as usize & mask;
+                chain!(slot, |br: usize| values[br] == k);
+            }
+            Storage::DomainU128 { values, .. } => {
+                let k = self.wide[row];
+                chain!(hash_wide(k) as usize & mask, |br: usize| values[br] == k);
+            }
+            Storage::Generic(hashes) => {
+                let h = self.narrow[row];
+                chain!(h as usize & mask, |br: usize| hashes[br] == h && equal(br));
+            }
+            Storage::All | Storage::Empty => unreachable!(),
+        }
+    }
+    pub(crate) fn contains(&self, row: usize) -> bool {
+        let mut found = false;
+        self.visit(row, |_| {
+            found = true;
+            false
+        });
+        found
+    }
+}
+
+pub(crate) fn equal_value(p: &FlatVector, i: usize, b: &FlatVector, j: usize) -> bool {
+    equal_value_with_nulls(p, i, b, j, false)
+}
+
+fn equal_value_with_nulls(
+    p: &FlatVector,
+    i: usize,
+    b: &FlatVector,
+    j: usize,
+    null_equals_null: bool,
+) -> bool {
+    use FlatVector::*;
+    if p.is_null(i) || b.is_null(j) {
+        return null_equals_null && p.is_null(i) && b.is_null(j);
+    }
+    match (p, b) {
+        (Int8 { values: a, .. }, Int8 { values: b, .. }) => a[i] == b[j],
+        (Int16 { values: a, .. }, Int16 { values: b, .. }) => a[i] == b[j],
+        (UInt8 { values: a, .. }, UInt8 { values: b, .. }) => a[i] == b[j],
+        (UInt16 { values: a, .. }, UInt16 { values: b, .. }) => a[i] == b[j],
+        (UInt32 { values: a, .. }, UInt32 { values: b, .. }) => a[i] == b[j],
+        (UInt64 { values: a, .. }, UInt64 { values: b, .. }) => a[i] == b[j],
+        (Int32 { values: a, .. }, Int32 { values: b, .. })
+        | (Date32 { values: a, .. }, Date32 { values: b, .. }) => a[i] == b[j],
+        (Int64 { values: a, .. }, Int64 { values: b, .. })
+        | (TimestampMicros { values: a, .. }, TimestampMicros { values: b, .. }) => a[i] == b[j],
+        (
+            Decimal128 {
+                values: a,
+                scale: s,
+                ..
+            },
+            Decimal128 {
+                values: b,
+                scale: t,
+                ..
+            },
+        ) => {
+            if s == t {
+                a[i] == b[j]
+            } else {
+                goose_ir::decimal::compare(a[i], *s, b[j], *t).is_eq()
+            }
+        }
+        (Float64 { values: a, .. }, Float64 { values: b, .. }) => {
+            a[i] == b[j] || (null_equals_null && a[i].is_nan() && b[j].is_nan())
+        }
+        (Float32 { values: a, .. }, Float32 { values: b, .. }) => {
+            a[i] == b[j] || (null_equals_null && a[i].is_nan() && b[j].is_nan())
+        }
+        (Boolean { values: a, .. }, Boolean { values: b, .. }) => a.is_set(i) == b.is_set(j),
+        (
+            Utf8 {
+                views: a,
+                buffers: av,
+                ..
+            },
+            Utf8 {
+                views: b,
+                buffers: bv,
+                ..
+            },
+        ) => a[i].eq_view(&b[j], av, bv),
+        (
+            Binary {
+                views: a,
+                buffers: av,
+                ..
+            },
+            Binary {
+                views: b,
+                buffers: bv,
+                ..
+            },
+        ) => a[i].0.eq_view(&b[j].0, av, bv),
+        (
+            Variant {
+                slices: a,
+                arena: arena_a,
+                ..
+            },
+            Variant {
+                slices: b,
+                arena: arena_b,
+                ..
+            },
+        ) => a[i].as_variant(arena_a.as_slice()) == b[j].as_variant(arena_b.as_slice()),
+        _ => p
+            .get_scalar(i)
+            .sql_partial_cmp(&b.get_scalar(j))
+            .is_some_and(|o| o.is_eq()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_vector::AlignedBuffer;
+    use goose_vector::Bitmap;
+
+    use super::*;
+
+    #[test]
+    fn packed_numeric_keys_follow_sql_equality() {
+        let decimal = |values: &[i128], scale| FlatVector::Decimal128 {
+            values: AlignedBuffer::from_slice(values),
+            precision: 38,
+            scale,
+            nulls: None,
+        };
+        let float = |values: &[f64]| FlatVector::Float64 {
+            values: AlignedBuffer::from_slice(values),
+            nulls: None,
+        };
+        for (build, candidates, expected) in [
+            (
+                decimal(&[1, -1, 0], 1),
+                decimal(&[10, -10, 11, i128::MAX, 0], 2),
+                vec![true, true, false, false, true],
+            ),
+            (
+                float(&[0.0, f64::NAN, f64::NEG_INFINITY]),
+                float(&[-0.0, f64::from_bits(u64::MAX), f64::NEG_INFINITY]),
+                vec![true, false, true],
+            ),
+        ] {
+            let index = Lookup::build(vec![build], 3, 1).unwrap();
+            assert!(matches!(index.storage, Storage::DomainU64 { .. }));
+            let mut scratch = KeyScratch::default();
+            let inputs = [candidates];
+            let probe = index.probe(&inputs, expected.len(), scratch.buffers());
+            assert_eq!(
+                (0..expected.len())
+                    .map(|row| probe.contains(row))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn short_text_layout_distinguishes_lengths_prefixes_nulls_and_outside_keys() {
+        let column = |strings: &[Option<&str>]| {
+            let mut builder = goose_vector::StringViewBuilder::with_capacity(strings.len());
+            for &value in strings {
+                match value {
+                    Some(s) => builder.append_str(s),
+                    None => builder.append_null(),
+                }
+            }
+            builder.finish()
+        };
+        for strings in [
+            vec![
+                Some(""),
+                Some("x"),
+                Some("x\0"),
+                None,
+                Some("x"),
+                Some("猫"),
+            ],
+            vec![
+                Some("abcd0123456"),
+                None,
+                Some("abcd"),
+                Some("abcd\0"),
+                Some("abcd"),
+            ],
+        ] {
+            let mut candidates = strings.clone();
+            candidates.extend([
+                Some("zzzz0123456"),
+                Some("abcd01234567"),
+                Some("much longer than inline"),
+                None,
+            ]);
+            let index = Lookup::build(vec![column(&strings)], strings.len(), 2).unwrap();
+            assert!(matches!(
+                index.storage,
+                Storage::DomainU64 {
+                    layout: NarrowDomain::Text(_),
+                    ..
+                }
+            ));
+            let mut scratch = KeyScratch::default();
+            let keys = [column(&candidates)];
+            let probe = index.probe(&keys, candidates.len(), scratch.buffers());
+            for (row, candidate) in candidates.iter().enumerate() {
+                let mut matched = Vec::new();
+                probe.visit(row, |id| {
+                    matched.push(id as usize);
+                    true
+                });
+                matched.sort_unstable();
+                let expected = strings
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, v)| (v.is_some() && v == candidate).then_some(i))
+                    .collect::<Vec<_>>();
+                assert_eq!(matched, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_lookup_preserves_duplicates_nulls_and_high_bits() {
+        let n = 131_072 + 17;
+        let ids: Vec<_> = (0..n).map(|r| (r % 32_771) as i32).collect();
+        let valid = Bitmap::from_bools(&(0..n).map(|r| r % 7 != 0).collect::<Vec<_>>());
+        for kind in [64, 128, 0] {
+            let key = FlatVector::Int32 {
+                values: AlignedBuffer::from_slice(&ids),
+                nulls: Some(valid.clone()),
+            };
+            let second = match kind {
+                64 => FlatVector::Date32 {
+                    values: AlignedBuffer::new_filled(-17, n),
+                    nulls: None,
+                },
+                128 => FlatVector::TimestampMicros {
+                    values: AlignedBuffer::new_filled(i64::MIN + 5, n),
+                    nulls: None,
+                },
+                _ => FlatVector::Decimal128 {
+                    values: AlignedBuffer::new_filled(-12345678901234567890123, n),
+                    precision: 26,
+                    scale: 4,
+                    nulls: None,
+                },
+            };
+            let index = Lookup::build(vec![key, second], n, 5).unwrap();
+            assert!(matches!(
+                (&index.storage, kind),
+                (Storage::DomainU64 { .. }, 64 | 128) | (Storage::Generic(_), 0)
+            ));
+            let mut scratch = KeyScratch::default();
+            let probe = index.probe(&index.keys, n, scratch.buffers());
+            for r in [0, 1, 32_772, 65_543, n - 1] {
+                let mut result = vec![];
+                probe.visit(r, |id| {
+                    result.push(id as usize);
+                    true
+                });
+                result.sort_unstable();
+                let expected = (0..n)
+                    .filter(|&b| valid.is_set(r) && valid.is_set(b) && ids[b] == ids[r])
+                    .collect::<Vec<_>>();
+                assert_eq!(result, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn domain_bit_packing_handles_three_i64_keys_constants_extremes_and_oob() {
+        // 3 Int64 keys (192 static bits > 128): constant year (0 bits) + item (18 bits)
+        // + customer (21 bits) = 39 bits -> packs into DomainU64.
+        let n = 64;
+        let k0 = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&vec![2000i64; n]),
+            nulls: None,
+        };
+        let k1 = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(
+                &(0..n as i64).map(|i| 1 + i * 1000).collect::<Vec<_>>(),
+            ),
+            nulls: None,
+        };
+        let k2 = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(
+                &(0..n as i64).map(|i| 10 + i * 20_000).collect::<Vec<_>>(),
+            ),
+            nulls: None,
+        };
+        let index = Lookup::build(vec![k0, k1, k2], n, 4).unwrap();
+        assert!(matches!(index.storage, Storage::DomainU64 { .. }));
+
+        // Probe with: exact match, wrong constant column, out-of-range low/high on k1/k2, and
+        // match.
+        let p0 = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[2000, 2001, 2000, 2000, 2000]),
+            nulls: None,
+        };
+        let p1 = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[
+                1 + 5 * 1000,
+                1 + 5 * 1000,
+                0,
+                999_999,
+                1 + 63 * 1000,
+            ]),
+            nulls: None,
+        };
+        let p2 = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[
+                10 + 5 * 20_000,
+                10 + 5 * 20_000,
+                10,
+                10,
+                10 + 63 * 20_000,
+            ]),
+            nulls: None,
+        };
+        let mut scratch = KeyScratch::default();
+        let p_keys = [p0, p1, p2];
+        let probe = index.probe(&p_keys, 5, scratch.buffers());
+        let mut hits = Vec::new();
+        for r in 0..5 {
+            let mut m = Vec::new();
+            probe.visit(r, |id| {
+                m.push(id);
+                true
+            });
+            hits.push(m);
+        }
+        assert_eq!(hits, vec![vec![5], vec![], vec![], vec![], vec![63]]);
+
+        // Wide 2-column Int64 spanning i64::MIN..=i64::MAX (64 + 64 = 128 bits -> DomainU128).
+        let w0 = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[i64::MIN, 0, i64::MAX]),
+            nulls: None,
+        };
+        let w1 = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[i64::MAX, -1, i64::MIN]),
+            nulls: None,
+        };
+        let wide_idx = Lookup::build(vec![w0.clone(), w1.clone()], 3, 2).unwrap();
+        assert!(matches!(wide_idx.storage, Storage::DomainU128 { .. }));
+        let w_keys = [w0, w1];
+        let wp = wide_idx.probe(&w_keys, 3, scratch.buffers());
+        for r in 0..3 {
+            let mut m = Vec::new();
+            wp.visit(r, |id| {
+                m.push(id);
+                true
+            });
+            assert_eq!(m, vec![r as u32]);
+        }
+
+        // All-null build keys -> Storage::Empty, zero matches.
+        let all_null = Bitmap::from_bools(&[false, false]);
+        let n0 = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[1, 2]),
+            nulls: Some(all_null),
+        };
+        let n1 = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[3, 4]),
+            nulls: None,
+        };
+        let empty_idx = Lookup::build(vec![n0, n1], 2, 1).unwrap();
+        assert!(matches!(empty_idx.storage, Storage::Empty));
+        let e_keys = [
+            FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&[1]),
+                nulls: None,
+            },
+            FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&[3]),
+                nulls: None,
+            },
+        ];
+        let ep = empty_idx.probe(&e_keys, 1, scratch.buffers());
+        assert!(!ep.contains(0));
+    }
+
+    #[test]
+    fn parallel_direct_slots_preserve_duplicate_links_and_ignored_nulls() {
+        let mut keys = (0..65536).collect::<Vec<i32>>();
+        let valid = Bitmap::from_bools(&(0..keys.len()).map(|i| i != 3).collect::<Vec<_>>());
+        for duplicate in [false, true] {
+            if duplicate {
+                keys[32768] = keys[4];
+            }
+            let build =
+                |workers| build_direct(&keys, Some(&valid), 0, keys.len(), workers, keys.len() - 1);
+            assert_eq!(build(4), build(1));
+        }
+    }
+
+    #[test]
+    fn direct_links_are_needed_only_for_duplicate_non_null_keys() {
+        for (ids, expected, linked) in [
+            ([0, 2, 1, 4, 3], vec![1], false),
+            ([0, 2, 1, 4, 2], vec![4, 1], true),
+        ] {
+            let key = FlatVector::Int32 {
+                values: AlignedBuffer::from_slice(&ids),
+                nulls: Some(Bitmap::from_bools(&[true, true, true, false, true])),
+            };
+            let index = Lookup::build(vec![key], ids.len(), 4).unwrap();
+            let (lo, hi, distinct) = index.direct_domain().unwrap();
+            assert_eq!(
+                (lo, hi, distinct),
+                if linked { (0, 2, 3) } else { (0, 3, 4) }
+            );
+            assert_eq!(!index.next.is_empty(), linked);
+            let probe_key = [FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&[2, 4, i64::MIN]),
+                nulls: None,
+            }];
+            let mut scratch = KeyScratch::default();
+            let probe = index.probe(&probe_key, 3, scratch.buffers());
+            let mut matches = Vec::new();
+            probe.visit(0, |id| {
+                matches.push(id);
+                true
+            });
+            assert_eq!(matches, expected);
+            assert!(!probe.contains(1) && !probe.contains(2));
+        }
+    }
+
+    #[test]
+    fn wide_i64_extremes_do_not_overflow_direct_slots() {
+        let key = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&[0, -1, i64::MIN, i64::MAX]),
+            nulls: None,
+        };
+        let index = Lookup::build(vec![key], 4, 1).unwrap();
+        assert!(matches!(index.storage, Storage::PackedU64(_)));
+    }
+
+    #[test]
+    fn direct_layout_can_fall_back_after_pricing_payload_and_links() {
+        let vals = (0..1024).map(|i| i * 8_i64).collect::<Vec<_>>();
+        let key = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&vals),
+            nulls: None,
+        };
+        let hashed = Lookup::build_with_budget(vec![key.clone()], vals.len(), 1, 0).unwrap();
+        let payload = 4096;
+        let pool = crate::MemoryPool::new(payload + hashed.approx_memory_bytes());
+        let mut charge =
+            crate::memory_pool::MemoryReservation::new(Some(pool.clone()), "HashJoinBuild");
+        let mut attempts = 0;
+        let actual = Lookup::build_reserved(vec![key], vals.len(), 1, usize::MAX, &[], |layout| {
+            attempts += 1;
+            charge.try_resize(payload + layout)
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(!actual.is_direct_int());
+        assert_eq!(charge.bytes(), payload + actual.approx_memory_bytes());
+    }
+
+    #[test]
+    fn direct_int_index_respects_memory_budget() {
+        let vals: Vec<i64> = (0..100_000).collect();
+        let key = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&vals),
+            nulls: None,
+        };
+        // Unbounded budget -> dense 100k keys use direct array (400 KiB).
+        let direct =
+            Lookup::build_with_budget(vec![key.clone()], vals.len(), 2, 1024 * 1024).unwrap();
+        assert!(direct.is_direct_int());
+        // Tight budget (128 KiB < 400 KiB) -> falls back cleanly to hashed lookup.
+        let hashed = Lookup::build_with_budget(vec![key], vals.len(), 2, 128 * 1024).unwrap();
+        assert!(!hashed.is_direct_int());
+    }
+}

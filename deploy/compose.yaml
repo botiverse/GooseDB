@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Local 3-node elastic Brisk cluster (1 coordinator + 2 direct-TCP workers).
+# Local 3-node elastic Goose cluster (1 coordinator + 2 direct-TCP workers).
 #
 # Quickstart:
 #   docker compose -f deploy/compose.yaml up --build
 #
 # Then open the embedded Web Console at http://127.0.0.1:8080 (default dev token:
-# "brisk-dev-token"; override via BRISK_CLIENT_TOKEN and BRISK_CLUSTER_TOKEN).
+# "goose-dev-token"; override via GOOSE_CLIENT_TOKEN and GOOSE_CLUSTER_TOKEN).
 # Scale workers up or down at any time:
 #   docker compose -f deploy/compose.yaml up -d --scale worker=4
 
@@ -27,21 +27,21 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: brisk:local
+    image: goose:local
     read_only: true
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     ports:
-      - "${BRISK_HTTP_PORT:-8080}:8080"
+      - "${GOOSE_HTTP_PORT:-8080}:8080"
     environment:
-      BRISK_TOKEN: "${BRISK_CLIENT_TOKEN:-brisk-dev-token}"
-      BRISK_CLUSTER_TOKEN: "${BRISK_CLUSTER_TOKEN:-brisk-dev-cluster-token}"
+      GOOSE_TOKEN: "${GOOSE_CLIENT_TOKEN:-goose-dev-token}"
+      GOOSE_CLUSTER_TOKEN: "${GOOSE_CLUSTER_TOKEN:-goose-dev-cluster-token}"
     command:
       - "serve"
       - "--workspace"
-      - "/etc/brisk/Briskfile"
+      - "/etc/goose/Goosefile"
       - "--scratch-dir"
       - "/scratch"
       - "--http"
@@ -49,7 +49,7 @@ services:
       - "--min-workers"
       - "2"
     volumes:
-      - ./compose/Briskfile:/etc/brisk/Briskfile:ro
+      - ./compose/Goosefile:/etc/goose/Goosefile:ro
       - coordinator-scratch:/scratch
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
@@ -60,7 +60,7 @@ services:
     stop_grace_period: 35s
 
   worker:
-    image: brisk:local
+    image: goose:local
     depends_on:
       coordinator:
         condition: service_healthy
@@ -72,8 +72,8 @@ services:
     cap_drop:
       - ALL
     environment:
-      BRISK_COORDINATOR_URL: "http://coordinator:8080"
-      BRISK_CLUSTER_TOKEN: "${BRISK_CLUSTER_TOKEN:-brisk-dev-cluster-token}"
+      GOOSE_COORDINATOR_URL: "http://coordinator:8080"
+      GOOSE_CLUSTER_TOKEN: "${GOOSE_CLUSTER_TOKEN:-goose-dev-cluster-token}"
     command:
       - "worker"
       - "--scratch-dir"

@@ -36,15 +36,15 @@ jobs:
           - runner: ubuntu-24.04
             platform: manylinux_2_39_x86_64
             target: x86_64-unknown-linux-gnu
-            shared: libbrisk_dataframe.so
+            shared: libgoose_dataframe.so
           - runner: ubuntu-24.04-arm
             platform: manylinux_2_39_aarch64
             target: aarch64-unknown-linux-gnu
-            shared: libbrisk_dataframe.so
+            shared: libgoose_dataframe.so
           - runner: macos-15
             platform: macosx_14_0_arm64
             target: aarch64-apple-darwin
-            shared: libbrisk_dataframe.dylib
+            shared: libgoose_dataframe.dylib
     runs-on: ${{ matrix.runner }}
     env:
       CARGO_BUILD_JOBS: "2"
@@ -63,7 +63,7 @@ jobs:
           key: ${{ matrix.target }}
       - name: Build and verify release binaries
         run: |
-          cargo build --release --locked --target "$TARGET" -p brisk-cli -p brisk-dataframe
+          cargo build --release --locked --target "$TARGET" -p goose-cli -p goose-dataframe
           scripts/verify-release.sh "target/$TARGET/release"
       - name: Package CLI and C sandbox
         shell: bash
@@ -76,20 +76,20 @@ jobs:
           [[ "$package_tag" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]]
           build_dir="target/$TARGET/release"
           mkdir -p dist package/cli package/cabi/lib package/cabi/include
-          cp "$build_dir/brisk" LICENSE README.md CHANGELOG.md package/cli/
-          cp "$build_dir/$SHARED_LIBRARY" "$build_dir/libbrisk_dataframe.a" package/cabi/lib/
-          cp crates/brisk-dataframe/include/brisk.h package/cabi/include/
+          cp "$build_dir/goose" LICENSE README.md CHANGELOG.md package/cli/
+          cp "$build_dir/$SHARED_LIBRARY" "$build_dir/libgoose_dataframe.a" package/cabi/lib/
+          cp crates/goose-dataframe/include/goose.h package/cabi/include/
           cp LICENSE README.md package/cabi/
-          tar -czf "dist/brisk-$package_tag-$TARGET.tar.gz" -C package/cli brisk LICENSE README.md CHANGELOG.md
-          tar -czf "dist/libbrisk_dataframe-$package_tag-$TARGET.tar.gz" -C package/cabi lib include LICENSE README.md
+          tar -czf "dist/goose-$package_tag-$TARGET.tar.gz" -C package/cli goose LICENSE README.md CHANGELOG.md
+          tar -czf "dist/libgoose_dataframe-$package_tag-$TARGET.tar.gz" -C package/cabi lib include LICENSE README.md
       - name: Build and verify the platform wheel
         shell: bash
         run: |
-          python3 -m venv "$RUNNER_TEMP/brisk-build"
-          build_bin="$RUNNER_TEMP/brisk-build/bin"
+          python3 -m venv "$RUNNER_TEMP/goose-build"
+          build_bin="$RUNNER_TEMP/goose-build/bin"
           "$build_bin/python" -m pip install build
-          export BRISK_LIB_PATH="$PWD/target/$TARGET/release/$SHARED_LIBRARY"
-          if [[ "$RUNNER_OS" == macOS ]]; then export BRISK_WHEEL_PLAT_NAME="$WHEEL_PLATFORM"; fi
+          export GOOSE_LIB_PATH="$PWD/target/$TARGET/release/$SHARED_LIBRARY"
+          if [[ "$RUNNER_OS" == macOS ]]; then export GOOSE_WHEEL_PLAT_NAME="$WHEEL_PLATFORM"; fi
           "$build_bin/python" -m build --wheel --outdir "$RUNNER_TEMP/wheels" python
           if [[ "$RUNNER_OS" == Linux ]]; then
             "$build_bin/python" -m pip install auditwheel patchelf
@@ -117,14 +117,14 @@ jobs:
           persist-credentials: false
       - name: Build the Python source distribution
         run: |
-          python3 -m venv "$RUNNER_TEMP/brisk-build"
-          "$RUNNER_TEMP/brisk-build/bin/python" -m pip install build
-          BRISK_NO_BUNDLE_LIB=1 "$RUNNER_TEMP/brisk-build/bin/python" -m build --sdist --outdir "$PWD/dist" python
+          python3 -m venv "$RUNNER_TEMP/goose-build"
+          "$RUNNER_TEMP/goose-build/bin/python" -m pip install build
+          GOOSE_NO_BUNDLE_LIB=1 "$RUNNER_TEMP/goose-build/bin/python" -m build --sdist --outdir "$PWD/dist" python
           python3 -I scripts/verify-python-package.py dist/*.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-python
-          path: dist/brisk-*.tar.gz
+          path: dist/goose-*.tar.gz
           if-no-files-found: error
           compression-level: 0
 
@@ -184,18 +184,18 @@ jobs:
           cd dist
           shopt -s nullglob
           packages=(*.tar.gz *.whl)
-          sdists=(brisk-[0-9]*.tar.gz)
-          wheels=(brisk-*.whl)
+          sdists=(goose-[0-9]*.tar.gz)
+          wheels=(goose-*.whl)
           if [[ "${#packages[@]}" != 10 || "${#sdists[@]}" != 1 || "${#wheels[@]}" != 3 ]]; then
             echo "Expected six Rust archives, one Python sdist and three platform wheels." >&2
             exit 1
           fi
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
-            test -f "brisk-$GITHUB_REF_NAME-$target.tar.gz"
-            test -f "libbrisk_dataframe-$GITHUB_REF_NAME-$target.tar.gz"
+            test -f "goose-$GITHUB_REF_NAME-$target.tar.gz"
+            test -f "libgoose_dataframe-$GITHUB_REF_NAME-$target.tar.gz"
           done
           prefix=${sdists[0]%.tar.gz}
-          [[ "$prefix" == "brisk-${GITHUB_REF_NAME#v}" ]]
+          [[ "$prefix" == "goose-${GITHUB_REF_NAME#v}" ]]
           for platform in manylinux_2_39_x86_64 manylinux_2_39_aarch64 macosx_14_0_arm64; do
             test -f "$prefix-py3-none-$platform.whl"
           done

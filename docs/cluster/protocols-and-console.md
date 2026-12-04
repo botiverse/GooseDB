@@ -1,6 +1,6 @@
 # Protocols, Metrics & Web Console
 
-`brisk serve` exposes an HTTP/1.1 Jobs API, Prometheus `/metrics`, and an embedded Web Console.
+`goose serve` exposes an HTTP/1.1 Jobs API, Prometheus `/metrics`, and an embedded Web Console.
 
 ## HTTP API (`/api/v1/jobs` Control & Data Planes)
 
@@ -52,15 +52,15 @@ Python remote `sql()` opens the live Arrow cursor. Use `submit()` to retain the 
 
 ## Prometheus `/metrics`
 
-`GET /metrics` (`cluster:admin`) exposes standard Prometheus text exposition (`0.0.4`) covering `brisk_build_info`, `brisk_queries_total`, `brisk_spill_bytes_total`, `brisk_desired_workers`, `brisk_healthy_workers`, `brisk_draining_workers`, `brisk_active_queries`, `brisk_queued_queries`, `brisk_queued_jobs`, `brisk_provisioning_jobs`, `brisk_scale_to_zero_ready`, `brisk_draining`, `brisk_io_queue_*`, `brisk_tenant_*`, and `brisk_object_cache_*` families.
+`GET /metrics` (`cluster:admin`) exposes standard Prometheus text exposition (`0.0.4`) covering `goose_build_info`, `goose_queries_total`, `goose_spill_bytes_total`, `goose_desired_workers`, `goose_healthy_workers`, `goose_draining_workers`, `goose_active_queries`, `goose_queued_queries`, `goose_queued_jobs`, `goose_provisioning_jobs`, `goose_scale_to_zero_ready`, `goose_draining`, `goose_io_queue_*`, `goose_tenant_*`, and `goose_object_cache_*` families.
 
 ## Embedded Web Console
 
-Served at `GET /` as a single self-contained offline HTML bundle (`crates/brisk-control/assets/console.html`, compiled from `console/` via `npm --prefix console run build`) with zero external requests, `Paper`/`Slate`/`Dark` palettes, `Cmd/Ctrl+K` quick jump, configurable polling (`Off`/`2s`/`5s`/`15s`/`30s`) with manual refresh, and a `401` unlock modal storing validated Bearer tokens only in tab `sessionStorage` / memory (`GET /api/v1/jobs?limit=0`):
+Served at `GET /` as a single self-contained offline HTML bundle (`crates/goose-control/assets/console.html`, compiled from `console/` via `npm --prefix console run build`) with zero external requests, `Paper`/`Slate`/`Dark` palettes, `Cmd/Ctrl+K` quick jump, configurable polling (`Off`/`2s`/`5s`/`15s`/`30s`) with manual refresh, and a `401` unlock modal storing validated Bearer tokens only in tab `sessionStorage` / memory (`GET /api/v1/jobs?limit=0`):
 
 1. **Overview**: Coordinator health (`/healthz`/`/readyz`), sandbox posture, worker/slot/cache2 KPI summary, recent queries table (with `1m`/`5m`/`15m`/`1h` filter and click-through to SQL Studio profile), and quick-connect snippets.
 2. **SQL Studio**: Multi-tab CodeMirror SQL editor with live catalog autocomplete, expandable schema tree, curated SQL snippets, Workspace DSL drawer, live progress polling, sortable/copyable paged `/results`, active job cancellation, full-result CSV and JSONL downloads, and **Results / White-Box Profile (2D DAG, Flame Waterfall, Bottleneck Table) / RBO Trace / Plans** tabs.
 3. **Jobs & Batch**: Filterable queue (`QUEUED`..`CANCELLED`), live progress inspection, cancellation, chunked results, and direct profile jump.
-4. **Data Sources**: Searchable catalogs/mounts, 25-row previews, `.brisk`/Iceberg maintenance inspection and `OPTIMIZE`.
+4. **Data Sources**: Searchable catalogs/mounts, 25-row previews, `.goose`/Iceberg maintenance inspection and `OPTIMIZE`.
 5. **Cluster**: `/healthz`/`/readyz` probes, per-worker live activity time-series & snapshot charts (active tasks, cache2 L1 RAM, cache hit ratio), worker drain button (`cluster:admin`), and an on-demand slot-arbitration timeline drawer (`GET /api/v1/cluster/worker-slots`).
 6. **Cache**: Coordinator and worker two-tier L1/L2 object `cache2` diagnostics (`GET /api/v1/cache/stats`).

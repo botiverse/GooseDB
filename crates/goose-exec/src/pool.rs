@@ -1,0 +1,1231 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+pub(crate) mod credit;
+
+use std::any::Any;
+use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::collections::VecDeque;
+use std::panic::catch_unwind;
+use std::panic::resume_unwind;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use parking_lot::Condvar;
+use parking_lot::Mutex;
+
+thread_local! {
+    static NODE_POOL: RefCell<Option<Arc<MorselThreadPool>>> = const { RefCell::new(None) };
+    static NESTED_CPU: Cell<u64> = const { Cell::new(0) };
+    static DELEGATED_CPU: Cell<u64> = const { Cell::new(0) };
+    static WORKER_POOL: Cell<*const PoolState> = const { Cell::new(std::ptr::null()) };
+    static NESTED_NS: Cell<u64> = const { Cell::new(0) };
+    static CURRENT_DRIVER: RefCell<Option<(*const PoolState, goose_ir::TenantTag)>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct NodePoolScope(Option<Arc<MorselThreadPool>>);
+impl Drop for NodePoolScope {
+    fn drop(&mut self) {
+        NODE_POOL.set(self.0.take());
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ThreadTimer {
+    cpu: Option<u64>,
+    wall: fastant::Instant,
+}
+impl ThreadTimer {
+    fn start() -> Self {
+        Self {
+            cpu: goose_ir::GlobalContext::current().thread_cpu_time_ns(),
+            wall: fastant::Instant::now(),
+        }
+    }
+    fn elapsed(self) -> u64 {
+        self.cpu
+            .and_then(|start| {
+                goose_ir::GlobalContext::current()
+                    .thread_cpu_time_ns()
+                    .map(|end| end.saturating_sub(start))
+            })
+            .unwrap_or_else(|| self.wall.elapsed().as_nanos() as u64)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CpuCharge {
+    start: ThreadTimer,
+    nested: u64,
+    delegated: u64,
+}
+impl CpuCharge {
+    fn start() -> Self {
+        Self {
+            start: ThreadTimer::start(),
+            nested: NESTED_CPU.get(),
+            delegated: DELEGATED_CPU.get(),
+        }
+    }
+    fn elapsed(self) -> u64 {
+        self.start
+            .elapsed()
+            .saturating_sub(NESTED_CPU.get().saturating_sub(self.nested))
+            .saturating_add(DELEGATED_CPU.get().saturating_sub(self.delegated))
+    }
+}
+
+pub const DEFAULT_CPU_QUANTUM_NS: u64 = 2_500_000;
+
+/// A producer advances this generation when input or output credit changes.
+/// A generation observed before polling closes the check-to-park race.
+#[derive(Default)]
+pub struct DriverSignal {
+    generation: std::sync::atomic::AtomicU64,
+    pools: Mutex<Vec<std::sync::Weak<PoolState>>>,
+    local: Condvar,
+}
+
+impl DriverSignal {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn notify(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        let subscribers = std::mem::take(&mut *self.pools.lock());
+        self.local.notify_all();
+        for pool in subscribers.into_iter().filter_map(|p| p.upgrade()) {
+            let _queue = pool.queue.lock();
+            pool.changed.notify_all();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct DriverTicket {
+    signal: Arc<DriverSignal>,
+    observed: u64,
+}
+
+impl DriverTicket {
+    pub(crate) fn new(signal: &Arc<DriverSignal>, observed: u64) -> Self {
+        Self {
+            signal: signal.clone(),
+            observed,
+        }
+    }
+    fn subscribe(&self, pool: &std::sync::Weak<PoolState>) {
+        let mut listeners = self.signal.pools.lock();
+        if !self.changed() && !listeners.iter().any(|p| p.ptr_eq(pool)) {
+            listeners.push(pool.clone());
+        }
+    }
+    fn changed(&self) -> bool {
+        self.signal.generation() != self.observed
+    }
+}
+
+#[derive(Clone)]
+pub enum DriverBlock {
+    ScanIo,
+    ExchangeInput(Option<DriverTicket>),
+    OutputCredit(Option<DriverTicket>),
+}
+
+impl DriverBlock {
+    fn ticket(&self) -> Option<&DriverTicket> {
+        match self {
+            Self::ScanIo => None,
+            Self::ExchangeInput(t) | Self::OutputCredit(t) => t.as_ref(),
+        }
+    }
+    fn timeout(&self) -> Duration {
+        // A source without notifications must be polled. Notified drivers
+        // still revisit deadlines and external cancellation during silence.
+        if self.ticket().is_some() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(2)
+        }
+    }
+    pub(crate) fn wait_local(&self) {
+        if let Some(t) = self.ticket() {
+            let mut guard = t.signal.pools.lock();
+            if !t.changed() {
+                t.signal.local.wait_for(&mut guard, self.timeout());
+            }
+        } else {
+            std::thread::sleep(self.timeout());
+        }
+    }
+}
+
+pub enum QuantumStep<S> {
+    Continue(S),
+    Wait(S, Duration),
+    Blocked(S, DriverBlock),
+    Done,
+}
+
+/// Disengage the outer driver's timer while a nested scope executes or waits.
+struct NestedTimer {
+    cpu: Option<ThreadTimer>,
+    previous_cpu: u64,
+    start: fastant::Instant,
+    previous: u64,
+}
+impl Drop for NestedTimer {
+    fn drop(&mut self) {
+        if let Some(cpu) = self.cpu {
+            NESTED_CPU.set(self.previous_cpu.saturating_add(cpu.elapsed()));
+        }
+        NESTED_NS.set(
+            self.previous
+                .saturating_add(self.start.elapsed().as_nanos() as u64),
+        );
+    }
+}
+pub struct QuantumBudget<'a> {
+    shared: &'a PoolState,
+    tenant: &'a goose_ir::TenantTag,
+    start: fastant::Instant,
+    external: bool,
+    task: Option<&'a ScopeTask>,
+    nested_ns: u64,
+}
+
+impl QuantumBudget<'_> {
+    fn elapsed_ns(&self) -> u64 {
+        (self.start.elapsed().as_nanos() as u64)
+            .saturating_sub(NESTED_NS.get().saturating_sub(self.nested_ns))
+    }
+    #[inline]
+    pub fn should_yield(&self) -> bool {
+        let tenants = self.shared.active.load(Ordering::Relaxed);
+        if tenants <= 1 && self.shared.outer.load(Ordering::Relaxed) <= 1 {
+            return false;
+        }
+        let elapsed = self.elapsed_ns();
+        if elapsed < DEFAULT_CPU_QUANTUM_NS {
+            return false;
+        }
+        if self.external && tenants > 1 {
+            return true;
+        }
+        let q = self.shared.queue.lock();
+        let id = self.tenant.id();
+        let projected = q
+            .clock
+            .vruntime(id)
+            .saturating_add(goose_ir::wfq::cost_to_vdelta(elapsed, q.clock.weight(id)));
+        q.ready.iter().any(|scope| {
+            if scope.task.tenant.id() == id {
+                self.task
+                    .is_none_or(|task| !std::ptr::eq(task, scope.task.as_ref()))
+            } else {
+                q.clock.vruntime(scope.task.tenant.id()) < projected
+            }
+        })
+    }
+}
+
+type ErasedFn = *const (dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync + 'static);
+struct Completion {
+    remaining: usize,
+    in_flight: usize,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+struct ScopeTask {
+    pool: std::sync::Weak<PoolState>,
+    context: Arc<goose_ir::GlobalContext>,
+    tenant: goose_ir::TenantTag,
+    deadline: goose_vector::QueryDeadline,
+    scan_budget: goose_vector::ScanByteBudget,
+    func: ErasedFn,
+    nested: bool,
+    worker_node: bool,
+    node: Option<Arc<MorselThreadPool>>,
+    completion: Mutex<Completion>,
+    done_cv: Condvar,
+}
+
+// Safety: calls are made only from exclusive driver claims. The scoped caller
+// keeps the Sync closure alive until every driver and in-flight claim has retired.
+unsafe impl Send for ScopeTask {}
+unsafe impl Sync for ScopeTask {}
+
+struct Runnable {
+    task: Arc<ScopeTask>,
+    drivers: VecDeque<usize>,
+}
+struct QueueState {
+    running: BTreeMap<String, usize>,
+    ready: VecDeque<Runnable>,
+    waiting: Vec<(fastant::Instant, Option<DriverBlock>, Arc<ScopeTask>, usize)>,
+    clock: goose_ir::WfqClock,
+    shutdown: bool,
+}
+impl QueueState {
+    fn start_driver(&mut self, tenant: &goose_ir::TenantTag) {
+        if let Some(count) = self.running.get_mut(tenant.id()) {
+            *count += 1;
+        } else {
+            self.running.insert(tenant.id().to_owned(), 1);
+        }
+    }
+    fn stop_driver(&mut self, tenant: &goose_ir::TenantTag) {
+        if let Some(count) = self.running.get_mut(tenant.id()) {
+            *count -= 1;
+            if *count == 0 {
+                self.running.remove(tenant.id());
+            }
+        }
+    }
+    fn ready_driver(&mut self, task: Arc<ScopeTask>, driver: usize) {
+        if let Some(entry) = self.ready.iter_mut().find(|r| Arc::ptr_eq(&r.task, &task)) {
+            entry.drivers.push_back(driver);
+        } else {
+            self.ready.push_back(Runnable {
+                task,
+                drivers: VecDeque::from([driver]),
+            });
+        }
+    }
+
+    fn wake_due(&mut self) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let now = fastant::Instant::now();
+        let mut i = 0;
+        while i < self.waiting.len() {
+            let (at, reason, _, _) = &self.waiting[i];
+            if *at <= now
+                || reason
+                    .as_ref()
+                    .and_then(DriverBlock::ticket)
+                    .is_some_and(DriverTicket::changed)
+            {
+                let (_, _, task, d) = self.waiting.swap_remove(i);
+                self.ready_driver(task, d);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn claim(&mut self, nested_only: bool) -> Option<(Arc<ScopeTask>, usize)> {
+        self.wake_due();
+        let i = if self.ready.len() == 1 && (!nested_only || self.ready[0].task.nested) {
+            0
+        } else {
+            self.ready
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !nested_only || r.task.nested)
+                .min_by_key(|(_, r)| (self.clock.vruntime(r.task.tenant.id()), !r.task.nested))
+                .map(|(i, _)| i)?
+        };
+        self.claim_at(i)
+    }
+    fn claim_at(&mut self, i: usize) -> Option<(Arc<ScopeTask>, usize)> {
+        let mut runnable = self.ready.remove(i)?;
+        let driver = runnable.drivers.pop_front()?;
+        let task = runnable.task.clone();
+        if !runnable.drivers.is_empty() {
+            self.ready.push_back(runnable);
+        }
+        if task.worker_node {
+            self.start_driver(&task.tenant);
+        }
+        task.completion.lock().in_flight += 1;
+        Some((task, driver))
+    }
+}
+struct PoolState {
+    queue: Mutex<QueueState>,
+    changed: Condvar,
+    active: AtomicUsize,
+    outer: AtomicUsize,
+}
+
+impl PoolState {
+    fn contended(&self) -> bool {
+        self.active.load(Ordering::Relaxed) > 1 || self.outer.load(Ordering::Relaxed) > 1
+    }
+
+    fn wait(&self, q: &mut parking_lot::MutexGuard<'_, QueueState>) {
+        if let Some(at) = q.waiting.iter().map(|(at, _, _, _)| *at).min() {
+            self.changed
+                .wait_for(q, at.saturating_duration_since(fastant::Instant::now()));
+        } else {
+            self.changed.wait(q);
+        }
+    }
+}
+
+struct PausedDriver<'a>(&'a PoolState, &'a goose_ir::TenantTag);
+impl Drop for PausedDriver<'_> {
+    fn drop(&mut self) {
+        self.0.queue.lock().start_driver(self.1);
+    }
+}
+
+struct OuterScope<'a>(&'a AtomicUsize);
+impl Drop for OuterScope<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Persistent workers shared by all tenants attached to this host context.
+pub struct MorselThreadPool {
+    state: Arc<PoolState>,
+    num_workers: usize,
+    worker_node: bool,
+}
+
+impl MorselThreadPool {
+    pub fn global() -> Arc<Self> {
+        NODE_POOL
+            .with_borrow(Clone::clone)
+            .unwrap_or_else(|| crate::ExecGlobalContext::current().morsel_pool())
+    }
+
+    pub(crate) fn enter_worker(pool: Option<Arc<Self>>) -> NodePoolScope {
+        NodePoolScope(NODE_POOL.replace(pool))
+    }
+
+    pub(crate) fn for_worker(threads: usize) -> Self {
+        let mut pool = Self::new(threads);
+        pool.worker_node = true;
+        pool
+    }
+
+    pub fn num_workers(&self) -> usize {
+        self.num_workers
+    }
+
+    /// Computes a smooth worker count in `1..=max_drivers` proportional to total work units
+    /// (`rows * work_units_per_row`), avoiding binary 1-vs-all-cores scheduling cliffs while
+    /// ensuring each worker receives enough work to amortize pool wake/join overhead.
+    pub(crate) fn effective_workers(
+        rows: usize,
+        work_units_per_row: usize,
+        max_drivers: usize,
+    ) -> usize {
+        const MIN_WORK_PER_WORKER: usize = 262_144;
+        let max_d = max_drivers.max(1);
+        if max_d == 1 || rows == 0 {
+            return 1;
+        }
+        let total_work = rows.saturating_mul(work_units_per_row.max(1));
+        (total_work / MIN_WORK_PER_WORKER).clamp(1, max_d)
+    }
+
+    pub(crate) fn new(num_workers: usize) -> Self {
+        let num_workers = num_workers.max(1);
+        let state = Arc::new(PoolState {
+            queue: Mutex::new(QueueState {
+                running: BTreeMap::new(),
+                ready: VecDeque::new(),
+                waiting: Vec::new(),
+                clock: goose_ir::WfqClock::new(2_000_000),
+                shutdown: false,
+            }),
+            changed: Condvar::new(),
+            active: AtomicUsize::new(0),
+            outer: AtomicUsize::new(0),
+        });
+
+        let mut spawned = 0usize;
+        for worker_idx in 0..num_workers {
+            let shared = Arc::clone(&state);
+            match std::thread::Builder::new()
+                .name(format!("goose-worker-{worker_idx}"))
+                .spawn(move || {
+                    WORKER_POOL.set(Arc::as_ptr(&shared));
+                    worker_loop(&shared);
+                }) {
+                Ok(_) => spawned += 1,
+                Err(e) if spawned == 0 => {
+                    panic!("failed to spawn initial goose worker thread: {e}");
+                }
+                Err(_) => break,
+            }
+        }
+
+        Self {
+            state,
+            num_workers: spawned,
+            worker_node: false,
+        }
+    }
+
+    /// Run independent items on at most the requested number of drivers.
+    /// Dynamic claims balance skew; results retain input order.
+    pub(crate) fn map<T: Send + Sync>(
+        &self,
+        count: usize,
+        drivers: usize,
+        f: impl Fn(usize) -> T + Sync,
+    ) -> Vec<T> {
+        if count == 0 {
+            return Vec::new();
+        }
+        if count == 1 {
+            // Nested work can use its enclosing CPU grant. A new caller must
+            // register even if the pool appears idle before admission.
+            if !self.state.contended()
+                && CURRENT_DRIVER.with_borrow(|driver| {
+                    driver.as_ref().is_some_and(|(pool, tenant)| {
+                        std::ptr::eq(*pool, Arc::as_ptr(&self.state))
+                            && tenant == &goose_ir::TenantTag::current()
+                    })
+                })
+            {
+                return vec![f(0)];
+            }
+            let result = Mutex::new(Vec::with_capacity(1));
+            self.scope(1, &|i| {
+                let item = f(i);
+                result.lock().push(item);
+            });
+            return result.into_inner();
+        }
+        let next = AtomicUsize::new(0);
+        let slots: Vec<_> = (0..count).map(|_| OnceLock::new()).collect();
+        self.scope_quanta(count.min(drivers.max(1)), &|_| (), &|_, (), budget| loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= count {
+                return QuantumStep::Done;
+            }
+            slots[i].get_or_init(|| f(i));
+            if budget.should_yield() {
+                return QuantumStep::Continue(());
+            }
+        });
+        slots.into_iter().filter_map(OnceLock::into_inner).collect()
+    }
+
+    pub fn scope<F: Fn(usize) + Sync>(&self, num_tasks: usize, f: &F) {
+        self.scope_quanta(num_tasks, &|_| (), &|driver, (), _| {
+            f(driver);
+            QuantumStep::Done
+        });
+    }
+
+    pub(crate) fn worker_usage(&self) -> Vec<crate::distributed::slots::DriverUsage> {
+        let q = self.state.queue.lock();
+        let mut runnable = q.running.clone();
+        for scope in &q.ready {
+            *runnable
+                .entry(scope.task.tenant.id().to_owned())
+                .or_default() += scope.drivers.len();
+        }
+        q.clock
+            .snapshot()
+            .into_iter()
+            .map(|row| crate::distributed::slots::DriverUsage {
+                runnable: runnable.get(&row.tenant_id).copied().unwrap_or(0),
+                tenant: row.tenant_id,
+                weight: row.weight,
+                service_ns: row.total_cost,
+            })
+            .collect()
+    }
+
+    pub fn snapshot(&self) -> Vec<goose_ir::TenantWfqSnapshot> {
+        self.state.queue.lock().clock.snapshot()
+    }
+
+    pub fn scope_quanta<S: Send, Init, Step>(&self, num_drivers: usize, init: &Init, step: &Step)
+    where
+        Init: Fn(usize) -> S + Sync,
+        Step: Fn(usize, S, &QuantumBudget<'_>) -> QuantumStep<S> + Sync,
+    {
+        if num_drivers == 0 {
+            return;
+        }
+        let tenant = goose_ir::TenantTag::current();
+        let nested = std::ptr::eq(WORKER_POOL.get(), Arc::as_ptr(&self.state));
+        let in_driver = CURRENT_DRIVER.with_borrow(Option::is_some);
+        let _nested_timer = in_driver.then(|| NestedTimer {
+            cpu: self.worker_node.then(ThreadTimer::start),
+            previous_cpu: NESTED_CPU.get(),
+            start: fastant::Instant::now(),
+            previous: NESTED_NS.get(),
+        });
+        let shared = &self.state;
+        // While a nested scope is executing, the enclosing driver cannot run independently.
+        let paused = self
+            .worker_node
+            .then(|| {
+                CURRENT_DRIVER.with_borrow(|driver| {
+                    driver.as_ref().and_then(|(pool, tenant)| {
+                        std::ptr::eq(*pool, Arc::as_ptr(shared)).then(|| tenant.clone())
+                    })
+                })
+            })
+            .flatten();
+        let _restore = paused.as_ref().map(|tenant| PausedDriver(shared, tenant));
+        let mut queue = shared.queue.lock();
+        if let Some(tenant) = &paused {
+            queue.stop_driver(tenant);
+        }
+        let _outer = (!in_driver).then(|| {
+            shared.outer.fetch_add(1, Ordering::Relaxed);
+            OuterScope(&shared.outer)
+        });
+        queue.clock.activate(&tenant);
+        let active = queue.clock.active_tenants();
+        if shared.active.swap(active, Ordering::Relaxed) == 1 && active > 1 {
+            shared.changed.notify_all();
+        }
+
+        // The common one-driver case does not allocate slots or wake sleeping workers.
+        let mut initial = None;
+        let mut initial_wait = None;
+        if num_drivers == 1 && active == 1 && (!self.worker_node || nested) {
+            if self.worker_node {
+                queue.start_driver(&tenant);
+            }
+            drop(queue);
+            let start = fastant::Instant::now();
+            let budget = QuantumBudget {
+                shared,
+                tenant: &tenant,
+                start,
+                external: !nested,
+                task: None,
+                nested_ns: NESTED_NS.get(),
+            };
+            let cpu = self.worker_node.then(CpuCharge::start);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                with_driver(shared, &tenant, || step(0, init(0), &budget))
+            }));
+            queue = shared.queue.lock();
+            if self.worker_node {
+                queue.stop_driver(&tenant);
+            }
+            queue.clock.charge(
+                &tenant,
+                cpu.map_or_else(|| budget.elapsed_ns(), CpuCharge::elapsed)
+                    .max(1),
+            );
+            match result {
+                Ok(QuantumStep::Continue(s)) => initial = Some(s),
+                Ok(QuantumStep::Wait(s, delay)) => {
+                    initial = Some(s);
+                    initial_wait = Some((delay, None));
+                }
+                Ok(QuantumStep::Blocked(s, reason)) => {
+                    initial = Some(s);
+                    initial_wait = Some((reason.timeout(), Some(reason)));
+                }
+                outcome => {
+                    queue.clock.deactivate(&tenant);
+                    shared
+                        .active
+                        .store(queue.clock.active_tenants(), Ordering::Relaxed);
+                    drop(queue);
+                    if let Err(panic) = outcome {
+                        resume_unwind(panic);
+                    }
+                    return;
+                }
+            }
+        }
+
+        let slots: Vec<_> = (0..num_drivers)
+            .map(|_| Mutex::new(initial.take()))
+            .collect();
+        let run = |driver: usize, budget: &QuantumBudget<'_>| {
+            let saved = slots[driver].lock().take();
+            let state = saved.unwrap_or_else(|| init(driver));
+            match step(driver, state, budget) {
+                QuantumStep::Continue(next) => {
+                    *slots[driver].lock() = Some(next);
+                    QuantumStep::Continue(())
+                }
+                QuantumStep::Wait(next, delay) => {
+                    *slots[driver].lock() = Some(next);
+                    QuantumStep::Wait((), delay)
+                }
+                QuantumStep::Blocked(next, reason) => {
+                    *slots[driver].lock() = Some(next);
+                    QuantumStep::Blocked((), reason)
+                }
+                QuantumStep::Done => QuantumStep::Done,
+            }
+        };
+        let dyn_ref: &(dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync) = &run;
+        // Safety: completion is signalled only after the last borrowed invocation exits.
+        let erased: ErasedFn = unsafe {
+            std::mem::transmute::<
+                *const (dyn Fn(usize, &QuantumBudget<'_>) -> QuantumStep<()> + Sync + '_),
+                ErasedFn,
+            >(dyn_ref as *const _)
+        };
+        let task = Arc::new(ScopeTask {
+            pool: Arc::downgrade(shared),
+            context: goose_ir::GlobalContext::current(),
+            tenant: tenant.clone(),
+            deadline: goose_vector::QueryDeadline::current(),
+            scan_budget: goose_vector::ScanByteBudget::current(),
+            func: erased,
+            nested,
+            worker_node: self.worker_node,
+            node: NODE_POOL.with_borrow(Clone::clone),
+            completion: Mutex::new(Completion {
+                remaining: num_drivers,
+                in_flight: 0,
+                panic: None,
+            }),
+            done_cv: Condvar::new(),
+        });
+        let participate = nested || (!self.worker_node && queue.clock.active_tenants() == 1);
+        let run_first = participate && initial_wait.is_none();
+        let initial_blocked = initial_wait.is_some();
+        if let Some((delay, reason)) = initial_wait {
+            if let Some(ticket) = reason.as_ref().and_then(DriverBlock::ticket) {
+                ticket.subscribe(&task.pool);
+            }
+            queue
+                .waiting
+                .push((fastant::Instant::now() + delay, reason, task.clone(), 0));
+            shared.changed.notify_all();
+        }
+        let first = usize::from(participate || initial_blocked);
+        if first < num_drivers {
+            queue.ready.push_back(Runnable {
+                task: task.clone(),
+                drivers: (first..num_drivers).collect(),
+            });
+            shared.changed.notify_all();
+        }
+        if run_first {
+            if self.worker_node {
+                queue.start_driver(&task.tenant);
+            }
+            task.completion.lock().in_flight += 1;
+        }
+        drop(queue);
+        if run_first {
+            run_claim(shared, &task, 0, !nested);
+        }
+
+        if participate && !nested {
+            // A caller may drain its own work when the shared workers are busy.
+            // Re-evaluate admission under the queue lock before every claim.
+            let mut q = shared.queue.lock();
+            while task.completion.lock().remaining != 0 && q.clock.active_tenants() == 1 {
+                q.wake_due();
+                let claim = q
+                    .ready
+                    .iter()
+                    .position(|r| Arc::ptr_eq(&r.task, &task))
+                    .and_then(|i| q.claim_at(i));
+                if let Some((_, driver)) = claim {
+                    drop(q);
+                    run_claim(shared, &task, driver, true);
+                    q = shared.queue.lock();
+                } else {
+                    shared.wait(&mut q);
+                }
+            }
+        }
+        if nested {
+            let mut q = shared.queue.lock();
+            while task.completion.lock().remaining != 0 {
+                if let Some((other, driver)) = q.claim(true) {
+                    drop(q);
+                    run_claim(shared, &other, driver, false);
+                    q = shared.queue.lock();
+                } else {
+                    shared.wait(&mut q);
+                }
+            }
+        }
+        let mut completion = task.completion.lock();
+        while completion.remaining != 0 || completion.in_flight != 0 {
+            task.done_cv.wait(&mut completion);
+        }
+        let panic = completion.panic.take();
+        drop(completion);
+        let mut q = shared.queue.lock();
+        q.clock.deactivate(&tenant);
+        shared
+            .active
+            .store(q.clock.active_tenants(), Ordering::Relaxed);
+        drop(q);
+        if let Some(payload) = panic {
+            resume_unwind(payload);
+        }
+    }
+}
+
+fn with_driver<T>(pool: &PoolState, tenant: &goose_ir::TenantTag, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(*const PoolState, goose_ir::TenantTag)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT_DRIVER.set(self.0.take());
+        }
+    }
+    let _guard = Restore(CURRENT_DRIVER.replace(Some((std::ptr::from_ref(pool), tenant.clone()))));
+    run()
+}
+
+impl Drop for MorselThreadPool {
+    fn drop(&mut self) {
+        self.state.queue.lock().shutdown = true;
+        self.state.changed.notify_all();
+    }
+}
+
+fn worker_loop(shared: &PoolState) {
+    let mut q = shared.queue.lock();
+    loop {
+        if q.shutdown {
+            return;
+        }
+        if let Some((task, driver)) = q.claim(false) {
+            drop(q);
+            run_claim(shared, &task, driver, false);
+            q = shared.queue.lock();
+        } else {
+            shared.wait(&mut q);
+        }
+    }
+}
+
+fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external: bool) {
+    let _node = MorselThreadPool::enter_worker(task.node.clone());
+    let _context = task.context.enter();
+    let _tenant = task.tenant.enter();
+    let _deadline = task.deadline.replace();
+    let _scan = task.scan_budget.enter();
+    let start = fastant::Instant::now();
+    let budget = QuantumBudget {
+        shared,
+        tenant: &task.tenant,
+        start,
+        external,
+        task: Some(task),
+        nested_ns: NESTED_NS.get(),
+    };
+    let cpu = task.worker_node.then(CpuCharge::start);
+    // Safety: the caller observes both remaining and in_flight under completion.lock().
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        with_driver(shared, &task.tenant, || unsafe {
+            (&*task.func)(driver, &budget)
+        })
+    }));
+    let elapsed = cpu
+        .map_or_else(|| budget.elapsed_ns(), CpuCharge::elapsed)
+        .max(1);
+    let next = match result {
+        Ok(step) => step,
+        Err(payload) => {
+            let mut completion = task.completion.lock();
+            if completion.panic.is_none() {
+                completion.panic = Some(payload);
+            } else {
+                drop(completion);
+                // A payload destructor can re-enter the scheduler or itself panic.
+                if let Err(nested) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                    std::mem::forget(nested);
+                }
+            }
+            QuantumStep::Done
+        }
+    };
+    let mut q = shared.queue.lock();
+    let mut c = task.completion.lock();
+    if task.worker_node {
+        q.stop_driver(&task.tenant);
+    }
+    q.clock.charge(&task.tenant, elapsed);
+    c.in_flight -= 1;
+    match next {
+        QuantumStep::Continue(()) => {
+            q.ready_driver(task.clone(), driver);
+            shared.changed.notify_all();
+        }
+        QuantumStep::Wait((), delay) => {
+            let at = fastant::Instant::now() + delay;
+            let earlier = q.waiting.iter().all(|(old, _, _, _)| *old > at);
+            q.waiting.push((at, None, task.clone(), driver));
+            if earlier {
+                shared.changed.notify_all();
+            }
+        }
+        QuantumStep::Blocked((), reason) => {
+            if let Some(ticket) = reason.ticket() {
+                ticket.subscribe(&task.pool);
+            }
+            q.waiting.push((
+                fastant::Instant::now() + reason.timeout(),
+                Some(reason),
+                task.clone(),
+                driver,
+            ));
+            shared.changed.notify_all();
+        }
+        QuantumStep::Done => {
+            c.remaining -= 1;
+            if c.remaining == 0 {
+                task.done_cv.notify_all();
+                shared.changed.notify_all();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn suspended_parent_driver_drops_out_of_runnable_demand() {
+        let pool = Arc::new(MorselThreadPool::for_worker(1));
+        // Directly submitted worker scopes also own a slot, without a thread-local override.
+        let parent = goose_ir::TenantTag::new("parent", 1).unwrap();
+        let child = goose_ir::TenantTag::new("child", 1).unwrap();
+        let _tag = parent.enter();
+        pool.scope(1, &|_| {
+            let _tag = child.enter();
+            pool.scope(1, &|_| {
+                let usage = pool.worker_usage();
+                assert_eq!(
+                    usage
+                        .iter()
+                        .find(|d| d.tenant == "parent")
+                        .unwrap()
+                        .runnable,
+                    0
+                );
+                assert_eq!(
+                    usage.iter().find(|d| d.tenant == "child").unwrap().runnable,
+                    1
+                );
+            });
+            assert_eq!(
+                pool.worker_usage()
+                    .iter()
+                    .find(|d| d.tenant == "parent")
+                    .unwrap()
+                    .runnable,
+                1
+            );
+        });
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn worker_drivers_share_the_node_pool_and_charge_thread_cpu() {
+        let pool = Arc::new(MorselThreadPool::for_worker(2));
+        let _node = MorselThreadPool::enter_worker(Some(pool.clone()));
+        let gate = std::sync::Barrier::new(2);
+        let tag = goose_ir::TenantTag::new("stage", 4).unwrap();
+        let _tag = tag.enter();
+        pool.scope(2, &|_| {
+            assert!(Arc::ptr_eq(&MorselThreadPool::global(), &pool));
+            assert!(std::thread::current()
+                .name()
+                .unwrap()
+                .starts_with("goose-worker-"));
+            gate.wait();
+            std::thread::sleep(Duration::from_millis(40));
+        });
+        let usage = pool.worker_usage();
+        assert_eq!(usage[0].tenant, "stage");
+        assert_eq!(usage[0].runnable, 0);
+        assert!(usage[0].service_ns > 0 && usage[0].service_ns < 60_000_000);
+    }
+
+    #[test]
+    fn scoped_workers_inherit_the_host_scan_budget_and_deadline() {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("WORKER_INPUT", "worker")
+            .build();
+        let _context = host.enter();
+        let deadline = goose_vector::QueryDeadline::after_ms(Some(30_000));
+        let budget = goose_vector::ScanByteBudget::new(Some(64));
+        let _deadline = deadline.enter();
+        let _scope = budget.enter();
+        MorselThreadPool::global().scope(8, &|_| {
+            assert!(Arc::ptr_eq(&goose_ir::GlobalContext::current(), &host));
+            assert_eq!(goose_vector::QueryDeadline::current(), deadline);
+            goose_vector::ScanByteBudget::current().charge(1).unwrap();
+        });
+        assert_eq!(budget.remaining(), Some(56));
+    }
+
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn single_item_maps_only_reuse_a_matching_grant() {
+        let pool = MorselThreadPool::new(1);
+        let other = MorselThreadPool::new(1);
+        let a = goose_ir::TenantTag::new("a", 100).unwrap();
+        let b = goose_ir::TenantTag::new("b", 300).unwrap();
+        let _a = a.enter();
+        assert!(pool.map(0, 4, |_| 1).is_empty());
+        assert!(pool.snapshot().is_empty());
+        assert_eq!(pool.map(1, 4, |_| 10), [10]);
+        pool.scope(1, &|_| {
+            assert_eq!(pool.map(1, 4, |_| 11), [11]);
+            assert_eq!(other.map(1, 4, |_| 12), [12]);
+            let _b = b.enter();
+            assert_eq!(pool.map(1, 4, |_| 13), [13]);
+        });
+        let usage = pool.snapshot();
+        assert_eq!(
+            usage
+                .iter()
+                .find(|r| r.tenant_id == "a")
+                .unwrap()
+                .completed_ops,
+            2
+        );
+        assert_eq!(
+            usage
+                .iter()
+                .find(|r| r.tenant_id == "b")
+                .unwrap()
+                .completed_ops,
+            1
+        );
+        assert_eq!(other.snapshot()[0].completed_ops, 1);
+    }
+
+    #[test]
+    fn blocked_driver_releases_its_only_cpu_and_observes_early_or_late_notification() {
+        for early in [false, true] {
+            let pool = MorselThreadPool::for_worker(1);
+            let signal = Arc::new(DriverSignal::default());
+            let (observed, ready) = mpsc::sync_channel(1);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    pool.scope_quanta(1, &|_| None, &|_, prior, _| {
+                        if let Some(prior) = prior {
+                            assert_ne!(signal.generation(), prior);
+                            return QuantumStep::Done;
+                        }
+                        let stamp = signal.generation();
+                        if early {
+                            signal.notify();
+                        }
+                        observed.send(()).unwrap();
+                        QuantumStep::Blocked(
+                            Some(stamp),
+                            DriverBlock::ExchangeInput(Some(DriverTicket::new(&signal, stamp))),
+                        )
+                    });
+                });
+                ready.recv_timeout(Duration::from_secs(2)).unwrap();
+                // This work uses the same single CPU, so it can supply the input
+                // only after the consumer has relinquished its quantum.
+                pool.scope(1, &|_| {
+                    if !early {
+                        signal.notify()
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn competing_tenant_preempts_busy_drivers_and_uses_a_pool_worker() {
+        use std::sync::atomic::AtomicBool;
+        let pool = MorselThreadPool::new(1);
+        let (begun, rx) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _scope = goose_ir::TenantTag::new("batch", 100).unwrap().enter();
+                pool.scope_quanta(
+                    2,
+                    &|_| {
+                        begun.send(()).unwrap();
+                        0usize
+                    },
+                    &|_, mut rounds, budget| {
+                        while !stop.load(Ordering::Acquire) {
+                            rounds += 1;
+                            std::hint::spin_loop();
+                            if budget.should_yield() {
+                                return QuantumStep::Continue(rounds);
+                            }
+                        }
+                        QuantumStep::Done
+                    },
+                );
+            });
+            for _ in 0..2 {
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            let _scope = goose_ir::TenantTag::new("interactive", 300)
+                .unwrap()
+                .enter();
+            let (tx, done) = mpsc::channel();
+            let pool = &pool;
+            s.spawn(move || {
+                let _scope = goose_ir::TenantTag::new("interactive", 300)
+                    .unwrap()
+                    .enter();
+                pool.scope(1, &|_| {
+                    assert_eq!(goose_ir::TenantTag::current().weight(), 300);
+                    assert!(std::thread::current()
+                        .name()
+                        .unwrap()
+                        .starts_with("goose-worker"));
+                });
+                tx.send(()).unwrap();
+            });
+            let result = done.recv_timeout(Duration::from_secs(2));
+            stop.store(true, Ordering::Release);
+            result.unwrap();
+        });
+        assert!(pool
+            .snapshot()
+            .iter()
+            .all(|s| s.active_refs == 0 && s.total_cost > 0));
+    }
+
+    #[test]
+    fn cpu_service_converges_with_many_connections_for_one_tenant() {
+        use std::sync::atomic::AtomicBool;
+        let pool = MorselThreadPool::for_worker(1);
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let finished = AtomicBool::new(false);
+        // Hold the sole worker until every connection has registered. No tenant
+        // can accrue service while the host is still spawning its competitors.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _tag = goose_ir::TenantTag::new("gate", 100).unwrap().enter();
+                let release = Mutex::new(release_rx);
+                pool.scope(1, &|_| {
+                    gate_tx.send(()).unwrap();
+                    release.lock().recv().unwrap();
+                });
+            });
+            gate_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            for i in 0..11 {
+                let pool = &pool;
+                let finished = &finished;
+                scope.spawn(move || {
+                    let (id, weight) = if i == 10 {
+                        ("heavy", 300)
+                    } else {
+                        ("light", 100)
+                    };
+                    let _scope = goose_ir::TenantTag::new(id, weight).unwrap().enter();
+                    pool.scope_quanta(1, &|_| (), &|_, (), budget| {
+                        while !finished.load(Ordering::Acquire) {
+                            if budget.should_yield() {
+                                return QuantumStep::Continue(());
+                            }
+                            std::hint::spin_loop();
+                        }
+                        QuantumStep::Done
+                    });
+                });
+            }
+            let deadline = fastant::Instant::now() + Duration::from_secs(10);
+            let service = || {
+                let rows = pool.snapshot();
+                let light = rows
+                    .iter()
+                    .find(|s| s.tenant_id == "light" && s.active_refs == 10)?;
+                let heavy = rows
+                    .iter()
+                    .find(|s| s.tenant_id == "heavy" && s.active_refs == 1)?;
+                Some((light.total_cost, heavy.total_cost))
+            };
+            while service().is_none() && fastant::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let initial = service();
+            release_tx.send(()).unwrap();
+            let (light, heavy) = loop {
+                let amounts = service().unwrap_or_default();
+                if amounts.0 >= 60_000_000 || fastant::Instant::now() >= deadline {
+                    break amounts;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            finished.store(true, Ordering::Release);
+            assert_eq!(initial, Some((0, 0)));
+            assert!(
+                light >= 60_000_000 && heavy >= light * 2 && heavy <= light * 4,
+                "light={light}, heavy={heavy}"
+            );
+        });
+    }
+
+    #[test]
+    fn effective_workers_scales_smoothly_with_work_and_caps_at_drivers() {
+        assert_eq!(MorselThreadPool::effective_workers(0, 8, 16), 1);
+        assert_eq!(MorselThreadPool::effective_workers(10_000, 8, 16), 1);
+        assert_eq!(MorselThreadPool::effective_workers(65_536, 8, 16), 2);
+        assert_eq!(MorselThreadPool::effective_workers(131_072, 8, 16), 4);
+        assert_eq!(MorselThreadPool::effective_workers(1_000_000, 8, 16), 16);
+        assert_eq!(MorselThreadPool::effective_workers(1_000_000, 8, 1), 1);
+        // Heavier per-row work (e.g. strings/comparisons) scales up earlier.
+        assert!(
+            MorselThreadPool::effective_workers(32_768, 32, 16)
+                > MorselThreadPool::effective_workers(32_768, 8, 16)
+        );
+    }
+
+    #[test]
+    fn nested_scope_waits_for_all_tasks_before_propagating_panic() {
+        let (tx, rx) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let pool = MorselThreadPool::new(2);
+            let completed = AtomicUsize::new(0);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                pool.scope(3, &|outer| {
+                    pool.scope(6, &|inner| {
+                        if outer == 0 && inner == 0 {
+                            panic!("nested task panic");
+                        }
+                        completed.fetch_add(1, Ordering::Relaxed);
+                    });
+                });
+            }));
+            assert!(result.is_err());
+            assert_eq!(completed.load(Ordering::Relaxed), 17);
+            pool.scope(7, &|_| {
+                completed.fetch_add(1, Ordering::Relaxed);
+            });
+            tx.send(completed.load(Ordering::Relaxed)).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 24);
+        caller.join().unwrap();
+    }
+}

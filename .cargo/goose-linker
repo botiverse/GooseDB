@@ -1,0 +1,51 @@
+#!/bin/sh
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# rustc includes publicly exported dependency symbols in its generated CDylib
+# map. Use the project's map when it is present. Other links pass through.
+map=
+for arg; do
+  case "$arg" in
+    -Wl,-exported_symbols_list,*/goose_dataframe.exports|-Wl,--version-script=*/goose_dataframe.version)
+      map=$arg
+      break
+      ;;
+  esac
+done
+
+if [ -z "$map" ]; then
+  exec "${CC:-cc}" "$@"
+fi
+
+# Walk the original positional arguments, rotating retained ones to the end.
+skip_map_path=false
+for arg; do
+  shift
+  if "$skip_map_path"; then
+    skip_map_path=false
+    continue
+  fi
+  case "$arg" in
+    -Wl,-exported_symbols_list|-Wl,--version-script)
+      skip_map_path=true
+      continue
+      ;;
+    -Wl,-exported_symbols_list,*|-Wl,--version-script,*|-Wl,--version-script=*)
+      [ "$arg" = "$map" ] || continue
+      ;;
+  esac
+  set -- "$@" "$arg"
+done
+exec "${CC:-cc}" "$@"

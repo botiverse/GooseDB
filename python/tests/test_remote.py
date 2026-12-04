@@ -23,20 +23,20 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-if os.environ.get("BRISK_TEST_INSTALLED") != "1":
+if os.environ.get("GOOSE_TEST_INSTALLED") != "1":
     sys.path.insert(0, str(ROOT / "python" / "src"))
-import brisk
-from brisk._ipc import Reader
-from brisk._remote import _HttpError, _ResultBody
+import goose
+from goose._ipc import Reader
+from goose._remote import _HttpError, _ResultBody
 
 
 class RemoteStreamTest(unittest.TestCase):
     def test_attach_while_running(self):
         record = {"job_id": 17, "state": "RUNNING"}
-        with brisk.connect("http://localhost") as db, patch.object(db, "_request") as request:
+        with goose.connect("http://localhost") as db, patch.object(db, "_request") as request:
             body = io.BytesIO()
             request.side_effect = [record, record, body]
-            with patch("brisk._remote.Reader") as reader:
+            with patch("goose._remote.Reader") as reader:
                 result = db.sql("SELECT 17")
             self.assertIs(result, reader.return_value.result.return_value)
             self.assertIs(reader.call_args.args[0], body)
@@ -46,11 +46,11 @@ class RemoteStreamTest(unittest.TestCase):
             self.assertEqual(ready, pending)
 
     def test_truncated_live_stream_reports_terminal_job_failure_without_resubmitting(self):
-        with brisk.connect("http://localhost") as db, patch.object(db, "_request") as request:
+        with goose.connect("http://localhost") as db, patch.object(db, "_request") as request:
             job = {"job_id": 17, "state": "RUNNING"}
             failed = {**job, "state": "FAILED", "error_code": "type_mismatch", "error": "Invalid decimal"}
             request.side_effect = [job, _ResultBody(io.BytesIO(b"abc"), io.BytesIO()), failed]
-            with self.assertRaisesRegex(brisk.BriskError, r"\[type_mismatch\] Invalid decimal"):
+            with self.assertRaisesRegex(goose.GooseError, r"\[type_mismatch\] Invalid decimal"):
                 db.sql("SELECT 17")
             self.assertEqual([call.args[0] for call in request.call_args_list], ["POST", "GET", "GET"])
             self.assertEqual(request.call_args.args[1], "/17")
@@ -58,7 +58,7 @@ class RemoteStreamTest(unittest.TestCase):
     def test_only_retry_preflight_mode_rejection(self):
         record = {"job_id": 17, "state": "SUCCEEDED"}
         for reason in ("Invalid result_mode", "stream_arrow requires a single read-only statement"):
-            with self.subTest(reason=reason), brisk.connect("http://localhost") as db:
+            with self.subTest(reason=reason), goose.connect("http://localhost") as db:
                 attempts = []
                 def request(method, path, payload=None, **kwargs):
                     if method == "GET":
@@ -68,13 +68,13 @@ class RemoteStreamTest(unittest.TestCase):
                     if len(attempts) == 1:
                         raise _HttpError(400, {"error": reason, "error_code": "invalid_sql"})
                     return record
-                with patch.object(db, "_request", request), patch("brisk._remote.Reader"):
+                with patch.object(db, "_request", request), patch("goose._remote.Reader"):
                     db.sql("SELECT 17")
                 self.assertEqual(attempts[0].pop("result_mode"), "stream_arrow")
                 self.assertEqual(attempts[0], attempts[1])
-        with brisk.connect("http://localhost") as db, patch.object(db, "_request") as request:
+        with goose.connect("http://localhost") as db, patch.object(db, "_request") as request:
             request.side_effect = _HttpError(400, {"error": "bad SQL", "error_code": "invalid_sql"})
-            with self.assertRaisesRegex(brisk.BriskError, "bad SQL"):
+            with self.assertRaisesRegex(goose.GooseError, "bad SQL"):
                 db.sql("SELECT 17")
             request.assert_called_once()
 
@@ -82,8 +82,8 @@ class RemoteStreamTest(unittest.TestCase):
 class RemoteTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if not (ROOT / "target/debug" / ("brisk.exe" if os.name == "nt" else "brisk")).is_file():
-            raise unittest.SkipTest("build the brisk CLI for remote integration tests")
+        if not (ROOT / "target/debug" / ("goose.exe" if os.name == "nt" else "goose")).is_file():
+            raise unittest.SkipTest("build the goose CLI for remote integration tests")
         server = subprocess.Popen([sys.executable, str(ROOT / "scripts/sdk-test-server.py")],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         def stop():
@@ -96,10 +96,10 @@ class RemoteTest(unittest.TestCase):
             raise RuntimeError("Could not start authenticated coordinator")
 
     def connect(self, **kwargs):
-        return brisk.connect(self.endpoint, token="sdk-test-fixture", timeout=5, **kwargs)
+        return goose.connect(self.endpoint, token="sdk-test-fixture", timeout=5, **kwargs)
 
     def test_remote_parameters_workspace_progress_and_types(self):
-        with patch("brisk._ffi.library", side_effect=AssertionError("unexpected native load")):
+        with patch("goose._ffi.library", side_effect=AssertionError("unexpected native load")):
             with self.connect(workspace="use sample.tpch") as db:
                 self.assertEqual(db.sql("SELECT COUNT(*) FROM region").fetchall(), [(5,)])
                 job = db.submit("SELECT $n AS n, CAST('123456789012345.67' AS DECIMAL(20,2)) AS d, "
@@ -116,8 +116,8 @@ class RemoteTest(unittest.TestCase):
                 self.assertIn("SUCCEEDED", job._repr_html_())
                 self.assertEqual(job.result().fetchall(), [(9007199254740993, Decimal("123456789012345.67"),
                                                             None, datetime(2020, 1, 2, 3, 4, 5))])
-            with brisk.connect(self.endpoint, token="different-test-fixture") as db:
-                with self.assertRaisesRegex(brisk.BriskError, "401.*Bearer authorization required"):
+            with goose.connect(self.endpoint, token="different-test-fixture") as db:
+                with self.assertRaisesRegex(goose.GooseError, "401.*Bearer authorization required"):
                     db.submit("SELECT 1")
 
     def test_remote_typed_bindings_and_workspace_edits(self):
@@ -185,7 +185,7 @@ class RemoteTest(unittest.TestCase):
             self.assertEqual(job.wait(5).state, "CANCELLED")
 
     def test_local_job_cancellation_is_scoped_to_its_submission(self):
-        with brisk.connect() as db:
+        with goose.connect() as db:
             session = db._default
             import threading
             entered, resume = threading.Event(), threading.Event()
@@ -199,7 +199,7 @@ class RemoteTest(unittest.TestCase):
                 job = db.submit("SELECT 1")
                 try:
                     self.assertTrue(entered.wait(3))
-                    with self.assertRaisesRegex(brisk.BriskError, "active"):
+                    with self.assertRaisesRegex(goose.GooseError, "active"):
                         db.submit("SELECT 2")
                     job.cancel()
                 finally:
@@ -210,12 +210,12 @@ class RemoteTest(unittest.TestCase):
             self.assertEqual(next_job.result().fetchall(), [(3,)])
 
     def test_local_job_arrow_and_truncated_ipc(self):
-        with brisk.connect() as db:
+        with goose.connect() as db:
             self.assertEqual(db.submit("SELECT 17").wait(5).result().fetchall(), [(17,)])
         for empty_or_truncated in (
             b"\xff" * 4,
             b"\x00" * 4,
             b"\xff\xff\xff\xff\x00\x00\x00\x00",
         ):
-            with self.assertRaises(brisk.BriskError):
+            with self.assertRaises(goose.GooseError):
                 Reader(io.BytesIO(empty_or_truncated), lambda: None)

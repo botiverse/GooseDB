@@ -1,0 +1,1130 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+
+use goose_ir::col;
+use goose_ir::count_star;
+
+use super::*;
+use crate::operators::tests::scalar_batch;
+
+#[test]
+fn string_group_tags_survive_rehash_and_full_hash_collisions() {
+    let mut table = Utf8AggTable::new(Arc::new(vec![]), 16);
+    let inputs: Vec<_> = (0..128u64)
+        .map(|i| {
+            let key = StringView::new_inline(&i.to_le_bytes());
+            // All keys initially probe the same bucket. Pairs also share a full hash.
+            (key, ((i / 2).wrapping_mul(0x9e3779b9) << 32) | 7)
+        })
+        .collect();
+    for _ in 0..2 {
+        for (index, &(key, hash)) in inputs.iter().enumerate() {
+            assert_eq!(table.find_or_insert_view(key, &[], hash), index as u32);
+        }
+    }
+}
+
+#[test]
+fn hash_table_reservation_counts_unused_group_capacity_and_shared_slabs() {
+    let mut table =
+        GenericAggTable::new(vec![DataType::Int32, DataType::Utf8], Arc::new(vec![]), 16);
+    let before = table.approx_memory_bytes();
+    let groups = 512;
+    table.reserve_for_additional(groups);
+    assert_eq!(table.num_groups, 0);
+    let slots = table.slots.capacity() * size_of::<u32>();
+    let retained = groups * (size_of::<u64>() + size_of::<i32>() + size_of::<StringView>());
+    assert!(table.approx_memory_bytes() >= slots + retained);
+    assert!(table.approx_memory_bytes() > before);
+
+    let mut strings = Utf8AggTable::new(Arc::new(vec![]), 16);
+    let mut backing = Vec::with_capacity(1024);
+    backing.extend_from_slice(b"a shared string with spare capacity");
+    let bytes = backing.capacity();
+    let buf = goose_vector::StringBuffer::from(backing);
+    strings.keys.arena.buffers.extend([buf.clone(), buf]);
+    let mut slabs = crate::memory_pool::SharedSlabs::default();
+    let first = strings.approx_memory_bytes_dedup(&mut slabs);
+    assert_eq!(slabs.values().sum::<usize>(), bytes);
+    assert_eq!(first - strings.approx_memory_bytes_dedup(&mut slabs), bytes);
+}
+
+#[test]
+fn sealed_buffers_survive_colliding_merges_split_and_emit() {
+    let specs = Arc::new(vec![]);
+    let mut base = Utf8AggTable::new(specs.clone(), 16);
+    let backing = Arc::new(b"common prefix on distinct strings".to_vec());
+    let input = [goose_vector::StringBuffer::Owned(backing.clone())];
+    let long = StringView::new_out_of_line(&backing, 0, 0);
+    base.find_or_insert_view(StringView::new_inline(b"in"), &[], 7);
+    base.find_or_insert_null();
+    let mut peer = Utf8AggTable::new(specs, 16);
+    peer.find_or_insert_view(long, &input, 7);
+    peer.keys.arena.seal();
+    let original = peer.keys.arena.buffers[0].clone();
+    base.merge_from(peer);
+    assert_eq!(
+        base.keys.arena.buffers[0].identity_key(),
+        original.identity_key()
+    );
+    assert_eq!(base.find_or_insert_view(long, &input, 7), 2);
+    let mut part = base.split_into_partitions(4).remove(0);
+    assert_eq!(part.num_groups, 3);
+    let buffers = part.keys.arena.finish();
+    assert_eq!(buffers[0].as_ptr(), original.as_ptr());
+    assert_eq!(part.keys.views[2].as_bytes(&buffers), &original[..]);
+}
+
+#[test]
+fn packed_short_strings_keep_groups_when_a_shared_slab_outlives_layout_widening() {
+    let mut table = GenericAggTable::new(vec![DataType::Utf8, DataType::Int64], Arc::default(), 16);
+    let mut builder = goose_vector::StringViewBuilder::with_capacity(3);
+    for word in ["ab", "ab", "unused external string on the shared slab"] {
+        builder.append_str(word);
+    }
+    let strings = Vector::Flat(builder.finish()).slice(0, 2);
+    for (nums, expected) in [([1, 2], [0, 1]), ([1, -5], [0, 2]), ([-5, 2], [2, 1])] {
+        let numbers =
+            Vector::from_scalars(&DataType::Int64, &nums.map(ScalarValue::Int64)).unwrap();
+        let keys = [&strings, &numbers].map(ResolvedKeyVec::from_vector);
+        let readers = keys.each_ref().map(ResolvedKeyVec::as_reader);
+        table.keys.prepare_batch_readers(&readers, usize::MAX);
+        let packed =
+            packed::Packed::batch(std::slice::from_ref(&table), &readers, 2, None).unwrap();
+        let mut gids = Vec::new();
+        table.probe_batch(Some(&packed), &readers, &[17; 2], &[], &mut gids);
+        assert_eq!(gids, expected);
+    }
+}
+
+#[test]
+fn packed_merge_preserves_collision_checks_at_both_word_widths() {
+    for ty in [DataType::Int32, DataType::Int64] {
+        let types = vec![DataType::Int32, ty.clone()];
+        let make = |xs: &[i32]| {
+            let mut t = GenericAggTable::new(types.clone(), Arc::new(vec![]), 16);
+            let columns: Vec<_> = types
+                .iter()
+                .map(|ty| {
+                    Vector::from_scalars(
+                        ty,
+                        &xs.iter()
+                            .map(|&n| ScalarValue::Int32(n).cast_to(ty).unwrap())
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let keys: Vec<_> = columns.iter().map(ResolvedKeyVec::from_vector).collect();
+            let readers: Vec<_> = keys.iter().map(ResolvedKeyVec::as_reader).collect();
+            let packed = packed::Packed::batch(std::slice::from_ref(&t), &readers, xs.len(), None);
+            t.probe_batch(
+                packed.as_ref(),
+                &readers,
+                &vec![17; xs.len()],
+                &[],
+                &mut vec![],
+            );
+            t
+        };
+        let mut t = make(&[1, 2, 3]);
+        t.merge_from(make(&[3, 4, 5]));
+        let mut parts = t.split_into_partitions(4);
+        parts[0].merge_from(make(&[5, 6]));
+        assert_eq!(parts[0].num_groups, 6);
+        assert_eq!(parts[0].keys.packed.as_ref().unwrap().len(), 6);
+        let keys = parts[0].keys.key_cols[0].emit_slice(0, 6, &Arc::new(vec![]));
+        for i in 0..6 {
+            assert_eq!(keys.get_scalar(i), ScalarValue::Int32(i as i32 + 1));
+        }
+    }
+}
+
+#[test]
+fn string_group_counts_survive_parallel_reduction_and_mixed_promotion() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, true),
+        Field::new("i", DataType::Int32, false),
+    ]));
+    for keys in [vec![col("s")], vec![col("s"), col("i")]] {
+        let mut fields = schema.fields[..keys.len()].to_vec();
+        fields.push(Field::new("n", DataType::Int64, false));
+        let agg = HashAggExec::new(
+            keys.clone(),
+            &[count_star()],
+            &schema,
+            HashAggMode::Single,
+            Arc::new(Schema::new(fields)),
+            8,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        for sizes in [[500, 430, 520, 340, 300], [4900, 130, 80, 420, 300]] {
+            let mut counts = HashMap::new();
+            let mut states = vec![];
+            for (d, n) in sizes.into_iter().enumerate() {
+                let mut strings = vec![];
+                let mut ints = vec![];
+                for row in 0..n {
+                    let id = row + d * 21;
+                    let text = match id % 23 {
+                        0 => ScalarValue::Null(DataType::Utf8),
+                        1 => ScalarValue::Utf8("short".into()),
+                        _ => ScalarValue::Utf8(format!("long-string-key-{id}")),
+                    };
+                    let num = ScalarValue::Int32((id % 5) as i32);
+                    let mut key = vec![text.clone()];
+                    if keys.len() == 2 {
+                        key.push(num.clone());
+                    }
+                    *counts.entry(key).or_insert(0i64) += 1;
+                    strings.push(text);
+                    ints.push(num);
+                }
+                let batch = scalar_batch(schema.clone(), &[&strings, &ints]);
+                let mut state = agg.new_driver_state();
+                agg.ingest_batch(&mut state, &batch).unwrap();
+                if let DriverAggState::Row(AdaptiveState::Local { table, .. }) = &state {
+                    assert_eq!(table.keys.compare_order, vec![1, 0]);
+                }
+                states.push(state);
+            }
+            for b in agg.finalize_parallel(states, 4, 77).unwrap() {
+                for r in 0..b.num_rows {
+                    let key = b.columns[..keys.len()]
+                        .iter()
+                        .map(|v| v.get_scalar(r))
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        b.columns[keys.len()].get_scalar(r),
+                        ScalarValue::Int64(counts.remove(&key).unwrap())
+                    );
+                }
+            }
+            assert!(counts.is_empty());
+        }
+    }
+}
+
+#[test]
+fn cached_inline_groups_reject_new_keys_and_distinguish_null_from_empty() {
+    let mut table = Utf8AggTable::new(Arc::new(vec![]), 16);
+    let empty = StringView::new_inline(b"");
+    let one = StringView::new_inline(b"x");
+    table.find_or_insert_null();
+    let mut ids = Vec::new();
+    assert!(!table.try_inline_groups(&[empty; 128], &mut ids));
+    let first = table.find_or_insert_view(empty, &[], 71);
+    let second = table.find_or_insert_view(one, &[], 93);
+    let rows = [empty, one].repeat(64);
+    assert!(table.try_inline_groups(&rows, &mut ids));
+    assert_eq!(ids, [first, second].repeat(64));
+    let mut changed = rows;
+    changed[127] = StringView::new_inline(b"unseen");
+    assert!(!table.try_inline_groups(&changed, &mut ids));
+    assert_eq!(table.num_groups, 3);
+}
+
+#[test]
+fn shared_utf8_slabs_adopt_zero_copy_while_transient_slabs_copy() {
+    use goose_vector::StringViewBuilder;
+
+    // Build one shared dimension-like slab with 6,000 distinct out-of-line strings (> 12 bytes).
+    let mut builder = StringViewBuilder::with_capacity(6_000);
+    for i in 0..6_000usize {
+        builder.append_str(&format!("dimension_product_name_{i:06}"));
+    }
+    let dim_vec = Vector::Flat(builder.finish());
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, true),
+        Field::new("i", DataType::Int32, false),
+    ]));
+
+    // Test both single-column Utf8KeyStore and multi-column RowKeyStore across promotion (> 4096).
+    for keys in [vec![col("s")], vec![col("s"), col("i")]] {
+        let mut fields = schema.fields[..keys.len()].to_vec();
+        fields.push(Field::new("n", DataType::Int64, false));
+        let agg = HashAggExec::new(
+            keys.clone(),
+            &[count_star()],
+            &schema,
+            HashAggMode::Single,
+            Arc::new(Schema::new(fields)),
+            8,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+
+        let mut expected = HashMap::new();
+        let mut states = Vec::new();
+        for d in 0..4usize {
+            let mut state = agg.new_driver_state();
+            // Feed 4 batches that all share the EXACT SAME backing Arc via `take_shared`.
+            for b in 0..4usize {
+                let start = (b * 1_500 + d * 250) % 6_000;
+                let idxs: Vec<u32> = (0..1_500).map(|j| ((start + j) % 6_000) as u32).collect();
+                let s_col = Arc::new(dim_vec.take_shared(&idxs));
+                let i_vals: Vec<ScalarValue> = idxs
+                    .iter()
+                    .map(|&idx| ScalarValue::Int32((idx % 3) as i32))
+                    .collect();
+                let i_col = Arc::new(Vector::from_scalars(&DataType::Int32, &i_vals).unwrap());
+                for r in 0..idxs.len() {
+                    let mut key = vec![s_col.get_scalar(r)];
+                    if keys.len() == 2 {
+                        key.push(i_col.get_scalar(r));
+                    }
+                    *expected.entry(key).or_insert(0i64) += 1;
+                }
+                let batch = RowVector::new(schema.clone(), vec![s_col, i_col]).unwrap();
+                agg.ingest_batch(&mut state, &batch).unwrap();
+            }
+
+            // After 4 batches (6,000 groups > ADAPTIVE_SPILL_THRESHOLD), the state promoted to
+            // Partitioned and every partition inherited the adopted shared slab with empty tail.
+            match &state {
+                DriverAggState::Utf8(AdaptiveState::Partitioned { partitions, .. }) => {
+                    assert!(partitions
+                        .iter()
+                        .all(|p| p.keys.arena.adopted_inputs.len() == 1
+                            && p.keys.arena.tail.is_empty()));
+                }
+                DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => {
+                    for p in partitions {
+                        let StoredKeyCol::Bytes { arena, .. } = &p.keys.key_cols[0] else {
+                            unreachable!()
+                        };
+                        assert_eq!(arena.adopted_inputs.len(), 1);
+                        assert!(arena.tail.is_empty());
+                    }
+                }
+                _ => panic!("expected partitioned state after 6,000 distinct groups"),
+            }
+            states.push(state);
+        }
+
+        let pool = crate::MemoryPool::unbounded();
+        let mut charges = Vec::new();
+        let mut total_private = 0;
+        let mut distinct = crate::memory_pool::SharedSlabs::default();
+        for state in &states {
+            let (private, slabs) = state.memory_breakdown();
+            assert!(!slabs.is_empty());
+            distinct.extend(slabs.clone());
+            total_private += private;
+            let mut charge =
+                crate::memory_pool::MemoryReservation::new(Some(pool.clone()), "HashAgg");
+            charge.try_resize(private).unwrap();
+            charge.sync_shared_slabs(slabs).unwrap();
+            charges.push(charge);
+        }
+        assert_eq!(
+            pool.reserved_bytes(),
+            total_private + distinct.values().sum::<usize>()
+        );
+        drop(charges);
+        assert_eq!(pool.reserved_bytes(), 0);
+        let out = agg.finalize_parallel(states, 4, 512).unwrap();
+        for b in out {
+            for r in 0..b.num_rows {
+                let key: Vec<_> = b.columns[..keys.len()]
+                    .iter()
+                    .map(|v| v.get_scalar(r))
+                    .collect();
+                assert_eq!(
+                    b.columns[keys.len()].get_scalar(r),
+                    ScalarValue::Int64(expected.remove(&key).unwrap())
+                );
+            }
+        }
+        assert!(expected.is_empty());
+    }
+
+    // Transient per-batch slabs (distinct Arc per batch, dropped after every batch so the
+    // allocator can reuse heap addresses) must NEVER be adopted or suffer ABA pointer aliasing.
+    let agg = HashAggExec::new(
+        vec![col("s")],
+        &[count_star()],
+        &schema,
+        HashAggMode::Single,
+        Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+            Field::new("n", DataType::Int64, false),
+        ])),
+        8,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    let mut state = agg.new_driver_state();
+    for b in 0..32usize {
+        let mut sb = StringViewBuilder::with_capacity(64);
+        for r in 0..64usize {
+            // Vary length across batches so any mistaken ABA adoption immediately panics or
+            // mismatches.
+            let pad = "x".repeat(b % 7);
+            sb.append_str(&format!("transient_morsel_batch_{b}_row_{r:04}_{pad}"));
+        }
+        let flat = sb.finish();
+        let FlatVector::Utf8 { buffers, .. } = &flat else {
+            unreachable!()
+        };
+        let upstream = buffers
+            .iter()
+            .map(|buf| {
+                let goose_vector::StringBuffer::Owned(bytes) = buf else {
+                    unreachable!()
+                };
+                Arc::downgrade(bytes)
+            })
+            .collect::<Vec<_>>();
+        let s_col = Arc::new(Vector::Flat(flat));
+        let i_col = Arc::new(Vector::new_constant(ScalarValue::Int32(0), 64));
+        let batch = RowVector::new(schema.clone(), vec![s_col, i_col]).unwrap();
+        agg.ingest_batch(&mut state, &batch).unwrap();
+        drop(batch);
+        assert!(upstream.iter().all(|slab| slab.upgrade().is_none()));
+    }
+    let out = agg.finalize_parallel(vec![state], 1, 256).unwrap();
+    let total_rows: usize = out.iter().map(|b| b.num_rows).sum();
+    assert_eq!(total_rows, 32 * 64);
+}
+
+#[test]
+fn shared_partitioned_micro_scatter_matches_exact_counts_and_sums_across_key_kinds() {
+    use goose_ir::sum;
+    use goose_vector::StringViewBuilder;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k_i64", DataType::Int64, true),
+        Field::new("k_str", DataType::Utf8, true),
+        Field::new("k_yr", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    // Shared backing slab for out-of-line strings (> 12 bytes).
+    let mut sb = StringViewBuilder::with_capacity(6_000);
+    for i in 0..6_000usize {
+        sb.append_str(&format!("shared_item_desc_{i:06}"));
+    }
+    let dim_str = Vector::Flat(sb.finish());
+
+    for keys in [
+        vec![col("k_i64")],
+        vec![col("k_str")],
+        vec![col("k_i64"), col("k_yr")],
+        vec![col("k_str"), col("k_yr")],
+    ] {
+        let mut out_fields: Vec<Field> =
+            keys.iter().map(|e| e.to_field(&schema).unwrap()).collect();
+        out_fields.push(Field::new("cnt", DataType::Int64, false));
+        out_fields.push(Field::new("tot", DataType::Int64, true));
+        let mut agg = HashAggExec::new(
+            keys.clone(),
+            &[count_star(), sum(col("v"))],
+            &schema,
+            HashAggMode::Single,
+            Arc::new(Schema::new(out_fields)),
+            64,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        agg.enable_shared_partitions(&schema, 4, None, false);
+
+        let mut expected: HashMap<Vec<ScalarValue>, (i64, Option<i64>)> = HashMap::new();
+        let mut states = Vec::new();
+        // Driver 0 and 1 exceed ADAPTIVE_SPILL_THRESHOLD (> 4,096 groups -> promote to Shared);
+        // driver 2 stays below threshold (Local) to exercise mixed Local + Shared finalization.
+        for (d, n_batches) in [(0usize, 8usize), (1, 8), (2, 1)] {
+            let mut state = agg.new_driver_state();
+            for b in 0..n_batches {
+                let len = 1_200usize;
+                let mut i64s = Vec::with_capacity(len);
+                let mut yrs = Vec::with_capacity(len);
+                let mut vals = Vec::with_capacity(len);
+                let mut str_idxs = Vec::with_capacity(len);
+                for r in 0..len {
+                    let g = (b * 900 + d * 350 + r) % 5_500;
+                    i64s.push(if g % 97 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64(g as i64)
+                    });
+                    yrs.push(ScalarValue::Int64(2000 + (g % 3) as i64));
+                    vals.push(if r % 19 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64((g % 50) as i64)
+                    });
+                    str_idxs.push((g % 5_500) as u32);
+                }
+                let c_i64 = Arc::new(Vector::from_scalars(&DataType::Int64, &i64s).unwrap());
+                let c_str = Arc::new(dim_str.take_shared(&str_idxs));
+                let c_yr = Arc::new(Vector::from_scalars(&DataType::Int64, &yrs).unwrap());
+                let c_v = Arc::new(Vector::from_scalars(&DataType::Int64, &vals).unwrap());
+                let batch = RowVector::new(
+                    schema.clone(),
+                    vec![c_i64.clone(), c_str.clone(), c_yr.clone(), c_v.clone()],
+                )
+                .unwrap();
+                for r in 0..len {
+                    let key_tuple: Vec<ScalarValue> = keys
+                        .iter()
+                        .map(|e| match e {
+                            Expr::Column { name, .. } if name == "k_i64" => c_i64.get_scalar(r),
+                            Expr::Column { name, .. } if name == "k_str" => c_str.get_scalar(r),
+                            Expr::Column { name, .. } if name == "k_yr" => c_yr.get_scalar(r),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let entry = expected.entry(key_tuple).or_insert((0, None));
+                    entry.0 += 1;
+                    if let ScalarValue::Int64(x) = c_v.get_scalar(r) {
+                        entry.1 = Some(entry.1.unwrap_or(0) + x);
+                    }
+                }
+                agg.ingest_batch(&mut state, &batch).unwrap();
+            }
+            if n_batches > 1 {
+                assert!(matches!(state, DriverAggState::Radix(_)));
+            }
+            states.push(state);
+        }
+
+        let out = agg.finalize_parallel(states, 4, 256).unwrap();
+        for b in out {
+            for r in 0..b.num_rows {
+                let key_tuple: Vec<ScalarValue> = b.columns[..keys.len()]
+                    .iter()
+                    .map(|c| c.get_scalar(r))
+                    .collect();
+                let (exp_cnt, exp_sum) = expected
+                    .remove(&key_tuple)
+                    .expect("unexpected group emitted");
+                assert_eq!(
+                    b.columns[keys.len()].get_scalar(r),
+                    ScalarValue::Int64(exp_cnt)
+                );
+                let got_sum = match b.columns[keys.len() + 1].get_scalar(r) {
+                    ScalarValue::Null(_) => None,
+                    ScalarValue::Int64(x) => Some(x),
+                    other => panic!("unexpected sum scalar {other:?}"),
+                };
+                assert_eq!(got_sum, exp_sum);
+            }
+        }
+        assert!(expected.is_empty(), "missing groups: {}", expected.len());
+    }
+}
+
+#[test]
+fn adaptive_radix_cost_model_and_thresholds_scale_with_width_drivers_and_memory() {
+    // Narrow keys get a larger L2 group threshold than wide Utf8/Decimal rows.
+    let narrow_entry = est_agg_entry_bytes(&[DataType::Int32], &[]);
+    let wide_entry = est_agg_entry_bytes(
+        &[DataType::Utf8, DataType::Utf8, DataType::Decimal(18, 2)],
+        &[],
+    );
+    assert!(
+        compute_local_spill_threshold(narrow_entry) > compute_local_spill_threshold(wide_entry)
+    );
+
+    // Radix partitions scale with drivers and shrink under tight query memory limits.
+    let p2 = shared::compute_radix_partitions(2, 16, None);
+    let p16 = shared::compute_radix_partitions(16, 16, None);
+    let p64 = shared::compute_radix_partitions(64, 16, None);
+    assert!(p2 < p16 && p16 < p64);
+    let tight = shared::compute_radix_partitions(16, 64, Some(4 * 1024 * 1024));
+    assert!(tight < p16 && tight.is_power_of_two());
+    assert_eq!(shared::compute_radix_partitions(16, 64, Some(65536)), 4);
+    let pool = crate::memory_pool::MemoryPool::new(65536);
+    assert_eq!(crate::memory_pool::spill_partitions(65536, Some(&pool)), 4);
+    assert_eq!(
+        crate::memory_pool::spill_partitions(1 << 24, Some(&pool)),
+        64
+    );
+
+    // Single driver never uses radix; narrow high-reduction (100x) stays Partitioned;
+    // high-cardinality uses Radix.
+    assert!(!should_use_radix_scatter(5_000, 5_000, 16, 33, 1));
+    assert!(!should_use_radix_scatter(500, 50_000, 16, 33, 16));
+    assert!(should_use_radix_scatter(4_500, 5_000, 16, 33, 16));
+    // Wide Utf8 with 50x reduction stays Partitioned, high-NDV switches to Radix.
+    assert!(!should_use_radix_scatter(1_000, 50_000, 120, 110, 16));
+    assert!(should_use_radix_scatter(4_000, 5_000, 120, 110, 16));
+}
+
+#[test]
+fn wide_keys_promote_and_duplicate_tail_folds_staged_rows() {
+    let make = |ty: DataType| {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", ty, false)]));
+        let out = Arc::new(Schema::new(vec![
+            schema.field(0).clone(),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let agg = HashAggExec::new(
+            vec![col("k")],
+            &[count_star()],
+            &schema,
+            HashAggMode::Single,
+            out,
+            8,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        (schema, agg)
+    };
+    let (schema, wide) = make(DataType::Utf8);
+    let keys = (0..256)
+        .map(|i| ScalarValue::Utf8(format!("{i:01024}")))
+        .collect::<Vec<_>>();
+    let b = scalar_batch(schema, &[&keys]);
+    let mut state = wide.new_driver_state();
+    wide.ingest_batch(&mut state, &b).unwrap();
+    assert!(matches!(
+        state,
+        DriverAggState::Utf8(AdaptiveState::Partitioned { .. })
+    ));
+    let (schema, mut agg) = make(DataType::Int64);
+    agg.enable_shared_partitions(&schema, 4, None, false);
+    let mut state = agg.new_driver_state();
+    for duplicate in [false, true] {
+        let keys = (0..16384)
+            .map(|i| ScalarValue::Int64(if duplicate { i % 2 } else { i }))
+            .collect::<Vec<_>>();
+        let batch = scalar_batch(schema.clone(), &[&keys]);
+        agg.ingest_batch(&mut state, &batch).unwrap();
+        assert_eq!(matches!(state, DriverAggState::Radix(_)), !duplicate);
+    }
+    let out = agg.finalize_parallel(vec![state], 4, 512).unwrap();
+    assert_eq!(out.iter().map(|b| b.num_rows).sum::<usize>(), 16384);
+    assert!(out.iter().any(|b| (0..b.num_rows)
+        .any(|i| b.column(0).get_scalar(i) == ScalarValue::Int64(0)
+            && b.column(1).get_scalar(i) == ScalarValue::Int64(8193))));
+}
+
+#[test]
+fn radix_utf8_groups_preserve_slabs_and_merge_dictionary_nulls() {
+    use goose_vector::ConstantVector;
+
+    use crate::operators::hash_agg::shared::SavedLocal;
+
+    let long_const = "long_constant_grouping_value_exceeding_inline_limit";
+    let long_flat = "long_flat_row_value_with_its_own_backing_slab";
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, true)]));
+    let mut agg = HashAggExec::new(
+        vec![col("k")],
+        &[],
+        &schema,
+        HashAggMode::Single,
+        Arc::clone(&schema),
+        4,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    agg.enable_shared_partitions(&schema, 4, None, false);
+    let radix_parts = shared::compute_radix_partitions(4, 56, None);
+
+    let const_batch = |rows: usize| {
+        let key_col = Arc::new(Vector::Constant(ConstantVector {
+            value: ScalarValue::Utf8(long_const.to_owned()),
+            len: rows,
+        }));
+        RowVector::new(schema.clone(), vec![key_col]).unwrap()
+    };
+    let flat_batch = |rows: usize, tag: &str| {
+        let key_vals = (0..rows)
+            .map(|i| ScalarValue::Utf8(format!("{long_flat}_{tag}_{i}")))
+            .collect::<Vec<_>>();
+        scalar_batch(schema.clone(), &[&key_vals])
+    };
+
+    for const_first in [true, false] {
+        let mut local = Utf8AggTable::new(Arc::new(Vec::new()), 4);
+        local.find_or_insert_null();
+        let saved = SavedLocal::Utf8(local);
+        let mut stage =
+            shared::DriverRadixStage::new(saved, 0, &[DataType::Utf8], &[], false, radix_parts);
+        let first = if const_first {
+            const_batch(3)
+        } else {
+            flat_batch(4, "a")
+        };
+        let second = if const_first {
+            flat_batch(4, "a")
+        } else {
+            const_batch(3)
+        };
+        let third = flat_batch(2, "b");
+        let dictionary = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+            values: Arc::new(
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &[
+                        ScalarValue::Utf8(long_const.to_owned()),
+                        ScalarValue::Null(DataType::Utf8),
+                    ],
+                )
+                .unwrap(),
+            ),
+            indices: vec![0, 1, 0].into(),
+            nulls: Some(Bitmap::from_bools(&[false, true, true])),
+        }));
+        let fourth = RowVector::new(schema.clone(), vec![dictionary]).unwrap();
+        for b in [first, second, third, fourth] {
+            stage.hash_buf.resize(b.num_rows, 0);
+            goose_vector::hash_vector(b.column(0), &mut stage.hash_buf, false);
+            stage
+                .scatter_batch(&[Arc::clone(b.column(0))], &[], &[], b.num_rows)
+                .unwrap();
+        }
+        assert!(
+            stage.memory_with_slabs(&mut crate::memory_pool::SharedSlabs::default())
+                >= long_const.len()
+        );
+        let out = agg
+            .finalize_parallel(vec![DriverAggState::Radix(Box::new(stage))], 4, 256)
+            .unwrap();
+        let mut keys = Vec::new();
+        let mut null_groups = 0;
+        for batch in out {
+            for r in 0..batch.num_rows {
+                match batch.column(0).get_scalar(r) {
+                    ScalarValue::Null(_) => null_groups += 1,
+                    ScalarValue::Utf8(k) => keys.push(k),
+                    _ => panic!("expected nullable Utf8 key"),
+                }
+            }
+        }
+        assert_eq!(null_groups, 1);
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                long_const.to_owned(),
+                format!("{long_flat}_a_0"),
+                format!("{long_flat}_a_1"),
+                format!("{long_flat}_a_2"),
+                format!("{long_flat}_a_3"),
+                format!("{long_flat}_b_0"),
+                format!("{long_flat}_b_1"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn compact_dictionary_groups_only_selected_codes_across_batches() {
+    use goose_vector::AlignedBuffer;
+    use goose_vector::Bitmap;
+    use goose_vector::DictionaryVector;
+    use goose_vector::SelectivityVector;
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+    let agg = HashAggExec::new(
+        vec![col("s")],
+        &[count_star()],
+        &schema,
+        HashAggMode::Single,
+        Arc::new(Schema::new(vec![
+            schema.fields[0].clone(),
+            Field::new("n", DataType::Int64, false),
+        ])),
+        4,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    let mut state = agg.new_driver_state();
+    let mut counts = HashMap::new();
+    for name in ["first", "second"] {
+        let values = Vector::from_scalars(
+            &DataType::Utf8,
+            &[
+                ScalarValue::Utf8(name.into()),
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Utf8("common".into()),
+                ScalarValue::Utf8("unused".into()),
+            ],
+        )
+        .unwrap();
+        let vec = Arc::new(Vector::Dictionary(DictionaryVector {
+            values: Arc::new(values),
+            indices: AlignedBuffer::from_slice(
+                &(0..256).map(|i| (i % 3) as u32).collect::<Vec<_>>(),
+            ),
+            nulls: Some(Bitmap::from_bools(
+                &(0..256).map(|i| i % 7 != 0).collect::<Vec<_>>(),
+            )),
+        }));
+        let selected = (0..256).map(|i| i % 5 != 0).collect::<Vec<_>>();
+        for (i, &keep) in selected.iter().enumerate() {
+            if keep {
+                *counts.entry(vec.get_scalar(i)).or_insert(0i64) += 1;
+            }
+        }
+        let batch = RowVector::new(schema.clone(), vec![vec])
+            .unwrap()
+            .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(
+                &selected,
+            )));
+        for start in (0..256).step_by(64) {
+            let mut slice = batch.slice(start, 64);
+            if start == 128 {
+                // A flat batch can reuse the same local hash scratch between dictionary slices.
+                slice.columns[0] = Arc::new(Vector::Flat(slice.columns[0].to_flat()));
+            }
+            agg.ingest_batch(&mut state, &slice).unwrap();
+        }
+    }
+    for batch in agg.finalize_parallel(vec![state], 1, 128).unwrap() {
+        for i in 0..batch.num_rows {
+            assert_eq!(
+                batch.column(1).get_scalar(i),
+                ScalarValue::Int64(counts.remove(&batch.column(0).get_scalar(i)).unwrap())
+            );
+        }
+    }
+    assert!(counts.is_empty());
+}
+
+#[test]
+fn dictionary_pair_groups_use_observed_values_across_codebooks() {
+    let mut table = GenericAggTable::new(vec![DataType::Utf8; 2], Arc::new(vec![]), 16);
+    let mut expected = HashMap::new();
+    for offset in [0, 1] {
+        let values = ["same", "same", "long out-of-line value", "unused"]
+            .map(|s| ScalarValue::Utf8(s.into()));
+        let mut values = values.to_vec();
+        values.push(ScalarValue::Null(DataType::Utf8));
+        values.rotate_left(offset);
+        let keys = [1, 3].map(|stride| {
+            Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                values: Arc::new(Vector::from_scalars(&DataType::Utf8, &values).unwrap()),
+                indices: (0..2048u32)
+                    .map(|r| r / stride % 5)
+                    .collect::<Vec<_>>()
+                    .into(),
+                nulls: None,
+            }))
+        });
+        // The second batch sees new pairs in the same codebooks, the third only known pairs.
+        let repeated: Vec<_> = (0..2048).step_by(15).collect();
+        for rows in [repeated.clone(), (0..256).step_by(2).collect(), repeated] {
+            let mut gids = Vec::new();
+            table
+                .dictionary_pairs(&keys, &rows, rows.len(), &mut gids)
+                .unwrap();
+            for (&r, gid) in rows.iter().zip(gids) {
+                let pair = keys.each_ref().map(|col| col.get_scalar(r));
+                let next = expected.len() as u32;
+                assert_eq!(gid, *expected.entry(pair).or_insert(next));
+            }
+        }
+        assert_eq!(table.num_groups, expected.len());
+    }
+}
+
+#[test]
+fn adjacent_integer_groups_reuse_lookups_only_with_exact_active_key_equality() {
+    use std::collections::HashMap;
+
+    fn check(keys: &[Option<i64>], rows: &[usize], expected_lookups: usize) {
+        let mut table = HashMap::new();
+        let mut probes = 0;
+        let mut out = Vec::new();
+        super::table::integer_group_ids(
+            rows.iter().copied(),
+            |r| keys[r],
+            |_, key| {
+                probes += 1;
+                let next = table.len() as u32;
+                *table.entry(key).or_insert(next)
+            },
+            &mut out,
+        );
+        let mut reference = HashMap::new();
+        let expected: Vec<_> = rows
+            .iter()
+            .map(|&r| {
+                let n = reference.len() as u32;
+                *reference.entry(keys[r]).or_insert(n)
+            })
+            .collect();
+        assert_eq!(out, expected);
+        assert_eq!(probes, expected_lookups);
+    }
+
+    // Equal keys recur after different groups and across raw NULL payloads.
+    let keys: Vec<_> = (0..128)
+        .map(|r| [Some(i64::MIN), None, Some(i64::MAX), None][r / 4 % 4])
+        .collect();
+    let all: Vec<_> = (0..128).collect();
+    check(&keys, &all, 32);
+    check(
+        &keys,
+        &all.iter().copied().step_by(2).collect::<Vec<_>>(),
+        32,
+    );
+    check(&[None; 128], &all, 1);
+    let independent: Vec<_> = (0..128).map(|r| Some(r % 9)).collect();
+    check(&independent, &all, 128);
+    // Partial and final aggregate batches may have long equal prefixes followed by unique groups.
+    let mut partial = vec![Some(42); 32];
+    partial.extend((0..96).map(|n| Some(n + 100)));
+    check(&partial, &all, 97);
+}
+
+#[test]
+fn integer_group_reuse_merges_every_selected_partial() {
+    let key = Field::new("k", DataType::Int64, true);
+    let output = Arc::new(Schema::new(vec![
+        key.clone(),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let agg = HashAggExec::new(
+        vec![col("k")],
+        &[count_star()],
+        &Schema::new(vec![key]),
+        HashAggMode::Single,
+        output,
+        2,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    let mut state = agg.new_driver_state();
+    let mut expected = HashMap::new();
+    for batch_number in 0..2 {
+        let mut keys = vec![];
+        let mut counts = vec![];
+        let mut selected = vec![];
+        for i in 0..128 {
+            let k = if (i / 8) % 3 == 1 {
+                ScalarValue::Null(DataType::Int64)
+            } else {
+                ScalarValue::Int64((i / 8 % 5) as i64)
+            };
+            let n = 17 * batch_number + i as i64 + 1;
+            let active = i % 3 != 0;
+            if active {
+                *expected.entry(k.clone()).or_insert(0i64) += n;
+            }
+            keys.push(k);
+            counts.push(ScalarValue::Int64(n));
+            selected.push(active);
+        }
+        let batch = scalar_batch(agg.partial_state_schema(), &[&keys, &counts]).with_selection(
+            goose_vector::SelectivityVector::from_bitmap(Bitmap::from_bools(&selected)),
+        );
+        agg.ingest_partial_batch(&mut state, &batch).unwrap();
+    }
+    for batch in agg.finalize_parallel(vec![state], 1, 11).unwrap() {
+        for r in 0..batch.num_rows {
+            let k = batch.column(0).get_scalar(r);
+            assert_eq!(
+                batch.column(1).get_scalar(r),
+                ScalarValue::Int64(expected.remove(&k).unwrap())
+            );
+        }
+    }
+    assert!(expected.is_empty());
+}
+
+#[test]
+fn short_categorical_pairs_require_exact_values_and_only_visit_selected_rows() {
+    let mut table =
+        GenericAggTable::new(vec![DataType::Utf8, DataType::Utf8], Arc::new(vec![]), 16);
+    let pairs = [
+        (Some(""), None),
+        (None, Some("")),
+        (Some("a"), Some("é")),
+        (Some("a\0"), Some("é")),
+        // Both pairs start at the same cache slot.
+        (Some("A"), Some("F")),
+        (Some("a\0"), Some("F")),
+    ];
+    let values = |pairs: &[(Option<&str>, Option<&str>)]| {
+        [0, 1].map(|column| {
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &pairs
+                    .iter()
+                    .map(|&(a, b)| {
+                        (if column == 0 { a } else { b })
+                            .map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                                ScalarValue::Utf8(s.into())
+                            })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        })
+    };
+    let seeds = values(&pairs);
+    let seed_keys = seeds.each_ref().map(ResolvedKeyVec::from_vector);
+    let seeds = seed_keys.each_ref().map(ResolvedKeyVec::as_reader);
+    let mut out = vec![];
+    table.probe_batch(None, &seeds, &[17; 6], &[], &mut out);
+    assert_eq!(out, vec![0, 1, 2, 3, 4, 5]);
+    let mut batch = (0..192).map(|r| pairs[r % 6]).collect::<Vec<_>>();
+    batch[17] = (Some("external value spanning buffers"), Some("y"));
+    batch[18] = (Some("A"), Some("O"));
+    let input = values(&batch);
+    let identity = (0..192).collect::<Vec<u32>>();
+    let mixed = [
+        Vector::Dictionary(goose_vector::DictionaryVector {
+            values: Arc::new(input[0].clone()),
+            indices: goose_vector::AlignedBuffer::from_slice(&identity),
+            nulls: None,
+        }),
+        input[1].clone(),
+    ];
+    for input in [&input, &mixed] {
+        let input_keys = input.each_ref().map(ResolvedKeyVec::from_vector);
+        let readers = input_keys.each_ref().map(ResolvedKeyVec::as_reader);
+        let selected = (0..192)
+            .filter(|&r| r != 17 && r != 18 && r % 7 != 1)
+            .collect::<Vec<_>>();
+        assert!(table
+            .short_pair_groups(&readers, &selected, selected.len(), &mut out)
+            .is_some());
+        assert_eq!(
+            out,
+            selected.iter().map(|r| (r % 6) as u32).collect::<Vec<_>>()
+        );
+        assert!(table
+            .short_pair_groups(&readers, &[], 192, &mut out)
+            .is_none());
+        let with_new_pair = (0..192).filter(|&r| r != 17).collect::<Vec<_>>();
+        assert!(table
+            .short_pair_groups(&readers, &with_new_pair, with_new_pair.len(), &mut out)
+            .is_none());
+    }
+
+    // The ordinary insertion path can establish a new group between cached probes.
+    let added = values(&[batch[18]]);
+    let added_keys = added.each_ref().map(ResolvedKeyVec::from_vector);
+    let added_readers = added_keys.each_ref().map(ResolvedKeyVec::as_reader);
+    out.clear();
+    table.probe_batch(None, &added_readers, &[17], &[], &mut out);
+    assert_eq!(out, [6]);
+    let repeated = values(&[batch[18]; 64]);
+    let repeated_keys = repeated.each_ref().map(ResolvedKeyVec::from_vector);
+    let readers = repeated_keys.each_ref().map(ResolvedKeyVec::as_reader);
+    table
+        .short_pair_groups(&readers, &[], 64, &mut out)
+        .unwrap();
+    assert_eq!(out, [6; 64]);
+}
+
+#[test]
+fn staged_groups_survive_radix_partition_budget_miss_before_emission() {
+    use goose_vector::SpillRuntime;
+
+    use crate::memory_pool::MemoryPool;
+    use crate::memory_pool::MemoryReservation;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("n", DataType::Int64, false),
+        Field::new("total", DataType::Int64, true),
+    ]));
+    let candidates = (0..24000).map(ScalarValue::Int64).collect::<Vec<_>>();
+    let values = Vector::from_scalars(&DataType::Int64, &candidates).unwrap();
+    let mut hashes = vec![0; values.len()];
+    goose_vector::hash_vector(&values, &mut hashes, false);
+    let keys = candidates
+        .into_iter()
+        .zip(hashes)
+        .filter(|(_, h)| (h >> 48) & 3 == 0)
+        .take(4096)
+        .map(|(v, _)| v)
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 4096);
+    let keys_vec = Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap());
+    for (headroom, expect_spill) in [(4 << 20, false), (240 << 10, true)] {
+        let pool = MemoryPool::new(4 << 20);
+        let mut exec = HashAggExec::new(
+            vec![col("k")],
+            &[count_star(), goose_ir::sum(col("k"))],
+            &schema,
+            HashAggMode::Single,
+            output.clone(),
+            4,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool));
+        exec.enable_shared_partitions(&schema, 2, Some(1), true);
+        let exec = Arc::new(exec);
+        let scratch = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let coord =
+            spill::AggSpillCoordinator::new(exec.clone(), scratch.clone(), 256, Some(&pool), 2);
+        let mut states = Vec::new();
+        for driver in 0..2 {
+            let mut charge = MemoryReservation::new(Some(pool.clone()), "RadixTestInput");
+            if driver == 0 {
+                // The driver reservation is released before external replay.
+                charge.try_grow(pool.limit_bytes() - headroom).unwrap();
+            }
+            let saved = shared::SavedLocal::I64(I64AggTable::with_config(
+                &DataType::Int64,
+                exec.agg_specs.clone(),
+                16,
+            ));
+            let mut stage = shared::DriverRadixStage::new(
+                saved,
+                0,
+                &[DataType::Int64],
+                &[None, Some(DataType::Int64)],
+                false,
+                4,
+            );
+            stage.hash_buf.resize(keys.len(), 0);
+            goose_vector::hash_vector(&keys_vec, &mut stage.hash_buf, false);
+            stage
+                .scatter_batch(
+                    std::slice::from_ref(&keys_vec),
+                    &[None, Some(keys_vec.clone())],
+                    &[],
+                    keys.len(),
+                )
+                .unwrap();
+            states.push((DriverAggState::Radix(Box::new(stage)), charge));
+        }
+        let result = coord
+            .finalize(states, None, Some(pool.clone()), None, None)
+            .unwrap();
+        let mut expected = keys.iter().cloned().collect::<HashSet<_>>();
+        result
+            .visit_batches(Some(&pool), |b| {
+                for r in 0..b.num_rows {
+                    let key = b.column(0).get_scalar(r);
+                    assert!(expected.remove(&key));
+                    assert_eq!(b.column(1).get_scalar(r), ScalarValue::Int64(2));
+                    assert_eq!(
+                        b.column(2).get_scalar(r).as_integer(),
+                        key.as_integer().map(|k| k * 2)
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(expected.is_empty());
+        assert_eq!(coord.has_spilled(), expect_spill);
+        assert_eq!(scratch.bytes_spilled() > 0, expect_spill);
+        drop(result);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+}

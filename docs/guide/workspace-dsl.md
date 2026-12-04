@@ -1,8 +1,8 @@
-# Declarative Workspace DSL (`Briskfile`)
+# Declarative Workspace DSL (`Goosefile`)
 
-Declare catalog mounts, scoped credentials, default namespaces, and session settings outside SQL in a `Briskfile`, REPL commands, or job JSON.
+Declare catalog mounts, scoped credentials, default namespaces, and session settings outside SQL in a `Goosefile`, REPL commands, or job JSON.
 
-## Example `Briskfile`
+## Example `Goosefile`
 
 ```hcl
 use lake.analytics
@@ -10,7 +10,7 @@ set timezone = "Asia/Singapore"
 // OAuth2 credentials for an Iceberg REST catalog
 secret catalog_oauth oauth2 {
   token_url     = "https://idp.example.com/oauth/token"
-  client_id     = env("BRISK_CATALOG_CLIENT_ID")
+  client_id     = env("GOOSE_CATALOG_CLIENT_ID")
   client_secret = file("./secrets/catalog_client_secret")
   audience      = "iceberg-prod"
 }
@@ -28,13 +28,13 @@ mount shared_ice iceberg_rest "https://shared-catalog.example.com" {
   warehouse = "public"
   auth      = auth.passthrough
 }
-mount work brisk "./working.brisk"
+mount work goose "./working.goose"
 mount raw  directory "./landing" { read_only = true }
 mount demo sample "tpch" { sf = 0.1 }
 ```
 
 - `secret` and `mount` blocks are order-independent, checked with line/column diagnostics before execution, and allow `#` or `//` comments.
-- Relative paths in `mount ... brisk`, `mount ... directory`, `file(...)`, `token_file`, and `credential_path` resolve relative to the `Briskfile` directory (`~` expands to home; URIs stay unchanged).
+- Relative paths in `mount ... goose`, `mount ... directory`, `file(...)`, `token_file`, and `credential_path` resolve relative to the `Goosefile` directory (`~` expands to home; URIs stay unchanged).
 
 ## Grammar & Statements
 
@@ -43,11 +43,11 @@ mount demo sample "tpch" { sf = 0.1 }
 | `use <catalog>[.<namespace>]` | File & REPL | Set default catalog (and optional namespace) for unqualified table names |
 | `set <key> = <scalar>` | File & REPL | Set a session variable |
 | `secret <id> <kind> { ... }` | File & REPL | Declare a scoped credential (`s3`, `aws`, `r2`, `gcs`, `azure`, `bearer`, `oauth2`, `iceberg`) |
-| `mount <alias> <kind> "<uri>" [{ ... }]` | File & REPL | Register a lazy catalog mount (`brisk`, `directory`, `iceberg_rest`, `sample`) |
+| `mount <alias> <kind> "<uri>" [{ ... }]` | File & REPL | Register a lazy catalog mount (`goose`, `directory`, `iceberg_rest`, `sample`) |
 | `unmount <alias>` | REPL only | Remove a mount (restores built-in `sample` if shadowed) |
 | `unset <key>` | REPL only | Clear a session setting |
 
-`set` configures session settings such as `timezone` and `stage_execution_mode` (`"auto"` default, `"interactive"` low-latency pipelined MPP, or `"batch"` stage-materialized replay & AQE), and rejects startup resource keys (`threads`, `num_threads`, `memory_limit`, `memory_limit_bytes`, `scratch_dir`, `cache_dir`, `cache_disk`, `cache_memory`, `scale_out_threshold`, including `brisk.`/`BRISK_` prefixes) and tenant keys (`tenant`, `tenant_id`, `tenant_weight`, `brisk.tenant*`, `brisk_tenant*`).
+`set` configures session settings such as `timezone` and `stage_execution_mode` (`"auto"` default, `"interactive"` low-latency pipelined MPP, or `"batch"` stage-materialized replay & AQE), and rejects startup resource keys (`threads`, `num_threads`, `memory_limit`, `memory_limit_bytes`, `scratch_dir`, `cache_dir`, `cache_disk`, `cache_memory`, `scale_out_threshold`, including `goose.`/`GOOSE_` prefixes) and tenant keys (`tenant`, `tenant_id`, `tenant_weight`, `goose.tenant*`, `goose_tenant*`).
 
 ### Value & Reference Expressions (scalars, `[scalar, ...]` lists, or references)
 
@@ -77,8 +77,8 @@ Longest path-component `scope` prefix wins (unscoped object secrets narrow to th
 
 | `kind` | Description | Read-Only? | Supported Properties |
 | --- | --- | --- | --- |
-| `brisk` | Single-file `.brisk` columnar database | Optional (`read_only = true`) | `read_only`, `auth` |
-| `directory` | Local or object-store directory (`.parquet`, `.csv`, `.tsv`, `.jsonl`, `.ndjson`, `.brisk`, custom plugins) | Optional (`read_only = true`) | `read_only`, `auth` |
+| `goose` | Single-file `.goose` columnar database | Optional (`read_only = true`) | `read_only`, `auth` |
+| `directory` | Local or object-store directory (`.parquet`, `.csv`, `.tsv`, `.jsonl`, `.ndjson`, `.goose`, custom plugins) | Optional (`read_only = true`) | `read_only`, `auth` |
 | `iceberg_rest` | Apache Iceberg REST catalog (`None`, `Bearer`, `OAuth2`, `vended-credentials`) | Optional (`read_only = true`) | `read_only`, `warehouse`, `prefix`, `endpoint`, `auth` (`secret.<id>` or `auth.passthrough`) |
 | `sample` | Built-in sample dataset (`tpch`, `telemetry`, `market`) | **Always `true`** | `read_only`, `sf` (`scale_factor`), `seed` |
 
@@ -102,16 +102,16 @@ Omit `token_exchange_uri` to forward the caller JWT directly; see [Security & De
 
 ## File Mode, CLI Discovery & `SIGHUP`
 
-- **File vs. REPL**: Files anchor relative paths to the `Briskfile` directory, reject duplicate names, and forbid `unmount`/`unset`; interactive REPL statements anchor to CWD and overwrite duplicate names.
-- **`brisk sql`**: Loads `-w` / `--workspace <FILE>` (`BRISK_WORKSPACE`), or auto-discovers `./Briskfile` then `~/.config/brisk/workspace.brisk` for local SQL unless `--no-workspace` is passed. Remote SQL (`--endpoint` or `BRISK_ENDPOINT`) skips auto-discovery and loads a client workspace only when `-w` or `BRISK_WORKSPACE` is set. Scaffold a starter file with `brisk sql --init-workspace [PATH]`.
-- **`brisk serve`**: Loads `-w` / `--workspace <FILE>`, `BRISK_WORKSPACE`, or `[server].workspace` (never auto-loading `./Briskfile`). Unix `SIGHUP` validates and swaps the updated file atomically.
-- **REPL**: Run workspace statements inline, use `.workspace [show|init [path]|load <file>|reset]`, or switch targets with `.connect <url>`. Literal `secret` blocks never write to `~/.brisk_history`.
+- **File vs. REPL**: Files anchor relative paths to the `Goosefile` directory, reject duplicate names, and forbid `unmount`/`unset`; interactive REPL statements anchor to CWD and overwrite duplicate names.
+- **`goose sql`**: Loads `-w` / `--workspace <FILE>` (`GOOSE_WORKSPACE`), or auto-discovers `./Goosefile` then `~/.config/goose/workspace.goose` for local SQL unless `--no-workspace` is passed. Remote SQL (`--endpoint` or `GOOSE_ENDPOINT`) skips auto-discovery and loads a client workspace only when `-w` or `GOOSE_WORKSPACE` is set. Scaffold a starter file with `goose sql --init-workspace [PATH]`.
+- **`goose serve`**: Loads `-w` / `--workspace <FILE>`, `GOOSE_WORKSPACE`, or `[server].workspace` (never auto-loading `./Goosefile`). Unix `SIGHUP` validates and swaps the updated file atomically.
+- **REPL**: Run workspace statements inline, use `.workspace [show|init [path]|load <file>|reset]`, or switch targets with `.connect <url>`. Literal `secret` blocks never write to `~/.goose_history`.
 
 ## Host vs. Remote Policy & JSON Envelope
 
 | Context | Allowed Capabilities | Rejected |
 | --- | --- | --- |
-| **Host (`serve -w`, local `sql -w`, writable Python/C)** | `env(...)`, `file(...)`, `aws_chain(...)`, local `.brisk` / `directory` mounts | Paths outside `--allow-local-paths` / configured local roots |
+| **Host (`serve -w`, local `sql -w`, writable Python/C)** | `env(...)`, `file(...)`, `aws_chain(...)`, local `.goose` / `directory` mounts | Paths outside `--allow-local-paths` / configured local roots |
 | **Remote (`POST /api/v1/jobs`, `--endpoint` REPL, `read_only` embed)** | Ephemeral literal secrets, `auth.passthrough`, `auth.oidc_sts`, public HTTPS endpoints | `env(...)`, `file(...)`, `aws_chain(...)`, `token_file`, `credential_path`, local mounts, loopback/private/CGNAT/ULA/link-local/metadata URLs |
 
 ```json

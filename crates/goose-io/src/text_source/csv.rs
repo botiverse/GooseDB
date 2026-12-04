@@ -1,0 +1,757 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::io::Read;
+use std::ops::ControlFlow;
+use std::path::Path;
+use std::sync::Arc;
+
+use goose_ir::Schema;
+
+use super::TextScanOptions;
+use crate::error::IoError;
+use crate::local_io::AdmittedFile;
+use crate::object_store::ObjectStore;
+use crate::opendal_store::is_remote_uri;
+use crate::text_stream::MAX_TEXT_RECORD_BYTES;
+
+/// Streaming O(1)-memory state machine that computes quote-safe, record-aligned `(start, end)`
+/// byte stripes for an RFC 4180 CSV/TSV stream, skipping an optional UTF-8 BOM and the header row
+/// without buffering the entire file in RAM.
+pub(super) struct CsvStripeScanner {
+    stripe_bytes: u64,
+    offset: u64,
+    bom_buf: [u8; 3],
+    bom_len: usize,
+    quote: u8,
+    escape: u8,
+    pending_escape: bool,
+    delimiter: u8,
+    field_start: bool,
+    bom_resolved: bool,
+    skip_records: usize,
+    in_quotes: bool,
+    pending_quote: bool,
+    pending_cr: bool,
+    stripe_start: u64,
+    record_start: u64,
+    oversized_record: bool,
+    record_window: Option<u64>,
+    stripes: Vec<(u64, u64)>,
+}
+
+pub(super) struct PlainChunk {
+    pub(super) first_end: Option<usize>,
+    complete: Option<usize>,
+}
+
+impl PlainChunk {
+    pub(super) fn inspect(bytes: &[u8], quote: u8) -> Option<Self> {
+        if bytes.is_empty() || bytes.contains(&quote) {
+            return None;
+        }
+        let complete = bytes
+            .strip_suffix(b"\r")
+            .unwrap_or(bytes)
+            .iter()
+            .rposition(|&b| b == b'\n' || b == b'\r')
+            .map(|p| p + 1);
+        // Before this newline a preceding block may own part of the same record.
+        let first_end = bytes
+            .iter()
+            .position(|&b| matches!(b, b'\r' | b'\n'))
+            .map(|i| i + 1 + usize::from(bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n')));
+        Some(Self {
+            complete,
+            first_end,
+        })
+    }
+}
+
+impl CsvStripeScanner {
+    pub(super) fn new(
+        stripe_bytes: u64,
+        delimiter: u8,
+        options: &TextScanOptions,
+        skip_records: usize,
+    ) -> Self {
+        Self {
+            stripe_bytes: stripe_bytes.max(1),
+            offset: 0,
+            bom_buf: [0u8; 3],
+            bom_len: 0,
+            bom_resolved: false,
+            skip_records,
+            quote: options.quote,
+            escape: options.escape.unwrap_or(options.quote),
+            pending_escape: false,
+            delimiter,
+            field_start: true,
+            in_quotes: false,
+            pending_quote: false,
+            pending_cr: false,
+            stripe_start: 0,
+            record_start: 0,
+            oversized_record: false,
+            record_window: None,
+            stripes: Vec::new(),
+        }
+    }
+
+    pub(super) fn set_record_window(&mut self, bytes: usize) {
+        self.record_window = Some(bytes.clamp(1, MAX_TEXT_RECORD_BYTES) as u64);
+    }
+
+    fn record_limit(&self) -> u64 {
+        self.record_window.unwrap_or(MAX_TEXT_RECORD_BYTES as u64)
+    }
+
+    fn record_error(&self) -> IoError {
+        if let Some(limit) = self.record_window {
+            IoError::new(
+                goose_ir::ErrorCode::MemoryLimitExceeded,
+                format!("CSV record exceeds the {limit}-byte scan window"),
+            )
+        } else {
+            IoError::data_corruption("CSV record exceeds the size limit")
+        }
+    }
+
+    pub(super) fn feed(&mut self, mut chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if !self.bom_resolved {
+            let need = 3 - self.bom_len;
+            let take = need.min(chunk.len());
+            self.bom_buf[self.bom_len..self.bom_len + take].copy_from_slice(&chunk[..take]);
+            self.bom_len += take;
+            chunk = &chunk[take..];
+            if self.bom_len < 3 {
+                return;
+            }
+            self.bom_resolved = true;
+            if self.bom_buf == [0xEF, 0xBB, 0xBF] {
+                self.offset = 3;
+                self.stripe_start = 3;
+                self.record_start = 3;
+            } else {
+                let prefix = self.bom_buf;
+                self.feed_bytes(&prefix);
+            }
+        }
+        self.feed_bytes(chunk);
+    }
+
+    pub(super) fn feed_checked(&mut self, chunk: &[u8]) -> exn::Result<(), IoError> {
+        self.feed(chunk);
+        if self.oversized_record || self.offset - self.record_start > self.record_limit() + 1 {
+            exn::bail!(self.record_error());
+        }
+        Ok(())
+    }
+
+    /// Apply a summary computed during an independent positional read. Quoted
+    /// records that entered this block earlier still go through the full machine.
+    pub(super) fn feed_plain(&mut self, bytes: &[u8], summary: &PlainChunk) -> bool {
+        if !self.bom_resolved
+            || self.stripe_bytes != u64::MAX
+            || self.skip_records != 0
+            || self.in_quotes
+            || self.pending_cr
+            || self.offset - self.record_start + bytes.len() as u64 > self.record_limit()
+        {
+            return false;
+        }
+        if let Some(end) = summary.complete {
+            self.record_start = self.offset + end as u64;
+        }
+        self.offset += bytes.len() as u64;
+        self.pending_cr = bytes.last() == Some(&b'\r');
+        self.field_start = bytes
+            .last()
+            .is_some_and(|&b| b == self.delimiter || b == b'\n' || b == b'\r');
+        true
+    }
+
+    fn feed_bytes(&mut self, bytes: &[u8]) {
+        if self.stripe_bytes == u64::MAX && !self.in_quotes {
+            if let Some(summary) = PlainChunk::inspect(bytes, self.quote) {
+                if self.feed_plain(bytes, &summary) {
+                    return;
+                }
+            }
+        }
+        let record_limit_with_terminator =
+            self.record_limit() + u64::from(self.record_window.is_none());
+        let mut bytes = bytes;
+        while !bytes.is_empty() {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if bytes[0] == b'\n' {
+                    self.offset += 1;
+                    bytes = &bytes[1..];
+                }
+                self.end_record();
+                continue;
+            }
+            if self.pending_escape {
+                self.pending_escape = false;
+                if bytes[0] == self.quote || bytes[0] == self.escape {
+                    bytes = &bytes[1..];
+                    self.offset += 1;
+                    continue;
+                }
+            }
+            if !self.pending_quote {
+                let needles = if self.in_quotes {
+                    [self.quote, self.escape, self.quote]
+                } else {
+                    [self.quote, b'\r', b'\n']
+                };
+                let skip = visit_separators(bytes, needles, ControlFlow::Break)
+                    .break_value()
+                    .unwrap_or(bytes.len());
+                if skip > 0 {
+                    if !self.in_quotes {
+                        self.field_start =
+                            bytes[skip - 1] == self.delimiter || bytes[skip - 1] == b'\r';
+                    }
+                    self.offset += skip as u64;
+                    self.oversized_record |=
+                        self.offset - self.record_start > record_limit_with_terminator;
+                    bytes = &bytes[skip..];
+                    if bytes.is_empty() {
+                        break;
+                    }
+                }
+            }
+            let b = bytes[0];
+            bytes = &bytes[1..];
+            self.offset += 1;
+            self.oversized_record |= self.offset - self.record_start > record_limit_with_terminator;
+
+            if self.pending_quote {
+                self.pending_quote = false;
+                if self.escape == self.quote && b == self.quote {
+                    // Escaped `""` inside a quoted field; stay inside quotes.
+                    continue;
+                }
+                // Closing quote completed; fall through to process `b` outside quotes.
+                self.in_quotes = false;
+            }
+
+            if self.in_quotes {
+                if b == self.quote {
+                    self.pending_quote = true;
+                } else if b == self.escape {
+                    self.pending_escape = true;
+                }
+            } else if self.field_start && b == self.quote {
+                self.field_start = false;
+                self.in_quotes = true;
+            } else if b == b'\r' {
+                self.pending_cr = true;
+            } else if b == b'\n' {
+                self.end_record();
+            } else {
+                self.field_start = b == self.delimiter || b == b'\r';
+            }
+        }
+    }
+
+    fn end_record(&mut self) {
+        self.field_start = true;
+        self.record_start = self.offset;
+        if self.skip_records > 0 {
+            self.skip_records -= 1;
+            self.stripe_start = self.offset;
+        } else if self.offset.saturating_sub(self.stripe_start) >= self.stripe_bytes {
+            self.stripes.push((self.stripe_start, self.offset));
+            self.stripe_start = self.offset;
+        }
+    }
+
+    /// Claims all completed, unskipped records after feeding a bounded scan window.
+    pub(super) fn take_complete_records(&mut self) -> (u64, u64) {
+        let start = self.stripe_start;
+        self.stripe_start = self.record_start.max(start);
+        (start, self.stripe_start)
+    }
+
+    pub(super) fn finish_checked(mut self) -> exn::Result<(u64, Vec<(u64, u64)>), IoError> {
+        if !self.bom_resolved && self.bom_len > 0 {
+            self.bom_resolved = true;
+            let mut tmp = [0u8; 3];
+            let n = self.bom_len;
+            tmp[..n].copy_from_slice(&self.bom_buf[..n]);
+            self.feed_bytes(&tmp[..n]);
+        }
+        if self.oversized_record || self.offset - self.record_start > self.record_limit() {
+            exn::bail!(self.record_error());
+        }
+        if self.pending_cr {
+            self.end_record();
+        }
+        let total_len = self.offset;
+        if self.skip_records == 0 && self.stripe_start < total_len {
+            self.stripes.push((self.stripe_start, total_len));
+        }
+        Ok((total_len, self.stripes))
+    }
+}
+
+/// Computes quote-safe, record-aligned `(start, end)` byte stripes for a local or remote CSV/TSV
+/// file by streaming bounded chunks (`chunk_bytes`) in O(1) memory.
+pub(super) fn compute_quote_safe_csv_stripes_streaming(
+    key: &str,
+    store: Option<&Arc<dyn ObjectStore>>,
+    stripe_bytes: u64,
+    chunk_bytes: usize,
+    delimiter: u8,
+    options: &TextScanOptions,
+    skip_records: usize,
+) -> exn::Result<(u64, Vec<(u64, u64)>), IoError> {
+    let chunk_sz = chunk_bytes.max(1);
+    let mut scanner = CsvStripeScanner::new(stripe_bytes, delimiter, options, skip_records);
+    if let Some(st) = store.filter(|_| is_remote_uri(key)) {
+        let file_len = crate::object_store::admitted_file_len(st.as_ref(), key)?;
+        let mut cursor = 0u64;
+        while cursor < file_len {
+            let to_read = ((file_len - cursor) as usize).min(chunk_sz);
+            let bytes = crate::object_store::admitted_range(st.as_ref(), key, cursor, to_read)?;
+            if bytes.is_empty() {
+                break;
+            }
+            scanner.feed_checked(&bytes)?;
+            cursor += bytes.len() as u64;
+        }
+        return scanner.finish_checked();
+    }
+    let mut f =
+        AdmittedFile::open(key).map_err(|e| crate::local_access_error(Path::new(key), e))?;
+    let mut buf = vec![0u8; chunk_sz];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| crate::local_access_error(Path::new(key), e))?;
+        if n == 0 {
+            break;
+        }
+        scanner.feed_checked(&buf[..n])?;
+    }
+    scanner.finish_checked()
+}
+
+enum CsvField {
+    Borrowed(std::ops::Range<usize>),
+    Unescaped(std::ops::Range<usize>),
+}
+
+#[derive(Default)]
+pub(super) struct CsvRecord {
+    fields: Vec<CsvField>,
+    unescaped: Vec<u8>,
+}
+
+impl CsvRecord {
+    pub(super) fn len(&self) -> usize {
+        self.fields.len()
+    }
+    pub(super) fn get<'a>(
+        &'a self,
+        input: &'a [u8],
+        index: usize,
+    ) -> exn::Result<&'a str, IoError> {
+        let bytes = match &self.fields[index] {
+            CsvField::Borrowed(range) => &input[range.clone()],
+            CsvField::Unescaped(range) => &self.unescaped[range.clone()],
+        };
+        std::str::from_utf8(bytes).map_err(|e| {
+            IoError::data_corruption(format!("Invalid UTF-8 in CSV field: {e}")).into()
+        })
+    }
+}
+
+// High bits of the bytes equal to the search byte, without cross-byte carries.
+#[inline]
+fn byte_matches(word: u64, needle: u8) -> u64 {
+    let x = word ^ u64::from_le_bytes([needle; 8]);
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    !((x & LOW).wrapping_add(LOW) | x | LOW)
+}
+
+#[inline]
+fn visit_separators<B>(
+    bytes: &[u8],
+    needles: [u8; 3],
+    mut visit: impl FnMut(usize) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (index, chunk) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*chunk);
+        let mut matches = byte_matches(word, needles[0])
+            | byte_matches(word, needles[1])
+            | byte_matches(word, needles[2]);
+        while matches != 0 {
+            visit(index * 8 + matches.trailing_zeros() as usize / 8)?;
+            matches &= matches - 1;
+        }
+    }
+    for (i, byte) in tail.iter().enumerate() {
+        if needles.contains(byte) {
+            visit(words.len() * 8 + i)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// The caller has validated the complete block as UTF-8. ASCII separator offsets
+/// can therefore address fields directly without validating each field again.
+pub(super) fn plain_records<E>(
+    text: &str,
+    delimiter: u8,
+    mut visit: impl FnMut(usize, &[usize], usize) -> Result<bool, E>,
+) -> Result<bool, E> {
+    let bytes = text.as_bytes();
+    let mut row = 0;
+    let mut ends = Vec::new();
+    let scanned = visit_separators(bytes, [delimiter, b'\r', b'\n'], |pos| {
+        if pos < row {
+            return ControlFlow::Continue(());
+        } // LF of the preceding CRLF.
+        ends.push(pos);
+        if bytes[pos] != delimiter {
+            let next =
+                pos + 1 + usize::from(bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n'));
+            match visit(row, &ends, next - row) {
+                Ok(true) => {}
+                result => return ControlFlow::Break(result),
+            }
+            ends.clear();
+            row = next;
+        }
+        ControlFlow::Continue(())
+    });
+    if let ControlFlow::Break(result) = scanned {
+        return result;
+    }
+    if row != bytes.len() {
+        ends.push(bytes.len());
+        return visit(row, &ends, bytes.len() - row);
+    }
+    Ok(true)
+}
+
+/// Dependency-free RFC 4180 CSV/TSV cursor.
+pub(super) struct CsvCursor<'a> {
+    data: &'a [u8],
+    pub(super) pos: usize,
+    delim: u8,
+    options: &'a TextScanOptions,
+}
+
+impl<'a> CsvCursor<'a> {
+    pub(super) fn new(data: &'a [u8], delim: u8, options: &'a TextScanOptions) -> Self {
+        let pos = if data.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            3
+        } else {
+            0
+        };
+        Self {
+            data,
+            pos,
+            delim,
+            options,
+        }
+    }
+
+    pub(super) fn skip_records(
+        &mut self,
+        count: usize,
+        ignore_errors: bool,
+    ) -> exn::Result<(), IoError> {
+        let mut fields = CsvRecord::default();
+        for _ in 0..count {
+            if !self.next_fields(&mut fields, ignore_errors)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn recover_record(&mut self, start: usize) {
+        let mut scanner = CsvStripeScanner::new(1, self.delim, self.options, 0);
+        for bytes in self.data[start..].chunks(1024) {
+            scanner.feed(bytes);
+            if let Some(&(_, end)) = scanner.stripes.first() {
+                self.pos = start + end as usize;
+                return;
+            }
+        }
+        // An unclosed quote has no following logical boundary. Resume at the next line.
+        self.pos = self.data[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(self.data.len(), |i| start + i + 1);
+    }
+
+    pub(super) fn next_valid(
+        &mut self,
+        row: &mut Vec<String>,
+        ignore_errors: bool,
+    ) -> exn::Result<bool, IoError> {
+        loop {
+            let start = self.pos;
+            match self.next_record(row) {
+                Err(_) if ignore_errors => {
+                    self.recover_record(start);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Consumes a field separator (`delim`) or record terminator (`\r\n`, `\r`, `\n`, or EOF).
+    /// Returns `Some(true)` when the record finished, `Some(false)` when another field follows,
+    /// or `None` if an unexpected non-separator byte sits at `self.pos`.
+    fn consume_separator(&mut self) -> Option<bool> {
+        if self.pos >= self.data.len() {
+            return Some(true);
+        }
+        let b = self.data[self.pos];
+        if b == self.delim {
+            self.pos += 1;
+            Some(false)
+        } else if b == b'\r' {
+            self.pos += 1;
+            if self.pos < self.data.len() && self.data[self.pos] == b'\n' {
+                self.pos += 1;
+            }
+            Some(true)
+        } else if b == b'\n' {
+            self.pos += 1;
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn next_record(&mut self, out: &mut Vec<String>) -> exn::Result<bool, IoError> {
+        let mut record = CsvRecord::default();
+        if !self.read_fields(&mut record)? {
+            return Ok(false);
+        }
+        out.clear();
+        for pos in 0..record.len() {
+            out.push(record.get(self.data, pos)?.to_owned());
+        }
+        Ok(true)
+    }
+
+    pub(super) fn next_fields(
+        &mut self,
+        row: &mut CsvRecord,
+        ignore_errors: bool,
+    ) -> exn::Result<bool, IoError> {
+        loop {
+            let start = self.pos;
+            match self.read_fields(row) {
+                Err(_) if ignore_errors => {
+                    self.recover_record(start);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn read_fields(&mut self, out: &mut CsvRecord) -> exn::Result<bool, IoError> {
+        out.fields.clear();
+        out.unescaped.clear();
+        if self.pos >= self.data.len() {
+            return Ok(false);
+        }
+        let quote_byte = self.options.quote;
+        let escape_byte = self.options.escape.unwrap_or(quote_byte);
+        loop {
+            let field = if self.data.get(self.pos) == Some(&quote_byte) {
+                self.pos += 1;
+                let mut start = self.pos;
+                let saved = out.unescaped.len();
+                let mut escaped = false;
+                loop {
+                    let Some(relative) = self.data[start..]
+                        .iter()
+                        .position(|&b| b == quote_byte || b == escape_byte)
+                    else {
+                        self.pos = self.data.len();
+                        exn::bail!(IoError::data_corruption("Unterminated quoted CSV field"));
+                    };
+                    let quote = start + relative;
+                    self.pos = quote + 1;
+                    if self.data[quote] == escape_byte
+                        && self
+                            .data
+                            .get(self.pos)
+                            .is_some_and(|&next| next == quote_byte || next == escape_byte)
+                    {
+                        escaped = true;
+                        out.unescaped.extend_from_slice(&self.data[start..quote]);
+                        out.unescaped.push(self.data[self.pos]);
+                        self.pos += 1;
+                        start = self.pos;
+                        continue;
+                    }
+                    if self.data[quote] != quote_byte {
+                        out.unescaped.extend_from_slice(&self.data[start..=quote]);
+                        escaped = true;
+                        start = self.pos;
+                        continue;
+                    }
+                    if escaped {
+                        out.unescaped.extend_from_slice(&self.data[start..quote]);
+                        break CsvField::Unescaped(saved..out.unescaped.len());
+                    }
+                    break CsvField::Borrowed(start..quote);
+                }
+            } else {
+                let start = self.pos;
+                self.pos += self.data[start..]
+                    .iter()
+                    .position(|&b| b == self.delim || b == b'\r' || b == b'\n')
+                    .unwrap_or(self.data.len() - start);
+                CsvField::Borrowed(start..self.pos)
+            };
+            out.fields.push(field);
+            // Validate even unprojected text.
+            out.get(self.data, out.len() - 1)?;
+            loop {
+                match self.consume_separator() {
+                    Some(true) => return Ok(true),
+                    Some(false) => break,
+                    None if self.data[self.pos].is_ascii_whitespace() => self.pos += 1,
+                    None => exn::bail!(IoError::data_corruption(
+                        "Unexpected character after closing CSV quote"
+                    )),
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn map_csv_headers(names: &[String], schema: &Schema) -> Arc<[Option<usize>]> {
+    let mut used = vec![false; names.len()];
+    schema
+        .fields
+        .iter()
+        .map(|field| {
+            let i = names
+                .iter()
+                .enumerate()
+                .position(|(i, n)| !used[i] && *n == field.name)?;
+            used[i] = true;
+            Some(i)
+        })
+        .collect()
+}
+
+pub(super) fn normalize_csv_names(names: &mut [String]) {
+    for (i, name) in names.iter_mut().enumerate() {
+        if name.trim().is_empty() {
+            *name = format!("column_{i}");
+        }
+    }
+}
+
+pub(super) fn csv_columns(
+    cursor: &mut CsvCursor<'_>,
+    options: &TextScanOptions,
+) -> exn::Result<Vec<String>, IoError> {
+    let mut names = Vec::new();
+    let start = cursor.pos;
+    if !cursor.next_valid(&mut names, !options.has_header() && options.ignore_errors)?
+        || names.is_empty()
+    {
+        exn::bail!(IoError::data_corruption("CSV/TSV file has no header row"));
+    }
+    if !options.has_header() {
+        cursor.pos = start;
+        return Ok((0..names.len()).map(|i| format!("column{i}")).collect());
+    }
+    normalize_csv_names(&mut names);
+    Ok(names)
+}
+
+pub(super) fn sniff_delimiter(sample: &[u8], options: &TextScanOptions, truncated: bool) -> u8 {
+    let mut best = (1, b',');
+    for delim in *b",;\t|" {
+        let mut cursor = CsvCursor::new(sample, delim, options);
+        if cursor
+            .skip_records(options.skip_leading_records, options.ignore_errors)
+            .is_err()
+        {
+            continue;
+        }
+        let mut row = Vec::new();
+        let mut width = 0;
+        let mut count = 0;
+        while count < 32 {
+            match cursor.next_record(&mut row) {
+                Ok(true) if truncated && cursor.pos == sample.len() => break,
+                Ok(true) if row.len() == 1 && row[0].is_empty() => continue,
+                Ok(true) if count == 0 => {
+                    width = row.len();
+                    if width < 2 {
+                        break;
+                    }
+                    if delim == b',' {
+                        return delim;
+                    }
+                }
+                Ok(true) if width == row.len() => {}
+                Ok(false) => break,
+                Err(_) if truncated && cursor.pos == sample.len() => break,
+                _ => {
+                    width = 0;
+                    break;
+                }
+            }
+            count += 1;
+        }
+        if width > best.0 {
+            best = (width, delim);
+        }
+    }
+    best.1
+}
+
+pub(super) fn valid_csv_width(
+    row: &[String],
+    count: usize,
+    options: &TextScanOptions,
+) -> exn::Result<bool, IoError> {
+    if row.len() == 1 && row[0].is_empty() && count > 1 {
+        return Ok(false);
+    }
+    if row.len() > count || (!options.null_padding && row.len() < count) {
+        if options.ignore_errors {
+            return Ok(false);
+        }
+        exn::bail!(IoError::data_corruption(format!(
+            "CSV record has {} columns, expected {count}",
+            row.len()
+        )));
+    }
+    Ok(true)
+}

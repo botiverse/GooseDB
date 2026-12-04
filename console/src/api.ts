@@ -13,7 +13,7 @@ import type {
   WorkerSlotsResponse,
 } from "./types";
 
-const BEARER_KEY = "brisk_console_bearer";
+const BEARER_KEY = "goose_console_bearer";
 
 export class ApiError extends Error {
   readonly status: number;

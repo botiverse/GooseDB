@@ -20,7 +20,7 @@ interface SourceEntry {
   record?: TableRecord;
 }
 
-const FORMAT_FILTERS = ["ALL", "ICEBERG", "BRISK", "PARQUET", "SAMPLE"] as const;
+const FORMAT_FILTERS = ["ALL", "ICEBERG", "GOOSE", "PARQUET", "SAMPLE"] as const;
 
 export function SourcesPage({ catalog, authEpoch, refreshControl, onOpenWorkspace, onQuerySql }: SourcesPageProps) {
   const [search, setSearch] = useState("");
@@ -109,7 +109,7 @@ export function SourcesPage({ catalog, authEpoch, refreshControl, onOpenWorkspac
     return () => ctrl.abort();
   }, [active?.name, authEpoch]);
 
-  const canOptimize = active && (active.kind === "iceberg" || active.kind === "brisk");
+  const canOptimize = active && (active.kind === "iceberg" || active.kind === "goose");
 
   return (
     <section id="page-sources" className="nb-page-scroll">
@@ -153,7 +153,7 @@ export function SourcesPage({ catalog, authEpoch, refreshControl, onOpenWorkspac
               </span>
             </div>
             <div className="nb-scroll-body flex-1">
-              <table className="brisk-table">
+              <table className="goose-table">
                 <thead>
                   <tr>
                     <th>Table</th>
@@ -198,7 +198,7 @@ export function SourcesPage({ catalog, authEpoch, refreshControl, onOpenWorkspac
                           <td>
                             <span
                               className={`pill ${
-                                e.kind === "iceberg" ? "info" : e.kind === "brisk" ? "accent" : ""
+                                e.kind === "iceberg" ? "info" : e.kind === "goose" ? "accent" : ""
                               }`}
                             >
                               {e.kind.toUpperCase()}
@@ -318,7 +318,7 @@ export function SourcesPage({ catalog, authEpoch, refreshControl, onOpenWorkspac
                         Schema ({active.record.schema_fields.length} columns)
                       </div>
                       <div className="overflow-hidden rounded" style={{ border: "1px solid var(--border-soft)" }}>
-                        <table className="brisk-table">
+                        <table className="goose-table">
                           <thead>
                             <tr>
                               <th>Column</th>
@@ -471,7 +471,7 @@ export function SourcesPage({ catalog, authEpoch, refreshControl, onOpenWorkspac
                               className="mt-2 max-h-[220px] overflow-auto rounded"
                               style={{ border: "1px solid var(--border-soft)" }}
                             >
-                              <table className="brisk-table">
+                              <table className="goose-table">
                                 <thead>
                                   <tr>
                                     <th>Path</th>

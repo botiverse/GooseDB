@@ -1,65 +1,65 @@
 # Quickstart
 
-Query local Parquet, JSONL, CSV, and Iceberg files, persist `.brisk` working sets, or embed in Python.
+Query local Parquet, JSONL, CSV, and Iceberg files, persist `.goose` working sets, or embed in Python.
 
 ## 1. Install or Build
 
-Prebuilt `brisk` executables require zero runtime dependencies. To build the CLI or 11-symbol Arrow C/Python library (`brisk.h`) from source (Rust 1.98+):
+Prebuilt `goose` executables require zero runtime dependencies. To build the CLI or 11-symbol Arrow C/Python library (`goose.h`) from source (Rust 1.98+):
 
 ```sh
-cargo build --locked --release -p brisk-cli
-cargo build --locked --release -p brisk-dataframe
+cargo build --locked --release -p goose-cli
+cargo build --locked --release -p goose-dataframe
 export PATH="$PWD/target/release:$PATH"
-brisk --version
+goose --version
 ```
 
 ## 2. Query Local Files, Stdin & Samples
 
 ```sh
-brisk "SELECT COUNT(*) FROM read_parquet('./events/*.parquet')"
-brisk "SELECT payload ->> 'service' AS svc, COUNT(*) FROM read_json('./logs/*.jsonl') GROUP BY 1"
-brisk "DESCRIBE './events/*.parquet'"
-brisk "SELECT COUNT(*) FROM 'events'"
-printf 'id,amount\n1,125\n2,340\n' | brisk sql -c "SELECT * FROM read_csv('-')" --format jsonl
+goose "SELECT COUNT(*) FROM read_parquet('./events/*.parquet')"
+goose "SELECT payload ->> 'service' AS svc, COUNT(*) FROM read_json('./logs/*.jsonl') GROUP BY 1"
+goose "DESCRIBE './events/*.parquet'"
+goose "SELECT COUNT(*) FROM 'events'"
+printf 'id,amount\n1,125\n2,340\n' | goose sql -c "SELECT * FROM read_csv('-')" --format jsonl
 
 # Zero-file queries over the built-in read-only sample catalog (tpch, telemetry, market; sf = 0.01)
-brisk "CALL tpch(6)"
-brisk "SELECT * FROM sample.market.trades LIMIT 5"
-brisk "CALL sample_query('telemetry', 1)"
-brisk "SHOW CATALOGS"
-brisk "SELECT dataset, query_nr, title FROM sample_queries('market')"
+goose "CALL tpch(6)"
+goose "SELECT * FROM sample.market.trades LIMIT 5"
+goose "CALL sample_query('telemetry', 1)"
+goose "SHOW CATALOGS"
+goose "SELECT dataset, query_nr, title FROM sample_queries('market')"
 ```
 
 Unquoted names (`FROM events`) resolve catalog tables only; use single-quoted paths (`'events'`, `'./events/*.parquet'`) or `read_*()` to scan files explicitly.
 
-## 3. Persist a `.brisk` Database
+## 3. Persist a `.goose` Database
 
-Passing a `.brisk` file opens or creates it as the active database:
+Passing a `.goose` file opens or creates it as the active database:
 
 ```sh
-brisk app.brisk -c "CREATE TABLE daily_events AS SELECT id, NOW() AS ts FROM range(1000) AS t(id)"
-brisk app.brisk "SELECT COUNT(*) AS n, MIN(id) AS first_id, MAX(id) AS last_id FROM daily_events"
-brisk demo.brisk -c "CALL dbgen(sf = 0.01)"
-brisk demo.brisk "SHOW TABLES"
-brisk demo.brisk "OPTIMIZE DATABASE"
-brisk "COPY (SELECT * FROM './raw/*.csv' WHERE amount > 100) TO './out.brisk' (TABLE 'orders', PROFILE 'compact_archive')"
+goose app.goose -c "CREATE TABLE daily_events AS SELECT id, NOW() AS ts FROM range(1000) AS t(id)"
+goose app.goose "SELECT COUNT(*) AS n, MIN(id) AS first_id, MAX(id) AS last_id FROM daily_events"
+goose demo.goose -c "CALL dbgen(sf = 0.01)"
+goose demo.goose "SHOW TABLES"
+goose demo.goose "OPTIMIZE DATABASE"
+goose "COPY (SELECT * FROM './raw/*.csv' WHERE amount > 100) TO './out.goose' (TABLE 'orders', PROFILE 'compact_archive')"
 ```
 
-## 4. `Briskfile` & Interactive REPL
+## 4. `Goosefile` & Interactive REPL
 
-Local `brisk` discovers `./Briskfile` automatically and resolves relative mounts from the `Briskfile` directory:
+Local `goose` discovers `./Goosefile` automatically and resolves relative mounts from the `Goosefile` directory:
 
 ```sh
-brisk sql --init-workspace
-brisk
+goose sql --init-workspace
+goose
 ```
 
 ```sql
-brisk (local:memory/default)> SHOW TABLES FROM sample.tpch;
-brisk (local:memory/default)> CALL tpch(6);
-brisk (local:memory/default)> .workspace init
-brisk (local:memory/default)> .timer on
-brisk (local:memory/default)> .quit
+goose (local:memory/default)> SHOW TABLES FROM sample.tpch;
+goose (local:memory/default)> CALL tpch(6);
+goose (local:memory/default)> .workspace init
+goose (local:memory/default)> .timer on
+goose (local:memory/default)> .quit
 ```
 
 ## 5. Local Python
@@ -67,21 +67,21 @@ brisk (local:memory/default)> .quit
 Install the zero-dependency Python package (`dependencies = []`, Python 3.10+):
 
 ```python
-import brisk
+import goose
 
-with brisk.connect("app.brisk") as db:
+with goose.connect("app.goose") as db:
     db.sql("SELECT COUNT(*) AS n FROM daily_events").show()
 ```
 
-Pass `workspace="config/Briskfile"` to share project mounts, or stream results zero-copy into `pyarrow.RecordBatchReader.from_stream(result)` and `polars.from_arrow(result)`. See [Python](/embed/python).
+Pass `workspace="config/Goosefile"` to share project mounts, or stream results zero-copy into `pyarrow.RecordBatchReader.from_stream(result)` and `polars.from_arrow(result)`. See [Python](/embed/python).
 
 ## 6. Coordinator & Web Console
 
 ```sh
-brisk serve --http 127.0.0.1:8080
-brisk serve --http 0.0.0.0:8080 --dev-token   # non-loopback requires auth or --dev-token
+goose serve --http 127.0.0.1:8080
+goose serve --http 0.0.0.0:8080 --dev-token   # non-loopback requires auth or --dev-token
 ```
 
-Open `http://127.0.0.1:8080/` for the Web Console, or connect via `brisk --endpoint http://127.0.0.1:8080 "CALL tpch(6)"`, `brisk.connect("http://127.0.0.1:8080")`, or the TypeScript and Go SDKs.
+Open `http://127.0.0.1:8080/` for the Web Console, or connect via `goose --endpoint http://127.0.0.1:8080 "CALL tpch(6)"`, `goose.connect("http://127.0.0.1:8080")`, or the TypeScript and Go SDKs.
 
-[Workspace DSL (`Briskfile`)](/guide/workspace-dsl) · [CLI & REPL](/guide/cli-and-repl) · [Sample Datasets](/guide/sample-datasets) · [Python](/embed/python) · [C ABI & Rust](/embed/c-abi-and-rust) · [HTTP SDKs (TS & Go)](/embed/sdks)
+[Workspace DSL (`Goosefile`)](/guide/workspace-dsl) · [CLI & REPL](/guide/cli-and-repl) · [Sample Datasets](/guide/sample-datasets) · [Python](/embed/python) · [C ABI & Rust](/embed/c-abi-and-rust) · [HTTP SDKs (TS & Go)](/embed/sdks)

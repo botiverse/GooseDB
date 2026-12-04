@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Network isolation for Brisk coordinator and direct-TCP stateless workers:
-#  - Worker RPC port 9001 accepts traffic only from brisk-coordinator and peer brisk-worker pods.
+# Network isolation for Goose coordinator and direct-TCP stateless workers:
+#  - Worker RPC port 9001 accepts traffic only from goose-coordinator and peer goose-worker pods.
 #  - Workers reach the coordinator HTTP port 8080 for registration/heartbeats and peer workers on port 9001 for direct shuffle.
 #  - Coordinator HTTP port 8080 accepts traffic from your namespace / ingress gateway
 #    (tighten podSelector/namespaceSelector to match your ingress controller).
@@ -21,13 +21,13 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: brisk-worker-isolation
+  name: goose-worker-isolation
   labels:
-    app: brisk-worker
+    app: goose-worker
 spec:
   podSelector:
     matchLabels:
-      app: brisk-worker
+      app: goose-worker
   policyTypes:
     - Ingress
     - Egress
@@ -35,10 +35,10 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              app: brisk-coordinator
+              app: goose-coordinator
         - podSelector:
             matchLabels:
-              app: brisk-worker
+              app: goose-worker
       ports:
         - protocol: TCP
           port: 9001
@@ -46,14 +46,14 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              app: brisk-coordinator
+              app: goose-coordinator
       ports:
         - protocol: TCP
           port: 8080
     - to:
         - podSelector:
             matchLabels:
-              app: brisk-worker
+              app: goose-worker
       ports:
         - protocol: TCP
           port: 9001
@@ -70,13 +70,13 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: brisk-coordinator-ingress
+  name: goose-coordinator-ingress
   labels:
-    app: brisk-coordinator
+    app: goose-coordinator
 spec:
   podSelector:
     matchLabels:
-      app: brisk-coordinator
+      app: goose-coordinator
   policyTypes:
     - Ingress
   ingress:
@@ -84,7 +84,7 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              app: brisk-worker
+              app: goose-worker
       ports:
         - protocol: TCP
           port: 8080

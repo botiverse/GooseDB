@@ -18,22 +18,22 @@
 apiVersion: keda.sh/v1alpha1
 kind: TriggerAuthentication
 metadata:
-  name: brisk-metrics-auth
+  name: goose-metrics-auth
 spec:
   secretTargetRef:
     - parameter: bearerToken
-      name: brisk-auth
+      name: goose-auth
       key: token
 ---
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
-  name: brisk-worker-scaler
+  name: goose-worker-scaler
   labels:
-    app: brisk-worker
+    app: goose-worker
 spec:
   scaleTargetRef:
-    name: brisk-worker
+    name: goose-worker
   pollingInterval: 5
   cooldownPeriod: 0  # The coordinator retains idle capacity through its TTL.
   minReplicaCount: 0
@@ -48,8 +48,8 @@ spec:
       metadata:
         authMode: "bearer"
         targetValue: "1"
-        url: "http://brisk-coordinator:8080/api/v1/autoscaler/metrics"
+        url: "http://goose-coordinator:8080/api/v1/autoscaler/metrics"
         valueLocation: "desired_workers"
         activationTargetValue: "0"
       authenticationRef:
-        name: brisk-metrics-auth
+        name: goose-metrics-auth

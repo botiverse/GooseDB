@@ -1,6 +1,6 @@
 # Queries & Functions
 
-Brisk supports analytical SQL including CTEs, joins, set operations, window functions, `QUALIFY`, `ASOF JOIN`, `PIVOT`/`UNPIVOT`, `UNNEST`, and `SUMMARIZE`.
+goose supports analytical SQL including CTEs, joins, set operations, window functions, `QUALIFY`, `ASOF JOIN`, `PIVOT`/`UNPIVOT`, `UNNEST`, and `SUMMARIZE`.
 
 ## Query Clauses & Analytical Sugar
 

@@ -18,6 +18,6 @@ x = "run --package x --"
 [env]
 CARGO_WORKSPACE_DIR = { value = "", relative = true }
 
-# The Brisk C library has its own export map. Keep rustc's generated map on other targets.
+# The Goose C library has its own export map. Keep rustc's generated map on other targets.
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))']
-linker = ".cargo/brisk-linker"
+linker = ".cargo/goose-linker"

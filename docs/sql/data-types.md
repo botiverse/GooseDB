@@ -1,6 +1,6 @@
 # Data Types & Expressions
 
-Brisk uses a typed columnar system with checked arithmetic, `Decimal128`, `Binary`, UTC temporal types, and binary `Variant`.
+goose uses a typed columnar system with checked arithmetic, `Decimal128`, `Binary`, UTC temporal types, and binary `Variant`.
 
 ## Type Matrix
 

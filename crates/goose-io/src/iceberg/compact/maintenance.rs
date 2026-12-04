@@ -1,0 +1,758 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use fastant::Instant;
+
+use super::validate_maintenance_layout;
+use super::CompactBackend;
+use super::ExpireSnapshotsReport;
+use super::OrphanFilesReport;
+use crate::child_uri;
+use crate::credentials::StorageCredentials;
+use crate::error::IoError;
+use crate::iceberg::manifest::read_manifest_file;
+use crate::iceberg::manifest::read_manifest_file_at;
+use crate::iceberg::manifest::read_manifest_list;
+use crate::iceberg::manifest::read_manifest_list_at;
+use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::metadata::resolve_iceberg_path_with_location;
+use crate::iceberg::metadata::IcebergSnapshot;
+use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::writer::current_timestamp_ms;
+use crate::iceberg::writer::write_metadata_and_hint;
+use crate::iceberg::writer::write_remote_metadata_and_hint;
+use crate::object_store::ObjectStore;
+use crate::opendal_store::is_remote_uri;
+use crate::opendal_store::local_path_from_location;
+use crate::sink::lock_sink_target;
+
+struct PreparedExpiration {
+    keep_ids: HashSet<i64>,
+    kept_snapshots: Vec<IcebergSnapshot>,
+    expired_snapshots: Vec<IcebergSnapshot>,
+}
+
+fn prepare_snapshot_expiration(
+    metadata: &mut IcebergTableMetadata,
+    retain_count: usize,
+    older_than_ms: Option<i64>,
+) -> exn::Result<Option<PreparedExpiration>, IoError> {
+    let keep_ids = retained_snapshot_ids(metadata, retain_count, older_than_ms)?;
+    let mut kept_snapshots = Vec::new();
+    let mut expired_snapshots = Vec::new();
+    for snap in metadata.snapshots.drain(..) {
+        if keep_ids.contains(&snap.snapshot_id) {
+            kept_snapshots.push(snap);
+        } else {
+            expired_snapshots.push(snap);
+        }
+    }
+    if expired_snapshots.is_empty() {
+        metadata.snapshots = kept_snapshots;
+        return Ok(None);
+    }
+    Ok(Some(PreparedExpiration {
+        keep_ids,
+        kept_snapshots,
+        expired_snapshots,
+    }))
+}
+
+fn apply_expiration_to_metadata(
+    metadata: &mut IcebergTableMetadata,
+    kept_snapshots: Vec<IcebergSnapshot>,
+    keep_ids: &HashSet<i64>,
+) {
+    metadata.snapshots = kept_snapshots;
+    metadata.last_updated_ms = current_timestamp_ms();
+    if let Some(log_arr) = metadata
+        .extra
+        .get_mut("snapshot-log")
+        .and_then(|v| v.as_array_mut())
+    {
+        log_arr.retain(|entry| {
+            entry
+                .get("snapshot-id")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|sid| keep_ids.contains(&sid))
+        });
+    }
+}
+
+fn protected_metadata_uris(
+    metadata: &IcebergTableMetadata,
+) -> exn::Result<Vec<(&'static str, String)>, IoError> {
+    let mut out = Vec::new();
+    for (key, path_key) in [
+        ("metadata-log", "metadata-file"),
+        ("statistics", "statistics-path"),
+        ("partition-statistics", "statistics-path"),
+    ] {
+        if let Some(list) = metadata.extra.get(key) {
+            for entry in list
+                .as_array()
+                .ok_or_else(|| IoError::invalid_sql(format!("Invalid {key}")))?
+            {
+                let uri = entry
+                    .get(path_key)
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| IoError::invalid_sql(format!("Invalid {key} entry")))?;
+                out.push((key, uri.to_owned()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Expires old Iceberg snapshots while always preserving the current snapshot, all branch/tag
+/// `refs`, the most recent `retain_last.max(1)` snapshots, and any snapshot newer than
+/// `older_than_ms`. Unreferenced files belonging only to expired snapshots are safely deleted.
+pub fn expire_snapshots(
+    table_dir: &Path,
+    retain_last: usize,
+    older_than_ms: Option<i64>,
+) -> exn::Result<ExpireSnapshotsReport, IoError> {
+    let t0 = Instant::now();
+    let _lock = lock_sink_target(table_dir)?;
+    let backend = CompactBackend::Local(table_dir.to_path_buf());
+    expire_snapshots_with_backend(&backend, retain_last, older_than_ms, t0)
+}
+
+/// Expires old snapshots for either a local path or a remote Iceberg location.
+pub fn expire_snapshots_location(
+    location: &str,
+    retain_last: usize,
+    older_than_ms: Option<i64>,
+    credentials: &StorageCredentials,
+) -> exn::Result<ExpireSnapshotsReport, IoError> {
+    if !is_remote_uri(location) {
+        let local = local_path_from_location(location)?;
+        return expire_snapshots(&local, retain_last, older_than_ms);
+    }
+
+    let t0 = Instant::now();
+    let backend = CompactBackend::from_location(location, credentials)?;
+    expire_snapshots_with_backend(&backend, retain_last, older_than_ms, t0)
+}
+
+fn expire_snapshots_with_backend(
+    backend: &CompactBackend,
+    retain_last: usize,
+    older_than_ms: Option<i64>,
+    t0: Instant,
+) -> exn::Result<ExpireSnapshotsReport, IoError> {
+    let mut loaded_table = backend.load_metadata("No Iceberg table found")?;
+    let metadata = &mut loaded_table.metadata;
+    let snapshots_before = metadata.snapshots.len();
+    let retain_count = retain_last.max(1);
+    if snapshots_before <= retain_count {
+        return Ok(ExpireSnapshotsReport {
+            snapshots_before,
+            snapshots_after: snapshots_before,
+            snapshots_expired: 0,
+            files_deleted: 0,
+            bytes_freed: 0,
+            wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    let Some(prep) = prepare_snapshot_expiration(metadata, retain_count, older_than_ms)? else {
+        return Ok(ExpireSnapshotsReport {
+            snapshots_before,
+            snapshots_after: snapshots_before,
+            snapshots_expired: 0,
+            files_deleted: 0,
+            bytes_freed: 0,
+            wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    };
+
+    let expired_count = prep.expired_snapshots.len();
+    let next_ver = loaded_table
+        .prev_ver
+        .checked_add(1)
+        .ok_or_else(|| IoError::overflow("Iceberg metadata version overflow"))?;
+
+    match backend {
+        CompactBackend::Local(table_dir) => {
+            let mut kept_files = collect_snapshot_referenced_files(
+                table_dir,
+                &metadata.location,
+                &prep.kept_snapshots,
+                false,
+            )?;
+            protect_local_metadata_files(table_dir, metadata, &mut kept_files)?;
+            let expired_files = collect_snapshot_referenced_files(
+                table_dir,
+                &metadata.location,
+                &prep.expired_snapshots,
+                true,
+            )?;
+
+            apply_expiration_to_metadata(metadata, prep.kept_snapshots, &prep.keep_ids);
+            write_metadata_and_hint(
+                &table_dir.join("metadata"),
+                next_ver,
+                metadata,
+                Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
+            )?;
+
+            let canon_root = table_dir.canonicalize().map_err(|e| {
+                IoError::internal(format!(
+                    "Failed to canonicalize {}: {e}",
+                    table_dir.display()
+                ))
+            })?;
+            let mut files_deleted = 0usize;
+            let mut bytes_freed = 0u64;
+            for path in expired_files {
+                if kept_files.contains(&path) || !path.starts_with(&canon_root) {
+                    continue;
+                }
+                let sz = match std::fs::metadata(&path) {
+                    Ok(md) if md.is_file() => md.len(),
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        return Err(exn::Exn::new(IoError::auth_required(format!(
+                            "Failed to stat expired file {}: {e}",
+                            path.display()
+                        ))));
+                    }
+                };
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        files_deleted += 1;
+                        bytes_freed = bytes_freed.saturating_add(sz);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(exn::Exn::new(IoError::auth_required(format!(
+                            "Failed to delete expired file {}: {e}",
+                            path.display()
+                        ))));
+                    }
+                }
+            }
+
+            Ok(ExpireSnapshotsReport {
+                snapshots_before,
+                snapshots_after: metadata.snapshots.len(),
+                snapshots_expired: expired_count,
+                files_deleted,
+                bytes_freed,
+                wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            })
+        }
+        CompactBackend::Remote {
+            store, obj_store, ..
+        } => {
+            let mut kept_keys =
+                collect_remote_snapshot_keys(obj_store, &metadata.location, &prep.kept_snapshots)?;
+            protect_remote_metadata_files(metadata, &mut kept_keys)?;
+            let expired_keys = collect_remote_snapshot_keys(
+                obj_store,
+                &metadata.location,
+                &prep.expired_snapshots,
+            )?;
+
+            apply_expiration_to_metadata(metadata, prep.kept_snapshots, &prep.keep_ids);
+            write_remote_metadata_and_hint(
+                store,
+                &metadata.location,
+                metadata,
+                next_ver,
+                Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
+                None,
+            )?;
+
+            let mut files_deleted = 0usize;
+            let mut bytes_freed = 0u64;
+            let canonical = crate::canonicalize_remote_uri(&metadata.location)?;
+            let prefix = format!("{}/", canonical.trim_end_matches('/'));
+            for key in expired_keys {
+                if kept_keys.contains(&key) || !key.starts_with(&prefix) {
+                    continue;
+                }
+                let sz = crate::block_on_io(obj_store.file_len(&key)).unwrap_or(0);
+                if crate::block_on_io(store.delete_object(&key)).is_ok() {
+                    files_deleted += 1;
+                    bytes_freed = bytes_freed.saturating_add(sz);
+                }
+            }
+
+            Ok(ExpireSnapshotsReport {
+                snapshots_before,
+                snapshots_after: metadata.snapshots.len(),
+                snapshots_expired: expired_count,
+                files_deleted,
+                bytes_freed,
+                wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            })
+        }
+    }
+}
+
+/// Identifies (and unless `dry_run` is true, deletes) unreferenced orphan files under
+/// `table_dir/data` and `table_dir/metadata` older than `older_than_ms`.
+pub fn remove_orphan_files(
+    table_dir: &Path,
+    older_than_ms: Option<i64>,
+    dry_run: bool,
+) -> exn::Result<OrphanFilesReport, IoError> {
+    let t0 = Instant::now();
+    let _lock = lock_sink_target(table_dir)?;
+    validate_maintenance_layout(table_dir)?;
+    let Some((_, active_meta_path, metadata)) =
+        crate::iceberg::writer::load_existing_metadata_version(table_dir)?
+    else {
+        return Err(exn::Exn::new(IoError::internal(format!(
+            "No Iceberg table found at {}",
+            table_dir.display()
+        ))));
+    };
+
+    let canon_root = table_dir.canonicalize().map_err(|e| {
+        IoError::internal(format!(
+            "Failed to canonicalize {}: {e}",
+            table_dir.display()
+        ))
+    })?;
+
+    let mut live_files = collect_snapshot_referenced_files(
+        table_dir,
+        &metadata.location,
+        &metadata.snapshots,
+        false,
+    )?;
+    let active_meta_canon = active_meta_path.canonicalize().map_err(|e| {
+        IoError::data_corruption(format!(
+            "Failed to canonicalize active metadata {}: {e}",
+            active_meta_path.display()
+        ))
+    })?;
+    live_files.insert(active_meta_canon);
+    let hint = table_dir.join("metadata/version-hint.text");
+    match hint.canonicalize() {
+        Ok(p) => {
+            live_files.insert(p);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(exn::Exn::new(IoError::internal(format!(
+                "Failed to canonicalize version hint {}: {e}",
+                hint.display()
+            ))));
+        }
+    }
+    protect_local_metadata_files(table_dir, &metadata, &mut live_files)?;
+
+    let mut disk_files = Vec::new();
+    for sub in ["data", "metadata"] {
+        let dir = table_dir.join(sub);
+        if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            collect_regular_files_recursive(&dir, &mut disk_files)?;
+        }
+    }
+    disk_files.sort();
+
+    let mut orphan_paths = Vec::new();
+    let mut orphan_files_deleted = 0usize;
+    let mut bytes_reclaimed = 0u64;
+
+    for path in disk_files {
+        let canon = match path.canonicalize() {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(exn::Exn::new(IoError::internal(format!(
+                    "Failed to canonicalize candidate orphan {}: {e}",
+                    path.display()
+                ))));
+            }
+        };
+        if !canon.starts_with(&canon_root) || live_files.contains(&canon) {
+            continue;
+        }
+        let md = match std::fs::metadata(&canon) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(exn::Exn::new(IoError::internal(format!(
+                    "Failed to stat candidate orphan {}: {e}",
+                    canon.display()
+                ))));
+            }
+        };
+        if let Some(cutoff_ms) = older_than_ms {
+            let mtime_ms = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(i64::MAX);
+            if mtime_ms >= cutoff_ms {
+                continue;
+            }
+        }
+        let sz = md.len();
+        orphan_paths.push(canon.to_string_lossy().into_owned());
+        if !dry_run {
+            match std::fs::remove_file(&canon) {
+                Ok(()) => {
+                    orphan_files_deleted += 1;
+                    bytes_reclaimed = bytes_reclaimed.saturating_add(sz);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(exn::Exn::new(IoError::internal(format!(
+                        "Failed to delete orphan file {}: {e}",
+                        canon.display()
+                    ))));
+                }
+            }
+        } else {
+            bytes_reclaimed = bytes_reclaimed.saturating_add(sz);
+        }
+    }
+
+    Ok(OrphanFilesReport {
+        dry_run,
+        orphan_files_found: orphan_paths.len(),
+        orphan_files_deleted,
+        bytes_reclaimed,
+        orphan_paths,
+        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Removes unreferenced orphan files for either a local path or a remote Iceberg location.
+pub fn remove_orphan_files_location(
+    location: &str,
+    older_than_ms: Option<i64>,
+    dry_run: bool,
+    credentials: &StorageCredentials,
+) -> exn::Result<OrphanFilesReport, IoError> {
+    if !is_remote_uri(location) {
+        let local = local_path_from_location(location)?;
+        return remove_orphan_files(&local, older_than_ms, dry_run);
+    }
+
+    let t0 = Instant::now();
+    let backend = CompactBackend::from_location(location, credentials)?;
+    let loaded_table = backend.load_metadata("No Iceberg table found")?;
+    let active_meta_uri = loaded_table.prev_meta_uri;
+    let metadata = &loaded_table.metadata;
+    let CompactBackend::Remote {
+        store, obj_store, ..
+    } = &backend
+    else {
+        unreachable!();
+    };
+
+    let mut live_keys =
+        collect_remote_snapshot_keys(obj_store, &metadata.location, &metadata.snapshots)?;
+    live_keys.insert(crate::canonicalize_remote_uri(&active_meta_uri)?);
+    live_keys.insert(crate::canonicalize_remote_uri(&child_uri(
+        &metadata.location,
+        "metadata/version-hint.text",
+    ))?);
+    protect_remote_metadata_files(metadata, &mut live_keys)?;
+    let cutoff = older_than_ms.unwrap_or_else(|| current_timestamp_ms().saturating_sub(86_400_000));
+
+    let mut all_entries = Vec::new();
+    for sub in ["data", "metadata"] {
+        let sub_uri = child_uri(&metadata.location, sub);
+        match crate::block_on_io(store.list_entries(&sub_uri, true)) {
+            Ok(entries) => all_entries.extend(entries),
+            Err(error) if sub == "data" && error.code == goose_ir::ErrorCode::TableNotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    let mut orphan_paths = Vec::new();
+    let mut orphan_files_deleted = 0usize;
+    let mut bytes_reclaimed = 0u64;
+    for entry in all_entries {
+        if entry.is_dir
+            || live_keys.contains(&entry.uri)
+            || entry
+                .last_modified_ms
+                .is_none_or(|modified| modified >= cutoff)
+        {
+            continue;
+        }
+        orphan_paths.push(entry.uri.clone());
+        bytes_reclaimed = bytes_reclaimed.saturating_add(entry.content_length);
+        if !dry_run && crate::block_on_io(store.delete_object(&entry.uri)).is_ok() {
+            orphan_files_deleted += 1;
+        }
+    }
+
+    Ok(OrphanFilesReport {
+        dry_run,
+        orphan_files_found: orphan_paths.len(),
+        orphan_files_deleted,
+        bytes_reclaimed,
+        orphan_paths,
+        wall_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+fn retained_snapshot_ids(
+    metadata: &IcebergTableMetadata,
+    retain_count: usize,
+    older_than_ms: Option<i64>,
+) -> exn::Result<HashSet<i64>, IoError> {
+    // Collect protected snapshot IDs: current + all refs + last `retain_count` by timestamp/order.
+    let mut keep_ids: HashSet<i64> = HashSet::new();
+    if let Some(cur) = metadata.current_snapshot_id {
+        keep_ids.insert(cur);
+    }
+    let by_id: HashMap<_, _> = metadata
+        .snapshots
+        .iter()
+        .map(|s| (s.snapshot_id, s))
+        .collect();
+    if let Some(refs) = metadata.extra.get("refs") {
+        for reference in refs
+            .as_object()
+            .ok_or_else(|| IoError::invalid_sql("Invalid Iceberg snapshot refs"))?
+            .values()
+        {
+            let id = reference
+                .get("snapshot-id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| IoError::invalid_sql("Invalid snapshot ref ID"))?;
+            let mut head = *by_id
+                .get(&id)
+                .ok_or_else(|| IoError::internal("Snapshot ref points to missing snapshot"))?;
+            keep_ids.insert(id);
+            if reference.get("type").and_then(|v| v.as_str()) != Some("branch") {
+                continue;
+            }
+            let read_retention = |key: &str| -> exn::Result<Option<u64>, IoError> {
+                if let Some(value) = reference.get(key) {
+                    return value.as_u64().map(Some).ok_or_else(|| {
+                        exn::Exn::new(IoError::invalid_sql(format!(
+                            "Invalid branch retention {key}"
+                        )))
+                    });
+                }
+                metadata
+                    .properties
+                    .get(&format!("history.expire.{key}"))
+                    .map(|v| {
+                        v.parse::<u64>().map_err(|_| {
+                            exn::Exn::new(IoError::invalid_sql(format!(
+                                "Invalid table retention {key}"
+                            )))
+                        })
+                    })
+                    .transpose()
+            };
+            let min_count = read_retention("min-snapshots-to-keep")?
+                .unwrap_or(0)
+                .max(retain_count as u64);
+            let cutoff = read_retention("max-snapshot-age-ms")?.map(|age| {
+                current_timestamp_ms().saturating_sub(i64::try_from(age).unwrap_or(i64::MAX))
+            });
+            let mut visited = HashSet::from([id]);
+            while let Some(parent) = head.parent_snapshot_id.and_then(|p| by_id.get(&p)) {
+                if !visited.insert(parent.snapshot_id) {
+                    return Err(exn::Exn::new(IoError::internal(
+                        "Cycle in snapshot ancestry",
+                    )));
+                }
+                if visited.len() as u64 <= min_count
+                    || cutoff.is_some_and(|c| parent.timestamp_ms >= c)
+                {
+                    keep_ids.insert(parent.snapshot_id);
+                }
+                head = parent;
+            }
+        }
+    }
+    let mut by_recency: Vec<(i64, i64)> = metadata
+        .snapshots
+        .iter()
+        .map(|s| (s.timestamp_ms, s.snapshot_id))
+        .collect();
+    by_recency.sort_unstable();
+    for &(_, sid) in by_recency.iter().rev().take(retain_count) {
+        keep_ids.insert(sid);
+    }
+    if let Some(cutoff) = older_than_ms {
+        for snap in &metadata.snapshots {
+            if snap.timestamp_ms >= cutoff {
+                keep_ids.insert(snap.snapshot_id);
+            }
+        }
+    }
+
+    Ok(keep_ids)
+}
+
+fn protect_local_metadata_files(
+    table_dir: &Path,
+    metadata: &IcebergTableMetadata,
+    live: &mut HashSet<PathBuf>,
+) -> exn::Result<(), IoError> {
+    for (key, uri) in protected_metadata_uris(metadata)? {
+        let path = resolve_iceberg_path_with_location(table_dir, Some(&metadata.location), &uri);
+        match path.canonicalize() {
+            Ok(canonical) => {
+                live.insert(canonical);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && key == "metadata-log" => {}
+            Err(e) => {
+                return Err(exn::Exn::new(IoError::internal(format!(
+                    "Could not resolve {}: {e}",
+                    path.display()
+                ))))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn protect_remote_metadata_files(
+    metadata: &IcebergTableMetadata,
+    keys: &mut HashSet<String>,
+) -> exn::Result<(), IoError> {
+    for (_, raw_uri) in protected_metadata_uris(metadata)? {
+        let uri = resolve_iceberg_location(Path::new(""), Some(&metadata.location), &raw_uri);
+        keys.insert(crate::canonicalize_remote_uri(&uri)?);
+    }
+    Ok(())
+}
+
+fn collect_snapshot_referenced_files(
+    table_dir: &Path,
+    table_location: &str,
+    snapshots: &[IcebergSnapshot],
+    for_removal: bool,
+) -> exn::Result<HashSet<PathBuf>, IoError> {
+    let mut files = HashSet::new();
+    let root = table_dir
+        .canonicalize()
+        .map_err(|e| IoError::internal(e.to_string()))?;
+    let mut track = |raw: &str| -> exn::Result<PathBuf, IoError> {
+        let path = resolve_iceberg_path_with_location(table_dir, Some(table_location), raw);
+        let canonical = path
+            .canonicalize()
+            .map_err(|e| IoError::internal(format!("Could not resolve {}: {e}", path.display())))?;
+        let relative = path
+            .strip_prefix(table_dir)
+            .or_else(|_| path.strip_prefix(&root))
+            .ok();
+        if !for_removal {
+            files.insert(canonical);
+        } else if let Some(rel) = relative {
+            if (rel.starts_with("data") || rel.starts_with("metadata"))
+                && root.join(rel) == canonical
+            {
+                let md = path.symlink_metadata().map_err(|e| {
+                    IoError::internal(format!("Failed to stat {}: {e}", path.display()))
+                })?;
+                if md.is_file() {
+                    files.insert(canonical);
+                }
+            }
+        }
+        Ok(path)
+    };
+    for snap in snapshots {
+        let ml_path = track(&snap.manifest_list)?;
+        for manifest in read_manifest_list(&ml_path)? {
+            let m_path = track(&manifest.manifest_path)?;
+            for entry in read_manifest_file(&m_path)? {
+                match entry.status {
+                    0 | 1 => {
+                        track(&entry.data_file.file_path)?;
+                    }
+                    2 => {}
+                    _ => {
+                        return Err(exn::Exn::new(IoError::data_corruption(
+                            "Invalid Iceberg manifest entry status during maintenance",
+                        )))
+                    }
+                }
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn collect_remote_snapshot_keys(
+    store: &Arc<dyn ObjectStore>,
+    table_location: &str,
+    snapshots: &[IcebergSnapshot],
+) -> exn::Result<HashSet<String>, IoError> {
+    let mut keys = HashSet::new();
+    for snap in snapshots {
+        let ml_key =
+            resolve_iceberg_location(Path::new(""), Some(table_location), &snap.manifest_list);
+        keys.insert(ml_key.clone());
+        for manifest in read_manifest_list_at(Some(store), &ml_key)? {
+            let m_key = resolve_iceberg_location(
+                Path::new(""),
+                Some(table_location),
+                &manifest.manifest_path,
+            );
+            keys.insert(m_key.clone());
+            for entry in read_manifest_file_at(Some(store), &m_key)? {
+                if matches!(entry.status, 0 | 1) {
+                    keys.insert(resolve_iceberg_location(
+                        Path::new(""),
+                        Some(table_location),
+                        &entry.data_file.file_path,
+                    ));
+                }
+            }
+        }
+    }
+    keys.into_iter()
+        .map(|key| crate::canonicalize_remote_uri(&key))
+        .collect()
+}
+
+fn collect_regular_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> exn::Result<(), IoError> {
+    for entry in std::fs::read_dir(dir)
+        .map_err(|e| IoError::internal(format!("Failed to read dir {}: {e}", dir.display())))?
+    {
+        let entry = entry.map_err(|e| IoError::internal(e.to_string()))?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let ft = entry
+            .file_type()
+            .map_err(|e| IoError::internal(e.to_string()))?;
+        if ft.is_dir() {
+            collect_regular_files_recursive(&path, out)?;
+        } else if ft.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}

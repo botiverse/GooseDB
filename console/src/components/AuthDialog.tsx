@@ -61,7 +61,7 @@ export function AuthDialog({ open, onUnlocked }: AuthDialogProps) {
         <div className="flex items-center gap-3">
           <div className="nb-mark">B</div>
           <div>
-            <div className="text-[14px] font-bold">Unlock Brisk Console</div>
+            <div className="text-[14px] font-bold">Unlock Goose Console</div>
             <div className="text-[12px]" style={{ color: "var(--ink-3)" }}>
               Bearer token is stored in sessionStorage for this browser tab only.
             </div>

@@ -197,13 +197,13 @@ statement error InvalidSql Configure mounts, settings and the current catalog in
 SET tenant_weight = 'other'
 
 statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
-SET brisk.tenant = 'other'
+SET goose.tenant = 'other'
 
 statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
-SET "brisk"."tenant_id" = 'other'
+SET "goose"."tenant_id" = 'other'
 
 statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
-SET brisk.tenant_weight = 'other'
+SET goose.tenant_weight = 'other'
 
 query IIIIT
 SELECT 'Hello' ~ '^He', 'Hello' ~* '^he', 'Hello' !~ '^he', 'Hello' !~* '^he', regexp_extract('AbCd', '(bc)', 1, 'i')

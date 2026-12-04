@@ -134,7 +134,7 @@ function readSavedQueries(): SavedQueryItem[] {
 const WORKSPACE_TEMPLATES: { label: string; dsl: string }[] = [
   { label: "+ Iceberg", dsl: 'mount lake = iceberg("s3://bucket/warehouse")' },
   { label: "+ Parquet", dsl: 'mount events = parquet("/data/events/*.parquet")' },
-  { label: "+ Brisk DB", dsl: 'mount app = brisk("/data/app.brisk")' },
+  { label: "+ Goose DB", dsl: 'mount app = goose("/data/app.goose")' },
   { label: "+ Stage Mode", dsl: 'set stage_execution_mode = "interactive"' },
 ];
 
@@ -670,7 +670,7 @@ export function SqlStudioPage({
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `brisk-job-${activeJob.job_id}.${format}`;
+      a.download = `goose-job-${activeJob.job_id}.${format}`;
       a.click();
       URL.revokeObjectURL(url);
       onToast(`Exported job #${activeJob.job_id} as ${format.toUpperCase()}`);
@@ -707,7 +707,7 @@ export function SqlStudioPage({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "brisk-saved-queries.json";
+    a.download = "goose-saved-queries.json";
     a.click();
     URL.revokeObjectURL(url);
     onToast(`Exported ${savedQueries.length} saved queries`);
@@ -965,7 +965,7 @@ export function SqlStudioPage({
                                       className={`pill shrink-0 !px-1.5 !py-0 !text-[9px] group-hover:hidden ${
                                         item.kind === "iceberg"
                                           ? "info"
-                                          : item.kind === "brisk"
+                                          : item.kind === "goose"
                                             ? "accent"
                                             : ""
                                       }`}
@@ -1939,7 +1939,7 @@ export function SqlStudioPage({
                               : "No rows match the current filter."}
                           </div>
                         ) : (
-                          <table className="brisk-table">
+                          <table className="goose-table">
                             <thead>
                               <tr>
                                 <th className="w-[44px] text-right">#</th>
