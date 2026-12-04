@@ -17,6 +17,7 @@ use std::fmt::Write;
 
 use goose_ir::stats::cardinality::profile_cardinalities;
 use goose_ir::stats::cardinality::LogicalCardinalities;
+use goose_ir::stats::Estimate;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
 
@@ -30,9 +31,9 @@ use super::ProfileOperatorKind;
 /// can otherwise assign a plausible-looking error to the wrong operator.
 #[derive(Default)]
 pub struct CardinalityProfile {
-    estimates: HashMap<Key, Option<f64>>,
+    estimates: HashMap<Key, Option<Estimate<f64>>>,
     domains: HashMap<Key, usize>,
-    result_rows: f64,
+    result_rows: Option<Estimate<f64>>,
 }
 
 type Key = (ProfileOperatorKind, Vec<usize>);
@@ -54,7 +55,7 @@ impl CardinalityProfile {
     pub fn new(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> Self {
         let mut result = Self::default();
         let rows = profile_cardinalities(plan, stats);
-        result.result_rows = rows.get(plan).expect("root was visited").est_rows;
+        result.result_rows = rows.get(plan).map(|estimate| estimate.output);
         result.collect(plan, &rows);
         result
     }
@@ -110,7 +111,7 @@ impl CardinalityProfile {
                 if matches!(p, L::TableScan(spec) if spec.limit.is_some()) {
                     None
                 } else {
-                    rows.get(p).map(|e| e.est_rows)
+                    rows.get(p).map(|e| e.output)
                 }
             });
         domain
@@ -149,15 +150,22 @@ impl CardinalityProfile {
                 .as_ref()
                 .is_some_and(|root| std::ptr::eq(root, *node))
             {
-                Some(self.result_rows)
+                self.result_rows
             } else {
                 estimated
             };
-            if let Some(rows) = estimated {
+            if let Some(estimate) = estimated {
+                let rows = estimate.costing_value();
                 let error = q_error(rows, actual as f64);
                 matched += 1;
                 maximum = Some(maximum.map_or(error, |m| m.max(error)));
-                writeln!(out,"operator={} estimated={rows} actual={actual} q_error={error} source=logical-cardinality",node.operator).unwrap();
+                writeln!(
+                    out,
+                    "operator={} estimated={rows} actual={actual} q_error={error} source={}",
+                    node.operator,
+                    estimate.source()
+                )
+                .unwrap();
             } else {
                 writeln!(out,"operator={} estimated=unknown actual={actual} q_error=unknown source=unmatched",node.operator).unwrap();
             }

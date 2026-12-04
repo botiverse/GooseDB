@@ -86,7 +86,7 @@ fn group_key_bound(
 ) -> Option<u64> {
     let origin = expression_origin(plan, key, ctes)?;
     let rows = stats.table_stats(origin.table)?.num_rows?.upper_bound()?;
-    Some(rows.saturating_add(u64::from(origin.null_padded)))
+    rows.checked_add(u64::from(origin.null_padded))
 }
 
 fn expression_origin<'a>(
@@ -570,10 +570,8 @@ pub struct LogicalCardinalities<'a> {
 }
 
 impl LogicalCardinalities<'_> {
-    pub fn get(&self, node: &LogicalPlan) -> Option<CardinalityEstimate> {
-        self.rows
-            .get(&std::ptr::from_ref(node))
-            .map(|e| e.cardinality())
+    pub fn get(&self, node: &LogicalPlan) -> Option<RowEstimate> {
+        self.rows.get(&std::ptr::from_ref(node)).copied()
     }
 }
 
@@ -736,7 +734,9 @@ fn estimate_node<'a>(
         | LogicalPlan::Distinct { input }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::TopN { input, .. } => {
-            let child = child_estimate(input, ctes);
+            let input_estimate = assess(input, ctes);
+            used_default = input_estimate.uses_default();
+            let child = input_estimate.cardinality();
             let definitions = std::cell::OnceCell::new();
             let est_rows = unary_rows(plan, child.est_rows, |key| {
                 key_ndv_expr_with_ctes(
@@ -746,28 +746,36 @@ fn estimate_node<'a>(
                     definitions.get_or_init(|| cte_definitions(ctes)),
                 )
             });
-            let est_rows = if let LogicalPlan::Aggregate {
-                group_exprs,
-                default_groups,
-                ..
-            } = plan
-            {
-                if group_exprs.is_empty() || !default_groups.is_empty() {
-                    est_rows
-                } else {
-                    let bound = group_exprs.iter().try_fold(1_u64, |product, key| {
-                        Some(product.saturating_mul(group_key_bound(
+            let bound = match plan {
+                LogicalPlan::Aggregate {
+                    group_exprs,
+                    default_groups,
+                    ..
+                } if !group_exprs.is_empty() && default_groups.is_empty() => {
+                    group_exprs.iter().try_fold(1_u64, |product, key| {
+                        product.checked_mul(group_key_bound(
                             input,
                             key,
                             stats?,
                             definitions.get_or_init(|| cte_definitions(ctes)),
-                        )?))
-                    });
-                    bound.map_or(est_rows, |bound| est_rows.min(bound as f64))
+                        )?)
+                    })
                 }
-            } else {
-                est_rows
+                _ => None,
             };
+            if let Some(limit) = bound {
+                let upper = Estimate::Upper {
+                    limit,
+                    source: Provenance::GroupDomain,
+                }
+                .as_rows();
+                if upper.costing_value() < est_rows {
+                    return RowEstimate {
+                        base: input_estimate.base,
+                        output: upper,
+                    };
+                }
+            }
             CardinalityEstimate { est_rows, ..child }
         }
         LogicalPlan::SetOperation { inputs, .. } | LogicalPlan::Union { inputs, .. } => {

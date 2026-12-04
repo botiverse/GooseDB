@@ -98,11 +98,26 @@ mod tests {
                 aggr_exprs: vec![],
                 default_groups: vec![],
             };
-            estimate_cardinality(&plan, Some(&Inputs(bound))).est_rows
+            let counts = goose_ir::stats::cardinality::profile_cardinalities(&plan, &Inputs(bound));
+            counts.get(&plan).unwrap().output
         };
-        assert_eq!(grouped(JoinType::Inner, Some(25)), 25.);
-        assert_eq!(grouped(JoinType::Left, Some(25)), 26.);
-        assert!(grouped(JoinType::Inner, None) > 25.);
+        use goose_ir::stats::Estimate;
+        use goose_ir::stats::Provenance;
+        assert_eq!(
+            grouped(JoinType::Inner, Some(25)),
+            Estimate::Upper {
+                limit: 25.,
+                source: Provenance::GroupDomain
+            }
+        );
+        assert_eq!(
+            grouped(JoinType::Left, Some(25)),
+            Estimate::Upper {
+                limit: 26.,
+                source: Provenance::GroupDomain
+            }
+        );
+        assert!(grouped(JoinType::Inner, None).costing_value() > 25.);
     }
 
     #[test]
