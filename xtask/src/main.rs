@@ -86,6 +86,19 @@ fn execute() -> Result<(), String> {
         ["lint"] => lint(false),
         ["lint", "--fix"] => lint(true),
         ["policy"] => policy::check(),
+        ["tpchgen", rest @ ..] => {
+            let mut cmd = vec![
+                "run",
+                "--release",
+                "-p",
+                "brisk-io",
+                "--example",
+                "tpchgen",
+                "--",
+            ];
+            cmd.extend_from_slice(rest);
+            run("cargo", &cmd)
+        }
         ["bench", rest @ ..] => {
             let mut cmd = vec![
                 "run",
@@ -108,7 +121,7 @@ fn execute() -> Result<(), String> {
 }
 
 const USAGE: &str =
-    "Usage: cargo x check [args...] | test [args...] | lint [--fix] | policy | bench [args...]";
+    "Usage: cargo x check [args...] | test [args...] | lint [--fix] | policy | bench [args...] | tpchgen [args...]";
 
 fn main() -> ExitCode {
     match execute() {
