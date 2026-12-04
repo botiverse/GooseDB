@@ -1,5 +1,7 @@
 # Contributing to goose
 
+goose runs SQL over open table and file formats on local disks and object storage. Query changes should preserve results across local and distributed execution and account for bytes read, peak memory, and intermediate rows.
+
 goose targets **Rust 1.98.0 (MSRV)** on edition `2021` with `unsafe_op_in_unsafe_fn = "deny"`, `allow_attributes = "deny"`, and `allow_attributes_without_reason = "deny"`. Linting runs stable Clippy (with `clippy.toml` disallowed primitives), nightly `rustfmt`, `taplo`, `typos`, `hawkeye`, `cargo-deny`, and workspace dependency/source policy checks (`xtask/src/policy.rs`).
 
 ## Workspace
@@ -37,7 +39,7 @@ Use `cargo x lint --fix` to apply safe Clippy fixes, format Rust and TOML, and u
 ```sh
 cargo x bench --quick
 cargo x bench --save-baseline target/bench-before.json
-cargo x bench --compare-baseline target/bench-before.json --max-regression-pct 15
+cargo x bench --compare-baseline target/bench-before.json --max-regression-pct 10
 ```
 
 ## Crate Dependency Boundaries
