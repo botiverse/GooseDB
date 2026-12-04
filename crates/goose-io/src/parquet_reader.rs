@@ -1187,6 +1187,21 @@ fn tail_morsel(split: &IoMorsel) -> Option<(&ParquetMorsel, Option<&PlannedParqu
     Some((m, planned))
 }
 
+/// Leave two schedulable row groups per driver so one slow group can be stolen.
+pub(crate) fn parallel_row_group_threshold(drivers: usize) -> usize {
+    drivers.max(1).saturating_mul(2)
+}
+
+/// A whole group avoids starting a second decoder on the same column chunks.
+/// Limit it to two ordinary tasks to bound work between scheduling points.
+pub(crate) fn row_group_stride(rows: usize, task_rows: usize, enough_groups: bool) -> usize {
+    if enough_groups && rows <= task_rows.saturating_mul(2) {
+        rows.max(1)
+    } else {
+        task_rows
+    }
+}
+
 impl TableSource for ParquetTableSource {
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.object_store.is_some() {
@@ -1713,7 +1728,7 @@ impl TableSource for ParquetTableSource {
             sparse.excludes(stats)
                 || can_prune_with_filters(&zone_filters, &self.physical_schema, stats)
         };
-        let threshold = drivers.max(1).saturating_mul(2);
+        let threshold = parallel_row_group_threshold(drivers);
         let whole_groups = !has_empty_rf
             && self.files.iter().map(|cf| cf.rg_stats.len()).sum::<usize>() >= threshold
             && self
@@ -1794,11 +1809,7 @@ impl TableSource for ParquetTableSource {
                 file_had_surviving_rg = true;
                 stats.bytes_scanned += cf.projected_bytes(rg_meta, &planned_columns);
 
-                let stride = if whole_groups && rg_rows <= m_size.saturating_mul(2) {
-                    rg_rows.max(1)
-                } else {
-                    m_size
-                };
+                let stride = row_group_stride(rg_rows, m_size, whole_groups);
                 let num_morsels_in_rg = if rg_rows == 0 {
                     0
                 } else {

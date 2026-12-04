@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Scan moderately sized Iceberg row groups in one task when enough groups survive pruning to keep all scan drivers busy.
+
 - Capture a local query with `goose profile` to inspect operator CPU time, driver waits and sampled stacks on a common execution window.
 
 - Show executed operators, row estimates and observed metrics together in the default `EXPLAIN ANALYZE` tree. Use `EXPLAIN ANALYZE VERBOSE` for the physical plan and join search trace.

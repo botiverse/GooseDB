@@ -416,3 +416,41 @@ fn page_candidates_keep_physical_offsets_for_identity_and_reordered_files() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn surviving_groups_bound_split_size_and_preserve_delete_positions() {
+    let dir = std::env::temp_dir().join(format!("goose_ice_groups_{}", crate::new_run_id()));
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let values: Vec<_> = (0..72).map(ScalarValue::Int64).collect();
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+        )],
+    )
+    .unwrap();
+    IcebergTableWriter::write_table_v3(&dir, &schema, &[batch], None, 12, &[(0, vec![26])])
+        .unwrap();
+    let source = IcebergTableSource::open("r", &dir, None).unwrap();
+    for (drivers, minimum, expected_splits) in [(3, 0, 6), (4, 0, 12), (2, 48, 4), (1, 48, 2)] {
+        let (tasks, _) = source
+            .plan_morsels_for_drivers(None, &[col("id").gte(lit(minimum))], &[], 8, drivers)
+            .unwrap();
+        assert_eq!(tasks.len(), expected_splits);
+        let mut rows = Vec::new();
+        for task in tasks {
+            for batch in source.read_morsel(&task, 8).unwrap() {
+                let batch = batch.compact();
+                rows.extend((0..batch.num_rows).map(|row| batch.column(0).get_scalar(row)));
+            }
+        }
+        assert_eq!(
+            rows,
+            (minimum..72)
+                .filter(|&id| id != 26)
+                .map(ScalarValue::Int64)
+                .collect::<Vec<_>>()
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
