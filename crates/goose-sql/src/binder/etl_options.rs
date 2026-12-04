@@ -20,84 +20,12 @@ use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
-use sqlparser::ast::CreateTable;
-use sqlparser::ast::CreateTableOptions;
-use sqlparser::ast::Expr as SqlExpr;
-use sqlparser::ast::SqlOption;
-use sqlparser::ast::Value;
-use sqlparser::ast::{self};
-use sqlparser::tokenizer::Token;
-use sqlparser::tokenizer::TokenWithSpan;
 
-use super::expr::object_name_str;
 use super::scope::IdentRef;
 use crate::error::SqlError;
-
-pub(super) fn apply_create_table_clauses(
-    ct: &CreateTable,
-    etl_opts: &mut EtlOptionBuilder,
-) -> exn::Result<(), SqlError> {
-    if let Some(hf) = &ct.hive_formats {
-        if let Some(ast::HiveIOFormat::FileFormat { format: ff }) = &hf.storage {
-            etl_opts.apply_scalar("format", &ff.to_string(), "CREATE TABLE")?;
-        }
-    }
-
-    if let Some(part_expr) = &ct.partition_by {
-        extract_partition_expr_cols(part_expr, &mut etl_opts.partition_by)?;
-    }
-
-    let sql_opts: &[SqlOption] = match &ct.table_options {
-        CreateTableOptions::None => &[],
-        CreateTableOptions::With(v)
-        | CreateTableOptions::Options(v)
-        | CreateTableOptions::Plain(v)
-        | CreateTableOptions::TableProperties(v) => v.as_slice(),
-    };
-
-    for opt in sql_opts {
-        match opt {
-            SqlOption::Ident(key) if object_name_str(key).eq_ignore_ascii_case("overwrite") => {
-                etl_opts.apply_scalar("overwrite", "true", "CREATE TABLE")?;
-            }
-            SqlOption::KeyValue { key, value } => {
-                let k = match key.0.as_slice() {
-                    [part] => part
-                        .as_ident()
-                        .map(|id| id.value.clone())
-                        .unwrap_or_else(|| key.to_string()),
-                    [prefix, column] => match (prefix.as_ident(), column.as_ident()) {
-                        (Some(prefix), Some(_)) => format!("{}.{}", prefix.value, column),
-                        _ => key.to_string(),
-                    },
-                    _ => key.to_string(),
-                };
-                etl_opts.apply_sql_option(&k, value)?;
-            }
-            SqlOption::NamedParenthesizedList(npl) => {
-                let k = npl.key.value.to_ascii_lowercase();
-                if k == "partition_by" || k == "partition" {
-                    if let Some(first) = &npl.name {
-                        etl_opts.partition_by.push(first.clone());
-                    }
-                    for v in &npl.values {
-                        etl_opts.partition_by.push(v.clone());
-                    }
-                } else {
-                    exn::bail!(SqlError::invalid_sql(format!(
-                        "Unsupported CREATE TABLE option '{k}'"
-                    )));
-                }
-            }
-            other => {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "Unsupported CREATE TABLE option: {other}"
-                )));
-            }
-        }
-    }
-    etl_opts.finish_format_options("CREATE TABLE")
-}
+use crate::syntax::ast::{self};
+use crate::syntax::command::Token;
+use crate::syntax::command::TokenWithSpan;
 
 pub(super) fn is_word_ci(tok: &Token, expected: &str) -> bool {
     matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected))
@@ -112,7 +40,7 @@ pub(super) fn token_as_ident(tok: &Token) -> Option<String> {
 
 pub(super) fn token_as_string_or_ident(tok: &Token) -> Option<String> {
     match tok {
-        Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => Some(s.clone()),
+        Token::String(s) => Some(s.clone()),
         Token::Word(w) => Some(w.value.clone()),
         _ => None,
     }
@@ -124,8 +52,7 @@ fn partition_identifier(token: &Token) -> Option<ast::Ident> {
             Some(quote) => ast::Ident::with_quote(quote, &word.value),
             None => ast::Ident::new(&word.value),
         }),
-        Token::SingleQuotedString(value) => Some(ast::Ident::new(value)),
-        Token::DoubleQuotedString(value) => Some(ast::Ident::with_quote('"', value)),
+        Token::String(value) => Some(ast::Ident::new(value)),
         _ => None,
     }
 }
@@ -167,7 +94,7 @@ pub(super) fn parse_partition_list_tokens(
     }
 
     match tokens.get(idx).map(|t| &t.token) {
-        Some(Token::SingleQuotedString(s)) => {
+        Some(Token::String(s)) => {
             for part in s.split(',') {
                 let trimmed = part.trim();
                 if !trimmed.is_empty() {
@@ -539,20 +466,11 @@ impl EtlOptionBuilder {
         }
         Ok(())
     }
-
-    fn apply_sql_option(&mut self, key: &str, value: &SqlExpr) -> exn::Result<(), SqlError> {
-        if key.eq_ignore_ascii_case("partition_by") || key.eq_ignore_ascii_case("partition") {
-            extract_partition_expr_cols(value, &mut self.partition_by)
-        } else {
-            let raw = sql_expr_to_string_val(value)?;
-            self.apply_scalar(key, &raw, "CREATE TABLE")
-        }
-    }
 }
 
 pub(super) fn scalar_option_token(token: &Token, key: &str) -> exn::Result<String, SqlError> {
     match token {
-        Token::Number(s, _) => Ok(s.clone()),
+        Token::Number(s) => Ok(s.clone()),
         other => token_as_string_or_ident(other).ok_or_else(|| {
             SqlError::invalid_sql(format!(
                 "Option '{key}' expects a literal or identifier, got '{other}'"
@@ -560,61 +478,6 @@ pub(super) fn scalar_option_token(token: &Token, key: &str) -> exn::Result<Strin
             .into()
         }),
     }
-}
-
-fn sql_expr_to_string_val(expr: &SqlExpr) -> exn::Result<String, SqlError> {
-    match expr {
-        SqlExpr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s)
-            | Value::DoubleQuotedString(s)
-            | Value::EscapedStringLiteral(s) => Ok(s.clone()),
-            Value::Number(n, _) => Ok(n.clone()),
-            Value::Boolean(value) => Ok(value.to_string()),
-            other => Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                "Expected string literal in option, got {other}"
-            )))),
-        },
-        SqlExpr::Identifier(id) => Ok(id.value.clone()),
-        other => Err(exn::Exn::new(SqlError::invalid_sql(format!(
-            "Expected literal or identifier in option, got {other}"
-        )))),
-    }
-}
-
-fn extract_partition_expr_cols(
-    expr: &SqlExpr,
-    out: &mut Vec<ast::Ident>,
-) -> exn::Result<(), SqlError> {
-    match expr {
-        SqlExpr::Identifier(id) => out.push(id.clone()),
-        SqlExpr::Nested(inner) => extract_partition_expr_cols(inner, out)?,
-        SqlExpr::Tuple(elems) => {
-            for e in elems {
-                extract_partition_expr_cols(e, out)?;
-            }
-        }
-        SqlExpr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
-                for p in s.split(',') {
-                    let trimmed = p.trim();
-                    if !trimmed.is_empty() {
-                        out.push(ast::Ident::new(trimmed));
-                    }
-                }
-            }
-            other => {
-                return Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                    "Unsupported PARTITION BY value '{other}'; expected column name(s)"
-                ))))
-            }
-        },
-        other => {
-            return Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                "Unsupported PARTITION BY expression '{other}'; expected column name(s)"
-            ))))
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn resolve_partition_col<'s>(

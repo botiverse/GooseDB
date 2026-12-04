@@ -19,8 +19,6 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::UntypedExpr;
-use sqlparser::ast;
-use sqlparser::ast::Query;
 
 use super::SelectAliases;
 use crate::binder::scope::BindScope;
@@ -29,6 +27,8 @@ use crate::binder::scope::ResolveError;
 use crate::binder::scope::ScopeCol;
 use crate::binder::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::ast;
+use crate::syntax::ast::Query;
 
 impl SqlBinder<'_> {
     fn find_column(

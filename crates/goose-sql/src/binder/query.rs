@@ -24,19 +24,6 @@ use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
-use sqlparser::ast;
-use sqlparser::ast::Expr as SqlExpr;
-use sqlparser::ast::JoinConstraint;
-use sqlparser::ast::LimitClause;
-use sqlparser::ast::Query;
-use sqlparser::ast::Select;
-use sqlparser::ast::SelectItem;
-use sqlparser::ast::SelectItemQualifiedWildcardKind;
-use sqlparser::ast::SetExpr;
-use sqlparser::ast::SetOperator;
-use sqlparser::ast::SetQuantifier;
-use sqlparser::ast::TableWithJoins;
-use sqlparser::ast::Value;
 pub(super) use transform::allocate_cte_id;
 use transform::build_aggregate_plan;
 pub(super) use transform::reject_unnest;
@@ -54,6 +41,19 @@ use super::scope::BindScope;
 use super::BoundSelect;
 use super::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::ast;
+use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
+use crate::syntax::ast::JoinConstraint;
+use crate::syntax::ast::LimitClause;
+use crate::syntax::ast::Query;
+use crate::syntax::ast::Select;
+use crate::syntax::ast::SelectItem;
+use crate::syntax::ast::SetExpr;
+use crate::syntax::ast::SetOperator;
+use crate::syntax::ast::SetQuantifier;
+use crate::syntax::ast::TableWithJoins;
+use crate::syntax::ast::Value;
 
 impl SqlBinder<'_> {
     pub fn bind_query(&mut self, query: &Query) -> exn::Result<LogicalPlan, SqlError> {
@@ -81,20 +81,10 @@ impl SqlBinder<'_> {
     }
 
     pub(super) fn validate_query_modifiers(query: &Query) -> exn::Result<(), SqlError> {
-        if query.for_clause.is_some()
-            || query.format_clause.is_some()
-            || query.settings.is_some()
-            || !query.pipe_operators.is_empty()
-        {
-            exn::bail!(SqlError::invalid_sql("Unsupported query modifier"));
-        }
-        if query.fetch.is_some() {
+        if query.fetch {
             exn::bail!(SqlError::invalid_sql(
                 "FETCH is not supported; use LIMIT for a fixed row count"
             ));
-        }
-        if !query.locks.is_empty() {
-            exn::bail!(SqlError::invalid_sql("Query locks are not supported"));
         }
         Ok(())
     }
@@ -173,27 +163,17 @@ impl SqlBinder<'_> {
         limit: Option<&LimitClause>,
     ) -> exn::Result<LogicalPlan, SqlError> {
         if let Some(limit_clause) = limit {
-            let (skip, fetch) = match limit_clause {
-                LimitClause::LimitOffset {
-                    limit,
-                    offset,
-                    limit_by,
-                } => {
-                    if !limit_by.is_empty() {
-                        exn::bail!(SqlError::invalid_sql("LIMIT BY is not supported"));
-                    }
-                    let fetch = limit.as_ref().map(eval_usize_expr).transpose()?;
-                    let skip = offset
-                        .as_ref()
-                        .map(|off| eval_usize_expr(&off.value))
-                        .transpose()?
-                        .unwrap_or(0);
-                    (skip, fetch)
-                }
-                LimitClause::OffsetCommaLimit { offset, limit } => {
-                    (eval_usize_expr(offset)?, Some(eval_usize_expr(limit)?))
-                }
-            };
+            let fetch = limit_clause
+                .limit
+                .as_ref()
+                .map(eval_usize_expr)
+                .transpose()?;
+            let skip = limit_clause
+                .offset
+                .as_ref()
+                .map(eval_usize_expr)
+                .transpose()?
+                .unwrap_or(0);
             plan = LogicalPlan::Limit {
                 input: Box::new(plan),
                 skip,
@@ -214,10 +194,7 @@ impl SqlBinder<'_> {
                 set_quantifier,
                 right,
             } => self.bind_set_operation(left, op, set_quantifier, right),
-            SetExpr::Values(values) => self.bind_values(&values.rows),
-            other => Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                "Unsupported query body: {other}"
-            )))),
+            SetExpr::Values(values) => self.bind_values(values),
         }
     }
 
@@ -244,7 +221,7 @@ impl SqlBinder<'_> {
             SetQuantifier::Distinct | SetQuantifier::None => false,
             _ => {
                 exn::bail!(SqlError::invalid_sql(format!(
-                    "Unsupported UNION quantifier: {set_quantifier}"
+                    "Unsupported UNION quantifier: {set_quantifier:?}"
                 )));
             }
         };
@@ -322,16 +299,10 @@ impl SqlBinder<'_> {
                 all,
                 schema,
             }),
-            other => Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                "Unsupported set operator {other}"
-            )))),
         }
     }
 
-    fn bind_values(
-        &self,
-        values: &[ast::Parens<Vec<SqlExpr>>],
-    ) -> exn::Result<LogicalPlan, SqlError> {
+    fn bind_values(&self, values: &[Vec<SqlExpr>]) -> exn::Result<LogicalPlan, SqlError> {
         let Some(first) = values.first() else {
             return Ok(LogicalPlan::EmptyRelation {
                 produce_one_row: false,
@@ -620,9 +591,9 @@ impl SqlBinder<'_> {
                             .and_then(|scope| source_name(scope, *id)),
                         _ => None,
                     }
-                    .or(match e {
-                        SqlExpr::Identifier(id) => Some(id.value.as_str()),
-                        SqlExpr::CompoundIdentifier(ids) => ids.last().map(|id| id.value.as_str()),
+                    .or(match &e.kind {
+                        ExprKind::Identifier(id) => Some(id.value.as_str()),
+                        ExprKind::CompoundIdentifier(ids) => ids.last().map(|id| id.value.as_str()),
                         _ => None,
                     });
                     proj_exprs.push(match name {
@@ -644,23 +615,13 @@ impl SqlBinder<'_> {
                         &mut aliases,
                     )?);
                 }
-                SelectItem::QualifiedWildcard(kind, opts) => {
-                    let SelectItemQualifiedWildcardKind::ObjectName(name) = kind else {
-                        exn::bail!(SqlError::invalid_sql(
-                            "Expected a table qualifier for wildcard"
-                        ));
-                    };
+                SelectItem::QualifiedWildcard(name, opts) => {
                     proj_exprs.extend(self.expand_wildcard(
                         from_scope,
                         Some(&ident_parts(name)),
                         opts,
                         &mut aliases,
                     )?);
-                }
-                SelectItem::ExprWithAliases { .. } => {
-                    exn::bail!(SqlError::invalid_sql(
-                        "Multi-alias projections are not supported"
-                    ));
                 }
             }
         }
@@ -697,29 +658,13 @@ impl SqlBinder<'_> {
 }
 
 fn validate_select_shape(select: &Select) -> exn::Result<bool, SqlError> {
-    if select.into.is_some() {
-        exn::bail!(SqlError::invalid_sql("SELECT INTO is not supported"));
-    }
     let distinct = match &select.distinct {
         None | Some(ast::Distinct::All) => false,
-        Some(ast::Distinct::Distinct) => true,
+        Some(ast::Distinct::Rows) => true,
         Some(ast::Distinct::On(_)) => {
             exn::bail!(SqlError::invalid_sql("DISTINCT ON is not supported"));
         }
     };
-    if select.top.is_some()
-        || select.prewhere.is_some()
-        || select.exclude.is_some()
-        || select.value_table_mode.is_some()
-        || select.select_modifiers.is_some()
-        || !select.lateral_views.is_empty()
-        || !select.connect_by.is_empty()
-        || !select.cluster_by.is_empty()
-        || !select.distribute_by.is_empty()
-        || !select.sort_by.is_empty()
-    {
-        exn::bail!(SqlError::invalid_sql("Unsupported SELECT modifier"));
-    }
     Ok(distinct)
 }
 
@@ -763,9 +708,9 @@ fn validate_select_clauses(
 }
 
 fn eval_usize_expr(expr: &SqlExpr) -> exn::Result<usize, SqlError> {
-    match expr {
-        SqlExpr::Value(v) => match &v.value {
-            Value::Number(s, _) => s.parse::<usize>().map_err(|e| {
+    match &expr.kind {
+        ExprKind::Value(v) => match &v.value {
+            Value::Number(s) => s.parse::<usize>().map_err(|e| {
                 exn::Exn::new(SqlError::invalid_sql(format!(
                     "Invalid LIMIT/OFFSET number '{s}': {e}"
                 )))
@@ -774,8 +719,8 @@ fn eval_usize_expr(expr: &SqlExpr) -> exn::Result<usize, SqlError> {
                 "Expected integer for LIMIT/OFFSET, got {other}"
             )))),
         },
-        other => Err(exn::Exn::new(SqlError::invalid_sql(format!(
-            "Expected integer literal for LIMIT/OFFSET, got {other}"
-        )))),
+        _ => Err(exn::Exn::new(SqlError::invalid_sql(
+            "Expected integer literal for LIMIT/OFFSET",
+        ))),
     }
 }

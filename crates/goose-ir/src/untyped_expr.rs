@@ -53,6 +53,10 @@ pub struct UntypedWindowExpr {
 /// O(1) infallible [`Expr::get_type`].
 #[derive(Debug)]
 pub enum UntypedExpr {
+    Located {
+        expr: Box<Self>,
+        span: crate::SourceSpan,
+    },
     Grouping(Vec<UntypedExpr>),
     WindowFunction(Box<UntypedWindowExpr>),
     OuterColumn {
@@ -169,8 +173,8 @@ impl Drop for UntypedExpr {
     }
 }
 
-crate::expr::impl_ir_clone!(UntypedExpr);
-crate::expr::impl_expr_walk!(UntypedExpr);
+crate::expr::impl_ir_clone!(UntypedExpr; Located);
+crate::expr::impl_expr_walk!(UntypedExpr; Located);
 
 impl From<SortExpr> for UntypedSortExpr {
     fn from(s: SortExpr) -> Self {

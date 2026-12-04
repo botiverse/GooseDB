@@ -20,9 +20,9 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::Schema;
-use sqlparser::ast;
 
 use crate::error::SqlError;
+use crate::syntax::ast;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct IdentRef<'a> {
@@ -50,10 +50,7 @@ impl<'a> From<&'a ast::Ident> for IdentRef<'a> {
 }
 
 pub(super) fn ident_parts(name: &ast::ObjectName) -> Vec<IdentRef<'_>> {
-    name.0
-        .iter()
-        .filter_map(|part| part.as_ident().map(IdentRef::from))
-        .collect()
+    name.0.iter().map(IdentRef::from).collect()
 }
 
 pub(super) fn fold_unquoted_parts(name: &ast::ObjectName) -> String {

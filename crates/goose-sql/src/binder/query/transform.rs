@@ -29,7 +29,6 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::WindowExpr;
 use goose_ir::WindowFunc;
-use sqlparser::ast;
 
 use crate::binder::expr::alias_if_renamed;
 use crate::binder::expr::SelectAliases;
@@ -40,6 +39,7 @@ use crate::binder::scope::IdentRef;
 use crate::binder::scope::ScopeCol;
 use crate::binder::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::ast;
 
 impl SqlBinder<'_> {
     pub(super) fn expand_wildcard(
@@ -49,9 +49,6 @@ impl SqlBinder<'_> {
         opts: &ast::WildcardAdditionalOptions,
         aliases: &mut SelectAliases,
     ) -> exn::Result<Vec<Expr>, SqlError> {
-        if opts.opt_alias.is_some() {
-            exn::bail!(SqlError::invalid_sql("Unsupported wildcard modifier"));
-        }
         let mut candidates: Vec<_> = scope
             .cols
             .iter()

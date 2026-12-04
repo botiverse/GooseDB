@@ -98,6 +98,14 @@ pub fn validate_try_operand(expr: &UntypedExpr) -> exn::Result<(), FunctionError
 pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, FunctionError> {
     let reg = FuncRegistry::get();
     match &mut expr {
+        UntypedExpr::Located { expr, span } => type_check(expr.take(), schema).map_err(|err| {
+            if err.span.is_some() {
+                return err;
+            }
+            let mut diagnostic = (*err).clone();
+            diagnostic.span = Some(*span);
+            err.raise(diagnostic)
+        }),
         UntypedExpr::Grouping(args) => {
             let mut typed = Vec::with_capacity(args.len());
             for a in std::mem::take(args) {
@@ -439,6 +447,15 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             when_then,
             else_expr,
         } => {
+            let branch_span = |expr: &UntypedExpr| match expr {
+                UntypedExpr::Located { span, .. } => Some(*span),
+                _ => None,
+            };
+            let spans = when_then
+                .iter()
+                .map(|(_, t)| branch_span(t))
+                .chain(else_expr.as_deref().map(branch_span))
+                .collect::<Vec<_>>();
             let op = match operand.take() {
                 Some(mut o) => Some(type_check(o.take(), schema)?),
                 None => None,
@@ -451,7 +468,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                 Some(mut e) => Some(type_check(e.take(), schema)?),
                 None => None,
             };
-            check_case(op, wt, el)
+            check_case(op, wt, el, spans)
         }
         UntypedExpr::IsNull(inner) => Ok(Expr::IsNull(Box::new(type_check(inner.take(), schema)?))),
         UntypedExpr::IsNotNull(inner) => {
@@ -576,8 +593,16 @@ fn common_super_type(
     types: impl IntoIterator<Item = DataType>,
     context: &str,
 ) -> exn::Result<DataType, FunctionError> {
+    common_super_type_at(types.into_iter().map(|ty| (ty, None)), context)
+}
+
+fn common_super_type_at(
+    types: impl IntoIterator<Item = (DataType, Option<goose_ir::SourceSpan>)>,
+    context: &str,
+) -> exn::Result<DataType, FunctionError> {
     let mut out = DataType::Null;
-    for t in types {
+    let mut previous = None;
+    for (t, span) in types {
         if t == DataType::Null {
             continue;
         }
@@ -585,11 +610,16 @@ fn common_super_type(
             t
         } else {
             DataType::super_type(&out, &t).ok_or_else(|| {
-                FunctionError::type_mismatch(format!(
+                let mut error = FunctionError::type_mismatch(format!(
                     "Incompatible types in {context}: {out} and {t}"
-                ))
+                ));
+                error.span = span;
+                error.related_span = previous;
+                error.diagnostic = Some(goose_ir::TypeDiagnostic::NoCommonType);
+                error
             })?
         };
+        previous = span;
     }
     Ok(out)
 }
@@ -964,6 +994,7 @@ fn check_case(
     mut operand: Option<Expr>,
     mut when_then: Vec<(Expr, Expr)>,
     mut else_expr: Option<Expr>,
+    result_spans: Vec<Option<goose_ir::SourceSpan>>,
 ) -> exn::Result<Expr, FunctionError> {
     if let Some(op) = operand.take() {
         let op_ty = op.get_type();
@@ -999,7 +1030,7 @@ fn check_case(
     if let Some(el) = &else_expr {
         result_types.push(el.get_type());
     }
-    let res_common = common_super_type(result_types, "CASE")?;
+    let res_common = common_super_type_at(result_types.into_iter().zip(result_spans), "CASE")?;
     when_then = when_then
         .into_iter()
         .map(|(c, t)| (c, coerce_to(t, &res_common)))
