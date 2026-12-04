@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,6 +24,7 @@ pub use container_memory::ContainerMemory;
 pub use container_memory::RetainedBuffer;
 pub use deadline::QueryDeadline;
 pub use scan_budget::FragmentAttempt;
+pub use scan_budget::ReadLimits;
 pub use scan_budget::RemoteScanCharge;
 pub use scan_budget::ScanBudgetScope;
 pub use scan_budget::ScanByteBudget;

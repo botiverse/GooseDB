@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -249,7 +249,7 @@ fn is_arrow_variant_extension(field: &arrow_schema::Field) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.as_str(),
-                "arrow.json" | "parquet.variant" | "brisk.variant"
+                "arrow.json" | "parquet.variant" | "goose.variant"
             )
         })
 }

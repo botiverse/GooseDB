@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -51,7 +51,7 @@ fn deterministic_dataset_manifest_caching_and_eight_workloads_verify_checksums()
     assert!(ds2.cache_reused);
     assert_eq!(ds1.total_bytes, ds2.total_bytes);
 
-    // 2. Run all 8 workloads twice and confirm exact deterministic checksums + spill execution.
+    // 2. Run all 8 workloads twice and verify typed answers and spill execution.
     let cfg = BenchConfig {
         seed: DEFAULT_BENCH_SEED,
         rows: 4_000,
@@ -71,8 +71,12 @@ fn deterministic_dataset_manifest_caching_and_eight_workloads_verify_checksums()
     for (w1, w2) in r1.workloads.iter().zip(r2.workloads.iter()) {
         assert_eq!(w1.name, w2.name);
         assert_eq!(w1.rows_out, w2.rows_out);
-        assert_eq!(w1.checksum, w2.checksum, "checksum must be deterministic");
+        assert_eq!(w1.exact_checksum, w2.exact_checksum, "{}", w1.name);
         assert!(w1.rows_out > 0, "workload {} produced 0 rows", w1.name);
+    }
+
+    for row in compare_reports(&r1, &r2, 15.0).rows {
+        assert_ne!(row.verdict, ComparisonVerdict::ChecksumMismatch, "{row:?}");
     }
 
     let q1 = r1
@@ -135,7 +139,7 @@ fn deterministic_dataset_manifest_caching_and_eight_workloads_verify_checksums()
     // A changed exact fingerprint fails even when the current run is faster.
     let mut bad_hash = r1.clone();
     bad_hash.workloads[1].median_ms = loaded.workloads[1].median_ms * 0.5;
-    bad_hash.workloads[1].exact_checksum = Some("0xdeadbeef00000000".to_owned());
+    bad_hash.workloads[1].exact_checksum = "0xdeadbeef00000000".to_owned();
     let hash_cmp = compare_reports(&loaded, &bad_hash, 15.0);
     assert!(!hash_cmp.passed);
     assert_eq!(

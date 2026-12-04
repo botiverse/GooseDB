@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -115,7 +115,15 @@ fn heterogeneous_parquet_workers_enumerate_identical_splits() {
     let mut shards = Vec::new();
     for (worker_id, addr) in addrs.iter().enumerate() {
         let job_id = 1;
-        send_rpc(addr, &WireMessage::OpenJob { job_id }).unwrap();
+        send_rpc(
+            addr,
+            &WireMessage::OpenJob {
+                scan_credit: None,
+                job_id,
+                read_limits: Default::default(),
+            },
+        )
+        .unwrap();
         let result = send_rpc(
             addr,
             &WireMessage::RunStage {

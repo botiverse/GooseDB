@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -427,7 +427,7 @@ fn resolve_config_path(p: &Path, base_dir: &Path) -> exn::Result<PathBuf, CliErr
 }
 
 pub fn non_empty_env(key: &str) -> Option<String> {
-    goose_ir::GlobalContext::current().non_empty_env_with_legacy(key)
+    goose_ir::GlobalContext::current().non_empty_env(key)
 }
 
 pub(crate) fn insecure_no_auth(flag: bool) -> exn::Result<bool, CliError> {

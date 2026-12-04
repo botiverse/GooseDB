@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -528,23 +528,6 @@ pub struct WorkerArgs {
     /// GOOSE_DRAIN_TIMEOUT_SECS)
     #[arg(help_heading = "Execution & Output", long, value_name = "SECONDS")]
     pub drain_timeout_secs: Option<u64>,
-    /// Bearer token for coordinator authentication (env: GOOSE_TOKEN)
-    #[arg(
-        help_heading = "Network & Auth",
-        long,
-        value_name = "TOKEN",
-        conflicts_with = "token_file",
-        allow_hyphen_values = true
-    )]
-    pub token: Option<String>,
-    /// Path to file containing coordinator bearer token (env: GOOSE_TOKEN_FILE)
-    #[arg(
-        help_heading = "Network & Auth",
-        long,
-        value_name = "PATH",
-        conflicts_with = "token"
-    )]
-    pub token_file: Option<PathBuf>,
     /// Unique worker identifier
     #[arg(help_heading = "Worker Pool", long, value_name = "WORKER_ID")]
     pub id: Option<String>,

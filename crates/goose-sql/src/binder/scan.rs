@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -946,7 +946,7 @@ fn build_table_function_scan_uri(
     let mut custom = false;
     let kind = match func_name {
         "read_parquet" => "parquet",
-        "read_goose" | "read_brisk" => "goose",
+        "read_goose" => "goose",
         "read_json" | "read_ndjson" | "read_jsonl" => "jsonl",
         "read_csv" => "csv",
         "read_tsv" => "tsv",

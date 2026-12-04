@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -448,7 +448,7 @@ pub(super) fn build(
     } else {
         None
     };
-    // The legacy build normally runs before any probe batches are held. Preserve
+    // The full hash build normally runs before any probe batches are held. Preserve
     // that headroom on fallback, without re-opening an exchange or one-shot scan.
     let batches = if index.is_none() && ctx.spill_runtime.is_some() && ctx.memory_pool.is_some() {
         let disk = SpillableBatchBuffer::new(

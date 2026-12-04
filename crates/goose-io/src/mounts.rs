@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -47,7 +47,7 @@ impl MountKind {
 
     fn read(value: Option<&str>, source: &str) -> exn::Result<Self, IoError> {
         Ok(match value.map(str::to_ascii_lowercase).as_deref() {
-            Some("goose" | "brisk") => Self::Goose,
+            Some("goose") => Self::Goose,
             Some("directory") => Self::Directory,
             Some("iceberg" | "iceberg_rest" | "rest") => Self::IcebergRest,
             Some("sample") => Self::Sample,

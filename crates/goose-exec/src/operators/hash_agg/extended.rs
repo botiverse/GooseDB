@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -96,7 +96,7 @@ impl ExtendedAgg {
                 samples: Vec::new(),
                 quantile: spec.quantile(),
             },
-            _ => unreachable!("legacy aggregate has its own accumulator"),
+            _ => unreachable!("aggregate uses a dedicated accumulator"),
         };
         Self {
             func: spec.func,

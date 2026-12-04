@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -261,14 +261,6 @@ impl GlobalContext {
 
     pub fn non_empty_env(&self, key: impl AsRef<OsStr>) -> Option<String> {
         self.env_var(key).filter(|value| !value.trim().is_empty())
-    }
-
-    /// Resolves a renamed Goose setting, giving a non-empty current value precedence.
-    pub fn non_empty_env_with_legacy(&self, key: &str) -> Option<String> {
-        self.non_empty_env(key).or_else(|| {
-            let suffix = key.strip_prefix("GOOSE_")?;
-            self.non_empty_env(format!("BRISK_{suffix}"))
-        })
     }
 
     pub fn home_dir(&self) -> Option<PathBuf> {

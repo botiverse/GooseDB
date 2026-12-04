@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -44,7 +44,7 @@ fn history_and_catalog_display_redact_embedded_credentials() {
 }
 
 #[test]
-fn failed_jobs_publish_the_original_error_code_and_read_old_records() {
+fn failed_jobs_publish_the_original_error_code() {
     let control = ControlPlane::new(Default::default());
     let mut request = JobRequest::sql("SELECT CAST('invalid' AS INT)");
     request.idempotency_key = Some("typed-failure-fixture".into());
@@ -63,11 +63,6 @@ fn failed_jobs_publish_the_original_error_code_and_read_old_records() {
     let replay = control.jobs.submit(control.clone(), request).unwrap();
     assert_eq!(replay.job_id, record.job_id);
     assert_eq!(replay.error_code, record.error_code);
-    let mut legacy = serde_json::to_value(&record).unwrap();
-    legacy.as_object_mut().unwrap().remove("error_code");
-    let decoded: JobRecord = serde_json::from_value(legacy).unwrap();
-    assert_eq!(decoded.error_code, None);
-    assert_eq!(decoded.error, record.error);
 }
 
 #[test]
@@ -509,5 +504,45 @@ async fn live_waiter_wakes_when_queued_work_is_cancelled_or_dropped() {
             .unwrap()
             .state
             .terminal());
+    }
+}
+
+#[test]
+fn job_caps_respect_the_host_snapshot_overlay_and_submission_during_preflight() {
+    use goose_io::workspace::WorkspaceSpec;
+    let spec = |cap| {
+        serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
+        "settings":{"max_inflight_reads":cap},
+        "mounts":{"events":{"kind":"directory","uri":"s3://events/prefix","max_inflight_reads":cap}}
+    })).unwrap()
+    };
+    let control = ControlPlane::new(Default::default());
+    control.reload_workspace(None, Some(&spec(64))).unwrap();
+    let pinned = control.session_overlay();
+    control.reload_workspace(None, Some(&spec(16))).unwrap();
+    for (session, overlay, submission, expected) in [
+        (&pinned, 120, 100, 64),
+        (&pinned, 32, 48, 32),
+        (&pinned, 48, 24, 24),
+        (&control, 32, 48, 16),
+    ] {
+        let mut req = JobRequest::sql("SELECT 1");
+        req.workspace = Some(spec(overlay));
+        req.limits.max_inflight_reads = std::num::NonZeroU32::new(submission);
+        let (_, reservation) = control
+            .jobs
+            .reserve(session, &req, |_| {
+                let _scope = session.enter_inspection_limits(None);
+                let budget = goose_vector::ScanByteBudget::current();
+                let limits = budget.read_limits().unwrap();
+                assert_eq!(limits.max_inflight.unwrap().get(), expected);
+                assert_eq!(
+                    limits.stores["s3://events"].get(),
+                    if submission == 24 { 48 } else { expected }
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(reservation);
     }
 }

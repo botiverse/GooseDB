@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -129,35 +129,14 @@ impl SqlBinder<'_> {
                 scalar = Some(col);
             }
         }
-        let last = parts.len() - 1;
-        let qualifier = &identifiers[..last];
-        // Legacy schema qualifiers can name an unqualified relation in scope. A mounted
-        // relation with a different catalog or schema must still match its declared name.
-        if last > 1
-            && identifiers[..last - 1].iter().all(|part| !part.quoted)
-            && !std::iter::once(scope)
-                .chain(self.outer_scopes.iter().rev())
-                .any(|level| {
-                    level
-                        .cols
-                        .iter()
-                        .any(|col| col.matches_qualifier(qualifier))
-                })
-        {
-            let tail = &identifiers[last - 1..last];
-            if let Some((col, depth)) = self.find_column(scope, Some(tail), identifiers[last])? {
-                if !col.qualifier_suffixes {
-                    return Ok(scope_column_expr(col, depth));
-                }
-            }
-        }
         if let Some(col) = scalar {
             exn::bail!(SqlError::invalid_sql(format!(
                 "Dot access requires a VARIANT column, but '{}' has type {}",
                 col.orig_name, col.data_type
             )));
         }
-        self.resolve_name_untyped(scope, Some(qualifier), identifiers[last], aliases)
+        let (name, qualifier) = identifiers.split_last().expect("compound identifier");
+        self.resolve_name_untyped(scope, Some(qualifier), *name, aliases)
     }
 
     pub(super) fn statement_time_micros(&self) -> exn::Result<i64, SqlError> {

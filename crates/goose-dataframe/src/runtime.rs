@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -65,6 +65,10 @@ impl std::fmt::Debug for RuntimeContext {
 }
 
 impl RuntimeContext {
+    pub fn read_limits(&self) -> exn::Result<goose_vector::ReadLimits, goose_io::IoError> {
+        self.workspace.read_limits()
+    }
+
     pub fn mounts(&self) -> &MountRegistry {
         &self.mounts
     }
@@ -511,7 +515,7 @@ impl SessionContext {
                         let extension = extension.to_ascii_lowercase();
                         (matches!(
                             extension.as_str(),
-                            "parquet" | "csv" | "tsv" | "jsonl" | "ndjson" | "goose" | "brisk"
+                            "parquet" | "csv" | "tsv" | "jsonl" | "ndjson" | "goose"
                         ) || extensions.contains(&extension))
                         .then_some(stem)
                     } else {
@@ -944,6 +948,9 @@ mod tests {
         );
         assert!(session
             .fixture_output("SELECT another.main.events.id FROM report.main.events")
+            .is_err());
+        assert!(session
+            .fixture_output("SELECT unknown.e.id FROM report.main.events AS e")
             .is_err());
         assert!(session
             .fixture_output("SELECT report.main.events.id FROM report.main.events AS e")

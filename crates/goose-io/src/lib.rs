@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -296,7 +296,7 @@ pub enum BuiltinFileFormat {
 impl BuiltinFileFormat {
     pub fn named(name: &str) -> Option<Self> {
         match name {
-            "goose" | "brisk" => Some(Self::Goose),
+            "goose" => Some(Self::Goose),
             "parquet" => Some(Self::Parquet),
             "csv" => Some(Self::Text(Some(TextFormat::Csv))),
             "tsv" => Some(Self::Text(Some(TextFormat::Tsv))),

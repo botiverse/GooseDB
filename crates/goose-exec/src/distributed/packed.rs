@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -30,7 +30,7 @@ use crate::ExecError;
 use crate::MemoryPool;
 use crate::MemoryReservation;
 
-const MAGIC: &[u8; 8] = b"BRKSEGM1";
+const MAGIC: &[u8; 8] = b"GOOSSEG1";
 const HEADER: usize = 24;
 const ENTRY: usize = 12;
 pub(super) const WINDOW: usize = 8 << 20;

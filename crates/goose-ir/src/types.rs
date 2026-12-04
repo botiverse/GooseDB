@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -459,9 +459,9 @@ impl Schema {
         }
     }
 
-    /// Resolves a column reference authoritatively by [`ColumnId`] when bound, falling back to
-    /// `(qualifier, name)` only when the reference is unbound or targets an unstamped legacy
-    /// schema field (`field.id.is_none()`).
+    /// Resolves a bound reference by [`ColumnId`]. Fields supplied by Arrow and other
+    /// physical sources can have no planner ID. Resolve those fields, and unbound
+    /// references, by qualifier and name.
     pub fn resolve_column(
         &self,
         id: ColumnId,

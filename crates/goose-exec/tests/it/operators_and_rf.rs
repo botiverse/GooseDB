@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -990,7 +990,7 @@ fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
 }
 
 #[test]
-fn deferred_rank_preserves_qualified_legacy_columns_with_the_same_name() {
+fn deferred_rank_preserves_qualified_columns_without_ids_with_the_same_name() {
     use goose_ir::qualified_col;
     use goose_ir::SortExpr;
     let key = |name| Field::new(name, DataType::Int64, false);

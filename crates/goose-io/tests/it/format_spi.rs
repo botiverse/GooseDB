@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -77,7 +77,7 @@ fn custom_directory_commit_is_reentrant_and_preserves_unrecognized_entries() {
     let summary = goose_io::commit_sink(&config, &schema, Vec::new()).unwrap();
     assert_eq!(summary.files_written, 1);
     assert!(!existing.exists());
-    assert!(!dir.join(".brisk-lock-dataset").exists());
+    assert!(!dir.join(".goose-lock-dataset").exists());
 }
 
 #[test]

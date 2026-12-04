@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -250,7 +250,7 @@ pub(super) async fn read_http_request(
         {
             return Err(HttpFrameError::BadRequest(format!("Duplicate HTTP {key}")));
         }
-        if matches!(key.as_str(), "x-brisk-tenant" | "x-brisk-tenant-weight")
+        if matches!(key.as_str(), "x-goose-tenant" | "x-goose-tenant-weight")
             && headers.contains_key(&key)
         {
             return Err(HttpFrameError::BadRequest("Duplicate tenant header".into()));

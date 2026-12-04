@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -550,6 +550,30 @@ impl ControlPlane {
         overlay
     }
 
+    fn query_read_limits(
+        &self,
+        overlay: Option<&goose_io::workspace::WorkspaceSpec>,
+        submission: Option<std::num::NonZeroU32>,
+    ) -> exn::Result<goose_vector::ReadLimits, ControlError> {
+        let host = self
+            .operator_runtime
+            .clone()
+            .unwrap_or_else(|| self.baseline.read().runtime.clone());
+        let mut limits = host.read_limits().map_err(ControlError::from_io)?;
+        limits.intersect(
+            self.catalog
+                .read_session()
+                .workspace()
+                .read_limits()
+                .map_err(ControlError::from_io)?,
+        );
+        if let Some(workspace) = overlay {
+            limits.intersect(workspace.read_limits().map_err(ControlError::from_io)?);
+        }
+        limits.max_inflight = limits.max_inflight.into_iter().chain(submission).min();
+        Ok(limits)
+    }
+
     fn configure_shuffle(&self, config: &mut ExecutionConfig) -> exn::Result<(), ControlError> {
         if !matches!(
             config.execution_mode,
@@ -614,10 +638,8 @@ impl ControlPlane {
             .chain(self.principal.quota.max_timeout_ms)
             .min();
         let deadline = goose_vector::QueryDeadline::after_ms(timeout).enter();
-        let budget = if goose_vector::ScanByteBudget::current()
-            .remaining()
-            .is_none()
-        {
+        let current = goose_vector::ScanByteBudget::current();
+        let budget = if current.remaining().is_none() && current.progress().is_none() {
             Some(
                 goose_vector::ScanByteBudget::new(
                     self.jobs
@@ -653,7 +675,7 @@ impl ControlPlane {
         store: Arc<dyn JobStore>,
         mut options: JobOptions,
     ) -> exn::Result<Self, ControlError> {
-        if options.authenticator.is_some() && options.cluster_credential().is_none() {
+        if options.requires_auth() && options.cluster_auth.is_none() {
             // No worker secret was provisioned. Keep the internal listeners inaccessible.
             let secret = goose_io::auth::generate_dev_token().map_err(ControlError::from_io)?;
             options.cluster_auth = Some(BearerToken::new(secret)?);
@@ -662,7 +684,8 @@ impl ControlPlane {
             self.history.resume_after(last.job_id);
         }
         let auth = options
-            .cluster_credential()
+            .cluster_auth
+            .as_ref()
             .map(|token| goose_exec::distributed::transport::RpcAuthToken::new(token.as_str()));
         self.coordinator.set_rpc_auth(auth.clone());
         self.cluster.set_rpc_auth(auth);
