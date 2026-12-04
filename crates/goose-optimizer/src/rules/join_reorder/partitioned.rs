@@ -354,7 +354,7 @@ mod tests {
                 base_rows: n,
             })
             .collect();
-        let (neighbors, rows) = subset_estimates(&ests, &edges, &[]);
+        let (neighbors, rows) = subset_estimates(&ests, &edges);
         let network = JoinReorder {
             workers: 3,
             broadcast_threshold: 0,

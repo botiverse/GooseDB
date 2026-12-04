@@ -20,22 +20,7 @@ use super::*;
 
 type Slot = (usize, usize);
 
-/// A connected tree of ordinary equalities imposes exactly the same constraint
-/// as its clique, including rejection of NULLs. Vary its center for costing;
-/// never add a third predicate to a three-column equality chain.
-pub(super) fn bases(leaves: &[LogicalPlan], edges: &mut Vec<EquiEdge>) -> Vec<Vec<EquiEdge>> {
-    prepare_bases(leaves, edges, None)
-}
-pub(super) fn prepare_bases(
-    leaves: &[LogicalPlan],
-    edges: &mut Vec<EquiEdge>,
-    admission: Option<&[CardinalityEstimate]>,
-) -> Vec<Vec<EquiEdge>> {
-    const MAX_BASES: usize = 8;
-    if !(3..=8).contains(&leaves.len()) || !(2..=24).contains(&edges.len()) {
-        return Vec::new();
-    }
-    let schemas: Vec<_> = leaves.iter().map(LogicalPlan::schema).collect();
+fn classes(schemas: &[Schema], edges: &[EquiEdge]) -> Vec<(Vec<Slot>, BTreeSet<usize>)> {
     let mut neighbors = BTreeMap::<Slot, Vec<(Slot, usize)>>::new();
     for (i, edge) in edges.iter().enumerate() {
         let left = &schemas[edge.left_leaf];
@@ -44,22 +29,21 @@ pub(super) fn prepare_bases(
             goose_ir::properties::column_slot(&edge.left_expr, left),
             goose_ir::properties::column_slot(&edge.right_expr, right),
         ) else {
-            return Vec::new();
+            continue;
         };
         let dt = &left.field(a).data_type;
         if dt != &right.field(b).data_type
             || *dt == goose_ir::DataType::Null
             || !super::super::equivalence::is_substitutable_eq_type(dt)
         {
-            return Vec::new();
+            continue;
         }
         let (a, b) = ((edge.left_leaf, a), (edge.right_leaf, b));
         neighbors.entry(a).or_default().push((b, i));
         neighbors.entry(b).or_default().push((a, i));
     }
     let mut assigned = BTreeSet::new();
-    let mut used = BTreeSet::new();
-    let mut domains = Vec::new();
+    let mut classes = Vec::new();
     for &start in neighbors.keys() {
         if !assigned.insert(start) {
             continue;
@@ -77,6 +61,53 @@ pub(super) fn prepare_bases(
             next += 1;
         }
         members.sort_unstable();
+        classes.push((members, originals));
+    }
+    classes
+}
+
+pub(super) fn domain_sizes(
+    leaves: &[LogicalPlan],
+    edges: &[EquiEdge],
+    estimates: &[CardinalityEstimate],
+) -> HashMap<(usize, ColumnKey), f64> {
+    let schemas: Vec<_> = leaves.iter().map(LogicalPlan::schema).collect();
+    let mut sizes = HashMap::new();
+    for (members, _) in classes(&schemas, edges) {
+        let smallest = members
+            .iter()
+            .map(|&(i, _)| estimates[i].base_rows)
+            .fold(f64::INFINITY, f64::min);
+        for (i, slot) in members {
+            sizes.insert((i, schemas[i].field(slot).key()), smallest);
+        }
+    }
+    sizes
+}
+
+/// A connected tree of ordinary equalities imposes exactly the same constraint
+/// as its clique, including rejection of NULLs. Vary its center for costing;
+/// never add a third predicate to a three-column equality chain.
+pub(super) fn bases(leaves: &[LogicalPlan], edges: &mut Vec<EquiEdge>) -> Vec<Vec<EquiEdge>> {
+    prepare_bases(leaves, edges, None)
+}
+pub(super) fn prepare_bases(
+    leaves: &[LogicalPlan],
+    edges: &mut Vec<EquiEdge>,
+    admission: Option<&[CardinalityEstimate]>,
+) -> Vec<Vec<EquiEdge>> {
+    const MAX_BASES: usize = 8;
+    if !(3..=8).contains(&leaves.len()) || !(2..=24).contains(&edges.len()) {
+        return Vec::new();
+    }
+    let schemas: Vec<_> = leaves.iter().map(LogicalPlan::schema).collect();
+    let mut used = BTreeSet::new();
+    let mut domains = Vec::new();
+    let classes = classes(&schemas, edges);
+    if classes.iter().map(|(_, edges)| edges.len()).sum::<usize>() != edges.len() {
+        return Vec::new();
+    }
+    for (members, originals) in classes {
         // Two keys on one leaf can imply a row-level filter within that leaf.
         // This rule only varies predicates between separate inputs.
         if members.len() < 3 || members.windows(2).any(|w| w[0].0 == w[1].0) {
@@ -234,8 +265,8 @@ mod tests {
         }; 3];
         let chain = path(&leaves, &[(0, 1), (1, 2)]);
         let star = path(&leaves, &[(0, 2), (1, 2)]);
-        let (cn, mut cr) = subset_estimates(&estimates, &chain, &[]);
-        let (sn, mut sr) = subset_estimates(&estimates, &star, &[]);
+        let (cn, mut cr) = subset_estimates(&estimates, &chain);
+        let (sn, mut sr) = subset_estimates(&estimates, &star);
         // The chain sees a real M:N segment that the PK-centered spelling hides.
         cr[7] = 8_000.;
         sr[7] = 100.;
