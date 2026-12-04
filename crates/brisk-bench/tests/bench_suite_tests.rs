@@ -279,6 +279,24 @@ fn local_query_manifest_validates_input_identity_results_and_regression_limit() 
     assert!(compare_reports(&base, &current, DEFAULT_MAX_REGRESSION_PCT).passed);
     current.workloads[0].median_ms = 110.001;
     assert!(!compare_reports(&base, &current, DEFAULT_MAX_REGRESSION_PCT).passed);
+    let clear = compare_reports(&base, &current, DEFAULT_MAX_REGRESSION_PCT);
+    assert!(clear.repeats_regression(&clear));
+    current.workloads[0].mad_ms = 4.0;
+    let noisy = compare_reports(&base, &current, DEFAULT_MAX_REGRESSION_PCT);
+    assert_eq!(noisy.rows[0].verdict, ComparisonVerdict::WithinNoise);
+    assert!(noisy.passed);
+    assert!(!noisy.repeats_regression(&clear));
+    current.workloads[0].rows_out += 1;
+    assert!(compare_reports(&base, &current, 10.0).has_hard_failure(false));
+
+    suite["tables"]["events"]["file_sizes"] = serde_json::json!({"fact_events.parquet":1});
+    std::fs::write(&path, suite.to_string()).unwrap();
+    assert!(run_benchmark(&cfg).is_err());
+    suite["tables"]["events"]["file_sizes"]["fact_events.parquet"] =
+        std::fs::metadata(dir.join("fact_events.parquet"))
+            .unwrap()
+            .len()
+            .into();
     suite["dataset"] = "fixture-v2".into();
     std::fs::write(&path, suite.to_string()).unwrap();
     let (other, _) = run_benchmark(&cfg).unwrap();

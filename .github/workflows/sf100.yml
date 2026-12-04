@@ -45,3 +45,11 @@ jobs:
           test -r "$BASELINE"
           cargo x bench --query-suite "$MANIFEST" --threads 8 --warmup 1 --iterations 5 \
             --save-baseline "$RUNNER_TEMP/sf100-current.json" --compare-baseline "$BASELINE"
+      - name: Archive benchmark reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sf100-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sf100-current.json*
+          retention-days: 30
+          if-no-files-found: warn

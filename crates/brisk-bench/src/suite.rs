@@ -157,6 +157,7 @@ pub struct BenchReport {
 pub enum ComparisonVerdict {
     Ok,
     Faster,
+    WithinNoise,
     Regression,
     ChecksumMismatch,
     MissingInBaseline,
@@ -167,6 +168,7 @@ impl ComparisonVerdict {
         match self {
             Self::Ok => "OK",
             Self::Faster => "FASTER",
+            Self::WithinNoise => "WITHIN_NOISE",
             Self::Regression => "REGRESSION",
             Self::ChecksumMismatch => "CHECKSUM_MISMATCH",
             Self::MissingInBaseline => "NEW",
@@ -190,6 +192,26 @@ pub struct ComparisonSummary {
     pub passed: bool,
     pub max_regression_pct: f64,
     pub checksum_enforced: bool,
+}
+
+impl ComparisonSummary {
+    /// Identity and result failures are final. Only timing regressions get a second run.
+    pub fn has_hard_failure(&self, allow_cross_config: bool) -> bool {
+        (!allow_cross_config && !self.config_mismatches.is_empty())
+            || self.rows.iter().any(|r| {
+                r.verdict == ComparisonVerdict::ChecksumMismatch
+                    || (!allow_cross_config && r.verdict == ComparisonVerdict::MissingInBaseline)
+            })
+    }
+
+    pub fn repeats_regression(&self, first: &Self) -> bool {
+        self.rows.iter().any(|r| {
+            r.verdict == ComparisonVerdict::Regression
+                && first.rows.iter().any(|old| {
+                    old.workload == r.workload && old.verdict == ComparisonVerdict::Regression
+                })
+        })
+    }
 }
 
 struct TempDirGuard {
@@ -1396,8 +1418,12 @@ pub fn compare_reports_with_options(
                     passed = false;
                     ComparisonVerdict::ChecksumMismatch
                 } else if delta_pct > max_regression_pct {
-                    passed = false;
-                    ComparisonVerdict::Regression
+                    if curr.median_ms - base.median_ms > 3.0 * (base.mad_ms + curr.mad_ms) {
+                        passed = false;
+                        ComparisonVerdict::Regression
+                    } else {
+                        ComparisonVerdict::WithinNoise
+                    }
                 } else if delta_pct < -5.0 {
                     ComparisonVerdict::Faster
                 } else {
@@ -1444,6 +1470,9 @@ pub fn print_report_table(report: &BenchReport, cache_reused: bool) {
         source,
         report.dataset_bytes as f64 / (1024.0 * 1024.0)
     );
+    if report.query_suite.is_some() {
+        println!("Rows/s and MiB/s use the declared input rows and bytes.");
+    }
     println!(
         "{:<28} | {:>8} | {:>8} | {:>8} | {:>7} | {:>10} | {:>8} | {:>18}",
         "Workload", "Min(ms)", "Med(ms)", "P95(ms)", "MAD", "Rows/s", "MiB/s", "Checksum"

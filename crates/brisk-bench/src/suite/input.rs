@@ -24,7 +24,7 @@ use serde::Serialize;
 use crate::BenchError;
 
 /// An immutable input revision, its nominal size, and the SQL evaluated against it.
-/// Local paths are relative to the manifest. Iceberg tables can pin a snapshot.
+/// Local paths are relative to the manifest. Iceberg tables must pin a snapshot for execution.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuerySuite {
@@ -41,6 +41,8 @@ pub struct QuerySuite {
 enum Table {
     Parquet {
         files: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        file_sizes: BTreeMap<PathBuf, u64>,
     },
     Iceberg {
         root: PathBuf,
@@ -64,7 +66,44 @@ impl QuerySuite {
                 "Query suite requires a dataset ID, tables, queries and a positive memory budget"
             ));
         }
-        Ok((suite, path.parent().unwrap_or(Path::new(".")).to_owned()))
+        let root = path.parent().unwrap_or(Path::new("."));
+        for (name, table) in &suite.tables {
+            match table {
+                Table::Parquet { files, file_sizes } => {
+                    for (file, expected) in file_sizes {
+                        if !files.contains(file) {
+                            exn::bail!(BenchError::internal(format!(
+                                "Undeclared file size entry in {name}: {}",
+                                file.display()
+                            )));
+                        }
+                        let actual = std::fs::metadata(root.join(file))
+                            .map_err(|e| {
+                                BenchError::internal(format!(
+                                    "Read size for {}: {e}",
+                                    file.display()
+                                ))
+                            })?
+                            .len();
+                        if actual != *expected {
+                            exn::bail!(BenchError::internal(format!(
+                                "Input {} has {actual} bytes; expected {expected}",
+                                file.display()
+                            )));
+                        }
+                    }
+                }
+                Table::Iceberg {
+                    snapshot_id: None, ..
+                } => {
+                    exn::bail!(BenchError::internal(format!(
+                        "Iceberg table {name} requires a snapshot_id"
+                    )));
+                }
+                Table::Iceberg { .. } => {}
+            }
+        }
+        Ok((suite, root.to_owned()))
     }
 
     pub(super) fn context(
@@ -79,7 +118,7 @@ impl QuerySuite {
         let mut ctx = SessionContext::with_config(cfg).with_spill_dir(scratch);
         for (name, table) in &self.tables {
             match table {
-                Table::Parquet { files } => {
+                Table::Parquet { files, .. } => {
                     if files.is_empty() {
                         exn::bail!(BenchError::internal(format!(
                             "No Parquet inputs for {name}"
