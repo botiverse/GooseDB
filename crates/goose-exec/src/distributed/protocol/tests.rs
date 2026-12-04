@@ -688,6 +688,9 @@ mod profile_tests {
             },
             ProfileOperatorKind::Distinct { partial: true },
             ProfileOperatorKind::HashAgg(ProfileHashAggMode::Final),
+            ProfileOperatorKind::MaterializeCte { id: Some(7) },
+            ProfileOperatorKind::CteScan { id: Some(u64::MAX) },
+            ProfileOperatorKind::CteScan { id: None },
             ProfileOperatorKind::AsofJoin,
             ProfileOperatorKind::ExchangeSource {
                 exchange_id: 0x123456789,

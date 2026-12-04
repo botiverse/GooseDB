@@ -68,6 +68,7 @@ pub(super) fn scan(
         |name| source?.column_stats(name),
         |name| source?.estimated_distinct_count(name),
     )
+    .map(|estimate| estimate.rows)
 }
 pub(crate) fn plan_has_filter_or_reduction(plan: &PhysicalPlan) -> bool {
     match plan {

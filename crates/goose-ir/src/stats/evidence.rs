@@ -22,6 +22,8 @@ pub enum Provenance {
     Catalog,
     ColumnRange,
     ParquetFooter,
+    IcebergMetadata,
+    NativeCatalog,
     LiteralDomain,
     IcebergTheta { snapshot: i64 },
 }
@@ -32,6 +34,8 @@ impl fmt::Display for Provenance {
             Self::Unspecified => f.write_str("unspecified"),
             Self::Catalog => f.write_str("catalog"),
             Self::ColumnRange => f.write_str("column-range"),
+            Self::IcebergMetadata => f.write_str("iceberg-metadata"),
+            Self::NativeCatalog => f.write_str("native-catalog"),
             Self::ParquetFooter => f.write_str("parquet-footer"),
             Self::LiteralDomain => f.write_str("literal-domain"),
             Self::IcebergTheta { snapshot } => write!(f, "iceberg-theta,snapshot={snapshot}"),

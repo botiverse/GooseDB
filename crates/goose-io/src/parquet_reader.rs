@@ -1153,6 +1153,10 @@ fn tail_morsel(split: &IoMorsel) -> Option<(&ParquetMorsel, Option<&PlannedParqu
 }
 
 impl TableSource for ParquetTableSource {
+    fn row_count_source(&self) -> goose_ir::stats::Provenance {
+        goose_ir::stats::Provenance::ParquetFooter
+    }
+
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.object_store.is_some() {
             crate::parquet_reader::arm_parquet_prefetch(morsels);

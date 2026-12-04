@@ -1240,6 +1240,10 @@ impl IcebergTableSource {
 }
 
 impl TableSource for IcebergTableSource {
+    fn row_count_source(&self) -> goose_ir::stats::Provenance {
+        goose_ir::stats::Provenance::IcebergMetadata
+    }
+
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.store.is_some() {
             crate::parquet_reader::arm_parquet_prefetch(morsels);

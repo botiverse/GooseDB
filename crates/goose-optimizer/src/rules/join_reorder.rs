@@ -48,6 +48,7 @@ struct Context<'a> {
     stats: Option<&'a dyn StatisticsProvider>,
     pool: JoinReorder,
     admission: bool,
+    trace: Option<&'a std::cell::RefCell<JoinTrace>>,
 }
 
 impl JoinReorder {
@@ -62,6 +63,14 @@ impl JoinReorder {
     pub fn admission_shape(
         plan: &LogicalPlan,
         stats: &dyn StatisticsProvider,
+    ) -> Option<LogicalPlan> {
+        Self::admission_shape_with_trace(plan, stats, None)
+    }
+
+    pub fn admission_shape_with_trace(
+        plan: &LogicalPlan,
+        stats: &dyn StatisticsProvider,
+        trace: Option<&std::cell::RefCell<JoinTrace>>,
     ) -> Option<LogicalPlan> {
         let mut root = plan;
         while !matches!(root, LogicalPlan::Join { .. }) {
@@ -86,6 +95,7 @@ impl JoinReorder {
                 stats: Some(stats),
                 pool: Self::LOCAL,
                 admission: true,
+                trace,
             },
             &HashMap::new(),
             &HashMap::new(),
@@ -115,12 +125,24 @@ impl OptimizerRule for JoinReorder {
         plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
     ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        self.search(plan, stats, None)
+    }
+}
+
+impl JoinReorder {
+    pub(crate) fn search(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+        trace: Option<&std::cell::RefCell<JoinTrace>>,
+    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
         let result = reorder(
             plan,
             Context {
                 stats,
                 pool: *self,
                 admission: false,
+                trace,
             },
             &HashMap::new(),
             &HashMap::new(),
@@ -292,13 +314,65 @@ fn single_owner_leaf(expr: &Expr, owners: &HashMap<ColumnKey, usize>) -> Option<
         .then_some(*owner)
 }
 
+/// Captures one search without inspecting its rendered output.
+#[derive(Debug, Clone, Default)]
+pub struct JoinTrace {
+    pub text: String,
+    components: usize,
+}
+
+enum SearchPath {
+    Binary,
+    Admission,
+    Enumerate,
+    Greedy,
+}
+
+impl SearchPath {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Binary => "two-table",
+            Self::Admission => "admission",
+            Self::Enumerate => "dynamic-programming",
+            Self::Greedy => "greedy",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SubsetSource {
+    Leaf,
+    Uniform,
+    Factors,
+    Model,
+    Disconnected,
+}
+
+impl SubsetSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Leaf => "leaf",
+            Self::Uniform => "default:uniform-join",
+            Self::Factors => "derived:join-factors",
+            Self::Model => "derived:subset-model",
+            Self::Disconnected => "unreachable:disconnected",
+        }
+    }
+}
+
 fn reorder_component(
     orig_plan: LogicalPlan,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, CardinalityEstimate>,
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+    use std::fmt::Write;
     let stats = cx.stats;
+    let report = |write: &dyn Fn(&mut String)| {
+        if let Some(trace) = cx.trace {
+            write(&mut trace.borrow_mut().text);
+        }
+    };
     let orig_schema = orig_plan.schema();
     let mut leaf_refs = Vec::new();
     let mut raw_on = Vec::new();
@@ -314,6 +388,7 @@ fn reorder_component(
         && (!(3..=12).contains(&leaf_refs.len())
             || leaf_refs.iter().any(|p| admission_leaf(p).is_none()))
     {
+        report(&|out| out.push_str("join path=abandoned reason=admission constraints\n"));
         return Ok(Transformed::no(orig_plan));
     }
     let (mut edges, allow_equivalents) = {
@@ -324,6 +399,7 @@ fn reorder_component(
                 .iter()
                 .any(|(l, r)| !l.is_infallible() || !r.is_infallible())
         {
+            report(&|out| out.push_str("join path=abandoned reason=fallible join expression\n"));
             return map_plan_children(orig_plan, |child| reorder(child, cx, cte_plans, cte_ests));
         }
         // Require pairwise-disjoint leaf ColumnKeys (ColumnIds when bound) so references never
@@ -332,6 +408,9 @@ fn reorder_component(
         for (i, leaf) in leaf_refs.iter().enumerate() {
             for field in &leaf.schema_ref().fields {
                 if owners.insert(field.key(), i).is_some() {
+                    report(&|out| {
+                        out.push_str("join path=abandoned reason=ambiguous column ownership\n")
+                    });
                     return map_plan_children(orig_plan, |child| {
                         reorder(child, cx, cte_plans, cte_ests)
                     });
@@ -342,16 +421,19 @@ fn reorder_component(
         let mut edges = Vec::with_capacity(raw_on.len());
         for (l_expr, r_expr) in raw_on {
             let Some(lo) = single_owner_leaf(&l_expr, &owners) else {
+                report(&|out| out.push_str("join path=abandoned reason=key ownership\n"));
                 return map_plan_children(orig_plan, |child| {
                     reorder(child, cx, cte_plans, cte_ests)
                 });
             };
             let Some(ro) = single_owner_leaf(&r_expr, &owners) else {
+                report(&|out| out.push_str("join path=abandoned reason=key ownership\n"));
                 return map_plan_children(orig_plan, |child| {
                     reorder(child, cx, cte_plans, cte_ests)
                 });
             };
             if lo == ro {
+                report(&|out| out.push_str("join path=abandoned reason=key ownership\n"));
                 return map_plan_children(orig_plan, |child| {
                     reorder(child, cx, cte_plans, cte_ests)
                 });
@@ -364,6 +446,7 @@ fn reorder_component(
             });
         }
         if edges.is_empty() || !is_connected(leaf_refs.len(), &edges) {
+            report(&|out| out.push_str("join path=abandoned reason=disconnected equijoin graph\n"));
             return map_plan_children(orig_plan, |child| reorder(child, cx, cte_plans, cte_ests));
         }
         debug_assert!(raw_filter_refs.iter().all(|f| {
@@ -381,81 +464,228 @@ fn reorder_component(
         .into_iter()
         .map(|leaf| reorder(leaf.clone(), cx, cte_plans, cte_ests).map(|r| r.data))
         .collect::<Result<Vec<_>, _>>()?;
-    let ests = leaves
+    let mut sources = cx.trace.map(|_| Vec::with_capacity(leaves.len()));
+    let ests: Vec<_> = leaves
         .iter()
-        .map(|l| {
-            estimate_cardinality_with_ctes(l, stats, cte_ests, |id| cte_plans.get(&id).copied())
-        })
-        .collect::<Vec<_>>();
-    let tree = if let [l, r] = ests.as_slice() {
-        // Both orientations produce the same join cardinality. The local cost
-        // charges more per build row; network search starts at three leaves.
-        let (probe, build) = if l.est_rows < r.est_rows {
-            (1, 0)
-        } else {
-            (0, 1)
-        };
-        Some(JoinTree::join(JoinTree::Leaf(probe), JoinTree::Leaf(build)))
-    } else if cx.admission {
-        if allow_equivalents {
-            equivalent::prepare_bases(&leaves, &mut edges, Some(&ests));
-        }
-        admission_tree(&leaves, &ests, &edges)
-    } else if leaves.len() <= 12 {
-        let alternatives = if allow_equivalents {
-            equivalent::bases(&leaves, &mut edges)
-        } else {
-            Vec::new()
-        };
-        let mut graphs: Vec<_> = std::iter::once(std::mem::take(&mut edges))
-            .chain(alternatives)
-            .map(|basis| {
-                let discounts = composite_discounts(&leaves, &ests, &basis, stats, cte_plans);
-                let (neighbors, rows) = subset_estimates(&ests, &basis, &discounts);
-                (basis, neighbors, rows)
-            })
-            .collect();
-        // Subsets shared by equivalent bases must carry the same fanout estimate.
-        // This also prices the smaller dimension-first join output before its exchange.
-        let rows = if graphs.len() == 1 {
-            std::mem::take(&mut graphs[0].2)
-        } else {
-            equivalent::common_rows(&graphs)
-        };
-        let layouts = (cx.pool.workers > 1 && (3..=7).contains(&leaves.len()))
-            .then(|| {
-                graphs
-                    .iter()
-                    .map(|(basis, _, _)| partitioned::Layout::new(&leaves, basis, &rows, cx.pool))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .flatten();
-        let mut best = None;
-        for (i, (basis, neighbors, _)) in graphs.into_iter().enumerate() {
-            // Price every equivalent basis in the same units. An unproved layout
-            // falls back to row costs for the entire equivalence class.
-            let candidate = match &layouts {
-                Some(layouts) => partitioned::search::<4>(&neighbors, &rows, Some(&layouts[i])),
-                None => partitioned::search::<1>(&neighbors, &rows, None),
-            };
-            if let Some((tree, cost)) =
-                candidate.filter(|(_, cost)| best.as_ref().is_none_or(|(_, old)| cost < old))
-            {
-                best = Some((tree, cost));
-                edges = basis;
+        .map(|leaf| {
+            let estimate =
+                goose_ir::stats::cardinality::estimate_with_evidence(leaf, stats, cte_ests, |id| {
+                    cte_plans.get(&id).copied()
+                });
+            if let Some(sources) = &mut sources {
+                sources.push((estimate.base_source, estimate.rows_source));
             }
+            estimate.rows
+        })
+        .collect();
+    let path = match leaves.len() {
+        2 => SearchPath::Binary,
+        _ if cx.admission => SearchPath::Admission,
+        3..=12 => SearchPath::Enumerate,
+        _ => SearchPath::Greedy,
+    };
+    if let Some(trace) = cx.trace {
+        let mut trace = trace.borrow_mut();
+        let component = trace.components;
+        trace.components += 1;
+        writeln!(
+            trace.text,
+            "join component={component} path={} leaves={}",
+            path.label(),
+            leaves.len()
+        )
+        .unwrap();
+    }
+    report(&|out| {
+        for (i, ((leaf, est), &(base, rows))) in leaves
+            .iter()
+            .zip(&ests)
+            .zip(sources.as_ref().unwrap())
+            .enumerate()
+        {
+            let table = admission_leaf(leaf).unwrap_or("<subplan>");
+            writeln!(
+                out,
+                "leaf id={i} table={table} base={} rows={} base_source={base} rows_source={rows}",
+                est.base_rows, est.est_rows
+            )
+            .unwrap();
         }
-        best.map(|(tree, _)| tree)
-    } else {
-        greedy_tree(&ests, &edges)
+        for edge in &edges {
+            let domain = |i: usize, expr: &Expr| {
+                stats
+                    .and_then(|s| {
+                        goose_ir::stats::cardinality::key_domain(
+                            &leaves[i],
+                            expr,
+                            cte_plans,
+                            |t, c| s.distinct_estimate(t, c),
+                        )
+                    })
+                    .map_or_else(|| "unknown(default)".to_owned(), |n| n.to_string())
+            };
+            writeln!(
+                out,
+                "edge left={} right={} keys={}={} ndv_left={} ndv_right={}",
+                edge.left_leaf,
+                edge.right_leaf,
+                edge.left_expr,
+                edge.right_expr,
+                domain(edge.left_leaf, &edge.left_expr),
+                domain(edge.right_leaf, &edge.right_expr)
+            )
+            .unwrap();
+        }
+    });
+    let tree = match path {
+        SearchPath::Binary => {
+            let (l, r) = (ests[0], ests[1]);
+            // Both orientations produce the same join cardinality. The local cost
+            // charges more per build row; network search starts at three leaves.
+            let (probe, build) = if l.est_rows < r.est_rows {
+                (1, 0)
+            } else {
+                (0, 1)
+            };
+            Some(JoinTree::join(JoinTree::Leaf(probe), JoinTree::Leaf(build)))
+        }
+        SearchPath::Admission => {
+            if allow_equivalents {
+                equivalent::prepare_bases(&leaves, &mut edges, Some(&ests));
+            }
+            admission_tree(&leaves, &ests, &edges)
+        }
+        SearchPath::Enumerate => {
+            let alternatives = if allow_equivalents {
+                equivalent::bases(&leaves, &mut edges)
+            } else {
+                Vec::new()
+            };
+            let mut evidence = cx.trace.map(|_| Vec::new());
+            let mut graphs: Vec<_> = std::iter::once(std::mem::take(&mut edges))
+                .chain(alternatives)
+                .enumerate()
+                .map(|(i, basis)| {
+                    let discounts = composite_discounts(&leaves, &ests, &basis, stats, cte_plans);
+                    report(&|out| {
+                        for factor in &discounts {
+                            writeln!(
+                                out,
+                                "factor basis={i} mask={} multiplier={} source=derived:key-domain",
+                                factor.pair, factor.factor
+                            )
+                            .unwrap();
+                        }
+                    });
+                    let (neighbors, rows, origin) =
+                        price_subsets(&ests, &basis, &discounts, evidence.is_some());
+                    if let Some(evidence) = &mut evidence {
+                        evidence.push(origin);
+                    }
+                    (basis, neighbors, rows)
+                })
+                .collect();
+            // Subsets shared by equivalent bases must carry the same fanout estimate.
+            // This also prices the smaller dimension-first join output before its exchange.
+            let mut picked = cx
+                .trace
+                .map(|_| vec![SubsetSource::Disconnected; 1 << leaves.len()]);
+            let mut select = |basis: usize, set: usize| {
+                if let (Some(chosen), Some(origins)) = (&mut picked, &evidence) {
+                    chosen[set] = origins[basis][set];
+                }
+            };
+            let rows = if graphs.len() == 1 {
+                if cx.trace.is_some() {
+                    for set in 1..graphs[0].2.len() {
+                        if equivalent::reachable(set, &graphs[0].1) {
+                            select(0, set);
+                        }
+                    }
+                }
+                std::mem::take(&mut graphs[0].2)
+            } else {
+                equivalent::common_rows(&graphs, select)
+            };
+            report(&|out| {
+                for (mask, (&estimate, &origin)) in rows
+                    .iter()
+                    .zip(picked.as_ref().unwrap())
+                    .enumerate()
+                    .skip(1)
+                {
+                    if mask.is_power_of_two() {
+                        let i = mask.trailing_zeros() as usize;
+                        writeln!(
+                            out,
+                            "subset mask={mask} rows={estimate} source={}",
+                            sources.as_ref().unwrap()[i].1
+                        )
+                        .unwrap();
+                    } else {
+                        let display = if matches!(origin, SubsetSource::Disconnected) {
+                            0.0
+                        } else {
+                            estimate
+                        };
+                        writeln!(
+                            out,
+                            "subset mask={mask} rows={display} source={}",
+                            origin.label()
+                        )
+                        .unwrap();
+                    }
+                }
+            });
+            let layouts = (cx.pool.workers > 1 && (3..=7).contains(&leaves.len()))
+                .then(|| {
+                    graphs
+                        .iter()
+                        .map(|(basis, _, _)| {
+                            partitioned::Layout::new(&leaves, basis, &rows, cx.pool)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                })
+                .flatten();
+            let mut best = None;
+            for (i, (basis, neighbors, _)) in graphs.into_iter().enumerate() {
+                // Price every equivalent basis in the same units. An unproved layout
+                // falls back to row costs for the entire equivalence class.
+                let candidate = match &layouts {
+                    Some(layouts) => partitioned::search::<4>(&neighbors, &rows, Some(&layouts[i])),
+                    None => partitioned::search::<1>(&neighbors, &rows, None),
+                };
+                report(&|out| {
+                    if let Some((tree, cost)) = &candidate {
+                        writeln!(out, "candidate basis={i} tree={tree} cost={cost}").unwrap();
+                    }
+                });
+                if let Some((tree, cost)) =
+                    candidate.filter(|(_, cost)| best.as_ref().is_none_or(|(_, old)| cost < old))
+                {
+                    best = Some((tree, cost));
+                    edges = basis;
+                }
+            }
+            best.map(|(tree, _)| tree)
+        }
+        SearchPath::Greedy => greedy_tree(&ests, &edges, cx.trace),
     };
     let Some(tree) = tree else {
+        report(&|out| out.push_str("join path=abandoned reason=no legal tree\n"));
         return map_plan_children(orig_plan, |child| reorder(child, cx, cte_plans, cte_ests));
     };
+    let chosen = cx.trace.map(|_| tree.to_string());
     let mut available = leaves.into_iter().map(Some).collect::<Vec<_>>();
     let (plan, _) = tree.build(&mut available, &edges, &mut raw_filters);
     if !raw_filters.is_empty() {
+        report(&|out| out.push_str("join path=abandoned reason=unplaced residual\n"));
         return map_plan_children(orig_plan, |child| reorder(child, cx, cte_plans, cte_ests));
+    }
+    if let Some(chosen) = chosen {
+        report(&|out| {
+            writeln!(out, "chosen tree={chosen}").unwrap();
+        });
     }
     let plan = if root_remap.is_empty() && plan.schema() == orig_schema {
         plan
@@ -490,6 +720,15 @@ fn reorder_component(
 enum JoinTree {
     Leaf(usize),
     Join(Box<Self>, Box<Self>),
+}
+
+impl std::fmt::Display for JoinTree {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Leaf(n) => write!(f, "{n}"),
+            Self::Join(l, r) => write!(f, "({l},{r})"),
+        }
+    }
 }
 
 impl JoinTree {
@@ -744,12 +983,28 @@ fn composite_discounts(
         .collect()
 }
 
+#[cfg(test)]
 fn subset_estimates(
     ests: &[CardinalityEstimate],
     edges: &[EquiEdge],
     discounts: &[PairFactor],
 ) -> (Vec<usize>, Vec<f64>) {
+    let (neighbors, rows, _) = price_subsets(ests, edges, discounts, false);
+    (neighbors, rows)
+}
+
+fn price_subsets(
+    ests: &[CardinalityEstimate],
+    edges: &[EquiEdge],
+    discounts: &[PairFactor],
+    capture: bool,
+) -> (Vec<usize>, Vec<f64>, Vec<SubsetSource>) {
     let size = 1usize << ests.len();
+    let mut origins = if capture {
+        vec![SubsetSource::Leaf; size]
+    } else {
+        Vec::new()
+    };
     let mut adjacency = vec![0; ests.len()];
     for edge in edges {
         adjacency[edge.left_leaf] |= 1 << edge.right_leaf;
@@ -776,17 +1031,28 @@ fn subset_estimates(
             .filter(|e| set & (1 << e.left_leaf) != 0 && set & (1 << e.right_leaf) != 0)
             .count();
         let extra = internal.saturating_sub(set.count_ones() as usize - 1);
+        let mut used_factor = false;
         for pf in discounts {
             if set & pf.pair == pf.pair {
                 if pf.factor > 1.0 && extra > 0 && has_independent_cycle(set, pf, edges) {
                     continue;
                 }
                 sel *= pf.factor;
+                used_factor = true;
             }
+        }
+        if capture {
+            origins[set] = if set.count_ones() > 2 {
+                SubsetSource::Model
+            } else if used_factor {
+                SubsetSource::Factors
+            } else {
+                SubsetSource::Uniform
+            };
         }
         rows[set] = (base * sel * crate::cardinality::extra_key_selectivity(extra)).max(1.);
     }
-    (neighbors, rows)
+    (neighbors, rows, origins)
 }
 
 /// The local cost ignores delivery, so a single winner per subset suffices.
@@ -872,7 +1138,11 @@ fn admission_tree(
     forest.pop().map(|(_, tree)| tree)
 }
 
-fn greedy_tree(ests: &[CardinalityEstimate], edges: &[EquiEdge]) -> Option<JoinTree> {
+fn greedy_tree(
+    ests: &[CardinalityEstimate],
+    edges: &[EquiEdge],
+    trace: Option<&std::cell::RefCell<JoinTrace>>,
+) -> Option<JoinTree> {
     let n = ests.len();
     // Seed left-deep chain with largest estimated relation (probe side), breaking ties by base_rows
     let root = (0..n)
@@ -918,7 +1188,16 @@ fn greedy_tree(ests: &[CardinalityEstimate], edges: &[EquiEdge]) -> Option<JoinT
                 best = Some(key);
             }
         }
-        let (_, _, next_leaf) = best?;
+        let (selectivity, rows, next_leaf) = best?;
+        if let Some(out) = trace {
+            use std::fmt::Write;
+            writeln!(
+                out.borrow_mut().text,
+                "greedy step={} chosen={next_leaf} selectivity={selectivity} rows={rows}",
+                order.len()
+            )
+            .unwrap();
+        }
         in_tree[next_leaf] = true;
         order.push(next_leaf);
     }
@@ -1010,7 +1289,7 @@ mod tests {
             };
             70
         ];
-        let tree = greedy_tree(&est, &chain(est.len())).unwrap();
+        let tree = greedy_tree(&est, &chain(est.len()), None).unwrap();
         fn walk(tree: JoinTree, seen: &mut HashSet<usize>) {
             match tree {
                 JoinTree::Leaf(i) => assert!(seen.insert(i)),

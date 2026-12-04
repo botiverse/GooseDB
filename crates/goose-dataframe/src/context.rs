@@ -436,6 +436,11 @@ impl SessionContext {
 }
 
 impl StatisticsProvider for SessionContext {
+    fn table_row_count(&self, table: &str) -> Option<(u64, goose_ir::stats::Provenance)> {
+        let source = self.resident_source(table)?;
+        Some((source.estimated_row_count()?, source.row_count_source()))
+    }
+
     fn column_stats(&self, table: &str, column: &str) -> Option<goose_ir::ColumnStatistics> {
         self.resident_source(table)?.column_stats(column)
     }
@@ -1147,7 +1152,7 @@ fn explain_dataframe(
     analyze: bool,
 ) -> exn::Result<String, DataFrameError> {
     if analyze {
-        df.explain_analyze()
+        df.explain_analyze_with_trace(verbose)
     } else if verbose {
         df.explain_verbose()
     } else {

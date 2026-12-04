@@ -356,6 +356,10 @@ pub enum ScanMorsels {
 }
 
 pub trait TableSource: Send + Sync {
+    fn row_count_source(&self) -> goose_ir::stats::Provenance {
+        goose_ir::stats::Provenance::Catalog
+    }
+
     /// Splits expose stable immutable storage ranges shared by all stage participants.
     fn prefers_cache_affinity(&self) -> bool {
         false

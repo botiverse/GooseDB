@@ -19,6 +19,8 @@ use crate::split_conjunction;
 use crate::stats::estimate_filter_selectivity;
 use crate::stats::estimate_predicate_selectivity;
 use crate::stats::CardinalityEstimate;
+use crate::stats::RowEstimate;
+use crate::stats::RowSource;
 use crate::ColumnId;
 use crate::Expr;
 use crate::JoinType;
@@ -331,7 +333,7 @@ pub fn estimate_cardinality(
     plan: &LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
 ) -> CardinalityEstimate {
-    estimate_with_ctes(plan, stats, &HashMap::new())
+    estimate_with_ctes(plan, stats, &HashMap::new()).rows
 }
 
 pub fn estimate_cardinality_with_ctes<'a>(
@@ -340,6 +342,15 @@ pub fn estimate_cardinality_with_ctes<'a>(
     ctes: &HashMap<u64, CardinalityEstimate>,
     cte_plan: impl Fn(u64) -> Option<&'a LogicalPlan>,
 ) -> CardinalityEstimate {
+    estimate_with_evidence(plan, stats, ctes, cte_plan).rows
+}
+
+pub fn estimate_with_evidence<'a>(
+    plan: &'a LogicalPlan,
+    stats: Option<&dyn StatisticsProvider>,
+    ctes: &HashMap<u64, CardinalityEstimate>,
+    cte_plan: impl Fn(u64) -> Option<&'a LogicalPlan>,
+) -> RowEstimate {
     let estimates = ctes
         .iter()
         .map(|(&id, &rows)| (id, (rows, cte_plan(id))))
@@ -351,7 +362,7 @@ fn estimate_scan(
     spec: &TableScanSpec,
     filters: &[Expr],
     stats: Option<&dyn StatisticsProvider>,
-) -> CardinalityEstimate {
+) -> RowEstimate {
     let mut estimate = super::scan_cardinality(
         spec,
         filters,
@@ -362,8 +373,8 @@ fn estimate_scan(
         |_| None,
     )
     .expect("optimizer provides a default scan cardinality");
-    estimate.est_rows = estimate.est_rows.max(1.0);
-    estimate.base_rows = estimate.base_rows.max(1.0);
+    estimate.rows.est_rows = estimate.rows.est_rows.max(1.0);
+    estimate.rows.base_rows = estimate.rows.base_rows.max(1.0);
     estimate
 }
 
@@ -515,15 +526,64 @@ fn estimate_with_ctes<'a>(
     plan: &'a LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
     ctes: &CteEstimates<'a>,
-) -> CardinalityEstimate {
-    match plan {
+) -> RowEstimate {
+    estimate_node(plan, stats, ctes, &mut |child, scope| {
+        estimate_with_ctes(child, stats, scope)
+    })
+}
+
+/// Estimate every logical boundary once, retaining the scope of materialized CTEs.
+/// Keys refer to nodes in the supplied tree and are used only during profile setup.
+pub fn profile_cardinalities(
+    plan: &LogicalPlan,
+    stats: &dyn StatisticsProvider,
+) -> HashMap<*const LogicalPlan, CardinalityEstimate> {
+    #[stacksafe::stacksafe]
+    fn visit<'a>(
+        plan: &'a LogicalPlan,
+        stats: &dyn StatisticsProvider,
+        ctes: &CteEstimates<'a>,
+        rows: &mut HashMap<*const LogicalPlan, RowEstimate>,
+    ) -> RowEstimate {
+        let key = std::ptr::from_ref(plan);
+        if let Some(&known) = rows.get(&key) {
+            return known;
+        }
+        let est = estimate_node(plan, Some(stats), ctes, &mut |child, scope| {
+            visit(child, stats, scope, rows)
+        });
+        rows.insert(key, est);
+        // Folded filters and sinks can get costed without visiting their input.
+        for child in plan.children() {
+            if !rows.contains_key(&std::ptr::from_ref(child)) {
+                visit(child, stats, ctes, rows);
+            }
+        }
+        est
+    }
+    let mut rows = HashMap::new();
+    visit(plan, stats, &HashMap::new(), &mut rows);
+    rows.into_iter()
+        .map(|(plan, estimate)| (plan, estimate.rows))
+        .collect()
+}
+
+fn estimate_node<'a>(
+    plan: &'a LogicalPlan,
+    stats: Option<&dyn StatisticsProvider>,
+    ctes: &CteEstimates<'a>,
+    assess: &mut impl FnMut(&'a LogicalPlan, &CteEstimates<'a>) -> RowEstimate,
+) -> RowEstimate {
+    let mut child_estimate = |p: &'a LogicalPlan, scope: &CteEstimates<'a>| assess(p, scope).rows;
+    let mut evidence = RowSource::Logical;
+    let rows = match plan {
         LogicalPlan::WithCtes { ctes: defs, body } => {
             let mut scoped = ctes.clone();
             for def in defs {
-                let est = estimate_with_ctes(&def.plan, stats, &scoped);
+                let est = child_estimate(&def.plan, &scoped);
                 scoped.insert(def.id, (est, Some(&def.plan)));
             }
-            estimate_with_ctes(body, stats, &scoped)
+            return assess(body, &scoped);
         }
         LogicalPlan::CteRef { id, .. } => ctes.get(id).map_or(
             CardinalityEstimate {
@@ -532,7 +592,7 @@ fn estimate_with_ctes<'a>(
             },
             |(estimate, _)| *estimate,
         ),
-        LogicalPlan::TableScan(spec) => estimate_scan(spec, &spec.filters, stats),
+        LogicalPlan::TableScan(spec) => return estimate_scan(spec, &spec.filters, stats),
         LogicalPlan::Values { .. }
         | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::Sink { .. } => literal_rows(plan),
@@ -568,15 +628,20 @@ fn estimate_with_ctes<'a>(
                         },
                         estimate_predicate_selectivity,
                     ) {
-                        let child = estimate_with_ctes(cur, Some(stats), ctes);
-                        return CardinalityEstimate {
-                            est_rows: (child.est_rows * sel).max(1.0),
-                            base_rows: child.base_rows,
+                        let child = child_estimate(cur, ctes);
+                        return RowEstimate {
+                            base_source: RowSource::Logical,
+                            rows_source: RowSource::Mixed,
+                            rows: CardinalityEstimate {
+                                est_rows: (child.est_rows * sel).max(1.0),
+                                base_rows: child.base_rows,
+                            },
                         };
                     }
                 }
             }
-            let child = estimate_with_ctes(input, stats, ctes);
+            let child = child_estimate(input, ctes);
+            evidence = RowSource::PredicateDefault;
             let sel = match input.as_ref() {
                 LogicalPlan::TableScan(spec) => split_conjunction(predicate.clone())
                     .iter()
@@ -591,17 +656,17 @@ fn estimate_with_ctes<'a>(
                 base_rows: child.base_rows,
             }
         }
+        LogicalPlan::Project { input, .. }
+        | LogicalPlan::Window { input, .. }
+        | LogicalPlan::SubqueryAlias { input, .. }
+        | LogicalPlan::Sort { input, .. } => return assess(input, ctes),
         LogicalPlan::Unnest { input, .. }
         | LogicalPlan::Expand { input, .. }
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Distinct { input }
         | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::TopN { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Window { input, .. }
-        | LogicalPlan::SubqueryAlias { input, .. }
-        | LogicalPlan::Sort { input, .. } => {
-            let child = estimate_with_ctes(input, stats, ctes);
+        | LogicalPlan::TopN { input, .. } => {
+            let child = child_estimate(input, ctes);
             let definitions = std::cell::OnceCell::new();
             let est_rows = unary_rows(plan, child.est_rows, |key| {
                 key_ndv_expr_with_ctes(
@@ -625,20 +690,14 @@ fn estimate_with_ctes<'a>(
                 ),
                 _ => (None, 1.0),
             };
-            let bound = set_bound(
-                op,
-                inputs.iter().map(|p| estimate_with_ctes(p, stats, ctes)),
-            );
+            let bound = set_bound(op, inputs.iter().map(|p| child_estimate(p, ctes)));
             CardinalityEstimate {
                 est_rows: (bound.est_rows * factor).max(1.0),
                 base_rows: bound.base_rows.max(1.0),
             }
         }
         LogicalPlan::Join { left, right, .. } | LogicalPlan::AsofJoin { left, right, .. } => {
-            let (l, r) = (
-                estimate_with_ctes(left, stats, ctes),
-                estimate_with_ctes(right, stats, ctes),
-            );
+            let (l, r) = (child_estimate(left, ctes), child_estimate(right, ctes));
             let definitions = std::cell::OnceCell::new();
             join_rows(plan, l, r, |p, k| {
                 key_ndv_expr_with_ctes(
@@ -649,5 +708,10 @@ fn estimate_with_ctes<'a>(
                 )
             })
         }
+    };
+    RowEstimate {
+        rows,
+        base_source: RowSource::Logical,
+        rows_source: evidence,
     }
 }

@@ -195,6 +195,7 @@ impl ControlPlane {
         cfg: &PoolConfig,
         state: &catalog::CatalogState,
         session: &SessionContext,
+        trace: Option<&std::cell::RefCell<goose_optimizer::JoinTrace>>,
     ) -> WorkerDemand {
         let effective = session.effective_catalog();
         let splits = pool::split_count(plan, &effective, session.config().morsel_size);
@@ -221,7 +222,9 @@ impl ControlPlane {
             exchange_barriers(plan),
         );
         if need > 0 && demand.warm_limit.min(cfg.max_workers).min(workers.len()) > need {
-            let shaped = goose_optimizer::rules::JoinReorder::admission_shape(plan, session);
+            let shaped = goose_optimizer::rules::JoinReorder::admission_shape_with_trace(
+                plan, session, trace,
+            );
             demand.fanout = goose_exec::planner::FanoutEstimate::new(
                 shaped.as_ref().unwrap_or(plan),
                 &effective,
@@ -248,7 +251,7 @@ impl ControlPlane {
             return Ok(0);
         };
         Ok(control
-            .worker_demand(&p.optimized.plan, p.bytes, cfg, &state, session)
+            .worker_demand(&p.optimized.plan, p.bytes, cfg, &state, session, None)
             .cold)
     }
 
@@ -271,9 +274,10 @@ impl ControlPlane {
         bytes: u64,
         state: &catalog::CatalogState,
         session: &SessionContext,
+        trace: Option<&std::cell::RefCell<goose_optimizer::JoinTrace>>,
     ) -> (RoutingMode, ExecutionMode) {
         if let Some(pool) = self.cluster.pool.get() {
-            let demand = self.worker_demand(plan, bytes, &pool.cfg, state, session);
+            let demand = self.worker_demand(plan, bytes, &pool.cfg, state, session, trace);
             let n = pool.preview_width(&self.cluster, &demand);
             if n > 0 {
                 // Physical planning only needs the partition count. EXPLAIN never provisions
@@ -315,7 +319,8 @@ impl ControlPlane {
                 ));
             };
 
-            let (routing, mode) = control.preview_route(&opt_res.plan, est_bytes, &state, session);
+            let (routing, mode) =
+                control.preview_route(&opt_res.plan, est_bytes, &state, session, None);
             let effective_cat = control.catalog_for_plan(session, &opt_res.plan, true)?;
             let exec_cfg = session.config().clone().with_execution_mode(mode);
             let finalized = session

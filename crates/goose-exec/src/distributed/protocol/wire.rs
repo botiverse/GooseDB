@@ -982,7 +982,7 @@ fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedE
 }
 
 /// Current worker RPC envelope version.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Exchange keys use XXH3-64, including one 16-byte digest for a pair of key words.
 /// A peer must agree before reporting itself ready or admitting the job.

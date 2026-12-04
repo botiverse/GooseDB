@@ -75,6 +75,7 @@ pub fn filter_selectivity(
         |name| stats?.column_stats(&scan?.0.table_name, name),
         ndv,
     )
+    .0
 }
 
 fn filter_domains(
@@ -82,9 +83,9 @@ fn filter_domains(
     scan: Option<(&TableScanSpec, f64)>,
     column: impl Fn(&str) -> Option<crate::ColumnStatistics>,
     ndv: impl Fn(&str) -> Option<u64>,
-) -> f64 {
+) -> (f64, RowSource) {
     if filters.is_empty() {
-        return 1.0;
+        return (1.0, RowSource::Unfiltered);
     }
     let terms: Vec<_> = filters
         .iter()
@@ -99,16 +100,33 @@ fn filter_domains(
         .into_iter()
         .filter(|f| seen.insert(f.clone()))
         .collect();
+    // The same callbacks that price a predicate record the evidence they used.
+    let used_default = std::cell::Cell::new(false);
+    let used_ndv = std::cell::Cell::new(false);
+    let label = |range| match (range, used_default.get(), used_ndv.get()) {
+        (true, false, false) => RowSource::Distribution,
+        (false, false, true) => RowSource::LiteralOverNdv,
+        (false, _, false) => RowSource::PredicateDefault,
+        _ => RowSource::Mixed,
+    };
     let fallback = |e: &Expr| {
         let mut columns = HashSet::new();
         e.referenced_columns(&mut columns);
-        let heuristic = || estimate_predicate_selectivity(e);
+        let heuristic = || {
+            used_default.set(true);
+            estimate_predicate_selectivity(e)
+        };
         if columns.len() != 1 {
             return (None, heuristic());
         }
         let name = columns.into_iter().next().unwrap();
         let fraction = literal_domain(e, &name)
-            .and_then(|n| ndv(&name).map(|d| (n as f64 / d.max(1) as f64).min(1.0)))
+            .and_then(|n| {
+                ndv(&name).map(|d| {
+                    used_ndv.set(true);
+                    (n as f64 / d.max(1) as f64).min(1.0)
+                })
+            })
             .unwrap_or_else(heuristic);
         (Some(name), fraction)
     };
@@ -119,9 +137,11 @@ fn filter_domains(
             |field| Some((column(&field.name)?, base)),
             |e| fallback(e).1,
         ) {
-            return sel;
+            return (sel, label(true));
         }
     }
+    used_default.set(false);
+    used_ndv.set(false);
     let mut rates = HashMap::<String, f64>::new();
     let mut other = 1.0;
     for term in &terms {
@@ -135,7 +155,10 @@ fn filter_domains(
             other *= rate;
         }
     }
-    (other * rates.values().product::<f64>()).clamp(1e-5, 1.0)
+    (
+        (other * rates.values().product::<f64>()).clamp(1e-5, 1.0),
+        label(false),
+    )
 }
 
 /// Estimates the scan fraction using static column statistics and predicate domains.
@@ -158,6 +181,57 @@ pub struct ScanRows {
     pub matching: Option<f64>,
 }
 
+/// Evidence produced by the operation that computed a row estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowSource {
+    Metadata(super::Provenance),
+    SourceRows,
+    MatchingRows,
+    DefaultBase,
+    Unfiltered,
+    Distribution,
+    LiteralOverNdv,
+    PredicateDefault,
+    Mixed,
+    Limit,
+    Logical,
+}
+
+impl std::fmt::Display for RowSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Metadata(source) => return std::fmt::Display::fmt(source, f),
+            Self::SourceRows => "source:row-count",
+            Self::MatchingRows => "source:matching-rows",
+            Self::DefaultBase => "default:base-rows",
+            Self::Unfiltered => "unfiltered",
+            Self::Distribution => "stats:column-distribution",
+            Self::LiteralOverNdv => "derived:literal-domain-over-ndv",
+            Self::PredicateDefault => "default:predicate-selectivity",
+            Self::Mixed => "derived:mixed-predicates",
+            Self::Limit => "derived:limit",
+            Self::Logical => "derived:logical-cardinality",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RowEstimate {
+    pub rows: super::CardinalityEstimate,
+    pub base_source: RowSource,
+    pub rows_source: RowSource,
+}
+
+impl From<super::CardinalityEstimate> for RowEstimate {
+    fn from(rows: super::CardinalityEstimate) -> Self {
+        Self {
+            rows,
+            base_source: RowSource::Logical,
+            rows_source: RowSource::Logical,
+        }
+    }
+}
+
 /// Row and distinct counts supplied by a source take precedence over single-table
 /// catalog estimates. An explicit costing default keeps an unknown source
 /// distinct from a source known to have zero rows.
@@ -169,17 +243,21 @@ pub fn scan_cardinality(
     fallback: Option<f64>,
     column: impl Fn(&str) -> Option<crate::ColumnStatistics>,
     ndv: impl Fn(&str) -> Option<u64>,
-) -> Option<super::CardinalityEstimate> {
+) -> Option<RowEstimate> {
     let table = &spec.table_name;
-    let base_rows = source
+    let (base_rows, base_source) = source
         .total
-        .or_else(|| stats?.table_stats(table)?.num_rows)
-        .map(|n| n as f64)
-        .or(fallback)
-        .or(source.matching)?;
-    let rows = source.matching.unwrap_or_else(|| {
-        base_rows
-            * filter_domains(
+        .map(|n| (n as f64, RowSource::SourceRows))
+        .or_else(|| {
+            stats?
+                .table_row_count(table)
+                .map(|(n, source)| (n as f64, RowSource::Metadata(source)))
+        })
+        .or_else(|| fallback.map(|n| (n, RowSource::DefaultBase)))
+        .or_else(|| source.matching.map(|n| (n, RowSource::MatchingRows)))?;
+    let (mut rows, mut rows_source) = source.matching.map_or_else(
+        || {
+            let (fraction, origin) = filter_domains(
                 filters,
                 Some((spec, base_rows)),
                 |name| {
@@ -188,10 +266,28 @@ pub fn scan_cardinality(
                         .or_else(|| column(name))
                 },
                 |name| ndv(name).or_else(|| stats?.column_distinct_count(table, name)),
+            );
+            (
+                base_rows * fraction,
+                if origin == RowSource::Unfiltered {
+                    base_source
+                } else {
+                    origin
+                },
             )
-    });
-    Some(super::CardinalityEstimate {
-        est_rows: rows.min(spec.limit.map_or(f64::INFINITY, |limit| limit as f64)),
-        base_rows,
+        },
+        |n| (n, RowSource::MatchingRows),
+    );
+    if let Some(limit) = spec.limit.filter(|&n| (n as f64) < rows) {
+        rows = limit as f64;
+        rows_source = RowSource::Limit;
+    }
+    Some(RowEstimate {
+        rows: super::CardinalityEstimate {
+            est_rows: rows,
+            base_rows,
+        },
+        base_source,
+        rows_source,
     })
 }

@@ -1541,6 +1541,10 @@ impl GooseTableSource {
 }
 
 impl TableSource for GooseTableSource {
+    fn row_count_source(&self) -> goose_ir::stats::Provenance {
+        goose_ir::stats::Provenance::NativeCatalog
+    }
+
     fn prefers_cache_affinity(&self) -> bool {
         true
     }
