@@ -44,6 +44,7 @@ use crate::error::ExecError;
 use crate::memory_pool::spill_partitions;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
+use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::charge_batch;
 use crate::spill_buffer::finish_spill_partitions;
 use crate::spill_buffer::spill_working_bytes;
@@ -165,6 +166,7 @@ impl AggSpillCoordinator {
         &self,
         state: DriverAggState,
         charge: &mut MemoryReservation,
+        mut work: Option<&mut SpillWork>,
     ) -> exn::Result<(), ExecError> {
         if !state.has_groups() {
             return Ok(());
@@ -177,7 +179,7 @@ impl AggSpillCoordinator {
             &HashAggMode::Partial,
             self.batch_size,
             charge,
-            |batch, _| self.write_radix_partial(batch, &mut hash_buf),
+            |batch, _| self.write_radix_partial(batch, &mut hash_buf, work.as_deref_mut()),
         )?;
         self.exec
             .metrics
@@ -189,9 +191,10 @@ impl AggSpillCoordinator {
         &self,
         batch: RowVector,
         hashes: &mut Vec<u64>,
+        work: Option<&mut SpillWork>,
     ) -> exn::Result<(), ExecError> {
         if batch.num_rows > 0 {
-            self.write_partitioned_batch(&batch, self.exec.group_exprs.len(), 0, hashes)?;
+            self.write_partitioned_batch(&batch, self.exec.group_exprs.len(), 0, hashes, work)?;
             self.spilled.store(true, Ordering::Release);
         }
         Ok(())
@@ -265,7 +268,7 @@ impl AggSpillCoordinator {
         &self,
         writer: &mut dyn SpillFileWriter,
         batch: &RowVector,
-    ) -> exn::Result<(), ExecError> {
+    ) -> exn::Result<u64, ExecError> {
         if batch.num_rows > 1
             && self.exec.memory_limit().is_some_and(|limit| {
                 goose_vector::GooseFrame::encode_workspace_bound(batch) > limit
@@ -274,14 +277,15 @@ impl AggSpillCoordinator {
             // Keep frames independently replayable on a constrained reader. A
             // single row is indivisible and the codec index supplies its exact read size.
             let mid = batch.num_rows / 2;
-            self.write_partial(writer, &batch.slice(0, mid))?;
-            return self.write_partial(writer, &batch.slice(mid, batch.num_rows - mid));
+            let left = self.write_partial(writer, &batch.slice(0, mid))?;
+            let right = self.write_partial(writer, &batch.slice(mid, batch.num_rows - mid))?;
+            return Ok(left.saturating_add(right));
         }
         let written = writer
             .write_streaming_batch(batch)
             .map_err(ExecError::from_io)?;
         self.exec.metrics.add_spilled_bytes(written);
-        Ok(())
+        Ok(written)
     }
 
     fn write_partitioned_batch(
@@ -290,6 +294,7 @@ impl AggSpillCoordinator {
         num_keys: usize,
         seed: u64,
         hash_buf: &mut Vec<u64>,
+        mut work: Option<&mut SpillWork>,
     ) -> exn::Result<(), ExecError> {
         self.exec
             .check_payloads(&batch.columns, batch, "spill partial")?;
@@ -305,6 +310,10 @@ impl AggSpillCoordinator {
                 batch.take(&rows)
             };
             let mut slot = self.writers[part].lock();
+            let before = work
+                .as_ref()
+                .and_then(|_| slot.as_ref())
+                .map_or(0, |w| w.retained_bytes());
             if slot.is_none() {
                 let tag = format!("hash_agg_d{seed}_p{part}");
                 let w = self
@@ -315,7 +324,10 @@ impl AggSpillCoordinator {
                 *slot = Some(w);
             }
             let writer = slot.as_mut().expect("spill writer initialized");
-            self.write_partial(writer.as_mut(), &sub_batch)?;
+            let written = self.write_partial(writer.as_mut(), &sub_batch)?;
+            if let Some(work) = &mut work {
+                work.record(written, before, writer.retained_bytes())?;
+            }
         }
         Ok(())
     }
@@ -334,7 +346,7 @@ impl AggSpillCoordinator {
         for (state, mut reservation) in remaining_states {
             check_cancelled(cancelled, parent_cancelled)?;
             if state.has_groups() {
-                self.spill_driver_state(state, &mut reservation)?;
+                self.spill_driver_state(state, &mut reservation, None)?;
             }
             drop(reservation);
         }

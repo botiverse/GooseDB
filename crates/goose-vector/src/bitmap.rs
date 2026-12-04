@@ -83,7 +83,14 @@ impl Bitmap {
     }
 
     pub fn visit_allocation(&self, visit: &mut impl FnMut(usize, usize)) {
-        self.words.visit_allocation(visit);
+        self.visit_backing::<false>(visit);
+    }
+
+    pub(crate) fn visit_backing<const EXCLUSIVE: bool>(
+        &self,
+        visit: &mut impl FnMut(usize, usize),
+    ) {
+        self.words.visit_backing::<EXCLUSIVE>(visit);
     }
 
     pub fn len(&self) -> usize {

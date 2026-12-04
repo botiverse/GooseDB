@@ -811,7 +811,15 @@ fn build_one_join(
         // Published build tables stay pinned across the probe subtree, including any
         // intermediate input it materializes before producing a row.
         const MIN_DOWNSTREAM_HEADROOM_DIVISOR: usize = 10;
-        let headroom = probe_work.clamp(available / MIN_DOWNSTREAM_HEADROOM_DIVISOR, available / 4);
+        const MAX_PROBE_HEADROOM_DIVISOR: usize = 4;
+        let mut replays_cte = false;
+        left.visit(&mut |node| replays_cte |= matches!(node, PhysicalPlan::CteRef { .. }));
+        let replay_floor = if replays_cte {
+            available / MIN_DOWNSTREAM_HEADROOM_DIVISOR
+        } else {
+            0
+        };
+        let headroom = probe_work.clamp(replay_floor, available / MAX_PROBE_HEADROOM_DIVISOR);
         pool.child(available.saturating_sub(headroom))
     });
 

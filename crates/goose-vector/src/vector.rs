@@ -258,6 +258,13 @@ impl Vector {
 
     /// Visits the backing allocations retained by this vector.
     pub fn visit_allocations(&self, visit: &mut impl FnMut(usize, usize)) {
+        self.visit_backing::<false>(visit);
+    }
+
+    pub(crate) fn visit_backing<const EXCLUSIVE: bool>(
+        &self,
+        visit: &mut impl FnMut(usize, usize),
+    ) {
         visit(
             std::ptr::from_ref(self) as usize,
             std::mem::size_of::<Vector>(),
@@ -274,7 +281,7 @@ impl Vector {
                         visit(b.as_ptr() as usize, b.capacity());
                     }
                 }
-                ScalarValue::Variant(v) => {
+                ScalarValue::Variant(v) if !EXCLUSIVE => {
                     let b = v.as_bytes();
                     if !b.is_empty() {
                         visit(b.as_ptr() as usize, b.len());
@@ -283,13 +290,15 @@ impl Vector {
                 _ => {}
             },
             Vector::Dictionary(d) => {
-                d.indices.visit_allocation(visit);
+                d.indices.visit_backing::<EXCLUSIVE>(visit);
                 if let Some(n) = &d.nulls {
-                    n.visit_allocation(visit);
+                    n.visit_backing::<EXCLUSIVE>(visit);
                 }
-                d.values.visit_allocations(visit);
+                if !EXCLUSIVE || Arc::strong_count(&d.values) == 1 {
+                    d.values.visit_backing::<EXCLUSIVE>(visit);
+                }
             }
-            Vector::Flat(f) => f.visit_allocations(visit),
+            Vector::Flat(f) => f.visit_backing::<EXCLUSIVE>(visit),
         }
     }
 

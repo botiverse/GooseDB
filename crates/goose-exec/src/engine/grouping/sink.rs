@@ -27,6 +27,7 @@ use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::spill_arbiter::SpillConsumer;
 use crate::spill_arbiter::SpillRegistration;
+use crate::spill_arbiter::SpillWork;
 
 pub(in crate::engine) struct AggregateDriver {
     exec: Arc<HashAggExec>,
@@ -45,16 +46,16 @@ impl AggregateDriver {
                     && self.spill.is_some()
                     && self.state.has_groups() =>
             {
-                self.spill_groups()
+                self.spill_groups(None)
             }
             result => result,
         }
     }
 
-    fn spill_groups(&mut self) -> exn::Result<(), ExecError> {
+    fn spill_groups(&mut self, work: Option<&mut SpillWork>) -> exn::Result<(), ExecError> {
         let spill = self.spill.as_ref().expect("registered aggregate can spill");
         let state = std::mem::replace(&mut self.state, self.exec.new_driver_state());
-        spill.spill_driver_state(state, &mut self.reservation)?;
+        spill.spill_driver_state(state, &mut self.reservation, work)?;
         self.reservation.clear();
         Ok(())
     }
@@ -70,12 +71,14 @@ impl SpillConsumer for Mutex<AggregateDriver> {
         }
     }
 
-    fn spill(&self) -> exn::Result<(), ExecError> {
+    fn spill(&self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
         let mut driver = self.lock();
-        if driver.state.has_groups() {
-            driver.spill_groups()?;
+        if !driver.state.has_groups() {
+            return Ok(0);
         }
-        Ok(())
+        let freed = driver.reservation.reclaimable_bytes();
+        driver.spill_groups(Some(work))?;
+        Ok(freed)
     }
 }
 
@@ -125,11 +128,97 @@ impl AggregateSink {
             Self::Spillable(state, registration) => {
                 drop(registration);
                 Arc::into_inner(state)
-                    .expect("detached aggregate driver")
+                    .ok_or_else(|| {
+                        ExecError::internal("Aggregate driver still referenced after detach")
+                    })?
                     .into_inner()
             }
         };
         driver.state.finish_ingest(&mut driver.reservation)?;
         Ok((driver.state, driver.reservation))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::col;
+    use goose_ir::count_star;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use goose_vector::SpillRuntime;
+    use goose_vector::Vector;
+
+    use super::*;
+    use crate::metrics::OperatorMetrics;
+    use crate::operators::hash_agg::HashAggMode;
+
+    #[test]
+    fn replay_pressure_flushes_real_aggregate_groups_and_preserves_counts() {
+        let pool = MemoryPool::new(64 << 20);
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let output = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let exec = Arc::new(
+            HashAggExec::new(
+                vec![col("k")],
+                &[count_star()],
+                &schema,
+                HashAggMode::Single,
+                output,
+                4,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap()
+            .with_memory_pool(Some(&pool)),
+        );
+        let scratch = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let coordinator = Arc::new(AggSpillCoordinator::new(
+            exec.clone(),
+            scratch.clone(),
+            4096,
+            Some(&pool),
+            1,
+        ));
+        let mut sink = AggregateSink::new(exec, Some(coordinator.clone()), Some(pool.clone()));
+        let keys = (0..65536)
+            .map(goose_ir::ScalarValue::Int64)
+            .collect::<Vec<_>>();
+        let column = Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap());
+        let input = RowVector::new(schema, vec![column]).unwrap();
+        sink.ingest(&input).unwrap();
+        assert_eq!(scratch.bytes_spilled(), 0);
+        let needed = pool.available_bytes() + 1;
+        let lease = pool
+            .spill_arbiter
+            .retry(
+                || {
+                    let mut lease = MemoryReservation::new(Some(pool.clone()), "Replay");
+                    lease.try_grow(needed)?;
+                    Ok(lease)
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        drop(lease);
+        assert!(scratch.bytes_spilled() > 0);
+        let mut seen = vec![false; keys.len()];
+        let stream = coordinator
+            .finalize(vec![sink.finish().unwrap()], None, Some(pool), None, None)
+            .unwrap();
+        while let Some(batch) = stream.next_batch().unwrap() {
+            for row in 0..batch.active_rows() {
+                let values = batch.get_row(row);
+                let [goose_ir::ScalarValue::Int64(k), goose_ir::ScalarValue::Int64(1)] =
+                    values.as_slice()
+                else {
+                    panic!("unexpected group {values:?}");
+                };
+                assert!(!std::mem::replace(&mut seen[*k as usize], true));
+            }
+        }
+        assert!(seen.into_iter().all(|present| present));
     }
 }

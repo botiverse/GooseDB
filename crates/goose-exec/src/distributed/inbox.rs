@@ -1582,6 +1582,9 @@ mod tests {
     }
 
     impl SpillFileWriter for MemSpillWriter {
+        fn retained_bytes(&self) -> usize {
+            crate::memory_pool::estimate_batches_bytes(&self.batches)
+        }
         fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
             let sz = batch.approx_memory_bytes() as u64;
             self.bytes.fetch_add(sz, Ordering::Relaxed);

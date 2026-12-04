@@ -48,6 +48,7 @@ use crate::memory_pool::spill_partitions;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
+use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::spill_decode_scratch;
 use crate::spill_buffer::spill_working_bytes;
 const MAX_SPILL_DEPTH: u8 = 6;
@@ -336,6 +337,14 @@ impl GracePartitionWriters {
     }
 
     pub(crate) fn write_batch(&self, batch: RowVector) -> exn::Result<(), ExecError> {
+        self.write_partitions(batch, None)
+    }
+
+    fn write_partitions(
+        &self,
+        batch: RowVector,
+        mut work: Option<&mut SpillWork>,
+    ) -> exn::Result<(), ExecError> {
         let batch = batch.compact();
         if batch.num_rows == 0 {
             return Ok(());
@@ -367,6 +376,10 @@ impl GracePartitionWriters {
                 batch.take(rows)
             };
             let mut slot = self.writers[part].lock();
+            let before = work
+                .as_ref()
+                .and_then(|_| slot.as_ref())
+                .map_or(0, |w| w.retained_bytes());
             if slot.is_none() {
                 let tag = format!("{}_d{}_p{}", self.tag_prefix, self.seed, part);
                 let w = self
@@ -381,6 +394,9 @@ impl GracePartitionWriters {
                 .write_streaming_batch(&sub)
                 .map_err(ExecError::from_io)?;
             self.metrics.add_spilled_bytes(written);
+            if let Some(work) = &mut work {
+                work.record(written, before, writer.retained_bytes())?;
+            }
         }
         self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
         Ok(())
@@ -423,18 +439,23 @@ pub(crate) enum GraceBuildOutcome {
 pub(crate) struct GraceBuildCollector {
     spilled: AtomicBool,
     state: Mutex<CollectorState>,
+    // Arbitration must observe the old charge released; new input may write concurrently.
+    drain: Mutex<()>,
     writers: GracePartitionWriters,
 }
 
 impl crate::spill_arbiter::SpillConsumer for GraceBuildCollector {
     fn reclaimable_bytes(&self) -> usize {
+        let _drain = self.drain.lock();
         match &*self.state.lock() {
-            CollectorState::InMemory { reservation, .. } => reservation.bytes(),
+            CollectorState::InMemory { batches, .. } => {
+                batches.iter().map(RowVector::exclusive_bytes).sum()
+            }
             CollectorState::Spilled => 0,
         }
     }
-    fn spill(&self) -> exn::Result<(), ExecError> {
-        self.spill_buffered()
+    fn spill(&self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
+        self.spill_buffered(Some(work))
     }
 }
 
@@ -451,6 +472,7 @@ impl GraceBuildCollector {
             .max(drivers.clamp(1, 64).next_power_of_two());
         Self {
             spilled: AtomicBool::new(false),
+            drain: Mutex::new(()),
             state: Mutex::new(CollectorState::InMemory {
                 batches: Vec::new(),
                 seen_allocs: goose_ir::hash::TableSet::default(),
@@ -519,13 +541,17 @@ impl GraceBuildCollector {
             }
         }
         drop(guard);
-        self.spill_buffered()?;
+        self.spill_buffered(None)?;
         self.writers.write_batch(batch)
     }
 
     /// Move the retained build input to its existing partition writers. Wait for any
     /// concurrent transition to finish releasing its input reservations.
-    fn spill_buffered(&self) -> exn::Result<(), ExecError> {
+    fn spill_buffered(&self, mut work: Option<&mut SpillWork>) -> exn::Result<usize, ExecError> {
+        if work.is_none() && self.spilled.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let _drain = self.drain.lock();
         let mut guard = self.state.lock();
         let CollectorState::InMemory {
             batches,
@@ -533,17 +559,20 @@ impl GraceBuildCollector {
             ..
         } = std::mem::replace(&mut *guard, CollectorState::Spilled)
         else {
-            return Ok(());
+            return Ok(0);
         };
-        // New input goes straight to writers. Keep the state lock until the old
-        // charge drops so arbitration cannot see an empty collector still holding RAM.
         self.spilled.store(true, Ordering::Release);
+        drop(guard);
+        let freed = if work.is_some() {
+            batches.iter().map(RowVector::exclusive_bytes).sum()
+        } else {
+            0
+        };
         for batch in batches {
-            self.writers.write_batch(batch)?;
+            self.writers.write_partitions(batch, work.as_deref_mut())?;
         }
         drop(reservation);
-        drop(guard);
-        Ok(())
+        Ok(freed)
     }
 
     pub(crate) fn into_outcome(self) -> exn::Result<GraceBuildOutcome, ExecError> {
@@ -1091,4 +1120,76 @@ fn chunked_join(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod arbitration_tests {
+    use goose_ir::ScalarValue;
+
+    use super::*;
+    use crate::spill_arbiter::SpillConsumer;
+
+    #[test]
+    fn grace_evicts_unique_input_preserving_shared_columns_and_all_rows() {
+        let pool = MemoryPool::new(32 << 20);
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let collector = Arc::new(GraceBuildCollector::new(
+            vec![goose_ir::col("k")],
+            runtime.clone(),
+            OperatorMetrics::new_arc(),
+            Some(pool.clone()),
+            1,
+            1,
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let batch_rows = 32768;
+        let keys: Vec<_> = (0..batch_rows).map(ScalarValue::Int64).collect();
+        let new_batch = || {
+            RowVector::new(
+                schema.clone(),
+                vec![Arc::new(
+                    Vector::from_scalars(&DataType::Int64, &keys).unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+        let outside = new_batch();
+        collector.ingest_batch(outside.clone()).unwrap();
+        assert!(collector.reclaimable_bytes() < 1024);
+        for _ in 0..12 {
+            collector.ingest_batch(new_batch()).unwrap();
+        }
+        assert!(collector.reclaimable_bytes() >= (12 * batch_rows * 8) as usize);
+        let registration = pool.spill_arbiter.register(&collector);
+        let needed = pool.available_bytes() + 1;
+        pool.spill_arbiter
+            .retry(
+                || {
+                    let mut lease = MemoryReservation::new(Some(pool.clone()), "Replay");
+                    lease.try_grow(needed)
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        drop(registration);
+        let GraceBuildOutcome::Spilled(parts) =
+            Arc::into_inner(collector).unwrap().into_outcome().unwrap()
+        else {
+            panic!("pressure must spill the real collector")
+        };
+        let mut counts = vec![0; batch_rows as usize];
+        for reader in parts.into_iter().flatten() {
+            for index in 0..reader.num_batches() {
+                let batch = reader.read_batch(index).unwrap();
+                for row in 0..batch.active_rows() {
+                    let ScalarValue::Int64(key) = batch.column(0).get_scalar(row) else {
+                        panic!("expected integer key")
+                    };
+                    counts[key as usize] += 1;
+                }
+            }
+        }
+        assert!(counts.into_iter().all(|occurrences| occurrences == 13));
+        assert_eq!(outside.get_row(17), [ScalarValue::Int64(17)]);
+    }
 }

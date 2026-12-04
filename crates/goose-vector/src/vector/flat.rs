@@ -272,29 +272,36 @@ pub(crate) fn take_aligned<T: Copy + Default + Send + Sync + 'static>(
 
 impl FlatVector {
     pub fn visit_allocations(&self, visit: &mut impl FnMut(usize, usize)) {
+        self.visit_backing::<false>(visit);
+    }
+
+    pub(crate) fn visit_backing<const EXCLUSIVE: bool>(
+        &self,
+        visit: &mut impl FnMut(usize, usize),
+    ) {
         if let Some(n) = self.nulls() {
-            n.visit_allocation(visit);
+            n.visit_backing::<EXCLUSIVE>(visit);
         }
         crate::match_primitive_types!(|Kind, Prim| {
             match self {
-                #(FlatVector::Kind { values, .. } => values.visit_allocation(visit),)*
-                FlatVector::Boolean { values, .. } => values.visit_allocation(visit),
-                FlatVector::Decimal128 { values, .. } => values.visit_allocation(visit),
+                #(FlatVector::Kind { values, .. } => values.visit_backing::<EXCLUSIVE>(visit),)*
+                FlatVector::Boolean { values, .. } => values.visit_backing::<EXCLUSIVE>(visit),
+                FlatVector::Decimal128 { values, .. } => values.visit_backing::<EXCLUSIVE>(visit),
                 FlatVector::Utf8 { views, buffers, .. } => {
-                    views.visit_allocation(visit);
-                    for b in buffers.iter() {
-                        b.visit_allocation(visit);
-                    }
+                    views.visit_backing::<EXCLUSIVE>(visit);
+                    if !EXCLUSIVE || Arc::strong_count(buffers) == 1 { for b in buffers.iter() {
+                        b.visit_backing::<EXCLUSIVE>(visit);
+                    }}
                 }
                 FlatVector::Binary { views, buffers, .. } => {
-                    views.visit_allocation(visit);
-                    for b in buffers.iter() {
-                        b.visit_allocation(visit);
-                    }
+                    views.visit_backing::<EXCLUSIVE>(visit);
+                    if !EXCLUSIVE || Arc::strong_count(buffers) == 1 { for b in buffers.iter() {
+                        b.visit_backing::<EXCLUSIVE>(visit);
+                    }}
                 }
                 FlatVector::Variant { slices, arena, .. } => {
-                    slices.visit_allocation(visit);
-                    arena.visit_allocation(visit);
+                    slices.visit_backing::<EXCLUSIVE>(visit);
+                    arena.visit_backing::<EXCLUSIVE>(visit);
                 }
             }
         })

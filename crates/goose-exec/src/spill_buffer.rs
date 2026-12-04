@@ -784,9 +784,14 @@ mod tests {
             self.lock().reclaimable_bytes()
         }
 
-        fn spill(&self) -> exn::Result<(), ExecError> {
-            self.lock().clear();
-            Ok(())
+        fn spill(
+            &self,
+            _work: &mut crate::spill_arbiter::SpillWork,
+        ) -> exn::Result<usize, ExecError> {
+            let mut reservation = self.lock();
+            let freed = reservation.reclaimable_bytes();
+            reservation.clear();
+            Ok(freed)
         }
     }
 
@@ -933,6 +938,28 @@ mod tests {
         assert!(reader.next_batch().unwrap().is_none());
         assert_eq!(large.lock().bytes(), 0);
         assert_eq!(small.lock().bytes(), 4 * 1024);
+        assert_eq!(pool.reserved_bytes(), 4 * 1024);
+
+        // Two drivers claim different frames from the same stream under pressure.
+        large.lock().try_grow(12 * 1024).unwrap();
+        let reader = stored.reader(batch(0, 1).schema);
+        let start = std::sync::Barrier::new(2);
+        let mut values = std::thread::scope(|scope| {
+            let read_one = || {
+                start.wait();
+                let batch = reader.next_batch().unwrap().unwrap();
+                match batch.column(0).get_scalar(0) {
+                    ScalarValue::Int64(value) => value,
+                    value => panic!("unexpected replay value {value:?}"),
+                }
+            };
+            let first = scope.spawn(read_one);
+            let second = scope.spawn(read_one);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        values.sort_unstable();
+        assert_eq!(values, [17, 42]);
+        assert!(reader.next_batch().unwrap().is_none());
         assert_eq!(pool.reserved_bytes(), 4 * 1024);
 
         drop((large_registration, small_registration));

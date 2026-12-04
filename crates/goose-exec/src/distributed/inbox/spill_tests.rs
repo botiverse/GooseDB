@@ -178,6 +178,9 @@ fn failed_spill_keeps_acknowledged_records_and_restores_evicted_hot_charge() {
         }
     }
     impl SpillFileWriter for Writer {
+        fn retained_bytes(&self) -> usize {
+            self.inner.retained_bytes()
+        }
         fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
             self.inner.write_batch(batch)
         }

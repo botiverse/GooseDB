@@ -268,6 +268,7 @@ impl DiskSpillRuntime {
             buffers,
             file_pos: 0,
             index: Vec::new(),
+            index_chunks_bytes: 0,
             frame_scratch: Vec::new(),
             uncompressed_bytes: 0,
             compressed_bytes: 0,
@@ -305,6 +306,7 @@ impl Drop for SpillFile {
 
 /// Sequential buffered writer compressing 64-byte-aligned [`GooseFrame`] batches with `lz4_flex`.
 pub struct DiskSpillFileWriter {
+    index_chunks_bytes: usize,
     writer: BufWriter<crate::local_io::AdmittedFile>,
     buffers: IoMemoryCharge,
     file: SpillFile,
@@ -421,6 +423,9 @@ impl DiskSpillFileWriter {
             .query_dir
             .bytes_spilled
             .fetch_add(batch_compressed_bytes, Ordering::Relaxed);
+        self.index_chunks_bytes = self
+            .index_chunks_bytes
+            .saturating_add(chunks.capacity() * size_of::<ChunkIndex>());
         self.index.push(BatchIndex {
             wire: false,
             rows: batch.active_rows(),
@@ -431,6 +436,14 @@ impl DiskSpillFileWriter {
     }
 }
 impl SpillFileWriter for DiskSpillFileWriter {
+    fn retained_bytes(&self) -> usize {
+        self.writer
+            .capacity()
+            .saturating_add(self.frame_scratch.capacity())
+            .saturating_add(self.index.capacity() * size_of::<BatchIndex>())
+            .saturating_add(self.index_chunks_bytes)
+    }
+
     fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
         self.append(batch, false)
     }
@@ -443,6 +456,9 @@ impl SpillFileWriter for DiskSpillFileWriter {
         let len = u32::try_from(bytes.len())
             .map_err(|_| IoError::overflow("Spill chunk exceeds u32::MAX"))?;
         let block = self.append_block(bytes, len)?;
+        self.index_chunks_bytes = self
+            .index_chunks_bytes
+            .saturating_add(size_of::<ChunkIndex>());
         self.index.push(BatchIndex {
             wire: true,
             rows: 0,

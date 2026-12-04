@@ -57,12 +57,13 @@ pub struct MemoryPool {
 impl MemoryPool {
     pub fn new(limit_bytes: usize) -> Arc<Self> {
         let container = goose_vector::ContainerMemory::current();
+        let limit_bytes = container
+            .as_ref()
+            .map_or(limit_bytes, |budget| limit_bytes.min(budget.limit()));
         Arc::new(Self {
-            limit_bytes: container
-                .as_ref()
-                .map_or(limit_bytes, |budget| limit_bytes.min(budget.limit())),
+            limit_bytes,
             container,
-            spill_arbiter: Arc::default(),
+            spill_arbiter: Arc::new(SpillArbiter::new(limit_bytes)),
             parent: None,
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),

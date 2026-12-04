@@ -1415,6 +1415,9 @@ fn spill_replay_releases_sort_and_aggregate_reservations_on_cancellation_or_erro
     }
 
     impl SpillFileWriter for SpillRun {
+        fn retained_bytes(&self) -> usize {
+            self.batches.iter().map(RowVector::decoded_bytes).sum()
+        }
         fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
             self.batches.push(batch.clone());
             Ok(0)

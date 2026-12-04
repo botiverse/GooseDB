@@ -410,15 +410,22 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
     }
 
     pub fn visit_allocation(&self, visit: &mut impl FnMut(usize, usize)) {
+        self.visit_backing::<false>(visit);
+    }
+
+    pub(crate) fn visit_backing<const EXCLUSIVE: bool>(
+        &self,
+        visit: &mut impl FnMut(usize, usize),
+    ) {
         match &self.backing {
             BufferBacking::Owned(raw) => {
                 let elem_size = std::mem::size_of::<T>();
-                if raw.cap != 0 && elem_size != 0 {
+                if raw.cap != 0 && elem_size != 0 && (!EXCLUSIVE || Arc::strong_count(raw) == 1) {
                     visit(raw.ptr.as_ptr() as usize, raw.cap * elem_size);
                 }
             }
             BufferBacking::SharedSlab(slab) => {
-                if slab.cap != 0 {
+                if slab.cap != 0 && (!EXCLUSIVE || Arc::strong_count(slab) == 1) {
                     visit(slab.ptr.as_ptr() as usize, slab.cap);
                 }
             }
