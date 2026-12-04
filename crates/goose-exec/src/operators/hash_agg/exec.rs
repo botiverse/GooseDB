@@ -209,7 +209,8 @@ impl HashAggExec {
                 rewrite(&mut order.expr);
             }
         }
-        self.prepared_args = filtered::PreparedArguments::compile(&self.agg_specs);
+        self.prepared_args =
+            filtered::PreparedArguments::compile(&self.agg_specs, self.group_exprs.is_empty());
     }
 
     pub(crate) fn with_memory_pool(
@@ -492,7 +493,7 @@ impl HashAggExec {
         let prepared_args = if mode == HashAggMode::Final {
             None
         } else {
-            filtered::PreparedArguments::compile(&agg_specs)
+            filtered::PreparedArguments::compile(&agg_specs, group_exprs.is_empty())
         };
         Ok(Self {
             memory_pool: None,
@@ -1387,7 +1388,12 @@ impl HashAggExec {
             IngestValues::Raw(filtered::arguments_for_execution(
                 &self.agg_specs,
                 batch,
-                self.prepared_args.as_ref(),
+                self.prepared_args.as_ref().filter(|_| match state {
+                    DriverAggState::Global { accs, .. } => {
+                        super::shifted_sum::has_headroom(accs, active_n)
+                    }
+                    _ => true,
+                }),
             )?)
         };
         let mut active_n = active_n;
