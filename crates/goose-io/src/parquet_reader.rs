@@ -1514,7 +1514,7 @@ impl TableSource for ParquetTableSource {
                         },
                     )
                 }))?;
-                stats.distinct_count = self.estimated_distinct_count(name);
+                stats.distinct_count = self.distinct_estimate(name);
                 Some(stats)
             })
             .clone()
@@ -1563,6 +1563,14 @@ impl TableSource for ParquetTableSource {
             }
         }
         Some(selected)
+    }
+
+    fn distinct_estimate(&self, name: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.estimated_distinct_count(name)
+            .map(|limit| goose_ir::stats::Estimate::Upper {
+                limit,
+                source: goose_ir::stats::Provenance::ParquetFooter,
+            })
     }
 
     fn estimated_distinct_count(&self, name: &str) -> Option<u64> {

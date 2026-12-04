@@ -440,6 +440,14 @@ impl StatisticsProvider for SessionContext {
         self.resident_source(table)?.column_stats(column)
     }
 
+    fn distinct_estimate(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.resident_source(table)?.distinct_estimate(column)
+    }
+
     fn column_distinct_count(&self, table: &str, column: &str) -> Option<u64> {
         self.resident_source(table)?
             .estimated_distinct_count(column)
