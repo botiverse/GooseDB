@@ -169,6 +169,7 @@ pub struct JobLimits {
     pub memory_limit: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub max_scan_bytes: Option<u64>,
+    pub max_inflight_reads: Option<std::num::NonZeroU32>,
 }
 
 fn invalid_job_syntax(statement: &str, message: &str) -> ControlError {
@@ -660,8 +661,14 @@ impl JobManager {
             if let Some(mode) = req.stage_execution_mode {
                 h.update(mode.as_str().as_bytes());
             }
+            if let Some(limit) = req.limits.max_inflight_reads {
+                h.update(b"max_inflight_reads");
+                h.update(&limit.get().to_le_bytes());
+            }
             hash = Some(h.finalize().to_hex().to_string());
         }
+        let read_limits =
+            control.query_read_limits(req.workspace.as_ref(), req.limits.max_inflight_reads)?;
         let mut active = self.active.lock();
         if let Some(key) = &req.idempotency_key {
             // Concurrent retries share the first submission even when it occupies the last slot.
@@ -715,6 +722,19 @@ impl JobManager {
         job.payload_hash = hash;
         job.coordinator_id = self.coordinator_id.clone();
         let flag = Arc::<AtomicBool>::default();
+        let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(
+            ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes),
+            Some(flag.clone()),
+        );
+        budget
+            .set_read_limits(read_limits)
+            .map_err(ControlError::from_io)?;
+        // Preflight shares cancellation and read admission. Its byte ceiling is independent of
+        // execution.
+        let preflight = budget.with_stage_limit(ceiling(
+            req.max_scan_bytes,
+            self.options.default_max_scan_bytes,
+        ));
         active.insert(
             job.job_id,
             Active {
@@ -725,10 +745,7 @@ impl JobManager {
                 attempt: None,
                 live: (req.result_mode.as_deref() == Some("stream_arrow"))
                     .then(|| Arc::new(live::LiveArrow::new(flag.clone()))),
-                budget: goose_vector::ScanByteBudget::tracked_with_cancellation(
-                    ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes),
-                    Some(flag.clone()),
-                ),
+                budget,
                 flag,
                 reason: None,
                 done: Arc::default(),
@@ -744,7 +761,10 @@ impl JobManager {
         };
         // Bind against the request's workspace outside the shared state lock. A failed
         // preflight drops its slot without ever publishing a job or idempotency record.
-        let prepared = prepare(&mut job)?;
+        let prepared = {
+            let _scope = preflight.enter();
+            prepare(&mut job)?
+        };
         let mut active = self.active.lock();
         let timeout = ceiling(req.timeout_ms, self.options.default_timeout_ms);
         self.store.create(&job)?;
@@ -984,8 +1004,9 @@ impl JobManager {
             quota.max_memory_bytes,
         );
         let capture_final_read = !stream && checks.last().is_some_and(|(_, read_only)| *read_only);
+        let control = control.session_overlay_with_tenant(req.tenant.clone());
         let (r, reservation) = self.reserve(&control, &req, |job| {
-            let control = control.session_overlay_with_tenant(req.tenant.clone());
+            let control = control.clone();
             if let Some(spec) = req.workspace.as_ref() {
                 control.apply_workspace(
                     spec,
@@ -1008,8 +1029,6 @@ impl JobManager {
             }
             {
                 let _limits = control.enter_inspection_limits(req.timeout_ms);
-                let scan_limit = ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes);
-                let _budget = goose_vector::ScanByteBudget::new(scan_limit).enter();
                 if checks.len() > 1 && checks.iter().any(|(_, read_only)| !read_only) {
                     control.check_job_script(&statements)?;
                 } else {

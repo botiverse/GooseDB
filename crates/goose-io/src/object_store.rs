@@ -41,9 +41,11 @@ use crate::pread::ColumnChunkSlice;
 mod sim;
 #[cfg(test)]
 mod tests;
-
+mod wire_reads;
 pub use sim::SimulatedObjectStore;
 pub use sim::SimulatedObjectStoreConfig;
+pub use wire_reads::WireReadSnapshot;
+pub use wire_reads::WireReads;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -75,14 +77,24 @@ where
     io_runtime().spawn(scope_io(io_deadline(), future))
 }
 
+tokio::task_local! { static QUERY_SCAN: goose_vector::ScanByteBudget; }
+
+pub(crate) fn query_scan() -> goose_vector::ScanByteBudget {
+    QUERY_SCAN
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| goose_vector::ScanByteBudget::current())
+}
+
 tokio::task_local! { static IO_DEADLINE: goose_vector::QueryDeadline; }
 
 pub(crate) fn scope_io<F: Future>(
     deadline: goose_vector::QueryDeadline,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    goose_ir::GlobalContext::current()
-        .scope(goose_ir::TenantTag::current().scope(IO_DEADLINE.scope(deadline, future)))
+    goose_ir::GlobalContext::current().scope(
+        goose_ir::TenantTag::current()
+            .scope(IO_DEADLINE.scope(deadline, QUERY_SCAN.scope(query_scan(), future))),
+    )
 }
 
 pub(crate) fn io_deadline() -> goose_vector::QueryDeadline {
@@ -103,6 +115,7 @@ pub(crate) async fn query_read<T>(
     deadline: goose_vector::QueryDeadline,
     future: impl Future<Output = exn::Result<T, IoError>>,
 ) -> exn::Result<T, IoError> {
+    let future = QUERY_SCAN.scope(budget.clone(), future);
     let Some(flag) = budget.read_cancellation() else {
         return before_deadline(deadline, future).await;
     };
@@ -344,13 +357,23 @@ impl ObjectStoreMetrics {
 
 pub(crate) struct InflightGuard<M: std::borrow::Borrow<ObjectStoreMetrics>> {
     metrics: M,
+    _wire: Option<wire_reads::WireRead>,
 }
 impl<M: std::borrow::Borrow<ObjectStoreMetrics>> InflightGuard<M> {
     pub(crate) fn new(metrics: M) -> Self {
         let m = metrics.borrow();
         let current = m.inflight_current.fetch_add(1, Ordering::AcqRel) + 1;
         m.max_inflight.fetch_max(current, Ordering::AcqRel);
-        Self { metrics }
+        Self {
+            metrics,
+            _wire: None,
+        }
+    }
+
+    pub(crate) fn wire(metrics: M, reads: &Arc<WireReads>, bytes: Option<u64>) -> Self {
+        let mut guard = Self::new(metrics);
+        guard._wire = Some(reads.start(bytes));
+        guard
     }
 }
 impl<M: std::borrow::Borrow<ObjectStoreMetrics>> Drop for InflightGuard<M> {

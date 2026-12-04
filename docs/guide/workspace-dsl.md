@@ -128,3 +128,16 @@ Omit `token_exchange_uri` to forward the caller JWT directly; see [Security & De
 ```
 
 Per-request overlays stay in memory for one job only (zero secret persistence) and mix a canonical `blake3` digest into `idempotency_key` hashes.
+
+## Remote read concurrency
+
+Set `max_inflight_reads` to a positive integer to cap outstanding remote reads for one query on each worker. A mount can also set a limit for its storage authority. Multiple mounts on the same bucket or HTTP origin share the smallest configured limit.
+
+```text
+set max_inflight_reads = 64
+mount events directory "s3://analytics/events" { max_inflight_reads = 16 }
+```
+
+HTTP jobs can supply `limits.max_inflight_reads` for a single submission. The job captures the operator's read limits at submission. Session, workspace and request settings can tighten those limits. The worker applies the query limit across all its storage reads and enforces each configured storage authority limit within that same query. All of a query's Parquet scans, files and retry attempts share the permits on that worker. Each attempt holds its permit until the response body completes or drops. The host scheduler still admits all transfers and defaults to 128. An unset cap uses existing host admission. For mixed workloads, start with 32–64 reads per query and measure short-query p99 alongside large-scan throughput. Lower values leave more host capacity available to other queries. With N participating workers and a cap of K, the combined upper bound is N × K.
+
+On the coordinator's metrics endpoint, `goose_object_read_inflight` and `goose_object_read_inflight_bytes` report outstanding physical GET attempts and known requested range bytes on this host. Unbounded GETs are counted in `goose_object_read_inflight_unknown_size`. `goose_object_read_attempt_p99_microseconds` appears after the first attempt retires and covers the most recent 256 attempts, including errors and cancellations. The timer covers dispatch through body release.

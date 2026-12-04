@@ -816,3 +816,49 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
         assert_eq!(rf.is_exact(), last != i64::MAX);
     }
 }
+
+#[test]
+fn worker_open_encodes_read_caps_only_when_configured() {
+    for cap in [None, std::num::NonZeroU32::new(2)] {
+        let limits = goose_vector::ReadLimits {
+            max_inflight: cap,
+            stores: cap
+                .into_iter()
+                .map(|n| ("s3://events".to_owned(), n))
+                .collect(),
+        };
+        for (message, tag) in [
+            (
+                WireMessage::OpenJob {
+                    job_id: 19,
+                    read_limits: limits.clone(),
+                },
+                if cap.is_some() { 79 } else { 24 },
+            ),
+            (
+                WireMessage::OpenBudgetedJob {
+                    job_id: 19,
+                    worker: "a".into(),
+                    endpoint: ScanCreditEndpoint {
+                        addr: "127.0.0.1:1".into(),
+                        instance: 7,
+                    },
+                    read_limits: limits.clone(),
+                },
+                if cap.is_some() { 80 } else { 63 },
+            ),
+        ] {
+            let bytes = message.encode();
+            assert_eq!(bytes[0], tag);
+            let decoded = WireMessage::decode(&bytes).unwrap();
+            assert_eq!(decoded.encode(), bytes);
+            match decoded {
+                WireMessage::OpenJob { read_limits, .. }
+                | WireMessage::OpenBudgetedJob { read_limits, .. } => {
+                    assert_eq!(read_limits, limits)
+                }
+                _ => panic!("expected worker job open"),
+            }
+        }
+    }
+}

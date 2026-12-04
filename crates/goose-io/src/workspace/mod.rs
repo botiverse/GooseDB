@@ -200,6 +200,7 @@ impl WorkspaceMount {
         policy: &LocationPolicy,
     ) -> exn::Result<MountSpec, IoError> {
         let mut props = options(&self.options)?;
+        props.remove("max_inflight_reads");
         props.insert("type".into(), self.kind.clone());
         if props.contains_key("secret") {
             exn::bail!(IoError::invalid_sql(
@@ -295,6 +296,35 @@ impl WorkspaceSpec {
         parser::parse(self.clone(), dsl, mode, posture, None)
     }
 
+    /// Optional per-worker caps for all reads in one query and for individual remote stores.
+    pub fn read_limits(&self) -> exn::Result<goose_vector::ReadLimits, IoError> {
+        let positive = |value: &Value| -> exn::Result<std::num::NonZeroU32, IoError> {
+            scalar_text(value)?.parse().map_err(|_| {
+                IoError::invalid_sql("max_inflight_reads requires a positive 32-bit integer").into()
+            })
+        };
+        let mut limits = goose_vector::ReadLimits {
+            max_inflight: self
+                .settings
+                .get("max_inflight_reads")
+                .map(positive)
+                .transpose()?,
+            ..Default::default()
+        };
+        for mount in self.mounts.values() {
+            if let Some(value) = mount.options.get("max_inflight_reads") {
+                let limit = positive(value)?;
+                let key = crate::opendal_store::read_limit_scope(&mount.uri)?;
+                limits
+                    .stores
+                    .entry(key)
+                    .and_modify(|old| *old = (*old).min(limit))
+                    .or_insert(limit);
+            }
+        }
+        Ok(limits)
+    }
+
     /// Optional distributed execution preference declared by this workspace.
     pub fn stage_execution_mode(
         &self,
@@ -325,6 +355,7 @@ impl WorkspaceSpec {
             }
         }
         self.stage_execution_mode()?;
+        self.read_limits()?;
         for (key, val) in &self.settings {
             check_key(key)?;
             scalar_text(val)?;
@@ -586,5 +617,23 @@ mod tests {
                 .unwrap();
             assert!(mount.check_auth().is_err());
         }
+    }
+    #[test]
+    fn workspace_limits_share_a_bucket_and_reject_zero() {
+        let spec: WorkspaceSpec = serde_json::from_value(serde_json::json!({
+            "settings":{"max_inflight_reads":64},
+            "mounts":{
+                "a":{"kind":"directory","uri":"s3://events/one","max_inflight_reads":24},
+                "b":{"kind":"directory","uri":"s3://events/two","max_inflight_reads":12}
+            }
+        }))
+        .unwrap();
+        let limits = spec.read_limits().unwrap();
+        assert_eq!(limits.max_inflight.unwrap().get(), 64);
+        assert_eq!(limits.stores["s3://events"].get(), 12);
+        assert!(serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
+            "settings":{"max_inflight_reads":0}
+        }))
+        .is_err());
     }
 }

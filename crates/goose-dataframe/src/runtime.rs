@@ -65,6 +65,10 @@ impl std::fmt::Debug for RuntimeContext {
 }
 
 impl RuntimeContext {
+    pub fn read_limits(&self) -> exn::Result<goose_vector::ReadLimits, goose_io::IoError> {
+        self.workspace.read_limits()
+    }
+
     pub fn mounts(&self) -> &MountRegistry {
         &self.mounts
     }

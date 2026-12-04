@@ -511,3 +511,43 @@ async fn live_waiter_wakes_when_queued_work_is_cancelled_or_dropped() {
             .terminal());
     }
 }
+
+#[test]
+fn job_caps_respect_the_host_snapshot_overlay_and_submission_during_preflight() {
+    use goose_io::workspace::WorkspaceSpec;
+    let spec = |cap| {
+        serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
+        "settings":{"max_inflight_reads":cap},
+        "mounts":{"events":{"kind":"directory","uri":"s3://events/prefix","max_inflight_reads":cap}}
+    })).unwrap()
+    };
+    let control = ControlPlane::new(Default::default());
+    control.reload_workspace(None, Some(&spec(64))).unwrap();
+    let pinned = control.session_overlay();
+    control.reload_workspace(None, Some(&spec(16))).unwrap();
+    for (session, overlay, submission, expected) in [
+        (&pinned, 120, 100, 64),
+        (&pinned, 32, 48, 32),
+        (&pinned, 48, 24, 24),
+        (&control, 32, 48, 16),
+    ] {
+        let mut req = JobRequest::sql("SELECT 1");
+        req.workspace = Some(spec(overlay));
+        req.limits.max_inflight_reads = std::num::NonZeroU32::new(submission);
+        let (_, reservation) = control
+            .jobs
+            .reserve(session, &req, |_| {
+                let _scope = session.enter_inspection_limits(None);
+                let budget = goose_vector::ScanByteBudget::current();
+                let limits = budget.read_limits().unwrap();
+                assert_eq!(limits.max_inflight.unwrap().get(), expected);
+                assert_eq!(
+                    limits.stores["s3://events"].get(),
+                    if submission == 24 { 48 } else { expected }
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(reservation);
+    }
+}
