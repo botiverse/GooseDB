@@ -53,12 +53,7 @@ enum Segment {
 #[derive(Clone)]
 enum BatchBacking {
     Resident(Arc<VecDeque<BufferedBatch>>),
-    Disk(Arc<DiskInput>),
-}
-
-struct DiskInput {
-    reader: Box<dyn SpillFileReader>,
-    _registration: Option<crate::spill_arbiter::ReplayInput>,
+    Disk(Arc<dyn SpillFileReader>),
 }
 
 #[derive(Clone)]
@@ -73,7 +68,7 @@ impl BatchCursor {
     fn end(&self) -> usize {
         match &self.backing {
             BatchBacking::Resident(batches) => batches.len(),
-            BatchBacking::Disk(input) => input.reader.num_batches(),
+            BatchBacking::Disk(input) => input.num_batches(),
         }
     }
 
@@ -87,8 +82,7 @@ impl BatchCursor {
         let mut decode = MemoryReservation::new(pool.clone(), label);
         let batch = match &self.backing {
             BatchBacking::Resident(batches) => batches[index].batch.clone(),
-            BatchBacking::Disk(input) => {
-                let reader = &input.reader;
+            BatchBacking::Disk(reader) => {
                 if let Some(bytes) = pool.as_ref().and_then(|_| reader.read_working_bytes(index)) {
                     decode.try_grow(bytes)?;
                 }
@@ -755,13 +749,7 @@ impl SpillableBatchBuffer {
             let reader = writer.finish().map_err(ExecError::from_io)?;
             segments.push_back((
                 Segment::Indexed(BatchCursor {
-                    backing: BatchBacking::Disk(Arc::new(DiskInput {
-                        reader,
-                        _registration: self
-                            .pool
-                            .as_ref()
-                            .map(|p| p.spill_arbiter.track_disk_input()),
-                    })),
+                    backing: BatchBacking::Disk(Arc::from(reader)),
                     // Single-pass consumers supply their own destination pool. Shared
                     // CTE cursors also carry a pool for borrowing consumers.
                     replay_pool: None,
@@ -792,7 +780,7 @@ mod tests {
 
     impl SpillConsumer for Mutex<MemoryReservation> {
         fn reclaimable_bytes(&self) -> usize {
-            self.lock().reclaimable_bytes(None)
+            self.lock().releasable_charge()
         }
 
         fn spill(
@@ -985,7 +973,6 @@ mod tests {
     fn disk_backed_operator_output_arbitrates_without_a_cte() {
         let parent = MemoryPool::new(32 * 1024);
         let first = MemoryPool::for_execution(Some(&parent), None);
-        let second = MemoryPool::for_execution(Some(&parent), None);
         let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
         let mut buffer = SpillableBatchBuffer::new(
             Some(first.clone()),
@@ -996,8 +983,6 @@ mod tests {
         .spill_output(true);
         buffer.push(batch(42, 1)).unwrap();
         let stream = buffer.finish().unwrap();
-        assert!(first.spill_arbiter.has_disk_input());
-        assert!(!second.spill_arbiter.has_disk_input());
         let victim = Arc::new(Mutex::new(MemoryReservation::new(
             Some(first.clone()),
             "victim",
@@ -1013,7 +998,6 @@ mod tests {
                 .get_row(0),
             [ScalarValue::Int64(42)]
         );
-        assert!(!first.spill_arbiter.has_disk_input());
         assert_eq!(victim.lock().bytes(), 0);
         assert_eq!(parent.reserved_bytes(), 0);
     }

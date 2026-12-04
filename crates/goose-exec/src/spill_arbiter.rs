@@ -16,8 +16,6 @@
 //! earlier registrations. Ordinary operator-local spilling does not spend this budget.
 
 use std::cmp::Reverse;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -88,16 +86,6 @@ pub(crate) struct SpillArbiter {
     consumers: Mutex<Vec<Weak<dyn SpillConsumer>>>,
     arbitration: Mutex<SpillUsage>,
     byte_limit: u64,
-    disk_inputs: AtomicUsize,
-}
-
-/// A materialized disk segment can outlive its producer and feed several readers.
-pub(crate) struct ReplayInput(Arc<SpillArbiter>);
-
-impl Drop for ReplayInput {
-    fn drop(&mut self) {
-        self.0.disk_inputs.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 /// Dropping the registration waits for any outstanding spill before the operator
@@ -124,17 +112,7 @@ impl SpillArbiter {
             consumers: Mutex::default(),
             arbitration: Mutex::default(),
             byte_limit: query_limit as u64,
-            disk_inputs: AtomicUsize::new(0),
         }
-    }
-
-    pub(crate) fn track_disk_input(self: &Arc<Self>) -> ReplayInput {
-        self.disk_inputs.fetch_add(1, Ordering::AcqRel);
-        ReplayInput(self.clone())
-    }
-
-    pub(crate) fn has_disk_input(&self) -> bool {
-        self.disk_inputs.load(Ordering::Acquire) != 0
     }
 
     pub(crate) fn register<T: SpillConsumer + 'static>(

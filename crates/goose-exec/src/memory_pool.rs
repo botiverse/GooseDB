@@ -251,11 +251,9 @@ impl MemoryReservation {
 
     /// Rank only charged bytes whose physical owner can release them. A row collector
     /// can hold externally borrowed vector buffers not represented by another pool lease.
-    pub(crate) fn reclaimable_bytes(&self, batches: Option<&[RowVector]>) -> usize {
-        let charged = self.releasable_charge();
-        batches.map_or(charged, |batches| {
-            charged.min(batches.iter().map(RowVector::exclusive_bytes).sum())
-        })
+    pub(crate) fn releasable_batch_bytes(&self, batches: &[RowVector]) -> usize {
+        self.releasable_charge()
+            .min(batches.iter().map(RowVector::exclusive_bytes).sum())
     }
 
     /// Charge returned by dropping this reservation and any slabs it alone leases.

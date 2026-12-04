@@ -422,6 +422,16 @@ enum CollectorState {
         reservation: MemoryReservation,
     },
     Spilled,
+    Failed(ExecError),
+}
+
+impl CollectorState {
+    fn check_live(&self) -> exn::Result<(), ExecError> {
+        match self {
+            Self::Failed(error) => Err(exn::Exn::new(error.clone())),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Outcome of collecting the build side through [`GraceBuildCollector`].
@@ -441,7 +451,6 @@ pub(crate) struct GraceBuildCollector {
     state: Mutex<CollectorState>,
     // Arbitration must observe the old charge released; new input may write concurrently.
     drain: Mutex<()>,
-    failure: std::sync::OnceLock<ExecError>,
     writers: GracePartitionWriters,
 }
 
@@ -453,8 +462,8 @@ impl crate::spill_arbiter::SpillConsumer for GraceBuildCollector {
                 batches,
                 reservation,
                 ..
-            } => reservation.reclaimable_bytes(Some(batches)),
-            CollectorState::Spilled => 0,
+            } => reservation.releasable_batch_bytes(batches),
+            CollectorState::Spilled | CollectorState::Failed(_) => 0,
         }
     }
     fn spill(&self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
@@ -476,7 +485,6 @@ impl GraceBuildCollector {
         Self {
             spilled: AtomicBool::new(false),
             drain: Mutex::new(()),
-            failure: Default::default(),
             state: Mutex::new(CollectorState::InMemory {
                 batches: Vec::new(),
                 seen_allocs: goose_ir::hash::TableSet::default(),
@@ -498,34 +506,29 @@ impl GraceBuildCollector {
         self
     }
 
-    fn check_live(&self) -> exn::Result<(), ExecError> {
-        match self.failure.get() {
-            Some(error) => Err(exn::Exn::new(error.clone())),
-            None => Ok(()),
-        }
-    }
-
-    fn write_batch(
+    fn write_spilled_batch(
         &self,
         batch: RowVector,
         work: Option<&mut SpillWork>,
     ) -> exn::Result<(), ExecError> {
-        self.check_live()?;
-        if let Err(error) = self.writers.write_partitions(batch, work) {
-            self.failure.get_or_init(|| (*error).clone());
+        self.state.lock().check_live()?;
+        let result = self.writers.write_partitions(batch, work);
+        let mut state = self.state.lock();
+        state.check_live()?;
+        if let Err(error) = result {
+            *state = CollectorState::Failed((*error).clone());
             return Err(error);
         }
-        self.check_live()
+        Ok(())
     }
 
     pub(crate) fn ingest_batch(&self, batch: RowVector) -> exn::Result<(), ExecError> {
-        self.check_live()?;
         let batch = batch.compact();
         if batch.num_rows == 0 {
-            return Ok(());
+            return self.state.lock().check_live();
         }
         if self.spilled.load(Ordering::Acquire) {
-            return self.write_batch(batch, None);
+            return self.write_spilled_batch(batch, None);
         }
         // Visiting nested dictionary buffers can be expensive. Collect their unique sizes
         // outside the lock; only publication and deduplication across batches must serialize.
@@ -535,9 +538,10 @@ impl GraceBuildCollector {
         allocations.dedup_by_key(|entry| entry.0);
         let mut guard = self.state.lock();
         match &mut *guard {
+            CollectorState::Failed(error) => return Err(exn::Exn::new(error.clone())),
             CollectorState::Spilled => {
                 drop(guard);
-                return self.write_batch(batch, None);
+                return self.write_spilled_batch(batch, None);
             }
             CollectorState::InMemory {
                 batches,
@@ -567,17 +571,15 @@ impl GraceBuildCollector {
         }
         drop(guard);
         self.spill_buffered(None)?;
-        self.write_batch(batch, None)
+        self.write_spilled_batch(batch, None)
     }
 
     /// Move the retained build input to its existing partition writers. Wait for any
     /// concurrent transition to finish releasing its input reservations.
     fn spill_buffered(&self, mut work: Option<&mut SpillWork>) -> exn::Result<usize, ExecError> {
-        if work.is_none() && self.spilled.load(Ordering::Acquire) {
-            return Ok(0);
-        }
         let _drain = self.drain.lock();
         let mut guard = self.state.lock();
+        guard.check_live()?;
         let CollectorState::InMemory {
             batches,
             reservation,
@@ -590,15 +592,15 @@ impl GraceBuildCollector {
         drop(guard);
         let freed = reservation.releasable_charge();
         for batch in batches {
-            self.write_batch(batch, work.as_deref_mut())?;
+            self.write_spilled_batch(batch, work.as_deref_mut())?;
         }
         drop(reservation);
         Ok(freed)
     }
 
     pub(crate) fn into_outcome(self) -> exn::Result<GraceBuildOutcome, ExecError> {
-        self.check_live()?;
         match self.state.into_inner() {
+            CollectorState::Failed(error) => Err(exn::Exn::new(error)),
             CollectorState::InMemory {
                 batches,
                 reservation,
@@ -1191,26 +1193,35 @@ mod arbitration_tests {
                     collector.spill(&mut work).unwrap_err().code
                 });
                 writing.wait();
-                let (started, entering) = std::sync::mpsc::channel();
-                let sender = &collector;
-                let make = &make;
-                let concurrent = scope.spawn(move || {
-                    started.send(()).unwrap();
-                    sender.ingest_batch(make(3))
-                });
-                entering.recv().unwrap();
+                // The forced write is paused with its partition locked. A batch for a
+                // different writer must complete before the failing write resumes.
+                let partition = |key| {
+                    partition_batch_by_exprs(
+                        &make(key),
+                        &collector.writers.key_exprs,
+                        collector.writers.seed,
+                        &mut vec![],
+                        None,
+                        collector.writers.writers.len(),
+                    )
+                    .unwrap()
+                    .iter()
+                    .position(|bucket| !bucket.is_empty())
+                    .unwrap()
+                };
+                let first = partition(1);
+                let other = (3..1024).find(|&k| partition(k) != first).unwrap();
+                let ingested = collector.ingest_batch(make(other));
                 resume.wait();
+                ingested.unwrap();
                 let expected = if cancel {
                     ErrorCode::Cancelled
                 } else {
                     ErrorCode::MemoryLimitExceeded
                 };
                 assert_eq!(worker.join().unwrap(), expected);
-                // The new batch may finish before the error is published; neither
-                // interleaving can publish an incomplete build.
-                if let Err(error) = concurrent.join().unwrap() {
-                    assert_eq!(error.code, expected);
-                }
+                let mut work = SpillWork::new(u64::MAX, &|| Ok(()));
+                assert_eq!(collector.spill(&mut work).unwrap_err().code, expected);
                 assert_eq!(collector.ingest_batch(make(4)).unwrap_err().code, expected);
             });
             let result = Arc::into_inner(collector).unwrap().into_outcome();
