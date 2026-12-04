@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 pub(crate) use flat::take_aligned;
 pub use flat::FlatVector;
+use goose_ir::hash::TableMap;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::VariantBuilder;
@@ -910,7 +911,7 @@ impl Vector {
             DataType::Utf8 => {
                 let mut out = MutableBuffer::with_capacity(total_len);
                 let mut backing = Vec::new();
-                let mut known = std::collections::HashMap::new();
+                let mut known = TableMap::default();
                 for v in vectors {
                     let FlatVector::Utf8 {
                         views,
@@ -958,7 +959,7 @@ impl Vector {
             DataType::Binary => {
                 let mut out = MutableBuffer::with_capacity(total_len);
                 let mut backing = Vec::new();
-                let mut known = std::collections::HashMap::new();
+                let mut known = TableMap::default();
                 for v in vectors {
                     let FlatVector::Binary {
                         views,
