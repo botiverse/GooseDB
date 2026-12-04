@@ -40,6 +40,7 @@ thread_local! {
 
 struct Capture {
     origin: Instant,
+    counters: Option<super::counters::Counts>,
     data: Mutex<Data>,
 }
 #[derive(Default)]
@@ -94,6 +95,7 @@ pub(crate) fn start() -> Result<(), &'static str> {
     CAPTURE
         .set(Capture {
             origin: Instant::now(),
+            counters: super::counters::read(),
             data: Mutex::default(),
         })
         .map_err(|_| "a capture is already active")?;
@@ -207,6 +209,10 @@ fn record(event: Event) {
 
 pub(crate) fn finish(dir: &Path) -> io::Result<()> {
     let capture = CAPTURE.get().expect("capture started");
+    let counters = super::counters::read()
+        .zip(capture.counters)
+        .and_then(|(end, start)| end.since(start));
+    let query_wall_ns = capture.origin.elapsed().as_nanos() as u64;
     let data = capture.data.lock().unwrap();
     let mut trace = BufWriter::new(File::create(dir.join("trace.json"))?);
     write!(trace, "{{\"displayTimeUnit\":\"ns\",\"traceEvents\":[")?;
@@ -248,7 +254,8 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
     let mut out = BufWriter::new(File::create(dir.join("profile.json"))?);
     serde_json::to_writer(
         &mut out,
-        &json!({"groups":groups,"dropped_intervals":data.dropped,
+        &json!({"query_wall_ns":query_wall_ns,"process_counters":counters,
+        "groups":groups,"dropped_intervals":data.dropped,
         "first_dropped_ns":data.first_dropped_ns}),
     )?;
     out.flush()

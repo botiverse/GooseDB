@@ -40,8 +40,10 @@ this file contains the returned rows. Open `trace.json` in Perfetto to see
 exclusive intervals on each recorded thread. The summary in `profile.json`
 uses thread CPU nanoseconds when the host provides them. A scan's cost per row
 uses emitted rows. CPU sampling covers the child process, including setup
-and output, at 199 Hz. Keep the symbol sidecar next to the compressed profile
-when sharing it.
+and output, at 199 Hz. Keep the executable with symbols available to samply;
+on macOS, also keep the symbol sidecar when present. On macOS, the capture
+reports the change in the child's instructions and cycles across query execution.
+Missing counters appear as null.
 
 ## Configuration Precedence & Sizes
 

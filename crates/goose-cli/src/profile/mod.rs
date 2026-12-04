@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Standalone local query capture. Sampling happens outside the SQL process.
+mod counters;
 mod recorder;
 use std::ffi::OsString;
 use std::fs;
