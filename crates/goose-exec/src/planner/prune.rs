@@ -105,6 +105,7 @@ pub(super) fn prune_join_outputs(
         | PhysicalPlan::EmptyRelation { .. }
         | PhysicalPlan::ExchangeSource { .. }
         | PhysicalPlan::CteRef { .. } => {}
+        PhysicalPlan::OrderedProducer { input } => prune_join_outputs(input, required, catalog),
         PhysicalPlan::Filter { input, predicate } => {
             prune_with(input, required.clone(), [&*predicate], catalog);
         }
