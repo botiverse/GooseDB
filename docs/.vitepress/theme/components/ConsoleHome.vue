@@ -6,31 +6,31 @@ const examples = [
   {
     label: 'Local Files',
     language: 'Shell',
-    code: `brisk "SELECT COUNT(*) FROM read_parquet('./events/*.parquet')"
-brisk "SELECT payload ->> 'service' AS svc, COUNT(*)
+    code: `goose "SELECT COUNT(*) FROM read_parquet('./events/*.parquet')"
+goose "SELECT payload ->> 'service' AS svc, COUNT(*)
        FROM read_json('./logs/*.jsonl') GROUP BY 1"`,
   },
   {
-    label: '.brisk Working Set',
+    label: '.goose Working Set',
     language: 'Shell',
-    code: `brisk app.brisk -c "CREATE TABLE daily_events AS
+    code: `goose app.goose -c "CREATE TABLE daily_events AS
   SELECT id, NOW() AS ts FROM range(1000) AS t(id)"
-brisk app.brisk "SELECT COUNT(*) FROM daily_events"`,
+goose app.goose "SELECT COUNT(*) FROM daily_events"`,
   },
   {
-    label: 'Briskfile',
-    language: 'Briskfile',
-    code: `# Relative paths resolve against this Briskfile's directory
+    label: 'Goosefile',
+    language: 'Goosefile',
+    code: `# Relative paths resolve against this Goosefile's directory
 use work
-mount work brisk "./app.brisk"
+mount work goose "./app.goose"
 mount raw  directory "./events" { read_only = true }`,
   },
   {
     label: 'Python',
     language: 'Python',
-    code: `import brisk
+    code: `import goose
 
-with brisk.connect() as db:
+with goose.connect() as db:
     db.sql(
         "SELECT r_name FROM sample.tpch.region WHERE r_regionkey < $k ORDER BY 1",
         params={"k": 3},
@@ -39,7 +39,7 @@ with brisk.connect() as db:
   {
     label: 'Sample TPC-H',
     language: 'Shell',
-    code: 'brisk "CALL tpch(6)"',
+    code: 'goose "CALL tpch(6)"',
   },
 ]
 
@@ -50,9 +50,9 @@ const facts = [
 ]
 
 const sections = [
-  { title: 'Guide', detail: 'Run local queries, configure Briskfile workspaces, and explore built-in sample datasets.', link: '/guide/overview' },
+  { title: 'Guide', detail: 'Run local queries, configure Goosefile workspaces, and explore built-in sample datasets.', link: '/guide/overview' },
   { title: 'SQL', detail: 'Look up types, analytical SQL queries, DDL, DML, and OPTIMIZE.', link: '/sql/data-types' },
-  { title: 'Storage', detail: 'Use .brisk containers, open formats, object caching, and external spill.', link: '/storage/brisk-format' },
+  { title: 'Storage', detail: 'Use .goose containers, open formats, object caching, and external spill.', link: '/storage/goose-format' },
   { title: 'Embed', detail: 'Embed via Python, C11 ABI, Rust, or TypeScript and Go clients.', link: '/embed/python' },
   { title: 'Cluster', detail: 'Scale stateless coordinators and workers with scoped auth and HTTP APIs.', link: '/cluster/coordinator-and-workers' },
   { title: 'Architecture', detail: 'Inspect crate boundaries, execution pipelines, and quality gates.', link: '/architecture/overview' },
@@ -98,7 +98,7 @@ async function copyExample() {
           <span class="pill">CLI · Python · Cluster</span>
         </div>
         <h1 id="home-heading">Lighter. <br />Faster. <br />Stronger.</h1>
-        <p>Query Parquet, JSONL, CSV, Iceberg, and .brisk files from one zero-dependency binary or Python package, with bounded multi-tenant isolation and stateless worker scale-out.</p>
+        <p>Query Parquet, JSONL, CSV, Iceberg, and .goose files from one zero-dependency binary or Python package, with bounded multi-tenant isolation and stateless worker scale-out.</p>
         <div class="home-actions">
           <a :href="withBase('/guide/quickstart')" class="btn btn-run">Quickstart <span aria-hidden="true">→</span></a>
           <a :href="withBase('/guide/workspace-dsl')" class="btn btn-primary">Workspace DSL</a>
@@ -111,7 +111,7 @@ async function copyExample() {
           <h2 id="examples-heading" class="card-title">Examples</h2>
           <button class="btn btn-sm" type="button" @click="copyExample">Copy</button>
         </header>
-        <div ref="tabs" class="tabs" role="tablist" aria-label="Brisk examples">
+        <div ref="tabs" class="tabs" role="tablist" aria-label="Goose examples">
           <button
             v-for="(example, index) in examples" :id="`docs-example-tab-${index}`" :key="example.label"
             type="button" class="tab-btn" :class="{ active: active === index }" role="tab"
@@ -131,7 +131,7 @@ async function copyExample() {
       </section>
     </div>
 
-    <dl class="kpi-grid" aria-label="Brisk pillars">
+    <dl class="kpi-grid" aria-label="Goose pillars">
       <div v-for="fact in facts" :key="fact.label" class="kpi-card">
         <dt class="kpi-label">{{ fact.label }}</dt>
         <dd class="kpi-val">{{ fact.value }}</dd>

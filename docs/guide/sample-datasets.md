@@ -1,6 +1,6 @@
 # Built-in Sample Datasets
 
-Brisk includes three stateless O(1)-seek sample datasets (`tpch`, `telemetry`, `market`) and 30 built-in analytical queries.
+goose includes three stateless O(1)-seek sample datasets (`tpch`, `telemetry`, `market`) and 30 built-in analytical queries.
 
 - **Defaults & bounds**: seed `0x5450_4348_3230_3236` (`6075429874681524790`), `sf = 0.01`, valid `0.0..=1_000.0` (`sf = 0` gives 0 rows).
 - **Execution**: identical results across single-thread, parallel, and worker scans, with projection pushdown, O(1) `COUNT(*)`, deadlines, and scan-byte budgets.
@@ -28,11 +28,11 @@ Brisk includes three stateless O(1)-seek sample datasets (`tpch`, `telemetry`, `
 Every session includes a read-only `sample` catalog (`sf = 0.01`; `mount sample ...` shadows it and `unmount sample` restores it), or mount custom `sf`/`seed` (always `read_only = true`; rejects `auth`, `endpoint`, `prefix`, `warehouse`):
 
 ```sh
-brisk "CALL tpch(6)"
-brisk "SELECT * FROM sample.market.trades LIMIT 5"
-brisk "CALL sample_query('telemetry', 1)"
-brisk "sample://tpch?sf=0.1" "CALL tpch(6)"
-brisk serve "sample://tpch?sf=1"
+goose "CALL tpch(6)"
+goose "SELECT * FROM sample.market.trades LIMIT 5"
+goose "CALL sample_query('telemetry', 1)"
+goose "sample://tpch?sf=0.1" "CALL tpch(6)"
+goose serve "sample://tpch?sf=1"
 ```
 
 ```hcl
@@ -54,10 +54,10 @@ SELECT symbol, venue FROM sample('market', 'instruments', sf => 0.01, seed => 42
 
 ```sql
 CALL dbgen(sf = 0.01);
-CALL dbgen(0.1, location = './demo.brisk');
+CALL dbgen(0.1, location = './demo.goose');
 CALL dbgen(0.01, tables = ('region', 'nation'), format = 'parquet', location = './out');
 CALL load_sample('telemetry', sf = 0.05, temp = true);
-CALL load_sample('market', 0.01, location = './market.brisk', overwrite = true);
+CALL load_sample('market', 0.01, location = './market.goose', overwrite = true);
 ```
 
 Both `key = value` and `key => value` accept 12 canonical options (16 keys with aliases):
@@ -71,12 +71,12 @@ Both `key = value` and `key => value` accept 12 canonical options (16 keys with 
 | `temp` | `temporary` | `FALSE` | Load session `TEMP` tables (no `location`/durable `format`) |
 | `prefix` / `suffix` | — | `""` | Identifier prefix/suffix on leaf names |
 | `tables` | `table` | all tables | Subset (`'region, nation'` or `('region', 'nation')`) |
-| `format` | — | inferred | `'temp'`/`'memory'`, `'brisk'`, `'parquet'`, `'iceberg'`, `'csv'`, `'jsonl'`, or custom format |
-| `location` | — | active default | `.brisk` file, directory, or single file |
+| `format` | — | inferred | `'temp'`/`'memory'`, `'goose'`, `'parquet'`, `'iceberg'`, `'csv'`, `'jsonl'`, or custom format |
+| `location` | — | active default | `.goose` file, directory, or single file |
 | `catalog` | `database` | active database | Target mounted catalog alias |
 | `schema` | — | active namespace | Target schema |
 
-Validates permissions, paths, and conflicts before writing (`brisk serve` rejects `temp = true` / `format = 'temp'` / `'memory'`), returning `(table_name UTF8, rows INT64, format UTF8, bytes INT64, status UTF8)`. See [Workspace DSL](/guide/workspace-dsl).
+Validates permissions, paths, and conflicts before writing (`goose serve` rejects `temp = true` / `format = 'temp'` / `'memory'`), returning `(table_name UTF8, rows INT64, format UTF8, bytes INT64, status UTF8)`. See [Workspace DSL](/guide/workspace-dsl).
 
 ## Built-In Queries
 

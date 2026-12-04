@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Propose a capability for Brisk
+about: Propose a capability for goose
 ---
 
 ## Use case

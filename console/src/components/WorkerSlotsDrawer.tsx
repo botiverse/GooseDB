@@ -177,7 +177,7 @@ export function WorkerSlotsDrawer({ worker, authEpoch, onClose }: WorkerSlotsDra
               <div>
                 <div className="mb-2 text-[12px] font-bold">Per-Tenant CPU Drivers</div>
                 <div className="overflow-hidden rounded" style={{ border: "1px solid var(--border-soft)" }}>
-                  <table className="brisk-table">
+                  <table className="goose-table">
                     <thead>
                       <tr>
                         <th>Tenant</th>
@@ -217,7 +217,7 @@ export function WorkerSlotsDrawer({ worker, authEpoch, onClose }: WorkerSlotsDra
                   Recent Slot Events ({fmtNum(events.length)})
                 </div>
                 <div className="overflow-hidden rounded" style={{ border: "1px solid var(--border-soft)" }}>
-                  <table className="brisk-table">
+                  <table className="goose-table">
                     <thead>
                       <tr>
                         <th>Seq</th>

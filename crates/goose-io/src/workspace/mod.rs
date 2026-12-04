@@ -1,0 +1,590 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Declarative workspace state shared by embedded sessions and stateless jobs.
+
+mod parser;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::mounts::MountKind;
+use crate::mounts::MountSpec;
+use crate::secrets::SecretSpec;
+use crate::secrets::SecretType;
+use crate::IoError;
+use crate::LocationPolicy;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceParseMode {
+    File,
+    Interactive,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WorkspacePosture {
+    TrustedHost,
+    RemoteUntrusted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AuthMode {
+    #[serde(rename = "secret")]
+    SecretRef {
+        name: String,
+    },
+    Passthrough,
+    OidcSts,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "WorkspaceFields")]
+pub struct WorkspaceSpec {
+    #[serde(rename = "use", default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, WorkspaceSecret>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mounts: BTreeMap<String, WorkspaceMount>,
+}
+// Deserialize the untrusted envelope before resolving any caller-specific capabilities.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WorkspaceFields {
+    #[serde(rename = "use")]
+    database: Option<String>,
+    settings: BTreeMap<String, Value>,
+    secrets: BTreeMap<String, WorkspaceSecret>,
+    mounts: BTreeMap<String, WorkspaceMount>,
+}
+
+impl TryFrom<WorkspaceFields> for WorkspaceSpec {
+    type Error = IoError;
+    fn try_from(fields: WorkspaceFields) -> Result<Self, Self::Error> {
+        let spec = Self {
+            database: fields.database,
+            settings: fields.settings,
+            secrets: fields.secrets,
+            mounts: fields.mounts,
+        };
+        spec.validate(WorkspacePosture::TrustedHost)
+            .map_err(|err| IoError::invalid_sql(err.message.clone()))?;
+        Ok(spec)
+    }
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceSecret {
+    pub kind: String,
+    #[serde(flatten)]
+    pub options: BTreeMap<String, Value>,
+}
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceMount {
+    pub kind: String,
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<AuthMode>,
+    #[serde(flatten)]
+    pub options: BTreeMap<String, Value>,
+}
+
+fn ident(s: &str) -> bool {
+    s.as_bytes()
+        .first()
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+fn check_key(key: &str) -> exn::Result<(), IoError> {
+    let k = key.to_ascii_lowercase();
+    let normalized = k
+        .strip_prefix("goose.")
+        .or_else(|| k.strip_prefix("goose_"))
+        .unwrap_or(&k);
+    if matches!(
+        normalized,
+        "threads"
+            | "num_threads"
+            | "memory_limit"
+            | "memory_limit_bytes"
+            | "scratch_dir"
+            | "cache_dir"
+            | "cache_disk"
+            | "cache_memory"
+            | "scale_out_threshold"
+    ) {
+        exn::bail!(IoError::invalid_sql(
+            "Startup resource limits must be configured at launch, not via workspace 'set'"
+        ));
+    }
+    if key != k
+        || matches!(normalized, "tenant" | "tenant_id" | "tenant_weight")
+        || !key.split('.').all(ident)
+    {
+        exn::bail!(IoError::invalid_sql(
+            "Invalid or reserved workspace setting"
+        ));
+    }
+    Ok(())
+}
+pub fn scalar_text(value: &Value) -> exn::Result<String, IoError> {
+    match value {
+        Value::String(s) => Ok(s.clone()),
+        Value::Bool(_) | Value::Number(_) => Ok(value.to_string()),
+        Value::Array(v)
+            if v.iter()
+                .all(|i| matches!(i, Value::String(_) | Value::Bool(_) | Value::Number(_))) =>
+        {
+            Ok(value.to_string())
+        }
+        _ => exn::bail!(IoError::invalid_sql("Expected a workspace scalar")),
+    }
+}
+fn options(values: &BTreeMap<String, Value>) -> exn::Result<BTreeMap<String, String>, IoError> {
+    values
+        .iter()
+        .map(|(k, v)| {
+            if v.is_array()
+                || !ident(k)
+                || k.to_ascii_lowercase() != *k
+                || matches!(
+                    k.as_str(),
+                    "type" | "kind" | "provider" | "profile" | "auth" | "uri"
+                )
+            {
+                exn::bail!(IoError::invalid_sql("Unsupported workspace property"));
+            }
+            Ok((k.clone(), scalar_text(v)?))
+        })
+        .collect()
+}
+
+impl WorkspaceSecret {
+    pub fn compile(
+        &self,
+        name: &str,
+        posture: WorkspacePosture,
+    ) -> exn::Result<SecretSpec, IoError> {
+        let mut props = options(&self.options)?;
+        props.insert("type".into(), self.kind.clone());
+        let secret = SecretSpec::new(name, props)?;
+        if posture == WorkspacePosture::RemoteUntrusted {
+            secret.confined()
+        } else {
+            Ok(secret)
+        }
+    }
+}
+impl WorkspaceMount {
+    pub fn compile(
+        &self,
+        name: &str,
+        posture: WorkspacePosture,
+        policy: &LocationPolicy,
+    ) -> exn::Result<MountSpec, IoError> {
+        let mut props = options(&self.options)?;
+        props.insert("type".into(), self.kind.clone());
+        if props.contains_key("secret") {
+            exn::bail!(IoError::invalid_sql(
+                "Use auth=secret.<name> for mount credentials"
+            ));
+        }
+        if let Some(auth) = &self.auth {
+            if matches!(auth,AuthMode::SecretRef{name} if !ident(name)|| *name != name.to_ascii_lowercase())
+            {
+                exn::bail!(IoError::invalid_sql("Invalid credential reference"));
+            }
+            if let AuthMode::SecretRef { name } = auth {
+                props.insert("secret".into(), name.clone());
+            }
+        }
+        let remote = posture == WorkspacePosture::RemoteUntrusted;
+        let confined;
+        let policy = if remote {
+            confined = LocationPolicy::confined(Vec::new());
+            &confined
+        } else {
+            policy
+        };
+        let mut delegation = BTreeMap::new();
+        let keys: &[&str] = match self.auth {
+            Some(AuthMode::Passthrough) => &[
+                "token_exchange_uri",
+                "oauth2_server_uri",
+                "scope",
+                "audience",
+                "subject_token_type",
+                "requested_token_type",
+            ],
+            Some(AuthMode::OidcSts) => &[
+                "role_arn",
+                "sts_endpoint",
+                "region",
+                "role_session_name",
+                "session_policy",
+            ],
+            _ => &[],
+        };
+        for &key in keys {
+            if let Some(value) = props.remove(key) {
+                if key.ends_with("_uri") || key == "sts_endpoint" {
+                    crate::delegation::secure_url(&value, policy.http)?;
+                }
+                delegation.insert(key.to_owned(), value);
+            }
+        }
+        let mut mount = MountSpec::new(self.uri.clone(), Some(name.to_owned()), props, policy)?
+            .with_restricted(remote);
+        if let Some(auth @ (AuthMode::Passthrough | AuthMode::OidcSts)) = &self.auth {
+            if mount.kind == MountKind::Sample
+                || (matches!(auth, AuthMode::Passthrough) && mount.kind != MountKind::IcebergRest)
+            {
+                exn::bail!(IoError::invalid_sql(
+                    "Incompatible delegated mount authentication"
+                ));
+            }
+            mount.delegation = delegation;
+            mount.delegated_auth = Some(auth.clone());
+        }
+        Ok(mount)
+    }
+}
+
+impl WorkspaceSpec {
+    pub fn parse(
+        dsl: &str,
+        mode: WorkspaceParseMode,
+        posture: WorkspacePosture,
+    ) -> exn::Result<Self, IoError> {
+        Self::parse_with_base_dir(dsl, mode, posture, None)
+    }
+
+    /// Resolve trusted Goosefile paths relative to the directory containing the file.
+    pub fn parse_with_base_dir(
+        dsl: &str,
+        mode: WorkspaceParseMode,
+        posture: WorkspacePosture,
+        base_dir: Option<&Path>,
+    ) -> exn::Result<Self, IoError> {
+        parser::parse(Self::default(), dsl, mode, posture, base_dir)
+    }
+
+    pub fn overlay_dsl(
+        &self,
+        dsl: &str,
+        mode: WorkspaceParseMode,
+        posture: WorkspacePosture,
+    ) -> exn::Result<Self, IoError> {
+        parser::parse(self.clone(), dsl, mode, posture, None)
+    }
+
+    /// Optional distributed execution preference declared by this workspace.
+    pub fn stage_execution_mode(
+        &self,
+    ) -> exn::Result<Option<goose_ir::StageExecutionMode>, IoError> {
+        self.settings
+            .get("stage_execution_mode")
+            .map(|value| {
+                value
+                    .as_str()
+                    .unwrap_or_default()
+                    .parse()
+                    .map_err(|e: goose_ir::IrError| {
+                        exn::Exn::new(IoError::invalid_sql(e.to_string()))
+                    })
+            })
+            .transpose()
+    }
+
+    pub fn validate(&self, posture: WorkspacePosture) -> exn::Result<(), IoError> {
+        if let Some(name) = &self.database {
+            if *name != name.to_ascii_lowercase()
+                || !name.split('.').all(ident)
+                || name.split('.').count() > 2
+            {
+                exn::bail!(IoError::invalid_sql(
+                    "Invalid workspace catalog or namespace"
+                ));
+            }
+        }
+        self.stage_execution_mode()?;
+        for (key, val) in &self.settings {
+            check_key(key)?;
+            scalar_text(val)?;
+        }
+        for (name, secret) in &self.secrets {
+            if !ident(name)
+                || *name != name.to_ascii_lowercase()
+                || secret.kind != secret.kind.to_ascii_lowercase()
+            {
+                exn::bail!(IoError::invalid_sql("Invalid secret identifier"));
+            }
+            secret.compile(name, posture)?;
+        }
+        for (name, mount) in &self.mounts {
+            if !ident(name)
+                || *name != name.to_ascii_lowercase()
+                || mount.kind != mount.kind.to_ascii_lowercase()
+            {
+                exn::bail!(IoError::invalid_sql("Invalid mount identifier"));
+            }
+            let compiled = mount.compile(name, posture, &LocationPolicy::default())?;
+            if let Some(secret_name) = &compiled.secret_name {
+                let secret = self.secrets.get(secret_name).ok_or_else(|| {
+                    IoError::invalid_sql(format!(
+                        "Undefined secret '{secret_name}' for mount '{name}'"
+                    ))
+                })?;
+                let kind = secret.compile(secret_name, posture)?.kind();
+                let catalog_secret = matches!(
+                    kind,
+                    SecretType::Bearer | SecretType::OAuth2 | SecretType::Iceberg
+                );
+                if (compiled.kind == MountKind::IcebergRest) != catalog_secret {
+                    exn::bail!(IoError::invalid_sql(format!(
+                        "Incompatible secret for mount '{name}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn fingerprint(&self) -> [u8; 32] {
+        *blake3::hash(&serde_json::to_vec(self).expect("workspace fields are JSON values"))
+            .as_bytes()
+    }
+
+    pub fn to_redacted_dsl(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for (name, secret) in &self.secrets {
+            writeln!(out, "secret {name} {} {{", secret.kind).unwrap();
+            for key in secret.options.keys() {
+                writeln!(out, "  {key} = \"[redacted]\"").unwrap();
+            }
+            out.push_str("}\n");
+        }
+        for (name, mount) in &self.mounts {
+            let uri = Value::String(crate::redact_uri(&mount.uri));
+            writeln!(out, "mount {name} {} {uri} {{", mount.kind).unwrap();
+            if let Some(auth) = &mount.auth {
+                let mode = match auth {
+                    AuthMode::SecretRef { name } => format!("secret.{name}"),
+                    AuthMode::Passthrough => "auth.passthrough".into(),
+                    AuthMode::OidcSts => "auth.oidc_sts".into(),
+                };
+                writeln!(out, "  auth = {mode}").unwrap();
+            }
+            for (k, v) in &mount.options {
+                let safe = if !v.is_boolean() && !v.is_number() {
+                    Value::String("[redacted]".into())
+                } else {
+                    v.clone()
+                };
+                writeln!(out, "  {k} = {safe}").unwrap();
+            }
+            out.push_str("}\n");
+        }
+        for (k, v) in &self.settings {
+            writeln!(out, "set {k} = {v}").unwrap();
+        }
+        if let Some(name) = &self.database {
+            writeln!(out, "use {name}").unwrap();
+        }
+        out
+    }
+}
+
+impl fmt::Debug for WorkspaceSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+impl fmt::Display for WorkspaceSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_redacted_dsl())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use WorkspaceParseMode::File;
+    use WorkspaceParseMode::Interactive;
+    use WorkspacePosture::RemoteUntrusted;
+    use WorkspacePosture::TrustedHost;
+
+    use super::*;
+
+    #[test]
+    fn startup_settings_require_launch_configuration() {
+        for key in [
+            "threads",
+            "num_threads",
+            "memory_limit",
+            "memory_limit_bytes",
+            "scratch_dir",
+            "cache_dir",
+            "cache_disk",
+            "cache_memory",
+            "scale_out_threshold",
+            "goose.threads",
+            "GOOSE_MEMORY_LIMIT",
+        ] {
+            let error =
+                WorkspaceSpec::parse(&format!("set {key} = 1"), File, TrustedHost).unwrap_err();
+            assert!(
+                error.message.contains("Startup resource limits"),
+                "{key}: {error}"
+            );
+        }
+        WorkspaceSpec::parse("set timezone = \"UTC\"", File, TrustedHost).unwrap();
+    }
+
+    #[test]
+    fn file_backed_secrets_resolve_from_the_trusted_workspace_directory() {
+        use crate::iceberg::rest_client::RestCatalogAuth;
+
+        let config = std::env::temp_dir().join(crate::new_run_id());
+        std::fs::create_dir(&config).unwrap();
+        std::fs::write(config.join("creds.json"), "{}").unwrap();
+        let dsl = r#"secret catalog bearer {token_file="token"}
+                     secret storage gcs {credential_path="creds.json"}"#;
+        let spec =
+            WorkspaceSpec::parse_with_base_dir(dsl, File, TrustedHost, Some(&config)).unwrap();
+        let auth = spec.secrets["catalog"]
+            .compile("catalog", TrustedHost)
+            .unwrap()
+            .rest_auth("https://catalog.example")
+            .unwrap();
+        assert!(matches!(auth, RestCatalogAuth::BearerFile(path) if path == config.join("token")));
+        let uri = "gs://example/data";
+        let credentials = spec.secrets["storage"]
+            .compile("storage", TrustedHost)
+            .unwrap()
+            .storage_credentials(uri)
+            .unwrap();
+        assert_eq!(
+            credentials.for_location_now(uri).unwrap().config["gcs.credential"],
+            "e30="
+        );
+        assert!(
+            WorkspaceSpec::parse_with_base_dir(dsl, File, RemoteUntrusted, Some(&config)).is_err()
+        );
+        std::fs::remove_dir_all(config).unwrap();
+    }
+
+    #[test]
+    fn workspace_refs_order_roundtrip_and_redaction() {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("CLIENT", "test-client")
+            .host_file("/test/credential", "unit-test-secret\r\n")
+            .build();
+        let _guard = host.enter();
+        let dsl = r#"
+        # A mount can precede its credential.
+        use lake.analytics
+        mount lake iceberg_rest "https://catalog.example.com" { auth = secret.cred }
+        secret cred oauth2 { client_id = env("CLIENT") client_secret = file("/test/credential") token_url = "https://idp.example.com/token" audience = "catalog" }
+        set enabled = [true, 12, "x"] // list
+        "#;
+        let spec = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap();
+        assert_eq!(
+            spec.secrets["cred"].options["client_secret"],
+            "unit-test-secret"
+        );
+        assert!(!format!("{spec:?}").contains("test-client"));
+        assert!(!spec.to_string().contains("unit-test-secret"));
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(json["mounts"]["lake"]["auth"]["name"], "cred");
+        let copy: WorkspaceSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(spec.fingerprint(), copy.fingerprint());
+        assert_ne!(
+            spec.fingerprint(),
+            spec.overlay_dsl("unset enabled", Interactive, TrustedHost)
+                .unwrap()
+                .fingerprint()
+        );
+        assert!(WorkspaceSpec::parse(dsl, File, RemoteUntrusted).is_err());
+        for dsl in [
+            "mount x sample \"tpch\"\nmount x sample \"market\"",
+            "unset key",
+            "unmount x",
+            "set Goose.TENANT_weight=3",
+            "mount c iceberg_rest \"https://catalog.example.com\" { auth=secret.missing }",
+        ] {
+            let error = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap_err();
+            assert!(error.message.contains("line") && error.message.contains("column"));
+        }
+        let spec = WorkspaceSpec::parse(
+            "use x.main; mount x sample \"tpch\"; mount x sample \"market\"",
+            Interactive,
+            RemoteUntrusted,
+        )
+        .unwrap();
+        assert_eq!(spec.mounts["x"].uri, "market");
+        let spec = spec
+            .overlay_dsl("unmount x", Interactive, RemoteUntrusted)
+            .unwrap();
+        assert!(spec.mounts.is_empty() && spec.database.is_none());
+    }
+    #[test]
+    fn json_envelopes_validate_before_use() {
+        for value in [
+            r#"{"use":"a.b.c"}"#,
+            r#"{"settings":{"tenant_id":42}}"#,
+            r#"{"mounts":{"Mixed":{"kind":"sample","uri":"tpch"}}}"#,
+            r#"{"mounts":{"m":{"kind":"sample","uri":"tpch","sf":[1]}}}"#,
+            r#"{"secrets":{"s":{"kind":"wrong"}}}"#,
+            r#"{"mounts":{"m":{"kind":"iceberg_rest","uri":"https://example.com","auth":{"mode":"secret","name":"unknown"}}}}"#,
+        ] {
+            assert!(serde_json::from_str::<WorkspaceSpec>(value).is_err());
+        }
+    }
+    #[test]
+    fn remote_workspace_confines_host_capabilities_and_preserves_auth_mode() {
+        for dsl in [
+            "mount work goose \"./test.goose\"", "mount dir directory \"/tmp\"",
+            "secret k s3 {auth=aws_chain()}", "secret k bearer {token_file=\"/token\"}",
+            "secret k s3 {credential_path=\"/cred\"}", "secret k bearer {token=file(\"/token\")}",
+            "mount lake iceberg_rest \"http://127.0.0.1\"",
+            "secret s s3 {endpoint=\"http://169.254.169.254\"}",
+            "secret s s3 {}; mount lake iceberg_rest \"https://catalog.example.com\" {auth=secret.s}",
+        ] {assert!(WorkspaceSpec::parse(dsl,File,RemoteUntrusted).is_err(),"{dsl}");}
+        for mode in ["passthrough", "oidc_sts"] {
+            let spec = WorkspaceSpec::parse(
+                &format!(
+                    "mount lake iceberg_rest \"https://catalog.example.com\" {{auth=auth.{mode}}}"
+                ),
+                File,
+                RemoteUntrusted,
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(&spec).unwrap()["mounts"]["lake"]["auth"]["mode"],
+                mode
+            );
+            let mount = spec.mounts["lake"]
+                .compile("lake", RemoteUntrusted, &LocationPolicy::default())
+                .unwrap();
+            assert!(mount.check_auth().is_err());
+        }
+    }
+}

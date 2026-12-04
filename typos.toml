@@ -23,9 +23,9 @@ extend-exclude = [
   "/docs/package-lock.json",
   "/console/node_modules",
   "/console/package-lock.json",
-  "/crates/brisk-control/assets/console.html",
+  "/crates/goose-control/assets/console.html",
   # Generated JWT signatures and public key coordinates.
-  "/crates/brisk-control/tests/it/auth_vectors.json",
+  "/crates/goose-control/tests/it/auth_vectors.json",
 ]
 ignore-hidden = false
 

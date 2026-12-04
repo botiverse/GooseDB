@@ -1,0 +1,449 @@
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Stateless Jobs API sessions using Python's standard HTTP stack."""
+import copy
+import html
+import http.client
+import json
+import re
+import ssl
+import time
+import uuid
+from urllib.parse import urlsplit
+
+from ._cursor import Cursor
+from ._ffi import GooseError
+from ._ipc import Reader
+from ._params import prepare
+from ._workspace import read_workspace, workspace_tokens
+
+_ARROW = "application/vnd.apache.arrow.stream"
+_DONE = {"SUCCEEDED", "FAILED", "CANCELLED"}
+_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def workspace_spec(value, *, base=None, interactive=False):
+    if value is None:
+        return None
+    spec = copy.deepcopy(base) if base is not None else {}
+    if isinstance(value, dict):
+        for key, field in copy.deepcopy(value).items():
+            if interactive and key in ("settings", "secrets", "mounts") and isinstance(field, dict):
+                spec.setdefault(key, {}).update(field)
+            else:
+                spec[key] = field
+        return spec
+    text = read_workspace(value, local=False)
+    tokens = [match.group() for match in workspace_tokens(text)]
+    tokens.reverse()
+
+    def pop():
+        if not tokens:
+            raise ValueError("Incomplete workspace declaration")
+        return tokens.pop()
+
+    def expect(token):
+        if pop() != token:
+            raise ValueError(f"Expected {token!r} in workspace")
+
+    def word(qualified=False):
+        raw = pop().lower()
+        if not all(_WORD.fullmatch(p) for p in (raw.split(".") if qualified else [raw])):
+            raise ValueError("Expected workspace identifier")
+        return raw
+
+    def scalar():
+        token = pop()
+        if token == "[":
+            out = []
+            while tokens and tokens[-1] != "]":
+                out.append(scalar())
+                if tokens and tokens[-1] != "]":
+                    expect(",")
+            expect("]")
+            return out
+        item = json.loads(token)
+        if not isinstance(item, (str, bool, int, float)):
+            raise ValueError("Expected workspace scalar")
+        return item
+
+    while tokens:
+        op = word()
+        if op == "use":
+            spec["use"] = word(True)
+        elif op == "set":
+            name = word(True)
+            expect("=")
+            spec.setdefault("settings", {})[name] = scalar()
+        elif op in ("unmount", "unset"):
+            if not interactive:
+                raise ValueError("Overlay removal is only valid interactively")
+            name = word(qualified=op == "unset")
+            group = spec.get("settings" if op == "unset" else "mounts", {})
+            if op == "unmount" and name not in group:
+                raise ValueError(f"Unknown mount {name!r}")
+            if name in group:
+                del group[name]
+                if op == "unmount" and spec.get("use", "").split(".")[0] == name:
+                    spec.pop("use")
+        elif op in ("mount", "secret"):
+            group = spec.setdefault(op + "s", {})
+            name = word()
+            if not interactive and name in group:
+                raise ValueError(f"Duplicate {op}")
+            item = {"kind": word()}
+            if op == "mount":
+                item["uri"] = scalar()
+                if not isinstance(item["uri"], str):
+                    raise ValueError("Expected a quoted mount URI")
+            if op == "secret" or (tokens and tokens[-1] == "{"):
+                expect("{")
+                while tokens and tokens[-1] != "}":
+                    key = word()
+                    if key in item:
+                        raise ValueError("Duplicate workspace property")
+                    expect("=")
+                    if op == "mount" and key == "auth":
+                        reference = word(True).split(".")
+                        if len(reference) != 2:
+                            raise ValueError("Invalid mount authentication")
+                        group_name, mode = reference
+                        if group_name == "secret":
+                            item[key] = {"mode": "secret", "name": mode}
+                        elif group_name == "auth" and mode in ("passthrough", "oidc_sts"):
+                            item[key] = {"mode": mode}
+                        else:
+                            raise ValueError("Invalid mount authentication")
+                    else:
+                        item[key] = scalar()
+                expect("}")
+            group[name] = item
+        else:
+            raise ValueError("Unknown remote workspace declaration")
+        if tokens and tokens[-1] == ";":
+            pop()
+    return spec
+
+
+class Job:
+    """A submitted SQL statement. Poll, wait for results, or request cancellation."""
+
+
+class _HttpError(GooseError):
+    def __init__(self, status, detail):
+        self.status = status
+        self.code = detail.get("error_code") if isinstance(detail, dict) else None
+        self.reason = detail.get("error") if isinstance(detail, dict) else None
+        message = f"Goose returned HTTP {status}"
+        if isinstance(self.reason, str):
+            if isinstance(self.code, str):
+                message += f" [{self.code}]"
+            message += ": " + self.reason
+        super().__init__(message)
+
+
+class _ResultBody:
+    def __init__(self, response, connection):
+        self.response, self.connection = response, connection
+        self.job_error = None
+
+    def read(self, size):
+        try:
+            data = self.response.read(size)
+            if len(data) == size or self.job_error is None:
+                return data
+        except (http.client.IncompleteRead, OSError):
+            if self.job_error is None:
+                raise
+        raise GooseError(self.job_error())
+
+    def close(self):
+        try:
+            self.response.close()
+        finally:
+            self.connection.close()
+
+
+class RemoteSession:
+    def __init__(self, uri, *, token=None, workspace=None, tenant_id=None, timeout=30,
+                 tls_ca_file=None, ssl_context=None):
+        endpoint = urlsplit(uri)
+        if (endpoint.scheme not in ("http", "https") or not endpoint.hostname or endpoint.username is not None
+                or endpoint.password is not None or endpoint.fragment or endpoint.query):
+            raise ValueError("Expected an HTTP(S) coordinator URL")
+        if tls_ca_file and ssl_context:
+            raise ValueError("Specify one TLS trust configuration")
+        self._endpoint, self._token, self.timeout = endpoint, token, timeout
+        self.tenant_id = tenant_id
+        self._tls = ssl_context or (ssl.create_default_context(cafile=tls_ca_file) if endpoint.scheme == "https" else None)
+        self._workspace = workspace_spec(workspace)
+        self._coordinator = self._last_job = None
+        self._closed = False
+
+    def __enter__(self):
+        if self._closed:
+            raise GooseError("Remote session is closed")
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        self._closed = True
+
+    def session(self, *, workspace=None, tenant_id=None):
+        with_options = copy.copy(self)
+        with_options._last_job = None
+        with_options._workspace = copy.deepcopy(self._workspace) if workspace is None else workspace_spec(workspace)
+        if tenant_id is not None:
+            with_options.tenant_id = tenant_id
+        if self._closed:
+            raise GooseError("Remote database is closed")
+        return with_options
+
+    def apply_workspace(self, workspace):
+        self._workspace = workspace_spec(workspace, base=self._workspace, interactive=True)
+
+    def mount(self, name, kind, uri, **options):
+        if not isinstance(name, str) or not _WORD.fullmatch(name):
+            raise ValueError("Invalid mount name")
+        if not isinstance(kind, str) or not _WORD.fullmatch(kind) or not isinstance(uri, str):
+            raise ValueError("Invalid mount kind or URI")
+        self.apply_workspace({"mounts": {name.lower(): {**options, "kind": kind.lower(), "uri": uri}}})
+
+    def unmount(self, name):
+        if not isinstance(name, str) or not _WORD.fullmatch(name):
+            raise ValueError("Invalid mount name")
+        self.apply_workspace("unmount " + name)
+
+    def _request(self, method, path, payload=None, *, arrow=False, coordinator=None, timeout=None):
+        ep = self._endpoint
+        limit = self.timeout if timeout is None else min(timeout, self.timeout) if self.timeout is not None else timeout
+        if ep.scheme == "https":
+            conn = http.client.HTTPSConnection(ep.hostname, ep.port, timeout=limit, context=self._tls)
+        else:
+            conn = http.client.HTTPConnection(ep.hostname, ep.port, timeout=limit)
+        headers = {"Accept": _ARROW if arrow else "application/json"}
+        if coordinator or self._coordinator:
+            headers["X-Brisk-Coordinator-Id"] = coordinator or self._coordinator
+        if self._token:
+            headers["Authorization"] = "Bearer " + self._token
+        if self.tenant_id:
+            headers["X-Brisk-Tenant"] = self.tenant_id
+        body = None
+        if payload is not None:
+            body = json.dumps(payload, allow_nan=False).encode()
+            headers["Content-Type"] = "application/json"
+        try:
+            conn.request(method, ep.path.rstrip("/") + "/api/v1/jobs" + path, body, headers)
+            response = conn.getresponse()
+            affinity = response.getheader("X-Brisk-Coordinator-Id")
+            if coordinator and affinity and affinity != coordinator:
+                response.close()
+                raise GooseError("Coordinator changed while accessing a job")
+            if affinity:
+                self._coordinator = affinity
+            if not 200 <= response.status < 300:
+                with response:
+                    try:
+                        body = response.read(65537)
+                        detail = json.loads(body) if len(body) <= 65536 else None
+                    except (ValueError, http.client.IncompleteRead):
+                        detail = None
+                    raise _HttpError(response.status, detail)
+            if arrow and response.status != 202:
+                if response.getheader("Content-Type", "").split(";")[0] != _ARROW:
+                    response.close()
+                    raise GooseError("Expected an Arrow IPC result")
+                source = _ResultBody(response, conn)
+                conn = None
+                return source
+            with response:
+                data = response.read((8 << 20) + 1)
+                if len(data) > 8 << 20:
+                    raise GooseError("Job record exceeds the size limit")
+                return json.loads(data)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def submit(self, sql, params=None, *, stage_execution_mode=None):
+        return self._submit(sql, params, stage_execution_mode, stream=False)
+
+    def _submit(self, sql, params, stage_execution_mode, *, stream):
+        if self._closed:
+            raise GooseError("Remote session is closed")
+        sql, params = prepare(sql, params, remote=True)
+        payload = {"sql": sql, "wait_ms": 0, "idempotency_key": str(uuid.uuid4())}
+        if stage_execution_mode is not None:
+            payload["stage_execution_mode"] = stage_execution_mode
+        if params is not None:
+            payload["params"] = params
+        if self._workspace is not None:
+            payload["workspace"] = self._workspace
+        if stream:
+            payload["result_mode"] = "stream_arrow"
+        try:
+            try:
+                record = self._request("POST", "", payload)
+            except _HttpError as exc:
+                # These two preflight failures occur before a job can be enqueued.
+                if (not stream or exc.status != 400 or exc.code != "invalid_sql" or
+                        exc.reason not in ("Invalid result_mode", "stream_arrow requires a single read-only statement")):
+                    raise
+                del payload["result_mode"]
+                record = self._request("POST", "", payload)
+        except KeyboardInterrupt:
+            # Submission may already have reached the coordinator. Recover its ID.
+            try:
+                RemoteJob(self, self._request("POST", "", payload)).cancel()
+            except Exception:
+                pass
+            raise
+        self._last_job = RemoteJob(self, record, stream="result_mode" in payload)
+        return self._last_job
+
+    def sql(self, sql, params=None, *, stage_execution_mode=None):
+        return self._submit(sql, params, stage_execution_mode, stream=True).result()
+
+    execute = sql
+
+    def cursor(self):
+        return Cursor(self)
+
+    def cancel(self):
+        if self._last_job:
+            self._last_job.cancel()
+
+    def progress(self):
+        return self._last_job.progress() if self._last_job else {"phase": "idle"}
+
+
+class RemoteJob(Job):
+    def __init__(self, session, record, *, stream=False):
+        self._stream = stream
+        self._session, self._record = session, record
+        self.job_id = int(record["job_id"])
+        self._coordinator = record.get("coordinator_id") or session._coordinator
+
+    def _request(self, method, suffix="", **kwargs):
+        return self._session._request(method, f"/{self.job_id}" + suffix,
+                                      coordinator=self._coordinator, **kwargs)
+
+    @property
+    def state(self):
+        return self._record["state"]
+
+    @property
+    def elapsed_ms(self):
+        submitted = self._record.get("submitted_at_ms")
+        finished = self._record.get("finished_at_ms")
+        if submitted is None:
+            return None
+        end = finished if finished is not None else time.time_ns() // 1_000_000
+        return max(0, end - submitted)
+
+    @property
+    def wall_ms(self):
+        return self._record.get("wall_ms")
+
+    @property
+    def queue_ms(self):
+        start = self._record.get("started_at_ms")
+        submitted = self._record.get("submitted_at_ms")
+        return None if start is None or submitted is None else max(0, start - submitted)
+
+    @property
+    def bytes_scanned(self):
+        return max(self._record.get("bytes_scanned", 0),
+                   self._record.get("progress", {}).get("bytes_scanned", 0))
+
+    @property
+    def profile(self):
+        return self._record.get("profile")
+
+    @property
+    def stage_execution_mode(self):
+        return self._record.get("stage_execution_mode")
+
+    def _repr_html_(self):
+        fields = (("Job", self.job_id), ("State", self.state), ("Mode", self.stage_execution_mode),
+                  ("Elapsed (ms)", self.elapsed_ms), ("Queue (ms)", self.queue_ms),
+                  ("Execution (ms)", self.wall_ms if self.state in _DONE else None),
+                  ("Scanned (bytes)", self.bytes_scanned))
+        return "<table>" + "".join(
+            f"<tr><th>{key}</th><td>{html.escape(str(value))}</td></tr>"
+            for key, value in fields if value is not None
+        ) + "</table>"
+
+    def progress(self):
+        self._record = self._request("GET")
+        return self._record["progress"]
+
+    def cancel(self):
+        self._record = self._request("DELETE")
+
+    def _interrupt(self):
+        try:
+            self.cancel()
+        except Exception:
+            pass
+
+    def wait(self, timeout=None):
+        end = None if timeout is None else time.monotonic() + timeout
+        try:
+            while self.state not in _DONE:
+                left = None if end is None else end - time.monotonic()
+                if left is not None and left <= 0:
+                    raise TimeoutError("Timed out waiting for the job")
+                # Leave room for HTTP overhead within both the socket and caller deadlines.
+                budget = min(x for x in (left, self._session.timeout, 10) if x is not None)
+                wait_ms = max(0, int(budget * 500))
+                self._record = self._request("GET", f"?wait_ms={wait_ms}", timeout=left)
+        except KeyboardInterrupt:
+            self._interrupt()
+            raise
+        return self
+
+    def _stream_failure(self):
+        try:
+            self._record = self._request("GET", timeout=1)
+        except (GooseError, OSError, http.client.HTTPException):
+            pass
+        detail = self._record.get("error")
+        if detail:
+            code = self._record.get("error_code")
+            return f"[{code}] {detail}" if code else detail
+        return "Arrow IPC result stream ended before completion"
+
+    def result(self):
+        if not self._stream:
+            self.wait()
+        try:
+            wait_ms = int(500 * min(x for x in (self._session.timeout, 10) if x is not None))
+            suffix = f"/results?wait_ms={wait_ms}" if self._stream else "/results"
+            while self.state not in ("FAILED", "CANCELLED"):
+                source = self._request("GET", suffix, arrow=True)
+                if not isinstance(source, dict):
+                    if self._stream:
+                        source.job_error = self._stream_failure
+                    return Reader(source, self._interrupt).result()
+                if not self._stream or source.get("job_id") != self._record["job_id"] or "state" not in source:
+                    raise GooseError("Unexpected response while opening an Arrow result")
+                self._record = source
+            raise GooseError(self._record.get("error") or self.state)
+        except KeyboardInterrupt:
+            self._interrupt()
+            raise

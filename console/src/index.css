@@ -1,11 +1,11 @@
 @import "tailwindcss";
 
 /* ============================================================================
- * Brisk Console — Modernized Neo-Brutalism Design System (100% Offline)
+ * Goose Console — Modernized Neo-Brutalism Design System (100% Offline)
  *
  * Architectural Neo-Brutalism:
  *  - Macro containers, primary buttons, segmented controls & modals carry
- *    Brisk's crisp ink borders (--border) and tactile hard-offset shadows.
+ *    Goose's crisp ink borders (--border) and tactile hard-offset shadows.
  *  - Inside cards, tables, trees & IDE chrome use refined soft hairlines
  *    (--border-soft) and clean high-contrast flat pills so dense telemetry
  *    stays airy, scannable, and clutter-free.
@@ -688,13 +688,13 @@ html, body, #root {
 }
 
 /* Tables (Clean Soft Hairlines Inside Cards) */
-.brisk-table {
+.goose-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 12.5px;
 }
 
-.brisk-table th {
+.goose-table th {
   text-align: left;
   font-family: var(--font-mono);
   font-size: 10.5px;
@@ -711,24 +711,24 @@ html, body, #root {
   white-space: nowrap;
 }
 
-.brisk-table th.num { text-align: right; }
+.goose-table th.num { text-align: right; }
 
-.brisk-table td {
+.goose-table td {
   padding: 8px 13px;
   border-bottom: 1px solid var(--border-faint);
   color: var(--ink-2);
   vertical-align: middle;
 }
 
-.brisk-table tbody tr:hover {
+.goose-table tbody tr:hover {
   background: var(--surface-subtle);
 }
 
-.brisk-table tbody tr.selected {
+.goose-table tbody tr.selected {
   background: var(--accent-soft);
 }
 
-.brisk-table tbody tr:last-child td {
+.goose-table tbody tr:last-child td {
   border-bottom: none;
 }
 

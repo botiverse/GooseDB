@@ -1,0 +1,628 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+mod aggregate;
+mod display;
+mod join;
+mod order;
+mod physical;
+mod prune;
+use aggregate::plan_distinct;
+pub use physical::PhysicalCteDef;
+pub use physical::PhysicalPlan;
+use prune::prune_join_outputs;
+pub(crate) mod build_side;
+mod eager;
+pub use build_side::BuildSide;
+pub use build_side::LeftBuild;
+pub use build_side::WitnessSpec;
+pub(crate) mod properties;
+pub(crate) use properties::hash_partitioning;
+use properties::Delivered;
+use properties::Required;
+pub(crate) mod cardinality;
+mod size;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::fmt::Display;
+use std::sync::Arc;
+
+use goose_ir::col;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::next_column_id;
+use goose_ir::properties::OrderKey;
+use goose_ir::split_conjunction;
+use goose_ir::AsofJoinType;
+use goose_ir::AsofMatchOp;
+use goose_ir::ColumnKey;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::Partitioning;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_ir::SinkFormat;
+use goose_ir::SinkSpec;
+use goose_ir::SortExpr;
+use goose_ir::TableScanSpec;
+use goose_vector::TableSource;
+pub use size::FanoutEstimate;
+
+use crate::config::ExecutionConfig;
+use crate::error::ExecError;
+use crate::operators::hash_agg::AggSpec;
+use crate::operators::hash_agg::HashAggMode;
+
+fn join_display<T: Display>(items: &[T]) -> String {
+    items
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn all_field_keys(schema: &Schema) -> HashSet<ColumnKey> {
+    schema.fields.iter().map(Field::key).collect()
+}
+
+fn default_key_positions(default_groups: &[Vec<ScalarValue>], positions: &[usize]) -> Vec<usize> {
+    if default_groups.is_empty() {
+        Vec::new()
+    } else {
+        positions.to_vec()
+    }
+}
+
+pub(crate) fn wrap_single_exchange(plan: PhysicalPlan, num_workers: usize) -> PhysicalPlan {
+    Required::partition(Partitioning::Single, num_workers, false).enforce(plan)
+}
+
+pub struct PhysicalPlanner<'a> {
+    pub config: &'a ExecutionConfig,
+    pub catalog: &'a HashMap<String, Arc<dyn TableSource>>,
+    pub stats: Option<&'a dyn goose_ir::StatisticsProvider>,
+}
+
+impl<'a> PhysicalPlanner<'a> {
+    pub fn new(
+        config: &'a ExecutionConfig,
+        catalog: &'a HashMap<String, Arc<dyn TableSource>>,
+    ) -> Self {
+        Self::new_with_stats(config, catalog, None)
+    }
+
+    pub fn new_with_stats(
+        config: &'a ExecutionConfig,
+        catalog: &'a HashMap<String, Arc<dyn TableSource>>,
+        stats: Option<&'a dyn goose_ir::StatisticsProvider>,
+    ) -> Self {
+        Self {
+            config,
+            catalog,
+            stats,
+        }
+    }
+
+    pub fn plan(&self, logical: &LogicalPlan) -> exn::Result<PhysicalPlan, ExecError> {
+        self.plan_for_workers(logical, 1)
+    }
+
+    /// Plan exchange boundaries for the requested pool width, including workers still joining.
+    pub fn plan_for_workers(
+        &self,
+        logical: &LogicalPlan,
+        target_workers: usize,
+    ) -> exn::Result<PhysicalPlan, ExecError> {
+        Ok(self.plan_with_choices(logical, target_workers, false)?.0)
+    }
+
+    /// Explain the alternatives considered by the same search used for execution.
+    pub fn explain_for_workers(
+        &self,
+        logical: &LogicalPlan,
+        target_workers: usize,
+    ) -> exn::Result<String, ExecError> {
+        let (physical, choices) = self.plan_with_choices(logical, target_workers, true)?;
+        Ok(Self::display_choices(&physical, &choices))
+    }
+
+    /// Format the plan and its optional optimizer cost trace without replanning.
+    pub fn display_choices(physical: &PhysicalPlan, choices: &[String]) -> String {
+        let mut tree = physical.display_tree();
+        if !choices.is_empty() {
+            tree.push_str("\n== Physical alternatives ==\n");
+            tree.push_str(&choices.join("\n"));
+        }
+        tree
+    }
+
+    /// Plan the query and optionally retain the physical search trace.
+    pub fn plan_with_choices(
+        &self,
+        logical: &LogicalPlan,
+        target_workers: usize,
+        trace: bool,
+    ) -> exn::Result<(PhysicalPlan, Vec<String>), ExecError> {
+        let mut grouping = false;
+        let mut window = false;
+        let subquery = logical.any_expr(&mut |expr| match expr {
+            Expr::OuterColumn { .. }
+            | Expr::Exists { .. }
+            | Expr::InSubquery { .. }
+            | Expr::ScalarSubquery(_) => true,
+            _ => {
+                grouping |= matches!(expr, Expr::Grouping(_));
+                window |= matches!(expr, Expr::WindowFunction(_));
+                false
+            }
+        });
+        let error = if subquery {
+            Some("Subqueries must be decorrelated before physical planning")
+        } else if grouping {
+            Some("GROUPING must be lowered before planning")
+        } else if window {
+            Some("Window functions must be lifted before physical planning")
+        } else {
+            None
+        };
+        if let Some(message) = error {
+            return Err(exn::Exn::new(ExecError::internal(message)));
+        }
+        let num_workers = self.config.planning_workers(target_workers);
+        let mut sizes = size::PlanSizer::new_with_stats(self.catalog, self.stats);
+        sizes.search.trace = trace.then(Vec::new);
+        let mut phys = self.plan_node(logical, num_workers, &mut sizes)?;
+        let root_req = all_field_keys(&phys.schema());
+        prune_join_outputs(&mut phys, &root_req, self.catalog);
+        build_side::prepare(&mut phys, self.catalog);
+        Ok((phys, sizes.search.trace.unwrap_or_default()))
+    }
+
+    fn plan_node(
+        &self,
+        logical: &LogicalPlan,
+        num_workers: usize,
+        sizes: &mut size::PlanSizer,
+    ) -> exn::Result<PhysicalPlan, ExecError> {
+        self.plan_with_preference(logical, num_workers, sizes, &[])
+    }
+
+    fn plan_with_preference(
+        &self,
+        logical: &LogicalPlan,
+        num_workers: usize,
+        sizes: &mut size::PlanSizer,
+        preferred: &[Expr],
+    ) -> exn::Result<PhysicalPlan, ExecError> {
+        match logical {
+            LogicalPlan::TableScan(spec) => Ok(PhysicalPlan::Scan { spec: spec.clone() }),
+            LogicalPlan::Values { schema, rows } => Ok(PhysicalPlan::Values {
+                schema: schema.clone(),
+                rows: rows.clone(),
+            }),
+            LogicalPlan::EmptyRelation {
+                produce_one_row,
+                schema,
+            } => Ok(PhysicalPlan::EmptyRelation {
+                produce_one_row: *produce_one_row,
+                schema: schema.clone(),
+            }),
+            LogicalPlan::Unnest {
+                outer_on,
+                input,
+                exprs,
+                fields,
+            } => {
+                let input_schema = input.schema();
+                let preferred = remap_preference(preferred, &input_schema, |i| {
+                    Some(col_ref(input_schema.field(i)))
+                });
+                let input = self.plan_with_preference(input, num_workers, sizes, &preferred)?;
+                goose_ir::plan::validate_unnest(&input.schema(), exprs, fields, outer_on.as_ref())
+                    .map_err(ExecError::from)?;
+                Ok(PhysicalPlan::Unnest {
+                    outer_on: outer_on.clone(),
+                    input: Box::new(input),
+                    exprs: exprs.clone(),
+                    fields: fields.clone(),
+                })
+            }
+            LogicalPlan::Expand {
+                input,
+                projections,
+                schema,
+            } => {
+                let input = self.plan_node(input, num_workers, sizes)?;
+                goose_ir::plan::validate_expand_schema(&input.schema(), projections, schema)
+                    .map_err(ExecError::from)?;
+                Ok(PhysicalPlan::Expand {
+                    input: Box::new(input),
+                    projections: projections.clone(),
+                    schema: schema.clone(),
+                })
+            }
+            LogicalPlan::Window {
+                input,
+                window_exprs,
+                partition_limit,
+                schema,
+            } => {
+                let first = window_exprs
+                    .first()
+                    .ok_or_else(|| ExecError::internal("Empty window stage"))?;
+                let mut child =
+                    self.plan_with_preference(input, num_workers, sizes, &first.partition_by)?;
+                if num_workers > 1 {
+                    let partitioning = if first.partition_by.is_empty() {
+                        Partitioning::Single
+                    } else {
+                        Partitioning::Hash(first.partition_by.clone(), num_workers)
+                    };
+                    child = Required::partition(partitioning, num_workers, true).enforce(child);
+                }
+                let child_schema = child.schema();
+                let mut phys_schema = goose_ir::WindowExpr::stage_schema(
+                    window_exprs,
+                    *partition_limit,
+                    &child_schema,
+                )
+                .map_err(ExecError::from)?;
+                let base_len = child_schema.len();
+                let orig_win_start = schema.len().saturating_sub(window_exprs.len());
+                for (pf, orig_f) in phys_schema.fields[base_len..]
+                    .iter_mut()
+                    .zip(&schema.fields[orig_win_start..])
+                {
+                    pf.id = orig_f.id;
+                }
+                Ok(PhysicalPlan::Window {
+                    input: Box::new(child),
+                    window_exprs: window_exprs.clone(),
+                    partition_limit: *partition_limit,
+                    schema: phys_schema,
+                })
+            }
+            LogicalPlan::WithCtes { ctes, body } => sizes.in_cte_scope(ctes, |sizes| {
+                let mut phys_ctes = Vec::with_capacity(ctes.len());
+                for cte in ctes {
+                    let plan = self.plan_node(&cte.plan, num_workers, sizes)?;
+                    sizes.record_cte(cte.id, &cte.plan);
+                    sizes.record_cte_partitioning(cte.id, hash_partitioning(&plan));
+                    phys_ctes.push(PhysicalCteDef { id: cte.id, plan });
+                }
+                let body = self.plan_with_preference(body, num_workers, sizes, preferred)?;
+                Ok(PhysicalPlan::WithCtes {
+                    ctes: phys_ctes,
+                    body: Box::new(body),
+                })
+            }),
+            LogicalPlan::CteRef { id, schema } => Ok(PhysicalPlan::CteRef {
+                id: *id,
+                schema: schema.clone(),
+                partitioning: sizes.cte_partitioning(*id),
+            }),
+            LogicalPlan::SubqueryAlias {
+                input,
+                alias,
+                schema,
+            } => {
+                let qualified = schema.with_qualifier(alias);
+                let child = input.schema();
+                let mapped =
+                    remap_preference(preferred, &qualified, |i| Some(col(&child.field(i).name)));
+                self.plan_with_preference(input, num_workers, sizes, &mapped)
+            }
+            LogicalPlan::Filter { input, predicate } => {
+                let inp = self.plan_with_preference(input, num_workers, sizes, preferred)?;
+                Ok(self.push_filter_into_scan(inp, predicate))
+            }
+            LogicalPlan::Project {
+                input,
+                exprs,
+                schema,
+            } => {
+                let mapped = remap_preference(preferred, schema, |i| {
+                    let expr = match &exprs[i] {
+                        Expr::Alias { expr, .. } => expr.as_ref(),
+                        other => other,
+                    };
+                    matches!(expr, Expr::Column { .. }).then(|| expr.clone())
+                });
+                let inp = self.plan_with_preference(input, num_workers, sizes, &mapped)?;
+                Ok(PhysicalPlan::Project {
+                    input: Box::new(inp),
+                    exprs: exprs.clone(),
+                    schema: schema.clone(),
+                })
+            }
+            LogicalPlan::Aggregate {
+                default_groups,
+                input,
+                group_exprs,
+                aggr_exprs,
+                schema,
+            } => self.plan_aggregate(
+                input,
+                group_exprs,
+                aggr_exprs,
+                default_groups,
+                schema,
+                num_workers,
+                sizes,
+                preferred,
+            ),
+            LogicalPlan::Join {
+                left,
+                right,
+                join_type,
+                on,
+                filter,
+                schema,
+            } => self.plan_join(
+                left,
+                right,
+                *join_type,
+                on,
+                filter,
+                schema,
+                num_workers,
+                sizes,
+            ),
+            asof @ LogicalPlan::AsofJoin { .. } => self.plan_asof_join(asof, num_workers, sizes),
+            LogicalPlan::Sort { input, exprs } | LogicalPlan::TopN { input, exprs, .. } => {
+                let fetch = match logical {
+                    LogicalPlan::TopN { fetch, .. } => Some(*fetch),
+                    _ => None,
+                };
+                let required = Required::ordered(exprs, num_workers);
+                if let Some(winner) = sizes.search.cached(logical, &required) {
+                    return Ok(winner);
+                }
+                let child = self.plan_node(input, num_workers, sizes)?;
+                let search = sizes.search.reserve(&required);
+                let result = match fetch {
+                    None => required.enforce(child),
+                    Some(k) => self.plan_ordered_limit(
+                        child,
+                        input,
+                        &required,
+                        k,
+                        num_workers,
+                        sizes,
+                        search,
+                    ),
+                };
+                if search {
+                    sizes.search.remember(logical, required, &result);
+                }
+                Ok(result)
+            }
+            LogicalPlan::Limit { input, skip, fetch } => {
+                let mut inp = self.plan_node(input, num_workers, sizes)?;
+                if num_workers > 1 {
+                    let local_lim = PhysicalPlan::Limit {
+                        input: Box::new(inp),
+                        skip: 0,
+                        fetch: fetch.map(|f| skip.saturating_add(f)),
+                    };
+                    inp = Required::partition(Partitioning::Single, num_workers, false)
+                        .enforce(local_lim);
+                }
+                // An inner prefix also bounds the outer page. Pass the combined
+                // range directly to the sort so it can skip rows during merge.
+                if let PhysicalPlan::Limit {
+                    input,
+                    skip: 0,
+                    fetch: Some(prefix),
+                } = inp
+                {
+                    let remaining = prefix.saturating_sub(*skip);
+                    return Ok(PhysicalPlan::Limit {
+                        input,
+                        skip: *skip,
+                        fetch: Some(fetch.map_or(remaining, |n| remaining.min(n))),
+                    });
+                }
+                Ok(PhysicalPlan::Limit {
+                    input: Box::new(inp),
+                    skip: *skip,
+                    fetch: *fetch,
+                })
+            }
+            LogicalPlan::Distinct { input } => {
+                let mut input = self.plan_node(input, num_workers, sizes)?;
+                if let Some(pushed) = eager::plan_distinct(&input, self.catalog, self.stats)? {
+                    input = pushed;
+                }
+                Ok(plan_distinct(input, num_workers))
+            }
+            LogicalPlan::SetOperation {
+                inputs,
+                op,
+                all,
+                schema,
+            } => {
+                let mut children = inputs
+                    .iter()
+                    .map(|c| self.plan_node(c, num_workers, sizes))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if num_workers > 1 {
+                    children = properties::align_set(children, num_workers);
+                }
+                Ok(PhysicalPlan::SetOperation {
+                    inputs: children,
+                    op: *op,
+                    all: *all,
+                    schema: schema.clone(),
+                })
+            }
+            LogicalPlan::Union {
+                inputs,
+                all,
+                schema,
+            } => {
+                let phys_inputs: Vec<PhysicalPlan> = inputs
+                    .iter()
+                    .map(|i| self.plan_node(i, num_workers, sizes))
+                    .collect::<Result<_, _>>()?;
+                let u = PhysicalPlan::Union {
+                    inputs: phys_inputs,
+                    schema: schema.clone(),
+                };
+                if *all {
+                    Ok(u)
+                } else {
+                    Ok(plan_distinct(u, num_workers))
+                }
+            }
+            LogicalPlan::Sink { input, spec } => {
+                let mut inp = self.plan_node(input, num_workers, sizes)?;
+                if spec.is_single_file_target() {
+                    inp = wrap_single_exchange(inp, num_workers);
+                }
+                Ok(PhysicalPlan::Sink {
+                    input: Box::new(inp),
+                    spec: spec.clone(),
+                })
+            }
+        }
+    }
+
+    fn push_filter_into_scan(&self, inp: PhysicalPlan, predicate: &Expr) -> PhysicalPlan {
+        let PhysicalPlan::Scan { mut spec } = inp else {
+            return PhysicalPlan::Filter {
+                input: Box::new(inp),
+                predicate: predicate.clone(),
+            };
+        };
+        let Some(ts) = self.catalog.get(&spec.table_name) else {
+            return PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Scan { spec }),
+                predicate: predicate.clone(),
+            };
+        };
+        let mut residual = Vec::new();
+        let mut stripped_any = false;
+        for c in split_conjunction(predicate.clone()) {
+            if ts.supports_exact_filter(&c) {
+                if !spec.filters.contains(&c) {
+                    spec.filters.push(c);
+                }
+                stripped_any = true;
+            } else {
+                residual.push(c);
+            }
+        }
+        if !stripped_any {
+            return PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Scan { spec }),
+                predicate: predicate.clone(),
+            };
+        }
+        let scan_node = PhysicalPlan::Scan { spec };
+        match combine_conjunction(residual) {
+            Some(rem) => PhysicalPlan::Filter {
+                input: Box::new(scan_node),
+                predicate: rem,
+            },
+            None => scan_node,
+        }
+    }
+}
+
+// A pass-through project or relation alias may rename a window partition key.
+fn remap_preference(
+    preferred: &[Expr],
+    output: &Schema,
+    source: impl Fn(usize) -> Option<Expr>,
+) -> Vec<Expr> {
+    preferred
+        .iter()
+        .map(|key| {
+            goose_ir::transform_expr_up(key.clone(), &mut |node| {
+                if let Expr::Column {
+                    id,
+                    qualifier,
+                    name,
+                    ..
+                } = &node
+                {
+                    let expr = output
+                        .resolve_column(*id, qualifier.as_deref(), name)
+                        .and_then(&source)
+                        .ok_or_else(|| {
+                            goose_ir::IrError::InvalidPlan(
+                                "Partition column is computed or missing".into(),
+                            )
+                        })?;
+                    return Ok(goose_ir::Transformed::yes(expr));
+                }
+                Ok(goose_ir::Transformed::no(node))
+            })
+            .map(|v| v.data)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_default()
+}
+
+fn partition_keys(group_keys: &[Expr], positions: &[usize]) -> Vec<Expr> {
+    if positions.is_empty() {
+        group_keys.to_vec()
+    } else {
+        positions.iter().map(|&i| group_keys[i].clone()).collect()
+    }
+}
+
+/// Estimate projected scan work, including columns needed only to evaluate filters.
+pub fn estimate_scan_work(
+    spec: &TableScanSpec,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+) -> u64 {
+    estimate_scan_work_with_stats(spec, catalog, None)
+}
+
+pub fn estimate_scan_work_with_stats(
+    spec: &TableScanSpec,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+    stats: Option<&dyn goose_ir::StatisticsProvider>,
+) -> u64 {
+    let mut spec = spec.clone();
+    if let Some(cols) = &mut spec.projection {
+        let mut refs = HashSet::new();
+        for f in &spec.filters {
+            f.referenced_columns(&mut refs);
+        }
+        cols.extend(refs.iter().filter_map(|name| spec.schema.index_of(name)));
+        cols.sort_unstable();
+        cols.dedup();
+    }
+    let output_work = size::PlanSizer::new_with_stats(catalog, stats)
+        .scan(&spec, &spec.filters)
+        .est_bytes;
+    // A highly selective row predicate can still require every storage group. A pushed
+    // LIMIT, on the other hand, may stop the scan before all candidate groups are read.
+    if spec.limit.is_some() {
+        return output_work;
+    }
+    let input_bytes = catalog.get(&spec.table_name).and_then(|source| {
+        source.estimated_scan_input_bytes(spec.projection.as_deref(), &spec.filters)
+    });
+    output_work.max(input_bytes.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests;

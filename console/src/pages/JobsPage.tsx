@@ -113,7 +113,7 @@ export function JobsPage({
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `brisk-job-${jobId}.${format}`;
+      a.download = `goose-job-${jobId}.${format}`;
       a.click();
       URL.revokeObjectURL(url);
       onToast(`Exported job #${jobId} as ${format.toUpperCase()}`);
@@ -155,7 +155,7 @@ export function JobsPage({
         {/* Queue Table Container */}
         <div className="nb-card">
           <div className="nb-scroll-body max-h-[300px]">
-            <table className="brisk-table">
+            <table className="goose-table">
               <thead>
                 <tr>
                   <th>ID</th>
@@ -299,7 +299,7 @@ export function JobsPage({
                     <div className="mb-2 text-[12.5px] font-bold">Fragment Attempts &amp; Lineage</div>
                     {activeJob.progress?.fragment_attempts && activeJob.progress.fragment_attempts.length > 0 ? (
                       <div className="overflow-x-auto rounded" style={{ border: "1px solid var(--border-soft)" }}>
-                        <table className="brisk-table">
+                        <table className="goose-table">
                           <thead>
                             <tr>
                               <th>Stage</th>
@@ -410,7 +410,7 @@ export function JobsPage({
 
                   {previewData && (
                     <div className="overflow-x-auto rounded" style={{ border: "1px solid var(--border-soft)" }}>
-                      <table className="brisk-table">
+                      <table className="goose-table">
                         <thead>
                           <tr>
                             {activeJob.schema.map((c, idx) => (

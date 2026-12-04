@@ -1,0 +1,1546 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Apache OpenDAL backed [`ObjectStore`] supporting S3, GCS, Azure Blob, HTTP(S), and local
+//! filesystem URIs, with shared `reqwest` HTTP transport, timeouts, retries, and vended
+//! [`StorageCredentials`].
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use bytes::Bytes;
+use goose_ir::ErrorCode;
+use opendal::layers::RetryLayer;
+use opendal::layers::TimeoutLayer;
+use opendal::HttpTransporter;
+use opendal::Metadata;
+use opendal::OperationContext;
+use opendal::Operator;
+use opendal_http_transport_reqwest::ReqwestTransport;
+use reqwest::header::HeaderMap;
+use reqwest::Client;
+use reqwest::StatusCode;
+
+use crate::caching::wrap_with_process_cache;
+use crate::caching::LocalFileStore;
+use crate::credentials::ScopedGrant;
+use crate::credentials::StorageCredentials;
+use crate::error::IoError;
+use crate::object_store::before_deadline;
+use crate::object_store::io_deadline;
+use crate::object_store::validate_range_len;
+use crate::object_store::BoxFuture;
+use crate::object_store::ByteRange;
+use crate::object_store::ObjectReadMetadata;
+use crate::object_store::ObjectStore;
+use crate::object_store::ObjectStoreMetrics;
+
+mod http_range;
+#[cfg(test)]
+mod tests;
+mod transport;
+mod uri;
+
+pub use uri::canonicalize_remote_uri;
+pub use uri::child_uri;
+pub(crate) use uri::http_request_error;
+pub use uri::is_local_location;
+pub use uri::is_remote_uri;
+pub use uri::local_path_from_location;
+use uri::map_http_status_error;
+pub use uri::map_opendal_error;
+use uri::parse_location;
+pub(crate) use uri::percent_encode_uri_path;
+pub use uri::redact_uri;
+pub use uri::redact_uri_in_text;
+use uri::remote_uri_from_key;
+use uri::transient_direct_status;
+use uri::ParsedLocation;
+use uri::ParsedScheme;
+
+const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CACHED_OPERATORS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OperatorCacheKey {
+    scheme: ParsedScheme,
+    cred_fingerprint: u64,
+}
+
+enum InvalidateCacheLease<'a> {
+    Object(&'a str),
+    Prefix(&'a str),
+}
+
+impl Drop for InvalidateCacheLease<'_> {
+    fn drop(&mut self) {
+        match self {
+            Self::Object(key) => crate::caching::invalidate_process_cache_version(key),
+            Self::Prefix(key) => crate::caching::invalidate_process_cache_version_prefix(key),
+        }
+    }
+}
+
+enum ResolvedTarget {
+    OpenDal(
+        Operator,
+        ParsedLocation,
+        Option<Arc<std::sync::atomic::AtomicBool>>,
+    ),
+    HttpDirect(String),
+}
+
+pub(crate) async fn send_admitted<
+    G,
+    F: std::future::Future<Output = exn::Result<G, IoError>> + Send,
+>(
+    request: reqwest::RequestBuilder,
+    context: &str,
+    retry: bool,
+    transient_status: impl Fn(StatusCode) -> bool,
+    admit: impl Fn() -> F,
+) -> exn::Result<(reqwest::Response, G), IoError> {
+    before_deadline(io_deadline(), async {
+        let mut request = Some(request);
+        let retries = if retry { 2 } else { 0 };
+        for attempt in 0..=retries {
+            let next = if attempt < retries {
+                request.as_ref().and_then(|r| r.try_clone())
+            } else {
+                None
+            };
+            let next =
+                next.unwrap_or_else(|| request.take().expect("last attempt consumes request"));
+            let permit = admit().await?;
+            let delay = match next.send().await {
+                Ok(response) if request.is_some() && transient_status(response.status()) => {
+                    let hint = transport::retry_after(response.headers());
+                    if hint
+                        .zip(io_deadline().remaining_ms())
+                        .is_some_and(|(d, ms)| d >= Duration::from_millis(ms))
+                    {
+                        exn::bail!(IoError::new(
+                            ErrorCode::Cancelled,
+                            "Retry-After exceeds the storage deadline"
+                        ));
+                    }
+                    if hint.is_some_and(|d| {
+                        io_deadline().remaining_ms().is_none() && d > DEFAULT_OP_TIMEOUT
+                            || tokio::time::Instant::now().checked_add(d).is_none()
+                    }) {
+                        return Ok((response, permit));
+                    }
+                    hint.unwrap_or_default()
+                }
+                Ok(response) => return Ok((response, permit)),
+                Err(error) => {
+                    let transient = error.is_timeout() || error.is_connect();
+                    let error = http_request_error(error, context);
+                    if request.is_none() || !transient || error.code != ErrorCode::Transport {
+                        return Err(error.into());
+                    }
+                    Duration::ZERO
+                }
+            };
+            drop(permit);
+            let jitter = u64::from(
+                goose_ir::GlobalContext::current()
+                    .now_system_time()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos(),
+            ) % 101;
+            tokio::time::sleep(delay.max(Duration::from_millis((100 + jitter) << attempt))).await;
+        }
+        unreachable!("final attempt returns its response or error")
+    })
+    .await
+}
+
+// Fields drop in declaration order on retry, cancellation and normal completion.
+struct DirectReadPermit<'a> {
+    _inflight: crate::object_store::InflightGuard<&'a ObjectStoreMetrics>,
+    permit: crate::io_scheduler::ObjectIoPermit,
+}
+
+async fn read_direct_body(
+    mut response: reqwest::Response,
+    permit: &mut crate::io_scheduler::ObjectIoPermit,
+    range: Option<(u64, u64)>,
+    context: &str,
+) -> exn::Result<Bytes, IoError> {
+    const MAX_IGNORED_RANGE: u64 = 32 * 1024 * 1024;
+    let (skip, limit, exact) = match range {
+        None if response.status() == StatusCode::OK => (0, usize::MAX, false),
+        None => exn::bail!(IoError::transport(format!(
+            "{context}: expected a complete object"
+        ))),
+        Some((start, end)) if response.status() == StatusCode::PARTIAL_CONTENT => {
+            http_range::RangeReply::parse(response.headers())?.require_span(start, end)?;
+            (0, (end - start) as usize, true)
+        }
+        Some((start, end))
+            if response.status() == StatusCode::OK
+                && end <= MAX_IGNORED_RANGE
+                && !response
+                    .content_length()
+                    .is_some_and(|len| len < end || len > MAX_IGNORED_RANGE) =>
+        {
+            (start as usize, end as usize, false)
+        }
+        Some(_) => exn::bail!(IoError::transport(format!(
+            "{context}: unexpected status or size for byte-range response"
+        ))),
+    };
+    let mut body = Vec::new();
+    let mut consumed = 0usize;
+    while exact || consumed < limit {
+        let chunk = before_deadline(io_deadline(), async {
+            tokio::time::timeout(DEFAULT_IO_TIMEOUT, response.chunk())
+                .await
+                .map_err(|_| IoError::transport(format!("{context}: HTTP body timed out")))?
+                .map_err(|error| http_request_error(error, context).into())
+        })
+        .await?;
+        let Some(chunk) = chunk else { break };
+        permit.transferred((consumed as u64).saturating_add(chunk.len() as u64));
+        if exact && chunk.len() > limit - consumed {
+            exn::bail!(IoError::transport(format!(
+                "{context}: oversized byte-range response"
+            )));
+        }
+        let take = chunk.len().min(limit - consumed);
+        let discard = skip.saturating_sub(consumed).min(take);
+        body.extend_from_slice(&chunk[discard..take]);
+        consumed += take;
+    }
+    if let Some((start, end)) = range {
+        validate_range_len(ByteRange::new(start, (end - start) as usize), body.len())?;
+    }
+    Ok(Bytes::from(body))
+}
+
+fn finish_version_hash(
+    content_len: u64,
+    etag: Option<&str>,
+    version: Option<&str>,
+    mtime: Option<&str>,
+) -> Option<u64> {
+    if etag.is_none() && version.is_none() && mtime.is_none() {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&content_len.to_le_bytes());
+    for (tag, val) in [
+        (b"etag:" as &[u8], etag),
+        (b"ver:", version),
+        (b"mtime:", mtime),
+    ] {
+        if let Some(val) = val {
+            hasher.update(tag);
+            hasher.update(val.as_bytes());
+        }
+    }
+    Some(u64::from_le_bytes(
+        hasher.finalize().as_bytes()[..8].try_into().unwrap(),
+    ))
+}
+
+fn version_hash_from_meta(meta: &Metadata) -> Option<u64> {
+    let mtime = meta.last_modified().map(|ts| ts.to_string());
+    finish_version_hash(
+        meta.content_length(),
+        meta.etag(),
+        meta.version(),
+        mtime.as_deref(),
+    )
+}
+
+fn version_hash_from_http_headers(content_len: u64, headers: &HeaderMap) -> Option<u64> {
+    // OpenDAL normalizes Last-Modified on HEAD. Hash suffix and size-probe
+    // responses in the same representation, using the full object length.
+    let etag = opendal::raw::parse_etag(headers).ok().flatten();
+    let mtime = opendal::raw::parse_last_modified(headers)
+        .ok()
+        .flatten()
+        .map(|ts| ts.to_string());
+    finish_version_hash(content_len, etag, None, mtime.as_deref())
+}
+
+/// Metadata for one entry returned by [`OpenDalObjectStore::list_entries`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedEntry {
+    pub uri: String,
+    pub is_dir: bool,
+    pub content_length: u64,
+    pub last_modified_ms: Option<i64>,
+}
+
+/// Real cloud and filesystem object store backed by Apache OpenDAL.
+pub struct OpenDalObjectStore {
+    queue: Arc<crate::io_scheduler::WeightedIoLimiter>,
+    slots: Arc<asyncband::semaphore::Semaphore>,
+    root_uri: Option<String>,
+    credentials: StorageCredentials,
+    client: Client,
+    operators: Mutex<HashMap<OperatorCacheKey, Operator>>,
+    metrics: Arc<ObjectStoreMetrics>,
+}
+
+impl std::fmt::Debug for OpenDalObjectStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let safe_root = self.root_uri.as_deref().map(redact_uri);
+        f.debug_struct("OpenDalObjectStore")
+            .field("root_uri", &safe_root)
+            .field("credentials", &self.credentials)
+            .finish()
+    }
+}
+
+impl Default for OpenDalObjectStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenDalObjectStore {
+    /// Creates an anonymous URI-routing OpenDAL object store.
+    pub fn new() -> Self {
+        Self::with_credentials(StorageCredentials::default())
+    }
+
+    /// Creates a URI-routing OpenDAL object store parameterized with scoped [`StorageCredentials`].
+    pub fn with_credentials(credentials: StorageCredentials) -> Self {
+        let io = crate::IoGlobalContext::current();
+        Self {
+            queue: io.weighted_io.clone(),
+            slots: io.io_semaphore.clone(),
+            root_uri: None,
+            credentials,
+            client: io.http_client(crate::HttpUrlPolicy::default(), true),
+            operators: Mutex::new(HashMap::new()),
+            metrics: Arc::new(ObjectStoreMetrics::new()),
+        }
+    }
+
+    /// Creates an OpenDAL object store validated for `root_uri` and configured with `credentials`.
+    pub fn from_uri(
+        root_uri: impl Into<String>,
+        credentials: StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let root_uri = root_uri.into();
+        let mut store = Self::with_credentials(credentials);
+        store.root_uri = Some(root_uri.clone());
+        // Eagerly validate URI and initial operator configuration so misconfiguration fails fast.
+        let _ = store.resolve_target(&root_uri)?;
+        Ok(store)
+    }
+
+    pub(crate) fn with_metrics(mut self, metrics: Arc<ObjectStoreMetrics>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+    pub fn root_uri(&self) -> Option<&str> {
+        self.root_uri.as_deref()
+    }
+
+    pub fn storage_credentials(&self) -> &StorageCredentials {
+        &self.credentials
+    }
+
+    async fn admit(&self, bytes: u64) -> exn::Result<crate::io_scheduler::ObjectIoPermit, IoError> {
+        crate::io_scheduler::acquire_transfer(
+            &self.queue,
+            &self.slots,
+            &goose_ir::TenantTag::current(),
+            bytes,
+            io_deadline(),
+        )
+        .await
+    }
+    fn wrap_operator(op: Operator, client: &Client, local: bool) -> Operator {
+        let context = OperationContext::default()
+            .with_http_transport(HttpTransporter::new(ReqwestTransport::new(client.clone())));
+        let op = op.with_context(context);
+        let op = if local {
+            op.layer(
+                TimeoutLayer::new()
+                    .with_timeout(DEFAULT_OP_TIMEOUT)
+                    .with_io_timeout(DEFAULT_IO_TIMEOUT),
+            )
+        } else {
+            op
+        };
+        op.layer(
+            RetryLayer::new()
+                .with_jitter()
+                .with_min_delay(Duration::from_millis(100))
+                .with_max_delay(Duration::from_secs(5))
+                .with_max_times(3),
+        )
+    }
+
+    fn build_operator(
+        &self,
+        scheme: &ParsedScheme,
+        grant: Option<&ScopedGrant>,
+        raw_key: &str,
+    ) -> exn::Result<Operator, IoError> {
+        let endpoint_policy = grant
+            .map(ScopedGrant::endpoint_policy)
+            .unwrap_or(self.credentials.location_policy().http);
+        let cfg = grant.map(|grant| &grant.config);
+        let prop = |key| cfg.and_then(|config| config.get(key)).map(String::as_str);
+        let op = match scheme {
+            ParsedScheme::S3 { bucket } => {
+                let mut builder = opendal::services::S3::default()
+                    .bucket(bucket)
+                    .disable_config_load()
+                    .disable_ec2_metadata();
+                let region = prop("s3.region")
+                    .or_else(|| prop("client.region"))
+                    .unwrap_or("us-east-1");
+                builder = builder.region(region);
+                if let Some(endpoint) = prop("s3.endpoint") {
+                    endpoint_policy.validate_http_url(endpoint)?;
+                    builder = builder.endpoint(endpoint);
+                }
+                if prop("s3.path-style-access").is_some_and(|v| v.eq_ignore_ascii_case("false")) {
+                    builder = builder.enable_virtual_host_style();
+                }
+                let token = prop("s3.session-token").filter(|s| !s.is_empty());
+                match (
+                    prop("s3.access-key-id").filter(|s| !s.is_empty()),
+                    prop("s3.secret-access-key").filter(|s| !s.is_empty()),
+                ) {
+                    (Some(id), Some(secret)) => {
+                        builder = builder.access_key_id(id).secret_access_key(secret);
+                        if let Some(token) = token {
+                            builder = builder.session_token(token);
+                        }
+                    }
+                    (None, None) if token.is_none() => builder = builder.skip_signature(),
+                    _ => exn::bail!(IoError::auth_required("Incomplete scoped S3 credentials")),
+                }
+                Operator::new(builder).map_err(|e| map_opendal_error(e, "init(s3)", raw_key))?
+            }
+            ParsedScheme::Gcs { bucket } => {
+                let mut builder = opendal::services::Gcs::default()
+                    .bucket(bucket)
+                    .disable_config_load()
+                    .disable_vm_metadata();
+                if let Some(endpoint) = prop("gcs.service.host") {
+                    endpoint_policy.validate_http_url(endpoint)?;
+                    builder = builder.endpoint(endpoint);
+                }
+                if let Some(token) = prop("gcs.oauth2.token").filter(|s| !s.is_empty()) {
+                    builder = builder.token(token.to_owned());
+                } else if let Some(credential) = prop("gcs.credential").filter(|s| !s.is_empty()) {
+                    builder = builder.credential(credential);
+                } else {
+                    builder = builder.skip_signature();
+                }
+                Operator::new(builder).map_err(|e| map_opendal_error(e, "init(gcs)", raw_key))?
+            }
+            ParsedScheme::Azblob { container, account } => {
+                let mut builder = opendal::services::Azblob::default().container(container);
+                if let Some(grant) = grant {
+                    // Scoped/vended grant: strictly isolate from host AZURE_STORAGE_* env vars.
+                    let cfg = &grant.config;
+                    let acct = cfg
+                        .get("adls.account-name")
+                        .or_else(|| cfg.get("azure.account-name"))
+                        .cloned()
+                        .or_else(|| account.clone());
+                    if let Some(ref acct_name) = acct {
+                        builder = builder.account_name(acct_name);
+                    }
+                    let endpoint = cfg
+                        .get("adls.endpoint")
+                        .or_else(|| cfg.get("azure.endpoint"))
+                        .cloned()
+                        .or_else(|| {
+                            acct.as_ref()
+                                .map(|a| format!("https://{a}.blob.core.windows.net"))
+                        });
+                    if let Some(ep) = endpoint {
+                        endpoint_policy.validate_http_url(&ep)?;
+                        builder = builder.endpoint(&ep);
+                    }
+                    let mut has_explicit_auth = false;
+                    if let Some(key) = cfg
+                        .get("adls.account-key")
+                        .or_else(|| cfg.get("azure.account-key"))
+                        .filter(|value| !value.is_empty())
+                    {
+                        if acct.is_none() {
+                            exn::bail!(IoError::auth_required(format!(
+                                "Azure scoped grant for '{}' requires an account name alongside account-key",
+                                redact_uri(raw_key)
+                            )));
+                        }
+                        builder = builder.account_key(key);
+                        has_explicit_auth = true;
+                    }
+                    let sas = cfg
+                        .iter()
+                        .find(|(k, _)| {
+                            k.starts_with("adls.sas-token.") || k.as_str() == "azure.sas-token"
+                        })
+                        .map(|(_, v)| v.as_str())
+                        .filter(|value| !value.is_empty());
+                    if let Some(token) = sas {
+                        builder = builder.sas_token(token);
+                        has_explicit_auth = true;
+                    }
+                    if !has_explicit_auth {
+                        exn::bail!(IoError::auth_required(format!(
+                            "Azure scoped grant for '{}' missing explicit account-key or sas-token",
+                            redact_uri(raw_key)
+                        )));
+                    }
+                } else {
+                    if let Some(account) = account {
+                        builder = builder
+                            .account_name(account)
+                            .endpoint(&format!("https://{account}.blob.core.windows.net"));
+                    }
+                    builder = builder.skip_signature();
+                }
+                Operator::new(builder).map_err(|e| map_opendal_error(e, "init(azblob)", raw_key))?
+            }
+            ParsedScheme::Http { endpoint } => {
+                let builder = opendal::services::Http::default().endpoint(endpoint);
+                Operator::new(builder).map_err(|e| map_opendal_error(e, "init(http)", raw_key))?
+            }
+            ParsedScheme::HttpDirect { .. } => {
+                unreachable!("HttpDirect requests bypass OpenDAL operator construction")
+            }
+            ParsedScheme::Fs => {
+                let builder = opendal::services::Fs::default().root("/");
+                Operator::new(builder).map_err(|e| map_opendal_error(e, "init(fs)", raw_key))?
+            }
+        };
+        let client = if matches!(scheme, ParsedScheme::Http { .. }) {
+            self.http_scan_client()
+        } else {
+            crate::IoGlobalContext::current().http_client(endpoint_policy, false)
+        };
+        Ok(Self::wrap_operator(
+            op,
+            &client,
+            matches!(scheme, ParsedScheme::Fs),
+        ))
+    }
+
+    fn resolve_target(&self, key: &str) -> exn::Result<ResolvedTarget, IoError> {
+        self.credentials.location_policy().check_read_path(key)?;
+        let parsed = parse_location(key)?;
+        // Single timestamp check BEFORE any scheme early-return (including HttpDirect): rejects
+        // expired or out-of-prefix locations whenever scoped credentials are configured,
+        // eliminating both confused-deputy fallback and clock TOCTOU.
+        let resolved_cred = self.credentials.lookup_enclosing(key)?;
+        if let ParsedScheme::HttpDirect { url } = parsed.scheme {
+            return Ok(ResolvedTarget::HttpDirect(url));
+        }
+        let (grant, cred_fingerprint, expiry) = match resolved_cred {
+            Some((grant, expiry)) => (
+                Some(grant),
+                crate::credentials::grant_fingerprint(grant),
+                *expiry,
+            ),
+            None => (None, 0, None),
+        };
+        let cache_key = OperatorCacheKey {
+            scheme: parsed.scheme.clone(),
+            cred_fingerprint,
+        };
+        let cached = {
+            let guard = self
+                .operators
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(&cache_key).cloned()
+        };
+        if let Some(op) = cached {
+            return Ok(self.scoped_target(op, parsed, expiry));
+        }
+        let op = self.build_operator(&parsed.scheme, grant, key)?;
+        let mut guard = self
+            .operators
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= MAX_CACHED_OPERATORS && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        let entry = guard.entry(cache_key).or_insert(op).clone();
+        drop(guard);
+        Ok(self.scoped_target(entry, parsed, expiry))
+    }
+
+    fn scoped_target(
+        &self,
+        op: Operator,
+        parsed: ParsedLocation,
+        expiry: Option<i64>,
+    ) -> ResolvedTarget {
+        if matches!(parsed.scheme, ParsedScheme::Fs) {
+            return ResolvedTarget::OpenDal(op, parsed, None);
+        }
+        let probe_allowed = matches!(parsed.scheme, ParsedScheme::Http { .. })
+            .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let transport = transport::ScheduledTransport::new(
+            op.context().http_transport().clone(),
+            self.queue.clone(),
+            self.slots.clone(),
+            self.metrics.clone(),
+            probe_allowed.clone(),
+            expiry,
+        );
+        let context = op
+            .context()
+            .with_http_transport(HttpTransporter::new(transport));
+        ResolvedTarget::OpenDal(op.with_context(context), parsed, probe_allowed)
+    }
+
+    async fn admit_file(
+        &self,
+        key: &str,
+        bytes: u64,
+    ) -> exn::Result<Option<crate::io_scheduler::ObjectIoPermit>, IoError> {
+        if is_local_location(key) {
+            Ok(Some(self.admit(bytes).await?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn direct_permit(
+        &self,
+        url: &str,
+        bytes: u64,
+    ) -> exn::Result<crate::io_scheduler::ObjectIoPermit, IoError> {
+        let mut permit = crate::io_scheduler::acquire_wire(
+            &self.queue,
+            &self.slots,
+            &goose_ir::TenantTag::current(),
+            bytes,
+            crate::io_scheduler::inherited_read(&self.queue).as_deref(),
+        )
+        .await;
+        self.credentials.lookup_location_now(url)?;
+        permit.transferred(0);
+        Ok(permit)
+    }
+
+    async fn direct_read_permit(
+        &self,
+        url: &str,
+        bytes: u64,
+    ) -> exn::Result<DirectReadPermit<'_>, IoError> {
+        let permit = self.direct_permit(url, bytes).await?;
+        Ok(DirectReadPermit {
+            _inflight: self.metrics.enter_inflight(),
+            permit,
+        })
+    }
+
+    fn open_dal_target(
+        &self,
+        key: &str,
+        http_direct_err: impl FnOnce() -> String,
+    ) -> exn::Result<(Operator, ParsedLocation), IoError> {
+        match self.resolve_target(key)? {
+            ResolvedTarget::OpenDal(op, parsed, _) => Ok((op, parsed)),
+            ResolvedTarget::HttpDirect(_) => exn::bail!(IoError::invalid_sql(http_direct_err())),
+        }
+    }
+
+    fn http_scan_client(&self) -> Client {
+        let policy = self.credentials.location_policy().http;
+        match policy {
+            crate::HttpUrlPolicy::BlockMetadataAndLinkLocal => self.client.clone(),
+            crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback => {
+                crate::IoGlobalContext::current().http_client(policy, true)
+            }
+        }
+    }
+
+    async fn http_direct_head(&self, url: &str) -> exn::Result<(u64, Option<u64>), IoError> {
+        let request = self
+            .http_scan_client()
+            .head(url)
+            .timeout(DEFAULT_OP_TIMEOUT);
+        let context = format!("HTTP HEAD failed for '{}'", redact_uri(url));
+        let (resp, permit) =
+            send_admitted(request, &context, true, transient_direct_status, || {
+                self.direct_permit(url, 0)
+            })
+            .await?;
+        if matches!(resp.status().as_u16(), 403 | 405 | 501) {
+            drop(resp);
+            drop(permit);
+            return self.http_size_probe(url).await;
+        }
+        if !resp.status().is_success() {
+            return Err(map_http_status_error(resp.status(), "HEAD", url));
+        }
+        let len = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| {
+                IoError::transport(format!(
+                    "HTTP HEAD response for '{}' missing Content-Length",
+                    redact_uri(url)
+                ))
+            })?;
+        let ver = version_hash_from_http_headers(len, resp.headers());
+        Ok((len, ver))
+    }
+
+    async fn http_size_probe(&self, url: &str) -> exn::Result<(u64, Option<u64>), IoError> {
+        let req = self
+            .http_scan_client()
+            .get(url)
+            .timeout(DEFAULT_OP_TIMEOUT)
+            .header(reqwest::header::RANGE, "bytes=0-0");
+        let context = format!("HTTP size probe failed for '{}'", redact_uri(url));
+        let (response, _permit) =
+            send_admitted(req, &context, true, transient_direct_status, || {
+                self.direct_permit(url, 1)
+            })
+            .await?;
+        let range = response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|header| header.to_str().ok())
+            .and_then(|header| header.split_once(' '))
+            .and_then(|(unit, range)| unit.eq_ignore_ascii_case("bytes").then_some(range));
+        let length = match response.status().as_u16() {
+            206 => range
+                .and_then(|r| r.strip_prefix("0-0/"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|n| *n > 0),
+            416 if range == Some("*/0") => Some(0),
+            200 => response
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok()),
+            _ => return Err(map_http_status_error(response.status(), "GET", url)),
+        }
+        .ok_or_else(|| {
+            IoError::transport(format!("{context}: missing or invalid object length"))
+        })?;
+        Ok((
+            length,
+            version_hash_from_http_headers(length, response.headers()),
+        ))
+    }
+
+    async fn http_suffix(
+        &self,
+        key: &str,
+        limit: usize,
+    ) -> exn::Result<Option<(ObjectReadMetadata, Bytes)>, IoError> {
+        if limit == 0 {
+            return Ok(None);
+        }
+        self.authorize_read(key)?;
+        // Plain HTTP keys are normalized and escaped by OpenDAL. Use its normal
+        // path whenever the original URL could identify a different resource.
+        let parsed = parse_location(key)?;
+        if matches!(parsed.scheme, ParsedScheme::Http { .. })
+            && (key != format!("{}/{}", parsed.base_uri, parsed.rel_key)
+                || !parsed
+                    .rel_key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b))
+                || parsed.rel_key.contains("//"))
+        {
+            return Ok(None);
+        }
+        let req = self
+            .http_scan_client()
+            .get(key)
+            .timeout(DEFAULT_OP_TIMEOUT)
+            .header(reqwest::header::RANGE, format!("bytes=-{limit}"));
+        let context = format!("HTTP suffix GET failed for '{}'", redact_uri(key));
+        let t0 = fastant::Instant::now();
+        let (response, mut read) =
+            send_admitted(req, &context, true, transient_direct_status, || {
+                self.direct_read_permit(key, limit as u64)
+            })
+            .await?;
+        let (length, span) = match response.status().as_u16() {
+            206 => {
+                let reply = http_range::RangeReply::parse(response.headers())?;
+                let Some(total) = reply.total else {
+                    return Ok(None);
+                };
+                let start = total.saturating_sub(limit as u64);
+                reply.require_span(start, total)?;
+                (total, Some((start, total)))
+            }
+            200 => {
+                let Some(len) = response.content_length().filter(|n| *n <= limit as u64) else {
+                    return Ok(None);
+                };
+                (len, None)
+            }
+            400 | 403 | 405 | 416 | 501 => return Ok(None),
+            _ => return Err(map_http_status_error(response.status(), "GET", key)),
+        };
+        let version = version_hash_from_http_headers(length, response.headers());
+        let bytes = read_direct_body(response, &mut read.permit, span, &context).await?;
+        validate_range_len(
+            ByteRange::new(0, length.min(limit as u64) as usize),
+            bytes.len(),
+        )?;
+        self.metrics
+            .bytes_requested
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        self.metrics.record_timed_get(bytes.len(), t0);
+        Ok(Some((ObjectReadMetadata { length, version }, bytes)))
+    }
+
+    async fn http_direct_get(
+        &self,
+        url: &str,
+        range: Option<(u64, u64)>,
+    ) -> exn::Result<Bytes, IoError> {
+        let t0 = fastant::Instant::now();
+        let mut req = self.http_scan_client().get(url).timeout(DEFAULT_OP_TIMEOUT);
+        if let Some((start, end)) = range {
+            req = req.header(reqwest::header::RANGE, format!("bytes={start}-{}", end - 1));
+            self.metrics
+                .bytes_requested
+                .fetch_add(end - start, Ordering::Relaxed);
+        }
+        let context = format!("HTTP GET failed for '{}'", redact_uri(url));
+        let (response, mut read) =
+            send_admitted(req, &context, true, transient_direct_status, || {
+                self.direct_read_permit(url, range.map_or(0, |(start, end)| end - start))
+            })
+            .await?;
+        if !response.status().is_success() {
+            return Err(map_http_status_error(response.status(), "GET", url));
+        }
+        let bytes = read_direct_body(response, &mut read.permit, range, &context).await?;
+        if range.is_none() {
+            self.metrics
+                .bytes_requested
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
+        self.metrics.record_timed_get(bytes.len(), t0);
+        Ok(bytes)
+    }
+
+    /// Lists object and directory entries under `prefix_uri`.
+    ///
+    /// Enforces scoped/unexpired credentials via `resolve_target` and rejects query-bearing
+    /// `HttpDirect` URLs with [`IoError::invalid_sql`].
+    pub async fn list_entries(
+        &self,
+        prefix_uri: &str,
+        recursive: bool,
+    ) -> exn::Result<Vec<ListedEntry>, IoError> {
+        before_deadline(io_deadline(), async {
+            let _transfer = self.admit_file(prefix_uri, 0).await?;
+            let (op, parsed) = self.open_dal_target(prefix_uri, || {
+                format!(
+                    "Cannot list directory prefix on query-bearing HTTP URL '{}'",
+                    redact_uri(prefix_uri)
+                )
+            })?;
+            let mut prefix = parsed.rel_key;
+            if !prefix.is_empty() && !prefix.ends_with('/') {
+                prefix.push('/');
+            }
+            let entries = op
+                .list_with(&prefix)
+                .recursive(recursive)
+                .await
+                .map_err(|e| map_opendal_error(e, "list", prefix_uri))?;
+            let trimmed_prefix = prefix.trim_end_matches('/');
+            let mut out = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let p = entry.path();
+                if p.trim_end_matches('/') == trimmed_prefix {
+                    continue;
+                }
+                let meta = entry.metadata();
+                let is_dir = meta.is_dir() || p.ends_with('/');
+                let clean_p = p.trim_matches('/');
+                let uri = if parsed.base_uri.is_empty() {
+                    format!("/{clean_p}")
+                } else {
+                    remote_uri_from_key(&parsed.base_uri, clean_p)
+                };
+                out.push(ListedEntry {
+                    uri,
+                    is_dir,
+                    content_length: meta.content_length(),
+                    last_modified_ms: meta
+                        .last_modified()
+                        .map(|ts| ts.into_inner().as_millisecond()),
+                });
+            }
+            out.sort_by(|a, b| a.uri.cmp(&b.uri));
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Recursively lists `.parquet` object URIs under `prefix_uri`.
+    pub async fn list_parquet_keys(&self, prefix_uri: &str) -> exn::Result<Vec<String>, IoError> {
+        let entries = self.list_entries(prefix_uri, true).await?;
+        let mut keys: Vec<String> = entries
+            .into_iter()
+            .filter(|e| {
+                !e.is_dir
+                    && e.uri
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"))
+            })
+            .map(|e| e.uri)
+            .collect();
+        keys.sort();
+        Ok(keys)
+    }
+
+    pub(crate) async fn segment_writer(
+        &self,
+        key: &str,
+        part_bytes: usize,
+    ) -> exn::Result<opendal::Writer, IoError> {
+        self.credentials.location_policy().check_write_path(key)?;
+        let (op, parsed) =
+            self.open_dal_target(key, || "Cannot write shuffle to a query-bearing URL".into())?;
+        before_deadline(io_deadline(), async {
+            op.writer_with(&parsed.rel_key)
+                .chunk(part_bytes)
+                .concurrent(1)
+                .await
+                .map_err(|e| map_opendal_error(e, "open shuffle writer", key))
+        })
+        .await
+    }
+
+    pub(crate) async fn admit_segment_part(
+        &self,
+        key: &str,
+        len: usize,
+    ) -> exn::Result<Option<crate::io_scheduler::ObjectIoPermit>, IoError> {
+        let _grant = self.credentials.lookup_location_now(key)?;
+        before_deadline(io_deadline(), self.admit_file(key, len as u64)).await
+    }
+
+    /// Writes `bytes` to `key`, overwriting any existing object.
+    ///
+    /// Enforces scoped/unexpired credentials via `resolve_target` and rejects query-bearing
+    /// `HttpDirect` URLs with [`IoError::invalid_sql`].
+    pub async fn write_all(&self, key: &str, bytes: impl Into<Bytes>) -> exn::Result<(), IoError> {
+        self.write_buffer(key, bytes.into().into()).await
+    }
+
+    pub(crate) async fn publish_shuffle_manifest(
+        &self,
+        key: &str,
+        bytes: opendal::Buffer,
+    ) -> exn::Result<(), IoError> {
+        if !is_local_location(key) {
+            return self.write_buffer(key, bytes).await;
+        }
+        // Local OpenDAL fs writers make the target visible before close+fsync.
+        // Atomic rename keeps a partially written completion out of reply-loss recovery.
+        let staging = format!("{key}.pending");
+        self.write_buffer(&staging, bytes).await?;
+        self.credentials.location_policy().check_write_path(key)?;
+        let _grant = self.credentials.lookup_location_now(key)?;
+        let _slot = self.admit_file(key, 0).await?;
+        let target = local_path_from_location(key)?;
+        tokio::fs::rename(local_path_from_location(&staging)?, &target)
+            .await
+            .map_err(|e| crate::local_access_error(&target, e))?;
+        Ok(())
+    }
+
+    pub(crate) async fn write_buffer(
+        &self,
+        key: &str,
+        bytes: opendal::Buffer,
+    ) -> exn::Result<(), IoError> {
+        self.credentials.location_policy().check_write_path(key)?;
+        let _invalidate = InvalidateCacheLease::Object(key);
+        before_deadline(io_deadline(), async {
+            let _transfer = self.admit_file(key, bytes.len() as u64).await?;
+            let (op, parsed) = self.open_dal_target(key, || {
+                format!(
+                    "Cannot write to query-bearing HTTP URL '{}'",
+                    redact_uri(key)
+                )
+            })?;
+            op.write(&parsed.rel_key, bytes)
+                .await
+                .map_err(|e| map_opendal_error(e, "write", key))?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Conditionally writes `bytes` to `key` only if no object exists at `key`.
+    ///
+    /// Maps `opendal::ErrorKind::ConditionNotMatch` and `ErrorKind::AlreadyExists` to
+    /// [`IoError::cas_conflict`]. Enforces scoped/unexpired credentials via `resolve_target`
+    /// and rejects query-bearing `HttpDirect` URLs with [`IoError::invalid_sql`].
+    pub async fn write_if_not_exists(
+        &self,
+        key: &str,
+        bytes: impl Into<Bytes>,
+    ) -> exn::Result<(), IoError> {
+        self.credentials.location_policy().check_write_path(key)?;
+        let _invalidate = InvalidateCacheLease::Object(key);
+        before_deadline(io_deadline(), async {
+            let bytes = bytes.into();
+            let _transfer = self.admit_file(key, bytes.len() as u64).await?;
+            let (op, parsed) = self.open_dal_target(key, || {
+                format!(
+                    "Cannot conditionally write to query-bearing HTTP URL '{}'",
+                    redact_uri(key)
+                )
+            })?;
+            if matches!(parsed.scheme, ParsedScheme::Fs) {
+                let path = PathBuf::from("/").join(&parsed.rel_key);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| crate::local_access_error(parent, e))?;
+                }
+                let data = bytes;
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            exn::Exn::new(IoError::cas_conflict(format!(
+                                "Object already exists at '{}'",
+                                redact_uri(key)
+                            )))
+                        } else {
+                            exn::Exn::new(crate::local_access_error(&path, e))
+                        }
+                    })?;
+                if let Err(error) = f.write_all(&data).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(crate::local_access_error(&path, error).into());
+                }
+                return Ok(());
+            }
+            op.write_with(&parsed.rel_key, bytes)
+                .if_not_exists(true)
+                .await
+                .map_err(|e| map_opendal_error(e, "write_if_not_exists", key))?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Returns the ETag required to publish a new generation without losing another write.
+    pub(crate) async fn write_etag(&self, key: &str) -> exn::Result<Option<String>, IoError> {
+        let (op, parsed) = self.conditional_target(key)?;
+        before_deadline(io_deadline(), async {
+            let _transfer = self.admit_file(key, 0).await?;
+            match op.stat(&parsed.rel_key).await {
+                Ok(meta) => meta.etag().map(str::to_owned).map(Some).ok_or_else(|| {
+                    exn::Exn::new(IoError::invalid_sql("Goose object updates require an ETag"))
+                }),
+                Err(error) if error.kind() == opendal::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(map_opendal_error(error, "stat", key)),
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn read_if_match(&self, key: &str, etag: &str) -> exn::Result<Bytes, IoError> {
+        let (op, parsed) = self.conditional_target(key)?;
+        let result = before_deadline(io_deadline(), async {
+            let mut transfer = self.admit_file(key, 0).await?;
+            let data = op
+                .read_with(&parsed.rel_key)
+                .if_match(etag)
+                .await
+                .map_err(|error| map_opendal_error(error, "read_if_match", key))?;
+            if let Some(p) = &mut transfer {
+                p.transferred(data.len() as u64);
+            }
+            Ok(data.to_bytes())
+        })
+        .await;
+        if result.as_ref().err().is_some_and(|error| {
+            matches!(
+                error.code,
+                ErrorCode::CasConflict | ErrorCode::TableNotFound
+            )
+        }) {
+            crate::caching::invalidate_process_cache_version(key);
+        }
+        result
+    }
+
+    pub(crate) async fn write_if_match(
+        &self,
+        key: &str,
+        etag: &str,
+        data: Vec<u8>,
+    ) -> exn::Result<(), IoError> {
+        self.credentials.location_policy().check_write_path(key)?;
+        let _invalidate = InvalidateCacheLease::Object(key);
+        let (op, parsed) = self.conditional_target(key)?;
+        before_deadline(io_deadline(), async {
+            let _transfer = self.admit_file(key, data.len() as u64).await?;
+            op.write_with(&parsed.rel_key, data)
+                .if_match(etag)
+                .await
+                .map_err(|error| map_opendal_error(error, "write_if_match", key))?;
+            Ok(())
+        })
+        .await
+    }
+
+    fn conditional_target(&self, key: &str) -> exn::Result<(Operator, ParsedLocation), IoError> {
+        self.open_dal_target(key, || {
+            "Goose object writes require a writable object store URL".to_owned()
+        })
+    }
+
+    /// Deletes a single object at `key`.
+    ///
+    /// Enforces scoped/unexpired credentials via `resolve_target` and rejects query-bearing
+    /// `HttpDirect` URLs with [`IoError::invalid_sql`].
+    pub async fn delete_object(&self, key: &str) -> exn::Result<(), IoError> {
+        self.credentials.location_policy().check_write_path(key)?;
+        let _invalidate = InvalidateCacheLease::Object(key);
+        before_deadline(io_deadline(), async {
+            let _transfer = self.admit_file(key, 0).await?;
+            let (op, parsed) = self.open_dal_target(key, || {
+                format!("Cannot delete query-bearing HTTP URL '{}'", redact_uri(key))
+            })?;
+            op.delete(&parsed.rel_key)
+                .await
+                .map_err(|e| map_opendal_error(e, "delete", key))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn delete_shuffle_objects(
+        &self,
+        prefix: &str,
+        keys: &[String],
+    ) -> exn::Result<(), IoError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let (op, parent) = self.open_dal_target(prefix, || "Invalid shuffle prefix".into())?;
+        let fingerprint = self
+            .credentials
+            .lookup_location_now(prefix)?
+            .map(|(_, hash)| hash);
+        let directory = format!("{}/", parent.rel_key.trim_end_matches('/'));
+        for batch in keys.chunks(512) {
+            let mut names = Vec::with_capacity(batch.len());
+            for key in batch {
+                self.credentials.location_policy().check_write_path(key)?;
+                let child = parse_location(key)?;
+                if child.scheme != parent.scheme || !child.rel_key.starts_with(&directory) {
+                    exn::bail!(IoError::access_denied("Shuffle cleanup key outside job"));
+                }
+                if self
+                    .credentials
+                    .lookup_location_now(key)?
+                    .map(|(_, hash)| hash)
+                    == fingerprint
+                {
+                    names.push(child.rel_key);
+                } else {
+                    self.delete_object(key).await?;
+                }
+            }
+            if !names.is_empty() {
+                before_deadline(io_deadline(), async {
+                    op.delete_iter(names)
+                        .await
+                        .map_err(|e| map_opendal_error(e, "delete shuffle objects", prefix))
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn cleanup_local_shuffle_dir(&self, prefix: &str) -> exn::Result<(), IoError> {
+        let path = local_path_from_location(prefix)?;
+        self.credentials
+            .location_policy()
+            .check_write_path(prefix)?;
+        let _grant = self.credentials.lookup_location_now(prefix)?;
+        let _slot = self.admit_file(prefix, 0).await?;
+        match tokio::fs::remove_dir_all(path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(IoError::transport(format!("Remove shuffle directory: {e}")).into()),
+        }
+    }
+
+    /// Recursively deletes all objects under `prefix_uri`.
+    pub async fn delete_prefix(&self, prefix_uri: &str) -> exn::Result<usize, IoError> {
+        let _invalidate = InvalidateCacheLease::Prefix(prefix_uri);
+        let entries = match self.list_entries(prefix_uri, true).await {
+            Ok(e) => e,
+            Err(e) if e.code == ErrorCode::TableNotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let mut deleted = 0usize;
+        for entry in entries {
+            if entry.is_dir {
+                continue;
+            }
+            self.delete_object(&entry.uri).await?;
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
+
+    /// Reads the entire object at `key` in a single request.
+    pub async fn read_all(&self, key: &str) -> exn::Result<Bytes, IoError> {
+        before_deadline(io_deadline(), async {
+            let mut transfer = self.admit_file(key, 0).await?;
+            let bytes = match self.resolve_target(key)? {
+                ResolvedTarget::HttpDirect(url) => self.http_direct_get(&url, None).await,
+                ResolvedTarget::OpenDal(op, parsed, _) => {
+                    let buf = op
+                        .read(&parsed.rel_key)
+                        .await
+                        .map_err(|e| map_opendal_error(e, "read", key))?;
+                    let bytes = buf.to_bytes();
+                    self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
+                    self.metrics
+                        .bytes_requested
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    self.metrics
+                        .bytes_transferred
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    Ok(bytes)
+                }
+            }?;
+            if let Some(p) = &mut transfer {
+                p.transferred(bytes.len() as u64);
+            }
+            Ok(bytes)
+        })
+        .await
+    }
+
+    fn namespace_for(
+        &self,
+        scheme: ParsedScheme,
+        credential: Option<(&ScopedGrant, u64)>,
+    ) -> Option<String> {
+        let grant = credential.map(|(grant, _)| grant);
+        let namespace = match scheme {
+            ParsedScheme::S3 { .. } => grant
+                .and_then(|g| g.config.get("s3.endpoint"))
+                .map(|e| format!("s3:{}", redact_uri(e))),
+            ParsedScheme::Gcs { .. } => grant
+                .and_then(|g| g.config.get("gcs.service.host"))
+                .map(|e| format!("gcs:{}", redact_uri(e))),
+            ParsedScheme::Azblob { account, .. } => {
+                let ep = if let Some(g) = grant {
+                    g.config
+                        .get("adls.endpoint")
+                        .or_else(|| g.config.get("azure.endpoint"))
+                        .cloned()
+                        .or_else(|| {
+                            g.config
+                                .get("adls.account-name")
+                                .or_else(|| g.config.get("azure.account-name"))
+                                .cloned()
+                        })
+                } else {
+                    account
+                };
+                ep.map(|e| format!("az:{}", redact_uri(&e)))
+            }
+            ParsedScheme::Http { .. } | ParsedScheme::HttpDirect { .. }
+                if self.credentials.location_policy().http
+                    == crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback =>
+            {
+                Some("http-confined".to_owned())
+            }
+            ParsedScheme::Http { .. } | ParsedScheme::HttpDirect { .. } | ParsedScheme::Fs => None,
+        };
+        if let Some((_, fingerprint)) = credential {
+            Some(format!(
+                "{}:grant:{fingerprint:016x}",
+                namespace.as_deref().unwrap_or("")
+            ))
+        } else {
+            namespace
+        }
+    }
+}
+
+impl ObjectStore for OpenDalObjectStore {
+    fn schedules_reads(&self) -> bool {
+        true
+    }
+    fn authorize_read(&self, key: &str) -> exn::Result<(), IoError> {
+        self.credentials.location_policy().check_read_path(key)?;
+        self.credentials.lookup_location_now(key)?;
+        Ok(())
+    }
+
+    fn authorized_cache_namespace(&self, key: &str) -> exn::Result<Option<String>, IoError> {
+        self.credentials.location_policy().check_read_path(key)?;
+        let parsed = parse_location(key)?;
+        let credential = self.credentials.lookup_location_now(key)?;
+        Ok(self.namespace_for(parsed.scheme, credential))
+    }
+
+    fn version_lease_ttl(&self, key: &str) -> Option<std::time::Duration> {
+        let parsed = parse_location(key).ok()?;
+        if crate::goose_db::has_native_extension(parsed.rel_key.trim_end_matches('/')) {
+            return None;
+        }
+        // A query-bearing HTTP URL can have a server-enforced signature expiry.
+        // Keep probing it so a lease cannot outlive its authorization.
+        (!matches!(
+            parsed.scheme,
+            ParsedScheme::HttpDirect { .. } | ParsedScheme::Fs
+        ))
+        .then_some(std::time::Duration::from_secs(2))
+    }
+
+    fn version<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, exn::Result<Option<(u64, u64)>, IoError>> {
+        Box::pin(async move {
+            self.file_metadata(key)
+                .await
+                .map(|meta| meta.version.map(|version| (meta.length, version)))
+        })
+    }
+
+    fn cache_namespace(&self, key: &str) -> Option<String> {
+        self.authorized_cache_namespace(key).ok().flatten()
+    }
+
+    fn try_read_suffix<'a>(
+        &'a self,
+        key: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, exn::Result<Option<(u64, Bytes)>, IoError>> {
+        Box::pin(async move {
+            Ok(self
+                .try_read_suffix_with_metadata(key, max_bytes)
+                .await?
+                .map(|(meta, bytes)| (meta.length, bytes)))
+        })
+    }
+
+    fn try_read_suffix_with_metadata<'a>(
+        &'a self,
+        key: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, exn::Result<Option<(ObjectReadMetadata, Bytes)>, IoError>> {
+        if !key.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        }) {
+            return Box::pin(async { Ok(None) });
+        }
+        Box::pin(before_deadline(
+            io_deadline(),
+            self.http_suffix(key, max_bytes),
+        ))
+    }
+
+    fn file_len<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
+        Box::pin(async move { self.file_metadata(key).await.map(|meta| meta.length) })
+    }
+
+    fn file_metadata<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, exn::Result<ObjectReadMetadata, IoError>> {
+        Box::pin(before_deadline(io_deadline(), async move {
+            let _transfer = self.admit_file(key, 0).await?;
+            match self.resolve_target(key)? {
+                ResolvedTarget::HttpDirect(url) => {
+                    let (length, version) = self.http_direct_head(&url).await?;
+                    Ok(ObjectReadMetadata { length, version })
+                }
+                ResolvedTarget::OpenDal(op, parsed, probe_allowed) => {
+                    let meta = match op.stat(&parsed.rel_key).await {
+                        Ok(meta) => meta,
+                        Err(_) if probe_allowed.is_some_and(|p| p.load(Ordering::Relaxed)) => {
+                            let (length, version) = self.http_size_probe(key).await?;
+                            return Ok(ObjectReadMetadata { length, version });
+                        }
+                        Err(e) => return Err(map_opendal_error(e, "stat", key)),
+                    };
+                    Ok(ObjectReadMetadata {
+                        length: meta.content_length(),
+                        version: version_hash_from_meta(&meta),
+                    })
+                }
+            }
+        }))
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        len: usize,
+    ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+        Box::pin(before_deadline(io_deadline(), async move {
+            if len == 0 {
+                return Ok(Bytes::new());
+            }
+            let end = ByteRange::new(start, len).checked_end()?;
+            let _transfer = self.admit_file(key, len as u64).await?;
+            match self.resolve_target(key)? {
+                ResolvedTarget::HttpDirect(url) => {
+                    self.http_direct_get(&url, Some((start, end))).await
+                }
+                ResolvedTarget::OpenDal(op, parsed, _) => {
+                    let t0 = fastant::Instant::now();
+                    self.metrics
+                        .bytes_requested
+                        .fetch_add(len as u64, Ordering::Relaxed);
+                    let _inflight = is_local_location(key).then(|| self.metrics.enter_inflight());
+                    let res = op.read_with(&parsed.rel_key).range(start..end).await;
+                    let buf = res.map_err(|e| map_opendal_error(e, "read_range", key))?;
+                    let bytes = buf.to_bytes();
+                    validate_range_len(ByteRange::new(start, len), bytes.len())?;
+                    self.metrics.record_timed_get(bytes.len(), t0);
+                    Ok(bytes)
+                }
+            }
+        }))
+    }
+
+    fn metrics(&self) -> Option<&ObjectStoreMetrics> {
+        Some(&self.metrics)
+    }
+}
+
+/// Resolves local and remote Parquet inputs using the same listing rules as a scan.
+pub fn expand_parquet_locations(
+    locations: &[String],
+    credentials: &StorageCredentials,
+) -> exn::Result<Vec<String>, IoError> {
+    let files = crate::expand_locations_with_roots(
+        locations,
+        credentials,
+        Some(crate::parquet_reader::is_parquet_ext),
+    )?;
+    Ok(files.into_iter().map(|file| file.uri).collect())
+}
+
+/// Opens the appropriate [`ObjectStore`] for `location`, composing [`OpenDalObjectStore`] under the
+/// process-wide `cache2` [`crate::CachingObjectStore`] when active.
+pub fn open_store_for_location(
+    location: &str,
+    credentials: StorageCredentials,
+) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
+    Ok(wrap_with_process_cache(store_backend(
+        location,
+        credentials,
+    )?))
+}
+
+fn store_backend(
+    location: &str,
+    credentials: StorageCredentials,
+) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
+    if is_remote_uri(location) {
+        Ok(Arc::new(OpenDalObjectStore::from_uri(
+            location,
+            credentials,
+        )?))
+    } else {
+        Ok(Arc::new(LocalFileStore::with_policy(
+            credentials.location_policy().local.clone(),
+        )))
+    }
+}
+
+/// Standalone readers retain direct local reads and share the process cache for remote objects.
+pub(crate) fn open_reader_store(
+    location: &str,
+    credentials: StorageCredentials,
+) -> exn::Result<Arc<dyn ObjectStore>, IoError> {
+    if !is_remote_uri(location) {
+        credentials
+            .location_policy()
+            .local
+            .check_path(&crate::local_path_from_location(location)?)?;
+        return store_backend(location, credentials);
+    }
+    open_store_for_location(location, credentials)
+}
+
+/// Best-effort remote object cleanup guard that deletes uncommitted uploaded objects on error.
+pub(crate) struct RemoteCommitArtifacts {
+    store: Arc<OpenDalObjectStore>,
+    pub(crate) keys: Vec<String>,
+}
+
+impl RemoteCommitArtifacts {
+    pub(crate) fn new(store: Arc<OpenDalObjectStore>) -> Self {
+        Self {
+            store,
+            keys: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, key: String) {
+        self.keys.push(key);
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.keys.clear();
+    }
+}
+
+impl Drop for RemoteCommitArtifacts {
+    fn drop(&mut self) {
+        for key in self.keys.iter().rev() {
+            let _ = crate::object_store::block_on_cleanup_io(self.store.delete_object(key));
+        }
+    }
+}

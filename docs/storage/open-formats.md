@@ -1,6 +1,6 @@
 # Open Table & File Formats
 
-Brisk reads and writes Parquet, Iceberg v1–v3, CSV, TSV, JSONL, and custom formats over local paths and object storage.
+goose reads and writes Parquet, Iceberg v1–v3, CSV, TSV, JSONL, and custom formats over local paths and object storage.
 
 Supported remote schemes: `s3://`, `s3a://`, `s3n://`, `gs://`, `gcs://`, `az://`, `azblob://`, `abfs://`, `abfss://`, `http://`, `https://` (HTTP probes fall back to `GET Range: bytes=0-0` when `HEAD` returns `403`/`405`/`501`).
 

@@ -11,4 +11,4 @@ Include the smallest SQL statement or command, input schema and sample rows that
 
 ## Environment
 
-Include `brisk --version`, operating system, execution mode and worker count.
+Include `goose --version`, operating system, execution mode and worker count.

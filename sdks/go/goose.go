@@ -1,0 +1,411 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package goose streams SQL query results from a Goose coordinator.
+package goose
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Client struct {
+	endpoint    string
+	headers     http.Header
+	http        *http.Client
+	workspace   any
+	mu          sync.Mutex
+	coordinator string
+}
+type Option func(*Client)
+
+func WithToken(token string) Option {
+	return func(c *Client) { c.headers.Set("Authorization", "Bearer "+token) }
+}
+func WithWorkspace(spec any) Option { return func(c *Client) { c.workspace = spec } }
+func WithHeaders(h http.Header) Option {
+	return func(c *Client) {
+		for k, v := range h {
+			c.headers[k] = append([]string(nil), v...)
+		}
+	}
+}
+func WithHTTPClient(h *http.Client) Option { return func(c *Client) { c.http = h } }
+
+func Connect(endpoint string, options ...Option) (*Client, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("invalid coordinator URL")
+	}
+	c := &Client{endpoint: strings.TrimRight(endpoint, "/") + "/api/v1/jobs", headers: make(http.Header), http: http.DefaultClient}
+	for _, o := range options {
+		o(c)
+	}
+	if c.http == nil {
+		return nil, errors.New("nil HTTP client")
+	}
+	h := *c.http
+	h.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	c.http = &h
+	return c, nil
+}
+
+type queryOptions struct {
+	params    map[string]any
+	key       string
+	stageMode string
+}
+type QueryOption func(*queryOptions)
+
+func WithParams(params map[string]any) QueryOption {
+	return func(o *queryOptions) { o.params = params }
+}
+func WithStageExecutionMode(mode string) QueryOption {
+	return func(o *queryOptions) { o.stageMode = mode }
+}
+func WithIdempotencyKey(key string) QueryOption { return func(o *queryOptions) { o.key = key } }
+
+type Field struct {
+	Name     string `json:"name"`
+	DataType string `json:"data_type"`
+}
+type Record struct {
+	JobID       uint64         `json:"job_id"`
+	State       string         `json:"state"`
+	Progress    map[string]any `json:"progress"`
+	Schema      []Field        `json:"schema"`
+	Coordinator string         `json:"coordinator_id"`
+	Error       string         `json:"error"`
+}
+type Job struct {
+	client *Client
+	id     uint64
+	coord  string
+	mu     sync.Mutex
+	record Record
+	stop   func() bool
+}
+
+func (j *Job) ID() uint64    { return j.id }
+func (j *Job) State() string { j.mu.Lock(); defer j.mu.Unlock(); return j.record.State }
+func terminal(state string) bool {
+	return state == "FAILED" || state == "CANCELLED" || state == "SUCCEEDED"
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body []byte, coord, accept string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header = c.headers.Clone()
+	req.Header.Set("Accept", accept)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	c.mu.Lock()
+	affinity := coord
+	if affinity == "" {
+		affinity = c.coordinator
+	}
+	c.mu.Unlock()
+	if affinity != "" {
+		req.Header.Set("X-Brisk-Coordinator-Id", affinity)
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	id := res.Header.Get("X-Brisk-Coordinator-Id")
+	if coord != "" && id != "" && id != coord {
+		res.Body.Close()
+		return nil, errors.New("job coordinator changed")
+	}
+	if res.StatusCode/100 != 2 {
+		defer res.Body.Close()
+		var detail struct {
+			Error string
+			Code  string `json:"error_code"`
+		}
+		msg := fmt.Sprintf("Goose HTTP %d", res.StatusCode)
+		data, err := io.ReadAll(io.LimitReader(res.Body, 65537))
+		if err == nil && len(data) <= 65536 && json.Unmarshal(data, &detail) == nil && detail.Error != "" {
+			if detail.Code != "" {
+				msg += " [" + detail.Code + "]"
+			}
+			msg += ": " + detail.Error
+		}
+		return nil, errors.New(msg)
+	}
+	if id != "" {
+		c.mu.Lock()
+		c.coordinator = id
+		c.mu.Unlock()
+	}
+	return res, nil
+}
+
+func (c *Client) record(ctx context.Context, method, path string, body []byte, coord string) (Record, error) {
+	res, err := c.request(ctx, method, path, body, coord, "application/json")
+	var r Record
+	if err != nil {
+		return r, err
+	}
+	defer res.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(res.Body, 8<<20))
+	dec.UseNumber()
+	err = dec.Decode(&r)
+	if err == nil && r.State == "" {
+		err = errors.New("missing job state")
+	}
+	if r.Coordinator == "" {
+		r.Coordinator = res.Header.Get("X-Brisk-Coordinator-Id")
+	}
+	return r, err
+}
+func (c *Client) Submit(ctx context.Context, sql string, opts ...QueryOption) (*Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var o queryOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if o.key == "" {
+		var b [16]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return nil, err
+		}
+		b[6] = b[6]&15 | 64
+		b[8] = b[8]&63 | 128
+		o.key = fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+	}
+	payload := map[string]any{"sql": sql, "wait_ms": 0, "idempotency_key": o.key}
+	if o.stageMode != "" {
+		payload["stage_execution_mode"] = o.stageMode
+	}
+	if o.params != nil {
+		payload["params"] = o.params
+	}
+	if c.workspace != nil {
+		payload["workspace"] = c.workspace
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	// An acknowledged ID lets a cancellation during submission clean up the remote job.
+	ack, done := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer done()
+	r, err := c.record(ack, "POST", "", body, "")
+	if err != nil {
+		return nil, err
+	}
+	j := &Job{client: c, record: r, id: r.JobID, coord: r.Coordinator}
+	if err = ctx.Err(); err != nil {
+		j.cleanup(ctx)
+		return nil, err
+	}
+	if !terminal(r.State) {
+		j.mu.Lock()
+		j.stop = context.AfterFunc(ctx, func() { j.cleanup(ctx) })
+		j.mu.Unlock()
+	}
+	return j, nil
+}
+func (j *Job) cleanup(ctx context.Context) {
+	cc, done := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer done()
+	_ = j.Cancel(cc)
+}
+func (j *Job) poll(ctx context.Context, method, query string) (Record, error) {
+	r, err := j.client.record(ctx, method, "/"+strconv.FormatUint(j.id, 10)+query, nil, j.coord)
+	if err != nil {
+		return r, err
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if !terminal(j.record.State) {
+		j.record = r
+	}
+	if terminal(j.record.State) && j.stop != nil {
+		j.stop()
+		j.stop = nil
+	}
+	return j.record, nil
+}
+func (j *Job) Cancel(ctx context.Context) error { _, err := j.poll(ctx, "DELETE", ""); return err }
+func (j *Job) Progress(ctx context.Context) (map[string]any, error) {
+	r, err := j.poll(ctx, "GET", "")
+	if err != nil && ctx.Err() != nil {
+		j.cleanup(ctx)
+	}
+	return r.Progress, err
+}
+func (j *Job) Wait(ctx context.Context) error {
+	for {
+		j.mu.Lock()
+		r := j.record
+		j.mu.Unlock()
+		if terminal(r.State) {
+			if r.State == "SUCCEEDED" {
+				return nil
+			}
+			return fmt.Errorf("job %s: %s", r.State, r.Error)
+		}
+		wait := 5 * time.Second
+		if timeout := j.client.http.Timeout; timeout > 0 && timeout/2 < wait {
+			wait = timeout / 2
+		}
+		if _, err := j.poll(ctx, "GET", "?wait_ms="+strconv.FormatInt(wait.Milliseconds(), 10)); err != nil {
+			if ctx.Err() != nil {
+				j.cleanup(ctx)
+			}
+			return err
+		}
+	}
+}
+
+type Rows struct {
+	body  io.ReadCloser
+	dec   *json.Decoder
+	types map[string]string
+	row   map[string]any
+	err   error
+	job   *Job
+	ctx   context.Context
+}
+
+func (j *Job) Rows(ctx context.Context) (*Rows, error) {
+	if err := j.Wait(ctx); err != nil {
+		return nil, err
+	}
+	res, err := j.client.request(ctx, "GET", "/"+strconv.FormatUint(j.id, 10)+"/results", nil, j.coord, "application/x-ndjson")
+	if err != nil {
+		if ctx.Err() != nil {
+			j.cleanup(ctx)
+		}
+		return nil, err
+	}
+	if strings.Split(res.Header.Get("Content-Type"), ";")[0] != "application/x-ndjson" {
+		res.Body.Close()
+		return nil, errors.New("expected NDJSON results")
+	}
+	j.mu.Lock()
+	schema := j.record.Schema
+	j.mu.Unlock()
+	types := map[string]string{}
+	reserved := map[string]bool{}
+	suffix := map[string]int{}
+	for _, f := range schema {
+		reserved[f.Name] = true
+	}
+	for _, f := range schema {
+		key := f.Name
+		if _, exists := types[key]; exists {
+			n := suffix[key]
+			if n < 2 {
+				n = 2
+			}
+			for {
+				key = fmt.Sprintf("%s_%d", f.Name, n)
+				n++
+				if _, used := types[key]; !reserved[key] && !used {
+					break
+				}
+			}
+			suffix[f.Name] = n
+		}
+		types[key] = f.DataType
+	}
+	dec := json.NewDecoder(res.Body)
+	dec.UseNumber()
+	return &Rows{body: res.Body, dec: dec, types: types, job: j, ctx: ctx}, nil
+}
+func (c *Client) Query(ctx context.Context, sql string, opts ...QueryOption) (*Rows, error) {
+	j, err := c.Submit(ctx, sql, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return j.Rows(ctx)
+}
+func (r *Rows) Next() bool {
+	if r.body == nil {
+		return false
+	}
+	var row map[string]any
+	r.err = r.dec.Decode(&row)
+	if r.err == nil && row == nil {
+		r.err = errors.New("invalid NDJSON row")
+	}
+	if r.err == nil {
+		for k, v := range row {
+			if v == nil {
+				continue
+			}
+			var raw string
+			switch n := v.(type) {
+			case string:
+				raw = n
+			case json.Number:
+				raw = n.String()
+			default:
+				continue
+			}
+			switch t := r.types[k]; {
+			case t == "INT64":
+				row[k], r.err = strconv.ParseInt(raw, 10, 64)
+			case t == "UINT64":
+				row[k], r.err = strconv.ParseUint(raw, 10, 64)
+			case strings.HasPrefix(t, "DECIMAL("):
+				row[k] = raw
+			}
+			if r.err != nil {
+				break
+			}
+		}
+	}
+	if r.err != nil {
+		if r.err == io.EOF {
+			r.err = nil
+		}
+		r.Close()
+		return false
+	}
+	r.row = row
+	return true
+}
+func (r *Rows) Row() map[string]any { return r.row }
+func (r *Rows) Err() error          { return r.err }
+func (r *Rows) Close() error {
+	if r.body == nil {
+		return nil
+	}
+	err := r.body.Close()
+	r.body = nil
+	if r.ctx.Err() != nil {
+		r.job.cleanup(r.ctx)
+	}
+	return err
+}

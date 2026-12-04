@@ -116,7 +116,7 @@ function buildProfileModel(root: ProfileNodeDto): {
   const byId = new Map<number, EnrichedNode>();
   let seq = 0;
 
-  // Brisk operator `metrics.wall_time_ms` is exclusive per-operator time.
+  // Goose operator `metrics.wall_time_ms` is exclusive per-operator time.
   // Compute bottom-up inclusive `wallMs` = `selfMs + childWallMs`.
   function walk(n: ProfileNodeDto, depth: number, parentId: number | null): number {
     const id = seq++;
@@ -377,7 +377,7 @@ function FragmentAttemptsTable({ job }: { job?: JobRecord | null }) {
   }
   return (
     <div className="min-w-0 flex-1 overflow-auto">
-      <table className="brisk-table">
+      <table className="goose-table">
         <thead>
           <tr>
             <th>Stage</th>
@@ -862,7 +862,7 @@ export function ProfileDag({
         {viewMode === "flame" && (
           <>
             <div className="min-w-0 flex-1 overflow-auto">
-              <table className="brisk-table">
+              <table className="goose-table">
                 <thead>
                   <tr>
                     <th>Operator Hierarchy</th>
@@ -949,7 +949,7 @@ export function ProfileDag({
                 ))}
               </div>
             </div>
-            <table className="brisk-table">
+            <table className="goose-table">
               <thead>
                 <tr>
                   <th>Rank</th>
@@ -1009,7 +1009,7 @@ export function RboTraceView({ trace }: { trace: RboTraceDto[] | null | undefine
   }
   return (
     <div className="overflow-auto">
-      <table className="brisk-table">
+      <table className="goose-table">
         <thead>
           <tr>
             <th>Iter</th>

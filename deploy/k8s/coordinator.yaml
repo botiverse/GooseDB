@@ -15,17 +15,17 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: brisk-workspace
+  name: goose-workspace
 data:
-  Briskfile: |
+  Goosefile: |
     # Define the catalog mounts and settings shared by coordinator sessions.
 ---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: brisk-coordinator
+  name: goose-coordinator
   labels:
-    app: brisk-coordinator
+    app: goose-coordinator
 spec:
   replicas: 1
   strategy:
@@ -35,11 +35,11 @@ spec:
       maxSurge: 1
   selector:
     matchLabels:
-      app: brisk-coordinator
+      app: goose-coordinator
   template:
     metadata:
       labels:
-        app: brisk-coordinator
+        app: goose-coordinator
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "8080"
@@ -57,13 +57,13 @@ spec:
       volumes:
         - name: workspace
           configMap:
-            name: brisk-workspace
+            name: goose-workspace
         - name: scratch
           emptyDir:
             sizeLimit: 8Gi
         - name: auth
           secret:
-            secretName: brisk-auth
+            secretName: goose-auth
             defaultMode: 0400
             items:
               - key: cluster-token
@@ -72,7 +72,7 @@ spec:
                 path: token
       containers:
         - name: coordinator
-          image: brisk:local
+          image: goose:local
           imagePullPolicy: IfNotPresent
           securityContext:
             readOnlyRootFilesystem: true
@@ -81,21 +81,21 @@ spec:
               drop: ["ALL"]
           volumeMounts:
             - name: workspace
-              mountPath: /etc/brisk
+              mountPath: /etc/goose
               readOnly: true
             - name: scratch
               mountPath: /scratch
             - name: auth
-              mountPath: /etc/brisk-auth
+              mountPath: /etc/goose-auth
               readOnly: true
           args:
             - "serve"
             - "--workspace"
-            - "/etc/brisk/Briskfile"
+            - "/etc/goose/Goosefile"
             - "--cluster-token-file"
-            - "/etc/brisk-auth/cluster-token"
+            - "/etc/goose-auth/cluster-token"
             - "--token-file"
-            - "/etc/brisk-auth/token"
+            - "/etc/goose-auth/token"
             - "--scratch-dir"
             - "/scratch"
             - "--http"
@@ -108,7 +108,7 @@ spec:
             preStop:
               exec:
                 # Allow Service/Ingress endpoint removal to propagate before SIGTERM
-                # triggers Brisk's 25s graceful query drain.
+                # triggers Goose's 25s graceful query drain.
                 command: ["/bin/sh", "-c", "sleep 5"]
           livenessProbe:
             httpGet:
@@ -133,13 +133,13 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: brisk-coordinator
+  name: goose-coordinator
   labels:
-    app: brisk-coordinator
+    app: goose-coordinator
 spec:
   type: ClusterIP
   selector:
-    app: brisk-coordinator
+    app: goose-coordinator
   ports:
     - name: http
       port: 8080

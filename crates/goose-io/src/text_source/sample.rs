@@ -1,0 +1,179 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::VecDeque;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::sync::Mutex;
+
+use super::*;
+
+#[derive(PartialEq, Eq)]
+struct SampleKey {
+    path: String,
+    version: (u64, u64),
+    tenant: goose_ir::TenantTag,
+    format: TextFormat,
+    options: TextScanOptions,
+    byte_limit: usize,
+    record_limit: usize,
+}
+
+#[derive(Clone)]
+struct Sample {
+    fields: Vec<SampleField>,
+    compression: TextCompression,
+    document: bool,
+    delimiter: Option<u8>,
+}
+
+// An entry contains only inferred column names/types and dialect flags. Reader handles,
+// row data, credentials, and execution state belong to the requesting scan.
+#[derive(Default)]
+struct Samples(Mutex<VecDeque<(SampleKey, Sample)>>);
+
+const CACHE_ENTRIES: usize = 16;
+const MAX_ENTRY_BYTES: usize = 32 * 1024;
+
+fn options_fit(path: &str, opts: &TextScanOptions) -> bool {
+    path.len()
+        .saturating_add(opts.null_strings.iter().flatten().fold(0usize, |n, s| {
+            n.saturating_add(size_of::<String>())
+                .saturating_add(s.len())
+        }))
+        <= MAX_ENTRY_BYTES / 2
+}
+
+fn fields_fit(fields: &[SampleField]) -> bool {
+    fields.iter().fold(0usize, |n, f| {
+        n.saturating_add(size_of::<SampleField>())
+            .saturating_add(f.name.len())
+    }) <= MAX_ENTRY_BYTES / 2
+}
+
+pub(super) fn sample_file(
+    entry: &TextFileEntry,
+    store: Option<&Arc<dyn ObjectStore>>,
+    format: TextFormat,
+    options: &mut TextScanOptions,
+    byte_limit: usize,
+    samples: usize,
+) -> exn::Result<Option<Vec<SampleField>>, IoError> {
+    let path = Path::new(&entry.key);
+    let local = if is_remote_uri(&entry.key) {
+        None
+    } else {
+        Some(AdmittedFile::open(path).map_err(|e| crate::local_access_error(path, e))?)
+    };
+    let record_limit = options.sample_size.div_ceil(samples).max(1);
+    // Unix metadata_version includes device, inode, size, nanosecond mtime and ctime.
+    // A fresh open on every use still enforces access and detects atomic path replacement.
+    let cache_key = local
+        .as_ref()
+        .filter(|_| {
+            cfg!(unix)
+                && goose_vector::ContainerMemory::current().is_none()
+                && options_fit(&entry.key, options)
+        })
+        .and_then(|file| file.metadata().ok())
+        .filter(|m| m.is_file())
+        .and_then(|m| crate::caching::metadata_version(&m).ok())
+        .map(|version| SampleKey {
+            path: entry.key.clone(),
+            version,
+            tenant: goose_ir::TenantTag::current(),
+            format,
+            options: options.clone(),
+            byte_limit,
+            record_limit,
+        });
+    let cache = cache_key
+        .as_ref()
+        .map(|_| goose_ir::GlobalContext::current().extension_or_init(|_| Samples::default()));
+    if let (Some(cache), Some(key)) = (&cache, &cache_key) {
+        let entries = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, sample)) = entries.iter().rev().find(|(k, _)| k == key) {
+            let _ = entry.file_len.set(key.version.0);
+            let _ = entry.compression.set(sample.compression);
+            let _ = entry.json_document.set(sample.document);
+            options.delimiter = sample.delimiter;
+            return Ok(Some(sample.fields.clone()));
+        }
+    }
+    let (sample, truncated, compression) = if let Some(file) = local {
+        let len = file
+            .metadata()
+            .map_err(|e| crate::local_access_error(path, e))?
+            .len();
+        let _ = entry.file_len.set(len);
+        let mut file = BufReader::new(file);
+        let (_, mut compression) = TextCompression::location(&entry.key);
+        if compression == TextCompression::None {
+            compression = TextCompression::detect(
+                file.fill_buf()
+                    .map_err(|e| crate::local_access_error(path, e))?,
+            );
+        }
+        let _ = entry.compression.set(compression);
+        let (sample, truncated) = read_prefix(compression.decode(file)?, byte_limit)?;
+        (sample, truncated, compression)
+    } else {
+        let len = resolve_file_len(entry, store)?;
+        let compression = resolve_compression(entry, store)?;
+        let (sample, truncated) = if compression == TextCompression::None {
+            read_sample_prefix(&entry.key, store, len, byte_limit)?
+        } else {
+            read_prefix(
+                compression.decode(open_text_file(&entry.key, store, len)?)?,
+                byte_limit,
+            )?
+        };
+        (sample, truncated, compression)
+    };
+    if sample.is_empty() {
+        return Ok(None);
+    }
+    if format == TextFormat::Csv && options.delimiter.is_none() {
+        options.delimiter = Some(sniff_delimiter(&sample, options, truncated));
+    }
+    let document = *entry
+        .json_document
+        .get_or_init(|| document::detect(&sample));
+    let fields =
+        infer_schema_from_sample(format, &sample, options, record_limit, truncated, document)?;
+    if let (Some(cache), Some(key)) = (cache, cache_key) {
+        if fields_fit(&fields)
+            && std::fs::metadata(path)
+                .ok()
+                .and_then(|m| crate::caching::metadata_version(&m).ok())
+                == Some(key.version)
+        {
+            let mut entries = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|(k, _)| k != &key);
+            if entries.len() >= CACHE_ENTRIES {
+                entries.pop_front();
+            }
+            entries.push_back((
+                key,
+                Sample {
+                    fields: fields.clone(),
+                    compression,
+                    document,
+                    delimiter: options.delimiter,
+                },
+            ));
+        }
+    }
+    Ok(Some(fields))
+}

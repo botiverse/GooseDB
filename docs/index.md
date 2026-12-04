@@ -1,7 +1,7 @@
 ---
 layout: page
 sidebar: false
-title: Brisk documentation
+title: goose documentation
 ---
 
 <script setup>

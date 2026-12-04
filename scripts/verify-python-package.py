@@ -26,12 +26,12 @@ def verify_wheel(path):
     if (python_tag, abi) != ("py3", "none") or platform == "any":
         raise ValueError(f"Expected a py3-none platform wheel: {path.name}")
     library = {
-        "darwin": "libbrisk_dataframe.dylib",
-        "win32": "libbrisk_dataframe.dll",
-    }.get(sys.platform, "libbrisk_dataframe.so")
+        "darwin": "libgoose_dataframe.dylib",
+        "win32": "libgoose_dataframe.dll",
+    }.get(sys.platform, "libgoose_dataframe.so")
     with zipfile.ZipFile(path) as wheel:
         names = wheel.namelist()
-        if f"brisk/_lib/{library}" not in names or any(".data/purelib/" in n for n in names):
+        if f"goose/_lib/{library}" not in names or any(".data/purelib/" in n for n in names):
             raise ValueError(f"Invalid platform library layout in {path.name}")
         (metadata_path,) = [n for n in names if n.endswith(".dist-info/WHEEL")]
         metadata = message_from_bytes(wheel.read(metadata_path))
@@ -39,13 +39,13 @@ def verify_wheel(path):
             raise ValueError(f"Wheel metadata does not match {path.name}")
         package = message_from_bytes(wheel.read(metadata_path.removesuffix("WHEEL") + "METADATA"))
         if package.get_all("Requires-Dist"):
-            raise ValueError("Brisk must install without Python runtime dependencies")
+            raise ValueError("Goose must install without Python runtime dependencies")
 
 
 def verify_sdist(path):
     with tarfile.open(path, "r:gz") as archive:
         names = archive.getnames()
-        if not any(n.endswith("/src/brisk/__init__.py") for n in names):
+        if not any(n.endswith("/src/goose/__init__.py") for n in names):
             raise ValueError("Missing Python source in distribution")
         if any("/_lib/" in n or n.endswith((".so", ".dylib", ".dll")) or ".so." in n for n in names):
             raise ValueError("Source distribution contains a native library")

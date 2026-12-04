@@ -48,19 +48,19 @@ jobs:
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
       - name: Build the documentation site
         run: npm --prefix docs ci && npm --prefix docs run build
-      - run: cargo build --bin brisk && cargo build -p brisk-dataframe && ./scripts/verify-release.sh target/debug
+      - run: cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-release.sh target/debug
       - name: Build and verify the installed Python wheel
         env:
-          BRISK_LIB_PATH: ${{ github.workspace }}/target/debug/libbrisk_dataframe.so
+          GOOSE_LIB_PATH: ${{ github.workspace }}/target/debug/libgoose_dataframe.so
         run: |
-          python3 -m venv "$RUNNER_TEMP/brisk-build"
-          build_bin="$RUNNER_TEMP/brisk-build/bin"
+          python3 -m venv "$RUNNER_TEMP/goose-build"
+          build_bin="$RUNNER_TEMP/goose-build/bin"
           "$build_bin/python" -m pip install build auditwheel patchelf
           "$build_bin/python" -m build --wheel --outdir "$RUNNER_TEMP/wheels" python
           PATH="$build_bin:$PATH" "$build_bin/auditwheel" repair --plat manylinux_2_39_x86_64 --only-plat \
             -w "$RUNNER_TEMP/repaired" "$RUNNER_TEMP"/wheels/*.whl
           scripts/verify-wheel.sh "$RUNNER_TEMP"/repaired/*.whl
-          BRISK_NO_BUNDLE_LIB=1 "$build_bin/python" -m build --sdist --outdir "$RUNNER_TEMP/sdist" python
+          GOOSE_NO_BUNDLE_LIB=1 "$build_bin/python" -m build --sdist --outdir "$RUNNER_TEMP/sdist" python
           python3 -I scripts/verify-python-package.py "$RUNNER_TEMP"/sdist/*.tar.gz
       - run: cargo x bench --quick
 

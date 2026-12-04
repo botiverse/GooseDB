@@ -15,18 +15,18 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: brisk-worker
+  name: goose-worker
   labels:
-    app: brisk-worker
+    app: goose-worker
 spec:
   replicas: 0
   selector:
     matchLabels:
-      app: brisk-worker
+      app: goose-worker
   template:
     metadata:
       labels:
-        app: brisk-worker
+        app: goose-worker
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 40
@@ -43,21 +43,21 @@ spec:
           whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels:
-              app: brisk-worker
+              app: goose-worker
       volumes:
         - name: scratch
           emptyDir:
             sizeLimit: 8Gi
         - name: auth
           secret:
-            secretName: brisk-auth
+            secretName: goose-auth
             defaultMode: 0400
             items:
               - key: cluster-token
                 path: cluster-token
       containers:
         - name: worker
-          image: brisk:local
+          image: goose:local
           imagePullPolicy: IfNotPresent
           securityContext:
             readOnlyRootFilesystem: true
@@ -68,7 +68,7 @@ spec:
             - name: scratch
               mountPath: /scratch
             - name: auth
-              mountPath: /etc/brisk-auth
+              mountPath: /etc/goose-auth
               readOnly: true
           # Worker thread count and memory budgets derive automatically from container
           # cgroup limits; do not hardcode --threads unless overriding CPU quota.
@@ -77,7 +77,7 @@ spec:
             - "--direct-bind"
             - "0.0.0.0:9001"
             - "--cluster-token-file"
-            - "/etc/brisk-auth/cluster-token"
+            - "/etc/goose-auth/cluster-token"
             - "--scratch-dir"
             - "/scratch"
             - "--idle-exit-secs"
@@ -93,8 +93,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
-            - name: BRISK_COORDINATOR_URL
-              value: "http://brisk-coordinator:8080"
+            - name: GOOSE_COORDINATOR_URL
+              value: "http://goose-coordinator:8080"
           ports:
             - name: worker-rpc
               containerPort: 9001

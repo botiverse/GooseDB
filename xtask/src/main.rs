@@ -91,9 +91,9 @@ fn execute() -> Result<(), String> {
                 "run",
                 "--release",
                 "-p",
-                "brisk-bench",
+                "goose-bench",
                 "--bin",
-                "brisk-bench",
+                "goose-bench",
                 "--",
             ];
             cmd.extend_from_slice(rest);

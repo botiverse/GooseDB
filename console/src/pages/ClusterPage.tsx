@@ -184,7 +184,7 @@ export function ClusterPage({
           </div>
 
           <div className="nb-scroll-body max-h-[380px]">
-            <table className="brisk-table">
+            <table className="goose-table">
               <thead>
                 <tr>
                   <th>Worker</th>
@@ -202,7 +202,7 @@ export function ClusterPage({
                   <tr>
                     <td colSpan={8} className="py-8 text-center" style={{ color: "var(--ink-3)" }}>
                       No remote workers connected. Attach one with{" "}
-                      <code>brisk worker --join ...</code>
+                      <code>goose worker --join ...</code>
                     </td>
                   </tr>
                 ) : (

@@ -18,9 +18,9 @@ requires = ["setuptools>=70.1"]
 
 [project]
 dependencies = []
-description = "Python bindings for the embedded Brisk SQL engine"
+description = "Python bindings for the embedded Goose SQL engine"
 license = { file = "LICENSE" }
-name = "brisk"
+name = "goose"
 readme = "README.md"
 requires-python = ">=3.10"
 version = "0.1.0"
@@ -29,4 +29,4 @@ version = "0.1.0"
 where = ["src"]
 
 [tool.setuptools.package-data]
-brisk = ["py.typed"]
+goose = ["py.typed"]

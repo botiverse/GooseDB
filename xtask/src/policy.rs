@@ -59,29 +59,29 @@ fn dependencies(package: &Package) -> Result<(), String> {
         .collect();
 
     let expected: Option<&[&str]> = match package.name.as_str() {
-        "brisk-ir" => Some(&["stacksafe"]),
-        "brisk-vector" => Some(&["ahash", "brisk-ir", "exn", "macroweave"]),
-        "brisk-function" => Some(&[
-            "brisk-ir",
-            "brisk-vector",
+        "goose-ir" => Some(&["stacksafe"]),
+        "goose-vector" => Some(&["ahash", "goose-ir", "exn", "macroweave"]),
+        "goose-function" => Some(&[
+            "goose-ir",
+            "goose-vector",
             "exn",
             "macroweave",
             "regex",
             "stacksafe",
         ]),
-        "brisk-optimizer" => Some(&["brisk-function", "brisk-ir", "brisk-vector", "stacksafe"]),
-        "brisk-sql" => Some(&[
-            "brisk-function",
-            "brisk-ir",
+        "goose-optimizer" => Some(&["goose-function", "goose-ir", "goose-vector", "stacksafe"]),
+        "goose-sql" => Some(&[
+            "goose-function",
+            "goose-ir",
             "exn",
             "sqlparser",
             "stacksafe",
         ]),
-        "brisk-exec" => Some(&[
+        "goose-exec" => Some(&[
             "ahash",
-            "brisk-function",
-            "brisk-ir",
-            "brisk-vector",
+            "goose-function",
+            "goose-ir",
+            "goose-vector",
             "crossbeam-deque",
             "datasketches",
             "exn",
@@ -89,26 +89,26 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "parking_lot",
             "stacksafe",
         ]),
-        "brisk-dataframe" => Some(&[
-            "brisk-exec",
-            "brisk-function",
-            "brisk-io",
-            "brisk-ir",
-            "brisk-optimizer",
-            "brisk-sql",
-            "brisk-vector",
+        "goose-dataframe" => Some(&[
+            "goose-exec",
+            "goose-function",
+            "goose-io",
+            "goose-ir",
+            "goose-optimizer",
+            "goose-sql",
+            "goose-vector",
             "exn",
         ]),
-        "brisk-control" => Some(&[
+        "goose-control" => Some(&[
             "asyncband",
             "blake3",
-            "brisk-dataframe",
-            "brisk-exec",
-            "brisk-io",
-            "brisk-ir",
-            "brisk-optimizer",
-            "brisk-sql",
-            "brisk-vector",
+            "goose-dataframe",
+            "goose-exec",
+            "goose-io",
+            "goose-ir",
+            "goose-optimizer",
+            "goose-sql",
+            "goose-vector",
             "bytes",
             "exn",
             "fastant",
@@ -132,10 +132,10 @@ fn dependencies(package: &Package) -> Result<(), String> {
 
     if matches!(
         package.name.as_str(),
-        "brisk-ir" | "brisk-vector" | "brisk-function" | "brisk-optimizer" | "brisk-exec"
+        "goose-ir" | "goose-vector" | "goose-function" | "goose-optimizer" | "goose-exec"
     ) {
         for forbidden in [
-            "brisk-io",
+            "goose-io",
             "tokio",
             "serde",
             "arrow-array",
@@ -155,36 +155,36 @@ fn dependencies(package: &Package) -> Result<(), String> {
         }
     }
 
-    if package.name == "brisk-io" {
+    if package.name == "goose-io" {
         for forbidden in [
-            "brisk-sql",
-            "brisk-optimizer",
-            "brisk-exec",
-            "brisk-dataframe",
-            "brisk-control",
-            "brisk-cli",
+            "goose-sql",
+            "goose-optimizer",
+            "goose-exec",
+            "goose-dataframe",
+            "goose-control",
+            "goose-cli",
         ] {
             if normal.contains(forbidden) {
                 return Err(format!(
-                    "brisk-io must not have normal dependency on {forbidden}"
+                    "goose-io must not have normal dependency on {forbidden}"
                 ));
             }
         }
     }
 
-    if package.name == "brisk-dataframe" {
-        for forbidden in ["brisk-control", "brisk-cli"] {
+    if package.name == "goose-dataframe" {
+        for forbidden in ["goose-control", "goose-cli"] {
             if normal.contains(forbidden) {
                 return Err(format!(
-                    "brisk-dataframe must not have normal dependency on {forbidden}"
+                    "goose-dataframe must not have normal dependency on {forbidden}"
                 ));
             }
         }
     }
 
     let wall: &[&str] = match package.name.as_str() {
-        "brisk-control" => &["brisk-cli"],
-        "brisk-cli" => &[
+        "goose-control" => &["goose-cli"],
+        "goose-cli" => &[
             "arrow-array",
             "arrow-buffer",
             "arrow-ipc",
@@ -202,10 +202,10 @@ fn dependencies(package: &Package) -> Result<(), String> {
         }
     }
 
-    if package.name != "brisk-io" {
+    if package.name != "goose-io" {
         for io_only in IO_ONLY {
             if normal.contains(io_only) {
-                return Err(format!("{} uses {io_only} outside brisk-io", package.name));
+                return Err(format!("{} uses {io_only} outside goose-io", package.name));
             }
         }
     }
@@ -237,20 +237,20 @@ pub fn check() -> Result<(), String> {
 }
 
 const HOST_BOUNDARIES: &[&str] = &[
-    "crates/brisk-ir/src/global.rs",
-    "crates/brisk-dataframe/build.rs",
+    "crates/goose-ir/src/global.rs",
+    "crates/goose-dataframe/build.rs",
 ];
 
 const LIBRARIES: &[&str] = &[
-    "brisk-ir",
-    "brisk-vector",
-    "brisk-function",
-    "brisk-optimizer",
-    "brisk-sql",
-    "brisk-io",
-    "brisk-exec",
-    "brisk-dataframe",
-    "brisk-control",
+    "goose-ir",
+    "goose-vector",
+    "goose-function",
+    "goose-optimizer",
+    "goose-sql",
+    "goose-io",
+    "goose-exec",
+    "goose-dataframe",
+    "goose-control",
 ];
 
 #[derive(Clone, Copy)]
@@ -631,7 +631,7 @@ fn check_repository() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const LIB: &str = "crates/brisk-exec/src/lib.rs";
+    const LIB: &str = "crates/goose-exec/src/lib.rs";
 
     #[test]
     fn rejects_host_dependencies_outside_the_explicit_boundaries() {
@@ -652,8 +652,8 @@ mod tests {
         ] {
             for path in [
                 LIB,
-                "crates/brisk-cli/src/main.rs",
-                "crates/brisk-exec/tests/a.rs",
+                "crates/goose-cli/src/main.rs",
+                "crates/goose-exec/tests/a.rs",
             ] {
                 assert!(check_source(path, source).is_err(), "{path}: {source}");
             }
@@ -701,7 +701,7 @@ mod tests {
             "fn run() -> Result<(), std::string::String,> { todo!() }",
         ] {
             assert!(check_source(LIB, source).is_err(), "{source}");
-            assert!(check_source("crates/brisk-cli/src/main.rs", source).is_ok());
+            assert!(check_source("crates/goose-cli/src/main.rs", source).is_ok());
         }
         assert!(check_source(LIB, "fn run() -> Result<String, TypedError> { todo!() }").is_ok());
     }
@@ -710,6 +710,6 @@ mod tests {
     fn flags_case_insensitive_clean_sheet_wording() {
         let phrase = ["InSpIrEd", "BY"].join(" ");
         assert!(check_clean_sheet("README.md", &format!("First line\n{phrase} a design")).is_err());
-        assert!(check_clean_sheet("README.md", "Brisk uses columnar execution.").is_ok());
+        assert!(check_clean_sheet("README.md", "Goose uses columnar execution.").is_ok());
     }
 }

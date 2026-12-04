@@ -1,0 +1,1114 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Pure I/O-agnostic scan source, extensible morsel, and sink/storage provider traits.
+//!
+//! Keeping these traits in `goose-vector` (which depends only on `ahash`, `goose-ir`, `exn`, and
+//! `macroweave`) decouples `goose-exec` from `goose-io` so the execution engine remains
+//! synchronous and completely free of `tokio`, `serde`, `arrow-*`, `parquet`, `opendal`, and
+//! `cache2`.
+
+use std::any::Any;
+use std::fmt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use exn::Exn;
+use goose_ir::ErrorCode;
+use goose_ir::Expr;
+use goose_ir::IrError;
+use goose_ir::Schema;
+use goose_ir::SinkFormat;
+use goose_ir::SinkSpec;
+use goose_ir::SinkWriteMode;
+
+use crate::batch::RowVector;
+use crate::error::VectorError;
+use crate::runtime_filter::RuntimeFilter;
+
+/// Structured storage, scan, sink, and cache error carrying a typed [`ErrorCode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IoError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+#[derive(Debug)]
+struct PublishedSinkOutput;
+
+impl std::fmt::Display for PublishedSinkOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("New sink files have been published")
+    }
+}
+impl std::error::Error for PublishedSinkOutput {}
+
+impl IoError {
+    /// Keep published output when removal of superseded files failed.
+    pub fn after_sink_publication(error: exn::Exn<Self>) -> exn::Exn<Self> {
+        let report = Self::new(
+            error.code,
+            format!(
+                "New sink files published; old file cleanup incomplete: {}",
+                error.message
+            ),
+        );
+        error.raise(PublishedSinkOutput).raise(report)
+    }
+
+    pub fn sink_output_published(error: &exn::Exn<Self>) -> bool {
+        fn published(frame: &exn::Frame) -> bool {
+            frame.error().is::<PublishedSinkOutput>() || frame.children().iter().any(published)
+        }
+        published(error.frame())
+    }
+
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn data_corruption(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::DataCorruption, message)
+    }
+
+    pub fn table_not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::TableNotFound, message)
+    }
+
+    pub fn cas_conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::CasConflict, message)
+    }
+
+    pub fn access_denied(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::AccessDenied, message)
+    }
+
+    pub fn auth_required(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::AuthRequired, message)
+    }
+
+    pub fn transport(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Transport, message)
+    }
+
+    pub fn invalid_sql(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::InvalidSql, message)
+    }
+
+    pub fn type_mismatch(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::TypeMismatch, message)
+    }
+
+    pub fn overflow(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Overflow, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message)
+    }
+
+    pub fn from_vector(err: Exn<VectorError>) -> Exn<Self> {
+        let code = err.code;
+        let message = err.message.clone();
+        err.raise(Self::new(code, message))
+    }
+}
+
+impl From<IrError> for IoError {
+    fn from(err: IrError) -> Self {
+        Self::new(err.code(), err.to_string())
+    }
+}
+
+impl fmt::Display for IoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IoError {}
+
+/// Wire tag for `EncodedStageScan` carrying a native [`MemoryTableSource`] payload.
+pub const STAGE_SOURCE_KIND_MEMORY: u8 = 1;
+/// Wire tag for `EncodedStageScan` carrying a [`WorkerStorageProvider`]-decoded I/O payload.
+pub const STAGE_SOURCE_KIND_IO: u8 = 2;
+
+/// Serde-free wire representation of a single scoped storage credential grant:
+/// `(location_prefix, sorted_key_value_pairs, optional_expiry_epoch_ms)`.
+pub type WireGrantEntry = (String, Vec<(String, String)>, Option<i64>);
+
+#[derive(Debug, Clone, Default)]
+pub struct ScanPlanStats {
+    pub total_files: usize,
+    pub pruned_files: usize,
+    pub total_row_groups: usize,
+    pub pruned_row_groups: usize,
+    pub bytes_scanned: u64,
+}
+
+/// Replace a source output with its exclusively observed literal member path.
+#[derive(Clone, Debug)]
+pub struct VariantLeaf {
+    pub output: usize,
+    pub path: Arc<[String]>,
+    pub text: bool,
+}
+
+impl VariantLeaf {
+    /// The first leaf replaces its exclusively used root. More leaves from the
+    /// same root follow all original fields, preserving every other binding.
+    pub fn projected_schema(leaves: &[Self], mut schema: Schema) -> Option<(Schema, Vec<usize>)> {
+        if leaves.is_empty() {
+            return Some((schema, Vec::new()));
+        }
+        let mut seen = vec![false; schema.len()];
+        let mut slots = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            let slot = if std::mem::replace(seen.get_mut(leaf.output)?, true) {
+                let slot = schema.len();
+                let mut name = format!("__goose_variant_leaf_{slot}");
+                while schema.index_of(&name).is_some() {
+                    name.push('_');
+                }
+                schema
+                    .fields
+                    .push(goose_ir::Field::new(name, leaf.data_type(), true));
+                slot
+            } else {
+                let field = &mut schema.fields[leaf.output];
+                field.data_type = leaf.data_type();
+                field.nullable = true;
+                leaf.output
+            };
+            slots.push(slot);
+        }
+        Some((schema, slots))
+    }
+
+    pub fn data_type(&self) -> goose_ir::DataType {
+        if self.text {
+            goose_ir::DataType::Utf8
+        } else {
+            goose_ir::DataType::Variant
+        }
+    }
+}
+
+/// Extension seam allowing storage backends (`goose-io` Parquet/Iceberg, or custom third-party
+/// connectors) to pass backend-specific scan splits through `goose-exec` without coupling the
+/// execution engine to any concrete file format crate.
+pub trait CustomMorsel: Any + fmt::Debug + Send + Sync {
+    fn as_any(&self) -> &dyn Any;
+    /// Hints which exact keys can be observed in each Variant object column of the scan
+    /// output. Other columns and unlisted roots must be read in full.
+    fn project_variant_fields(&mut self, _fields: &[(usize, Arc<[String]>)]) {}
+
+    /// Exact nested object-member paths observable in each output column.
+    fn project_variant_paths(&mut self, fields: &[(usize, Arc<[Vec<String>]>)]) {
+        let keys = fields
+            .iter()
+            .filter_map(|(col, paths)| {
+                if paths.iter().any(Vec::is_empty) {
+                    return None;
+                }
+                let keys = paths
+                    .iter()
+                    .filter_map(|p| p.first().cloned())
+                    .collect::<Vec<_>>();
+                Some((*col, Arc::from(keys)))
+            })
+            .collect::<Vec<_>>();
+        self.project_variant_fields(&keys);
+    }
+
+    /// Accepts distinct leaf requests for one source column using the layout in
+    /// `VariantLeaf::projected_schema`.
+    fn supports_sibling_variant_leaves(&self) -> bool {
+        false
+    }
+
+    fn with_variant_leaves(&self, _leaves: &[VariantLeaf]) -> Option<Arc<dyn CustomMorsel>> {
+        None
+    }
+
+    /// A claimed split may already have an asynchronous read in flight. Returning true
+    /// lets a scheduled driver yield its CPU slot until that input can be consumed.
+    fn waiting_for_io(&self) -> bool {
+        false
+    }
+
+    fn estimated_rows(&self) -> usize {
+        0
+    }
+    /// Estimated storage bytes for this split, from resident range metadata.
+    fn estimated_storage_bytes(&self) -> Option<u64> {
+        None
+    }
+
+    /// Optional stable key identifying the underlying file/object for locality-aware split
+    /// scheduling (e.g., Rendezvous hashing across workers).
+    fn locality_key(&self) -> Option<&str> {
+        None
+    }
+    /// Offset within the storage unit, for a stage with fewer units than workers.
+    fn locality_offset(&self) -> u64 {
+        0
+    }
+    /// Optional sub-unit index within `locality_key` (e.g., Parquet row group index).
+    fn locality_sub_id(&self) -> u64 {
+        0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryMorsel {
+    pub batches: Arc<Vec<RowVector>>,
+    pub batch_idx: usize,
+    pub offset: usize,
+    pub len: usize,
+    pub projection: Option<Vec<usize>>,
+    pub full_schema: Schema,
+}
+
+#[derive(Debug, Clone)]
+pub enum IoMorsel {
+    Memory(MemoryMorsel),
+    Custom(Arc<dyn CustomMorsel>),
+}
+
+impl IoMorsel {
+    pub fn custom<T: CustomMorsel + 'static>(morsel: T) -> Self {
+        Self::Custom(Arc::new(morsel))
+    }
+
+    pub fn downcast_custom<T: CustomMorsel + 'static>(&self) -> Option<&T> {
+        match self {
+            Self::Custom(m) => m.as_any().downcast_ref::<T>(),
+            Self::Memory(_) => None,
+        }
+    }
+
+    pub fn waiting_for_io(&self) -> bool {
+        matches!(self, Self::Custom(morsel) if morsel.waiting_for_io())
+    }
+
+    pub fn estimated_rows(&self) -> usize {
+        match self {
+            Self::Memory(m) => m.len,
+            Self::Custom(m) => m.estimated_rows(),
+        }
+    }
+
+    pub fn locality_key(&self) -> Option<(&str, u64)> {
+        match self {
+            Self::Memory(_) => None,
+            Self::Custom(m) => m.locality_key().map(|k| (k, m.locality_sub_id())),
+        }
+    }
+}
+
+/// A query-local source that discovers independent morsels while consuming its input.
+pub trait MorselCursor: Send + Sync {
+    fn project_variant_paths(&mut self, _fields: &[(usize, Arc<[Vec<String>]>)]) {}
+
+    /// Accepts distinct leaf requests for one source column using the layout in
+    /// `VariantLeaf::projected_schema`.
+    fn supports_sibling_variant_leaves(&self) -> bool {
+        false
+    }
+
+    /// Applies a schema-changing projection to all future splits, or declines it atomically.
+    fn project_variant_leaves(&mut self, _leaves: &[VariantLeaf]) -> bool {
+        false
+    }
+
+    fn estimated_splits(&self) -> usize;
+
+    /// A claim transfers one morsel and its buffered byte count. Driver zero alone visits source
+    /// order.
+    fn next(
+        &self,
+        driver: usize,
+        max_window_bytes: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> exn::Result<Option<(IoMorsel, usize)>, IoError>;
+}
+
+pub enum ScanMorsels {
+    Fixed(Vec<IoMorsel>),
+    Deferred(Box<dyn MorselCursor>),
+}
+
+pub trait TableSource: Send + Sync {
+    /// Splits expose stable immutable storage ranges shared by all stage participants.
+    fn prefers_cache_affinity(&self) -> bool {
+        false
+    }
+
+    /// Local file ranges can use the same kernel page cache on a shared host.
+    fn host_page_cache(&self) -> bool {
+        false
+    }
+
+    /// Row count of a seekable fixed scan, or zero for an indivisible range. Ordered
+    /// scans and sources without disjoint, seekable ranges retain one owner.
+    fn scan_tail_rows(&self, _split: &IoMorsel) -> usize {
+        0
+    }
+
+    /// Divide only unread work. Children must cover the input once with no shared
+    /// reader cursor, speculative I/O, or repeated input column pages.
+    fn split_scan_tail(
+        &self,
+        _split: &IoMorsel,
+        _grain: usize,
+    ) -> exn::Result<Option<(IoMorsel, IoMorsel)>, IoError> {
+        Ok(None)
+    }
+
+    /// Downcast handle so catalog layers can inspect concrete source metadata without maintaining
+    /// shadow maps.
+    fn as_any(&self) -> &dyn Any;
+
+    /// Optional wire-serializable storage credentials for forwarding to remote workers.
+    fn storage_credentials_wire(&self) -> Vec<WireGrantEntry> {
+        Vec::new()
+    }
+
+    /// Encodes a compact, self-contained, pre-pruned stage scan payload for shipping directly
+    /// inside `WireMessage::RunStage*` / `RunSinkStage*` so remote workers need zero catalog
+    /// state, zero manifest reads, and zero REST catalog calls.
+    ///
+    /// Returning `Ok(None)` indicates the source cannot be serialized for distributed execution.
+    fn encode_stage_source(&self, _filters: &[Expr]) -> exn::Result<Option<Vec<u8>>, IoError> {
+        Ok(None)
+    }
+
+    fn name(&self) -> &str;
+    fn schema(&self) -> &Schema;
+    /// Physical and virtual columns addressable by an explicit scan projection.
+    fn scan_schema(&self) -> &Schema {
+        self.schema()
+    }
+    fn estimated_size_bytes(&self) -> Option<u64>;
+
+    /// Source bytes for the requested input columns in surviving storage units, when known
+    /// from resident metadata. The projection includes columns used only by predicates.
+    fn estimated_scan_input_bytes(
+        &self,
+        _projection: Option<&[usize]>,
+        _filters: &[Expr],
+    ) -> Option<u64> {
+        None
+    }
+
+    fn estimated_row_count(&self) -> Option<u64> {
+        None
+    }
+
+    /// Inclusive bounds for a non-null signed integer output column of this exact split.
+    /// Implement only for replayable, immutable input. Local grouping validates the observed
+    /// keys and replays the ordinary scan if a certificate is contradicted.
+    fn replayable_integer_bounds(&self, _morsel: &IoMorsel, _output: usize) -> Option<(i64, i64)> {
+        None
+    }
+
+    /// A known upper bound before filtering, obtained without extra reads.
+    fn row_count_upper_bound(&self) -> Option<u64> {
+        None
+    }
+
+    /// Marginal statistics from resident metadata. Planning must never open a file here.
+    fn column_stats(&self, _column: &str) -> Option<goose_ir::ColumnStatistics> {
+        None
+    }
+
+    /// Estimated matching rows for an equality, using only resident split statistics.
+    fn estimated_equality_rows(
+        &self,
+        _column: &str,
+        _value: &goose_ir::ScalarValue,
+    ) -> Option<f64> {
+        None
+    }
+
+    /// Estimated decoded bytes for a projected column before filtering. Compressed or
+    /// dictionary-encoded storage size is not a substitute for decoded payload size.
+    fn estimated_decoded_column_bytes(&self, _index: usize) -> Option<u64> {
+        None
+    }
+
+    /// Estimated number of different values, when the source has column statistics.
+    fn estimated_distinct_count(&self, column: &str) -> Option<u64> {
+        self.column_stats(column)?.distinct_count
+    }
+
+    /// Returns `true` when this `TableSource` can be serialized into a distributed stage scan
+    /// payload (`encode_stage_source`) and executed across remote workers.
+    fn supports_distributed_scan(&self) -> bool {
+        false
+    }
+
+    /// Returns true if this `TableSource` guarantees exact evaluation of `expr` inside
+    /// `read_morsel` (both native and fallback paths), even when filter-only columns are
+    /// omitted from `projection`.
+    fn supports_exact_filter(&self, _expr: &Expr) -> bool {
+        false
+    }
+
+    /// Returns true if this `TableSource` guarantees exact evaluation of an exact
+    /// `RuntimeFilter` inside `read_morsel`, even when the filtered column is omitted
+    /// from `projection`.
+    fn supports_exact_runtime_filter(&self, _rf: &RuntimeFilter) -> bool {
+        false
+    }
+
+    /// Returns true if `read_morsel` can evaluate `filters` / `runtime_filters` against
+    /// columns not present in `projection`, avoiding materializing filter-only columns.
+    fn supports_unprojected_filters(&self) -> bool {
+        false
+    }
+
+    fn plan_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        morsel_size: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError>;
+
+    /// An admission hint. Streaming sources can estimate without reading records.
+    fn estimated_split_count(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        morsel_size: usize,
+    ) -> exn::Result<usize, IoError> {
+        self.plan_morsels(projection, filters, morsel_size)
+            .map(|(splits, _)| splits.len())
+    }
+
+    fn plan_morsels_with_runtime_filters(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        if runtime_filters.is_empty() {
+            return self.plan_morsels(projection, filters, morsel_size);
+        }
+        let mut combined = filters.to_vec();
+        for rf in runtime_filters {
+            combined.push(rf.to_zone_map_expr_for_schema(self.schema()));
+        }
+        self.plan_morsels(projection, &combined, morsel_size)
+    }
+
+    /// A source with splittable row groups may combine nearby morsels once enough
+    /// independent groups survive pruning to feed the available drivers.
+    fn plan_morsels_for_drivers(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+        _drivers: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.plan_morsels_with_runtime_filters(projection, filters, runtime_filters, morsel_size)
+    }
+
+    /// Local execution can discover splits on demand. Distributed dispatch needs stable indices.
+    fn plan_local_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+        drivers: usize,
+    ) -> exn::Result<(ScanMorsels, ScanPlanStats), IoError> {
+        let (splits, stats) = self.plan_morsels_for_drivers(
+            projection,
+            filters,
+            runtime_filters,
+            morsel_size,
+            drivers,
+        )?;
+        Ok((ScanMorsels::Fixed(splits), stats))
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError>;
+
+    /// Emits decoded batches until the consumer stops or the morsel is exhausted.
+    fn read_morsel_streaming(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        _max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
+        for batch in self.read_morsel(morsel, batch_size)? {
+            if !on_batch(batch)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Start lookahead for the retained splits after worker ownership is known.
+    fn arm_morsels(&self, _morsels: &[IoMorsel]) {}
+
+    /// Optional hint allowing the source to release prefetched data associated with a morsel
+    /// (for example when a query hits `LIMIT` early or is cancelled).
+    fn release_morsel(&self, _morsel: &IoMorsel) {}
+}
+
+/// Pure in-memory [`TableSource`] usable directly by `goose-exec` without `goose-io`.
+pub struct MemoryTableSource {
+    name: String,
+    schema: Schema,
+    batches: Arc<Vec<RowVector>>,
+    decoded_column_bytes: Vec<u64>,
+}
+
+impl MemoryTableSource {
+    pub fn new(name: impl Into<String>, schema: Schema, batches: Vec<RowVector>) -> Self {
+        let compacted: Vec<RowVector> = batches
+            .into_iter()
+            .map(|b| b.compact())
+            .filter(|b| b.num_rows > 0)
+            .collect();
+        let mut decoded_column_bytes = vec![0u64; schema.len()];
+        for batch in &compacted {
+            for (bytes, column) in decoded_column_bytes.iter_mut().zip(&batch.columns) {
+                *bytes = bytes.saturating_add(column.decoded_bytes() as u64);
+            }
+        }
+        Self {
+            name: name.into(),
+            schema,
+            batches: Arc::new(compacted),
+            decoded_column_bytes,
+        }
+    }
+
+    /// The compacted batches retained by this in-memory table.
+    pub fn batches(&self) -> &[RowVector] {
+        &self.batches
+    }
+
+    /// Decodes a [`MemoryTableSource`] previously serialized by
+    /// [`TableSource::encode_stage_source`].
+    pub fn decode_stage_source(
+        name: impl Into<String>,
+        schema: Schema,
+        payload: &[u8],
+    ) -> exn::Result<Self, IoError> {
+        let batches =
+            crate::serialize::decode_row_vector_chunk(payload).map_err(IoError::from_vector)?;
+        Ok(Self::new(name, schema, batches))
+    }
+}
+
+impl TableSource for MemoryTableSource {
+    fn scan_tail_rows(&self, split: &IoMorsel) -> usize {
+        match split {
+            IoMorsel::Memory(m)
+                if m.projection
+                    .as_ref()
+                    .map_or_else(|| !m.full_schema.is_empty(), |p| !p.is_empty()) =>
+            {
+                m.len
+            }
+            _ => 0,
+        }
+    }
+
+    fn split_scan_tail(
+        &self,
+        split: &IoMorsel,
+        grain: usize,
+    ) -> exn::Result<Option<(IoMorsel, IoMorsel)>, IoError> {
+        let IoMorsel::Memory(m) = split else {
+            return Ok(None);
+        };
+        let half = m.len / 2;
+        if half < grain.max(1) || self.scan_tail_rows(split) == 0 {
+            return Ok(None);
+        }
+        let (mut head, mut tail) = (m.clone(), m.clone());
+        head.len = half;
+        tail.offset += half;
+        tail.len -= half;
+        Ok(Some((IoMorsel::Memory(head), IoMorsel::Memory(tail))))
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn encode_stage_source(&self, _filters: &[Expr]) -> exn::Result<Option<Vec<u8>>, IoError> {
+        Ok(Some(crate::serialize::encode_row_vector_chunk(
+            &self.batches,
+        )))
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn estimated_decoded_column_bytes(&self, index: usize) -> Option<u64> {
+        self.decoded_column_bytes.get(index).copied()
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        let total: usize = self.batches.iter().map(|b| b.approx_memory_bytes()).sum();
+        Some(total as u64)
+    }
+
+    fn estimated_row_count(&self) -> Option<u64> {
+        let total: usize = self.batches.iter().map(|b| b.num_rows).sum();
+        Some(total as u64)
+    }
+
+    fn row_count_upper_bound(&self) -> Option<u64> {
+        self.estimated_row_count()
+    }
+
+    fn plan_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        _filters: &[Expr],
+        morsel_size: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let m_size = morsel_size.max(1);
+        let proj_opt = projection.map(|p| p.to_vec());
+        let mut morsels = Vec::new();
+        for (batch_idx, batch) in self.batches.iter().enumerate() {
+            let mut offset = 0usize;
+            while offset < batch.num_rows {
+                let len = (batch.num_rows - offset).min(m_size);
+                morsels.push(IoMorsel::Memory(MemoryMorsel {
+                    batches: Arc::clone(&self.batches),
+                    batch_idx,
+                    offset,
+                    len,
+                    projection: proj_opt.clone(),
+                    full_schema: self.schema.clone(),
+                }));
+                offset += len;
+            }
+        }
+        let stats = ScanPlanStats {
+            total_files: 1,
+            pruned_files: 0,
+            total_row_groups: self.batches.len(),
+            pruned_row_groups: 0,
+            bytes_scanned: self.estimated_size_bytes().unwrap_or(0),
+        };
+        Ok((morsels, stats))
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        let IoMorsel::Memory(mm) = morsel else {
+            exn::bail!(IoError::internal(
+                "MemoryTableSource received non-Memory morsel"
+            ));
+        };
+        let b_size = batch_size.max(1);
+        let src = &mm.batches[mm.batch_idx];
+        let proj_schema = match &mm.projection {
+            Some(idxs) => Arc::new(mm.full_schema.project(idxs).map_err(IoError::from)?),
+            None => Arc::new(mm.full_schema.clone()),
+        };
+
+        let mut out = Vec::new();
+        let mut pos = mm.offset;
+        let end = mm.offset + mm.len;
+        while pos < end {
+            let len = (end - pos).min(b_size);
+            let slice = src.slice(pos, len);
+            let cols = match &mm.projection {
+                Some(idxs) => idxs
+                    .iter()
+                    .map(|&i| Arc::clone(&slice.columns[i]))
+                    .collect(),
+                None => slice.columns,
+            };
+            out.push(
+                RowVector::new_with_rows(Arc::clone(&proj_schema), cols, len)
+                    .map_err(IoError::from_vector)?,
+            );
+            pos += len;
+        }
+        Ok(out)
+    }
+}
+
+/// Serde-free summary produced by a [`SinkRuntime`] commit and propagated through `goose-exec`.
+///
+/// Storage backends can attach their rich format-specific summary (such as `goose_io`'s
+/// `SinkCommitSummary` with `ParquetEncodeReport`s) via `payload` for zero-copy retrieval by
+/// higher layers without pulling `serde` into `goose-exec`.
+#[derive(Clone)]
+pub struct SinkCommitInfo {
+    pub target_path: String,
+    pub format: SinkFormat,
+    pub write_mode: SinkWriteMode,
+    pub rows_written: u64,
+    pub files_written: u64,
+    pub bytes_written: u64,
+    pub output_files: Vec<String>,
+    pub snapshot_id: Option<i64>,
+    pub format_version: Option<u8>,
+    pub detail_summary: Option<String>,
+    pub payload: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl fmt::Debug for SinkCommitInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SinkCommitInfo")
+            .field("target_path", &self.target_path)
+            .field("format", &self.format)
+            .field("write_mode", &self.write_mode)
+            .field("rows_written", &self.rows_written)
+            .field("files_written", &self.files_written)
+            .field("bytes_written", &self.bytes_written)
+            .field("output_files", &self.output_files)
+            .field("snapshot_id", &self.snapshot_id)
+            .field("format_version", &self.format_version)
+            .finish()
+    }
+}
+
+impl SinkCommitInfo {
+    pub fn payload_as<T: 'static>(&self) -> Option<&T> {
+        self.payload.as_ref().and_then(|p| p.downcast_ref::<T>())
+    }
+}
+
+/// Deferred encoding performed after releasing the shared sink lock.
+pub type SinkEncodeTask = Box<dyn FnOnce() -> exn::Result<(), IoError> + Send>;
+
+/// Makes one independently releasable query-pool charge per staged sink part.
+pub struct SinkMemoryReservations {
+    pub create: Arc<dyn Fn() -> SinkMemoryReservation + Send + Sync>,
+    /// Soft row-group working target lets concurrent producers, readers and writers share the
+    /// pool.
+    pub target_work_bytes: usize,
+}
+
+/// Resizes an absolute byte reservation. Dropping the callback releases its charge.
+pub type SinkMemoryReservation = Box<dyn FnMut(usize) -> exn::Result<(), IoError> + Send>;
+
+/// Streaming per-driver sink writer handle injected into `goose-exec` by a [`SinkRuntime`].
+pub trait SinkDriverWriter: Send {
+    fn set_memory_reservations(&mut self, _reservations: SinkMemoryReservations) {}
+
+    /// Accepts a batch in arrival order. Expensive deferred encoding runs on the calling
+    /// pipeline driver after releasing the shared single-file writer.
+    fn prepare_shared_batch(
+        &mut self,
+        batch: &RowVector,
+    ) -> exn::Result<Option<SinkEncodeTask>, IoError> {
+        self.write_batch(batch)?;
+        Ok(None)
+    }
+
+    /// Supplies the worker's cancellation flag to writers that publish staged objects.
+    fn set_cancelled(&mut self, _cancelled: Option<Arc<AtomicBool>>) {}
+
+    fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError>;
+    /// Finalizes the driver's staged files and returns an opaque serialized driver outcome.
+    fn finish(self: Box<Self>) -> exn::Result<Vec<u8>, IoError>;
+}
+
+/// Pluggable block codec for compressing and decompressing wire [`crate::RowVectorChunkEncoder`]
+/// payloads without adding compression crate dependencies to `goose-vector` or `goose-exec`.
+pub trait WireChunkCompression: Send + Sync {
+    /// Compresses `raw` into a codec block payload, or returns `None` when compression should be
+    /// skipped.
+    fn compress(&self, raw: &[u8]) -> Option<Vec<u8>>;
+
+    /// Decompresses `src` into an exact byte buffer of length `uncompressed_len`.
+    fn decompress(&self, src: &[u8], uncompressed_len: usize) -> exn::Result<Vec<u8>, VectorError>;
+}
+
+struct WireCodec(Arc<dyn WireChunkCompression>);
+
+/// Installs the codec in the current context and supplies a process default.
+pub fn install_wire_chunk_compression(codec: Arc<dyn WireChunkCompression>) {
+    let current = goose_ir::GlobalContext::current();
+    current.extension_or_init(|_| WireCodec(codec.clone()));
+    goose_ir::GlobalContext::global().extension_or_init(|_| WireCodec(codec));
+}
+
+/// Returns the active context's codec or the process default.
+pub fn wire_chunk_compression() -> Option<Arc<dyn WireChunkCompression>> {
+    let current = goose_ir::GlobalContext::current();
+    current
+        .extension::<WireCodec>()
+        .or_else(|| goose_ir::GlobalContext::global().extension::<WireCodec>())
+        .map(|codec| codec.0.clone())
+}
+
+/// Serde-free object-store shuffle backend injected from `goose-io` into `goose-exec` without
+/// coupling the execution engine to `opendal` or `tokio`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ShuffleSegmentId {
+    pub job: u64,
+    pub attempt: u64,
+    pub fragment: u32,
+}
+
+/// An attempt is published only after finish has sealed both data and index.
+pub trait ShuffleSegmentWriter: Send {
+    fn append(&mut self, data: Vec<u8>) -> exn::Result<(), IoError>;
+    fn finish(&mut self) -> exn::Result<(), IoError>;
+}
+
+pub trait ShuffleStore: Send + Sync {
+    /// Maximum size of each upload block. At most two blocks coexist during a write.
+    fn segment_block_bytes(&self) -> usize;
+    fn segment_writer(
+        &self,
+        id: ShuffleSegmentId,
+    ) -> exn::Result<Box<dyn ShuffleSegmentWriter + '_>, IoError>;
+    /// Publishes the durable index and completion together after data is sealed.
+    fn publish(
+        &self,
+        id: ShuffleSegmentId,
+        index: Vec<u8>,
+        completion: Vec<u8>,
+    ) -> exn::Result<(), IoError>;
+    fn completion(&self, id: ShuffleSegmentId, max_bytes: usize) -> exn::Result<Vec<u8>, IoError>;
+    fn segment_index_len(&self, id: ShuffleSegmentId) -> exn::Result<u64, IoError>;
+    fn segment_range(
+        &self,
+        id: ShuffleSegmentId,
+        index: bool,
+        start: u64,
+        len: usize,
+    ) -> exn::Result<Vec<u8>, IoError>;
+    /// Counts additional frames served by the same segment range read.
+    fn record_coalesced_ranges(&self, _additional: usize) {}
+
+    /// The coordinator records attempted outputs before dispatch, including attempts
+    /// whose worker later disappears without returning a manifest.
+    fn register_attempt(&self, _id: ShuffleSegmentId) {}
+
+    /// Best-effort deletion of all shuffle objects under `job_<job_id>/`.
+    fn cleanup_job(&self, job_id: u64) -> exn::Result<(), IoError>;
+}
+
+/// Pluggable sink execution and atomic commit runtime injected into `goose-exec`.
+pub trait SinkRuntime: Send + Sync {
+    fn is_single_file_target(&self, spec: &SinkSpec) -> bool {
+        spec.is_single_file_target()
+    }
+
+    /// Opens an optional object-store [`ShuffleStore`] rooted at `shuffle_uri` using `credentials`.
+    fn open_shuffle_store(
+        &self,
+        _shuffle_uri: &str,
+        _credentials: Vec<WireGrantEntry>,
+    ) -> exn::Result<Option<Arc<dyn ShuffleStore>>, IoError> {
+        Ok(None)
+    }
+
+    /// Opens a query-owned shuffle store. Providers with blocking remote operations
+    /// can use the job flag to interrupt queued and in-flight transfers.
+    fn open_query_shuffle_store(
+        &self,
+        shuffle_uri: &str,
+        credentials: Vec<WireGrantEntry>,
+        _cancelled: Option<Arc<AtomicBool>>,
+    ) -> exn::Result<Option<Arc<dyn ShuffleStore>>, IoError> {
+        self.open_shuffle_store(shuffle_uri, credentials)
+    }
+
+    /// Creates a fresh per-query [`SpillRuntime`] rooted under the configured scratch directory,
+    /// or returns `Ok(None)` when local disk spill is disabled (`--scratch-dir` unset).
+    fn open_spill_runtime(&self) -> exn::Result<Option<Arc<dyn SpillRuntime>>, IoError> {
+        Ok(None)
+    }
+    fn new_run_id(&self) -> String;
+    fn validate_run_id(&self, run_id: &str) -> exn::Result<(), IoError>;
+    fn staging_dir_for(&self, target_location: &str, run_id: &str) -> PathBuf;
+    fn cleanup_staging_dir(&self, staging_dir: &Path);
+    /// Returns scoped wire credentials to ship to distributed sink workers for `spec`.
+    fn sink_credentials_wire(&self, _spec: &SinkSpec) -> Vec<WireGrantEntry> {
+        Vec::new()
+    }
+    /// Pre-validates remote sink preconditions (such as `ErrorIfExists` or `Append` schema
+    /// compatibility) on the Coordinator before dispatching remote workers.
+    fn prepare_remote_sink(&self, _spec: &SinkSpec, _schema: &Schema) -> exn::Result<(), IoError> {
+        Ok(())
+    }
+    /// Best-effort cleanup of uncommitted remote objects written for `run_id` when a distributed
+    /// sink stage fails or is cancelled before commit.
+    fn cleanup_aborted_remote_sink(&self, _spec: &SinkSpec, _run_id: &str) {}
+    /// Best-effort cleanup of worker-local staging files for remote sink targets (local targets
+    /// keep their staging directory intact until Coordinator commit).
+    fn cleanup_worker_remote_staging(
+        &self,
+        _target_location: &str,
+        _staging_dir: &Path,
+        _worker_id: usize,
+    ) {
+    }
+    fn open_driver_writer(
+        &self,
+        spec: &SinkSpec,
+        schema: &Schema,
+        staging_dir: &Path,
+        worker_id: usize,
+        driver_id: usize,
+    ) -> exn::Result<Box<dyn SinkDriverWriter>, IoError>;
+    /// Packs one worker's driver outcomes into an opaque wire payload for `SinkStageResult`.
+    fn encode_worker_outcomes(&self, driver_outcomes: &[Vec<u8>]) -> exn::Result<Vec<u8>, IoError>;
+    /// Commits driver outcomes produced in a single-node local sink execution.
+    fn commit_sink_local(
+        &self,
+        spec: &SinkSpec,
+        schema: &Schema,
+        driver_outcomes: &[Vec<u8>],
+    ) -> exn::Result<SinkCommitInfo, IoError>;
+    /// Validates worker staging ownership and commits outcomes from distributed sink workers.
+    fn commit_sink_distributed(
+        &self,
+        spec: &SinkSpec,
+        schema: &Schema,
+        expected_staging_dir: &Path,
+        worker_outcomes: &[(usize, Vec<u8>)],
+    ) -> exn::Result<SinkCommitInfo, IoError>;
+}
+
+/// Streaming writer for one operator spill file (external sort run, radix agg partition, or
+/// Grace hash-join partition).
+pub trait SpillFileWriter: Send {
+    /// Encodes, compresses, and appends `batch` to this spill file, returning compressed on-disk
+    /// bytes written for this batch.
+    fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError>;
+
+    /// Appends the rows in order. A sequential consumer may receive several
+    /// smaller batches when encoding a single frame would exceed the budget.
+    fn write_streaming_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
+        self.write_batch(batch)
+    }
+
+    /// Stores an opaque shuffle chunk as one indexed record. Row-only spill
+    /// implementations can carry it as a binary value without mounting it.
+    fn write_wire_chunk(&mut self, bytes: &[u8]) -> exn::Result<u64, IoError> {
+        let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+            "frame",
+            goose_ir::DataType::Binary,
+            false,
+        )]));
+        let column = crate::Vector::new_constant(goose_ir::ScalarValue::Binary(bytes.to_vec()), 1);
+        let batch = RowVector::new(schema, vec![Arc::new(column)]).map_err(IoError::from_vector)?;
+        self.write_batch(&batch)
+    }
+
+    /// Flushes and seals this spill file, returning a thread-safe random/sequential reader.
+    fn finish(self: Box<Self>) -> exn::Result<Box<dyn SpillFileReader>, IoError>;
+}
+
+/// Thread-safe random/sequential reader over a finalized operator spill file.
+pub trait SpillFileReader: Send + Sync {
+    fn num_batches(&self) -> usize;
+    /// Exact number of rows in the decoded batch, when indexed.
+    fn batch_rows(&self, _idx: usize) -> Option<usize> {
+        None
+    }
+    /// Uncompressed frame length from the file index, if available without reading its data.
+    fn decoded_batch_bytes(&self, _idx: usize) -> Option<usize> {
+        None
+    }
+    /// Peak frame and decoder buffer bytes, when the reader can determine them in advance.
+    fn read_working_bytes(&self, idx: usize) -> Option<usize> {
+        self.decoded_batch_bytes(idx)
+            .map(|size| size.saturating_mul(2))
+    }
+    fn read_batch(&self, idx: usize) -> exn::Result<RowVector, IoError>;
+
+    /// Reads an opaque record written by `write_wire_chunk`.
+    fn read_wire_chunk(&self, idx: usize) -> exn::Result<Vec<u8>, IoError> {
+        let batch = self.read_batch(idx)?;
+        if batch.num_rows == 1 && batch.columns.len() == 1 {
+            if let goose_ir::ScalarValue::Binary(bytes) = batch.column(0).get_scalar(0) {
+                return Ok(bytes);
+            }
+        }
+        exn::bail!(IoError::data_corruption("Invalid spilled wire chunk"))
+    }
+}
+
+/// Per-query operator spill runtime with RAII directory cleanup on `Drop`.
+pub trait SpillRuntime: Send + Sync {
+    fn create_spill_file(&self, tag: &str) -> exn::Result<Box<dyn SpillFileWriter>, IoError>;
+    fn bytes_spilled(&self) -> u64;
+    fn files_created(&self) -> u64;
+}
+
+/// Pluggable worker-side storage provider for decoding self-contained stage scan descriptors,
+/// running sinks, and executing compaction tasks without coupling `goose-exec` to `goose-io`.
+pub trait WorkerStorageProvider: SinkRuntime {
+    fn decode_stage_source(
+        &self,
+        name: &str,
+        schema: &Schema,
+        payload: &[u8],
+        credentials: Vec<WireGrantEntry>,
+    ) -> exn::Result<Arc<dyn TableSource>, IoError>;
+
+    /// A replay can reuse immutable data while protecting the receiving worker's resident scans.
+    fn decode_stage_source_for_attempt(
+        &self,
+        _replay_off_owner: bool,
+        name: &str,
+        schema: &Schema,
+        payload: &[u8],
+        credentials: Vec<WireGrantEntry>,
+    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        self.decode_stage_source(name, schema, payload, credentials)
+    }
+
+    /// Builds a stage-scoped [`SinkRuntime`] parameterized with the Coordinator-supplied sink
+    /// credentials for a distributed sink stage.
+    fn sink_runtime_with_credentials(
+        &self,
+        _credentials: Vec<WireGrantEntry>,
+    ) -> exn::Result<Option<Arc<dyn SinkRuntime>>, IoError> {
+        Ok(None)
+    }
+
+    fn execute_compaction_task_json(&self, task_json: &[u8]) -> exn::Result<Vec<u8>, IoError>;
+}

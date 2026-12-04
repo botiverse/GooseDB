@@ -1,0 +1,167 @@
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""C layouts and signatures from goose.h."""
+
+from __future__ import annotations
+
+import ctypes as C
+import os
+import sys
+from functools import lru_cache
+from pathlib import Path
+
+
+class GooseError(RuntimeError):
+    """A Goose operation failed."""
+
+
+class ArrowSchema(C.Structure):
+    pass
+
+
+class ArrowArray(C.Structure):
+    pass
+
+
+class ArrowArrayStream(C.Structure):
+    pass
+
+
+SchemaPointer = C.POINTER(ArrowSchema)
+ArrayPointer = C.POINTER(ArrowArray)
+StreamPointer = C.POINTER(ArrowArrayStream)
+
+ArrowSchema._fields_ = [
+    ("format", C.c_char_p),
+    ("name", C.c_char_p),
+    ("metadata", C.c_void_p),
+    ("flags", C.c_int64),
+    ("n_children", C.c_int64),
+    ("children", C.POINTER(SchemaPointer)),
+    ("dictionary", SchemaPointer),
+    ("release", C.CFUNCTYPE(None, SchemaPointer)),
+    ("private_data", C.c_void_p),
+]
+
+ArrowArray._fields_ = [
+    ("length", C.c_int64),
+    ("null_count", C.c_int64),
+    ("offset", C.c_int64),
+    ("n_buffers", C.c_int64),
+    ("n_children", C.c_int64),
+    ("buffers", C.POINTER(C.c_void_p)),
+    ("children", C.POINTER(ArrayPointer)),
+    ("dictionary", ArrayPointer),
+    ("release", C.CFUNCTYPE(None, ArrayPointer)),
+    ("private_data", C.c_void_p),
+]
+
+ArrowArrayStream._fields_ = [
+    ("get_schema", C.CFUNCTYPE(C.c_int, StreamPointer, SchemaPointer)),
+    ("get_next", C.CFUNCTYPE(C.c_int, StreamPointer, ArrayPointer)),
+    ("get_last_error", C.CFUNCTYPE(C.c_char_p, StreamPointer)),
+    ("release", C.CFUNCTYPE(None, StreamPointer)),
+    ("private_data", C.c_void_p),
+]
+
+
+class DbOptions(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_size_t), ("memory_limit_bytes", C.c_uint64),
+        ("num_threads", C.c_size_t), ("scratch_dir", C.c_char_p),
+        ("workspace_dsl", C.c_char_p), ("allow_local_paths", C.c_int),
+    ]
+
+
+class SessionOptions(C.Structure):
+    _fields_ = [
+        ("struct_size", C.c_size_t), ("memory_limit_bytes", C.c_uint64),
+        ("num_threads", C.c_size_t), ("read_only", C.c_int),
+        ("tenant_id", C.c_char_p), ("tenant_weight", C.c_uint32),
+    ]
+
+
+class Progress(C.Structure):
+    _fields_ = [("struct_size", C.c_uint32), ("phase", C.c_uint32)] + [
+        (key, C.c_uint64) for key in (
+            "current_stage", "total_stages", "splits_done", "splits_total",
+            "rows_scanned", "bytes_scanned", "spilled_bytes",
+        )
+    ]
+
+
+class BindingProgress(Progress):
+    _fields_ = [("remaining_table_bytes", C.c_uint64)]
+
+
+def _library_path() -> Path:
+    override = os.environ.get("GOOSE_LIB_PATH")
+    if override is not None:
+        if not override:
+            raise GooseError("GOOSE_LIB_PATH is empty")
+        path = Path(override).expanduser()
+        if not path.is_file():
+            raise GooseError(f"GOOSE_LIB_PATH does not name a shared library file: {path}")
+        return path.resolve()
+
+    name = {
+        "darwin": "libgoose_dataframe.dylib",
+        "win32": "libgoose_dataframe.dll",
+    }.get(sys.platform, "libgoose_dataframe.so")
+    package = Path(__file__).resolve().parent
+    candidates = [package / "_lib" / name]
+    # An installed wheel can live at any depth. Only walk up for a source checkout.
+    for parent in package.parents:
+        if (parent / "crates" / "goose-dataframe" / "Cargo.toml").is_file():
+            candidates.extend(parent / "target" / profile / name for profile in ("release", "debug"))
+            break
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise GooseError(
+        f"Could not find {name}. Set GOOSE_LIB_PATH or run "
+        "cargo build --release --locked -p goose-dataframe in the Goose checkout."
+    )
+
+
+@lru_cache(maxsize=1)
+def library() -> C.CDLL:
+    path = _library_path()
+    try:
+        lib = C.CDLL(str(path))
+    except OSError as exc:
+        raise GooseError(f"Could not load Goose shared library {path}: {exc}") from exc
+
+    signatures = (
+        ("goose_version", (), C.c_char_p),
+        ("goose_db_open", (C.c_char_p, C.POINTER(DbOptions), C.POINTER(C.c_char_p)), C.c_void_p),
+        ("goose_db_close", (C.c_void_p,), None),
+        ("goose_session_open", (C.c_void_p, C.POINTER(SessionOptions), C.POINTER(C.c_char_p)), C.c_void_p),
+        ("goose_session_close", (C.c_void_p,), None),
+        ("goose_session_apply_workspace", (C.c_void_p, C.c_char_p), C.c_int),
+        ("goose_session_import_arrow_stream", (C.c_void_p, C.c_char_p, StreamPointer), C.c_int),
+        ("goose_session_query_arrow_stream", (C.c_void_p, C.c_char_p, SchemaPointer, ArrayPointer, StreamPointer), C.c_int),
+        ("goose_session_cancel", (C.c_void_p,), C.c_int),
+        ("goose_session_progress", (C.c_void_p, C.POINTER(Progress)), C.c_int),
+        ("goose_session_last_error", (C.c_void_p,), C.c_char_p),
+    )
+    for name, args, result in signatures:
+        try:
+            function = getattr(lib, name)
+        except AttributeError as exc:
+            raise GooseError(f"Goose library {path} is missing C symbol {name}") from exc
+        function.argtypes = args
+        function.restype = result
+    return lib

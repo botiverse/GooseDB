@@ -15,27 +15,27 @@
 [workspace]
 members = [
   "xtask",
-  "crates/brisk-ir",
-  "crates/brisk-vector",
-  "crates/brisk-function",
-  "crates/brisk-optimizer",
-  "crates/brisk-sql",
-  "crates/brisk-io",
-  "crates/brisk-exec",
-  "crates/brisk-dataframe",
-  "crates/brisk-control",
-  "crates/brisk-cli",
-  "crates/brisk-test-utils",
-  "crates/brisk-bench",
+  "crates/goose-ir",
+  "crates/goose-vector",
+  "crates/goose-function",
+  "crates/goose-optimizer",
+  "crates/goose-sql",
+  "crates/goose-io",
+  "crates/goose-exec",
+  "crates/goose-dataframe",
+  "crates/goose-control",
+  "crates/goose-cli",
+  "crates/goose-test-utils",
+  "crates/goose-bench",
 ]
 resolver = "2"
 
 [workspace.package]
 edition = "2021"
-homepage = "https://github.com/leiysky/brisk"
+homepage = "https://github.com/leiysky/GooseDB"
 license = "Apache-2.0"
 readme = "README.md"
-repository = "https://github.com/leiysky/brisk"
+repository = "https://github.com/leiysky/GooseDB"
 rust-version = "1.98"
 version = "0.1.0"
 
@@ -51,16 +51,16 @@ allow_attributes_without_reason = "deny"
 dbg_macro = "deny"
 
 [workspace.dependencies]
-brisk-control = { path = "crates/brisk-control", version = "0.1.0" }
-brisk-dataframe = { path = "crates/brisk-dataframe", version = "0.1.0" }
-brisk-exec = { path = "crates/brisk-exec", version = "0.1.0" }
-brisk-function = { path = "crates/brisk-function", version = "0.1.0" }
-brisk-io = { path = "crates/brisk-io", version = "0.1.0" }
-brisk-ir = { path = "crates/brisk-ir", version = "0.1.0" }
-brisk-optimizer = { path = "crates/brisk-optimizer", version = "0.1.0" }
-brisk-sql = { path = "crates/brisk-sql", version = "0.1.0" }
-brisk-test-utils = { path = "crates/brisk-test-utils", version = "0.1.0" }
-brisk-vector = { path = "crates/brisk-vector", version = "0.1.0" }
+goose-control = { path = "crates/goose-control", version = "0.1.0" }
+goose-dataframe = { path = "crates/goose-dataframe", version = "0.1.0" }
+goose-exec = { path = "crates/goose-exec", version = "0.1.0" }
+goose-function = { path = "crates/goose-function", version = "0.1.0" }
+goose-io = { path = "crates/goose-io", version = "0.1.0" }
+goose-ir = { path = "crates/goose-ir", version = "0.1.0" }
+goose-optimizer = { path = "crates/goose-optimizer", version = "0.1.0" }
+goose-sql = { path = "crates/goose-sql", version = "0.1.0" }
+goose-test-utils = { path = "crates/goose-test-utils", version = "0.1.0" }
+goose-vector = { path = "crates/goose-vector", version = "0.1.0" }
 
 ahash = "0.8"
 apache-avro = "0.23"

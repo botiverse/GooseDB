@@ -20,7 +20,7 @@ function airGapGuardPlugin(outHtmlPath: string): Plugin {
     "http://www.w3.org/XML/1998/namespace",
   ];
   return {
-    name: "brisk-airgap-guard",
+    name: "goose-airgap-guard",
     closeBundle() {
       if (!fs.existsSync(outHtmlPath)) return;
       let html = fs.readFileSync(outHtmlPath, "utf8");
@@ -45,7 +45,7 @@ function airGapGuardPlugin(outHtmlPath: string): Plugin {
   };
 }
 
-const OUT_DIR = path.resolve(__dirname, "../crates/brisk-control/assets");
+const OUT_DIR = path.resolve(__dirname, "../crates/goose-control/assets");
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), viteSingleFile(), airGapGuardPlugin(path.join(OUT_DIR, "console.html"))],

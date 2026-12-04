@@ -10,21 +10,21 @@ Run local or remote SQL (`sql`), start a coordinator (`serve`), or join as a wor
 | `serve` | Run a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and Web Console |
 | `worker` | Join a coordinator as a stateless direct-TCP worker |
 
-All subcommands (plus `brisk help [subcommand]`, exiting `0`) accept `-h`/`--help` and `-V`/`--version`. When the first argument is not a subcommand, `help`, `--help`, or `--version`, `brisk` inserts `sql` and hoists leading `--endpoint`, `--token`, and `--token-file`:
+All subcommands (plus `goose help [subcommand]`, exiting `0`) accept `-h`/`--help` and `-V`/`--version`. When the first argument is not a subcommand, `help`, `--help`, or `--version`, `goose` inserts `sql` and hoists leading `--endpoint`, `--token`, and `--token-file`:
 
 ```sh
-brisk "<SQL>"
-brisk [sql] <WAREHOUSE> ["<SQL>"]
-brisk --endpoint <URL> ["<SQL>"]
+goose "<SQL>"
+goose [sql] <WAREHOUSE> ["<SQL>"]
+goose --endpoint <URL> ["<SQL>"]
 ```
 
-A first argument becomes `--warehouse <ARG>` when it is a `sample://...` URI (no whitespace), an existing local file/directory (non-`.brisk` files print guidance to use `SELECT * FROM '<path>'`), a `.brisk` path, or a whitespace-free remote URI (`s3://`, `s3a://`, `s3n://`, `gs://`, `gcs://`, `az://`, `azblob://`, `abfs://`, `abfss://`, `http://`, `https://`) not starting with `-`, `/*`, or a SQL keyword (`SELECT`, `WITH`, `VALUES`, `CALL`, `CREATE`, `DROP`, `INSERT`, `COPY`, `DESCRIBE`, `DESC`, `EXPLAIN`, `SHOW`, `PIVOT`, `UNPIVOT`, `SUMMARIZE`, `OPTIMIZE`).
+A first argument becomes `--warehouse <ARG>` when it is a `sample://...` URI (no whitespace), an existing local file/directory (non-`.goose` files print guidance to use `SELECT * FROM '<path>'`), a `.goose` path, or a whitespace-free remote URI (`s3://`, `s3a://`, `s3n://`, `gs://`, `gcs://`, `az://`, `azblob://`, `abfs://`, `abfss://`, `http://`, `https://`) not starting with `-`, `/*`, or a SQL keyword (`SELECT`, `WITH`, `VALUES`, `CALL`, `CREATE`, `DROP`, `INSERT`, `COPY`, `DESCRIBE`, `DESC`, `EXPLAIN`, `SHOW`, `PIVOT`, `UNPIVOT`, `SUMMARIZE`, `OPTIMIZE`).
 
-`brisk sql` connects remotely when `--endpoint` is passed, or when `BRISK_ENDPOINT` is set without a warehouse (printing a `stderr` notice so environment-selected remote runs are explicit); local runs execute in-process (`Ctrl-C` cancels directly) and remote runs submit `/api/v1/jobs` over Arrow IPC. Automatic `./Briskfile` and `~/.config/brisk/workspace.brisk` discovery applies only to local SQL; remote SQL loads `-w`/`BRISK_WORKSPACE` under remote policy.
+`goose sql` connects remotely when `--endpoint` is passed, or when `GOOSE_ENDPOINT` is set without a warehouse (printing a `stderr` notice so environment-selected remote runs are explicit); local runs execute in-process (`Ctrl-C` cancels directly) and remote runs submit `/api/v1/jobs` over Arrow IPC. Automatic `./Goosefile` and `~/.config/goose/workspace.goose` discovery applies only to local SQL; remote SQL loads `-w`/`GOOSE_WORKSPACE` under remote policy.
 
 ## Configuration Precedence & Sizes
 
-Resolution order: **CLI flags** → **`BRISK_*` env vars** → **TOML (`--config <FILE>` / `BRISK_SERVER_CONFIG`, `serve`/`worker` only; unknown keys fail)** → **defaults**. Byte sizes accept integers with `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB` or `Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`, `Ti`/`TiB` (no decimals or negatives).
+Resolution order: **CLI flags** → **`GOOSE_*` env vars** → **TOML (`--config <FILE>` / `GOOSE_SERVER_CONFIG`, `serve`/`worker` only; unknown keys fail)** → **defaults**. Byte sizes accept integers with `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB` or `Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`, `Ti`/`TiB` (no decimals or negatives).
 
 **Linux cgroup defaults (when limit `L` is set)**: `--memory-limit` = `L / 2` for `sql` and `L / 8` per slot (`4` slots) for `serve`/`worker`, worker shuffle inbox = `15%` of `L` (`2GiB` outside cgroup), `--cache-memory` = `min(256MiB, L / 4)` (`L1 = cache_memory / 8`), `--cache-disk` = `min(1GiB, L / 8)`.
 
@@ -32,49 +32,49 @@ Resolution order: **CLI flags** → **`BRISK_*` env vars** → **TOML (`--config
 
 `--help` groups options under **Workspace & Data**, **Network & Auth**, **Execution & Output**, and **Worker Pool**; tuning flags remain accepted on the CLI.
 
-### `brisk sql`
+### `goose sql`
 
 | Flag | Short / Alias | Env Var | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `--warehouse` | `--database`, `<WAREHOUSE>` | `BRISK_WAREHOUSE` | none | `.brisk` file, directory, remote URI, or `sample://...` |
-| `--workspace` | `-w` | `BRISK_WORKSPACE` | local auto-discovers `./Briskfile` or `~/.config/brisk/workspace.brisk` | `Briskfile` path (missing explicit file fails) |
-| `--no-workspace` | — | — | `false` | Disable automatic `Briskfile` discovery |
-| `--init-workspace` | — | — | none | Write starter `Briskfile` (no overwrite) and exit |
-| `--endpoint` | — | `BRISK_ENDPOINT` | none | Remote coordinator URL |
-| `--token` / `--token-file` | — | `BRISK_TOKEN` / `BRISK_TOKEN_FILE` | none | Bearer auth (mutually exclusive) |
-| `--threads` | — | `BRISK_THREADS` | host CPUs | Worker thread count (`>= 1`) |
-| `--memory-limit` | — | `BRISK_MEMORY_LIMIT` | unbounded (`L / 2` `sql`, `L / 8` `serve`/`worker` in cgroup) | Per-query memory limit |
-| `--scratch-dir` | — | `BRISK_SCRATCH_DIR` | none | Enables `<DIR>/spill` and defaults cache to `<DIR>/cache` (except on Linux `tmpfs`/`ramfs`) |
-| `--cache-dir` | — | `BRISK_CACHE_DIR` | `<scratch-dir>/cache` | Object cache under `<DIR>/sql` |
-| `--cache-disk` / `--cache-memory` | — | `BRISK_CACHE_DISK` / `BRISK_CACHE_MEMORY` | `1GiB` / `256MiB` | Object cache disk and RAM limits (`256 KiB` blocks) |
+| `--warehouse` | `--database`, `<WAREHOUSE>` | `GOOSE_WAREHOUSE` | none | `.goose` file, directory, remote URI, or `sample://...` |
+| `--workspace` | `-w` | `GOOSE_WORKSPACE` | local auto-discovers `./Goosefile` or `~/.config/goose/workspace.goose` | `Goosefile` path (missing explicit file fails) |
+| `--no-workspace` | — | — | `false` | Disable automatic `Goosefile` discovery |
+| `--init-workspace` | — | — | none | Write starter `Goosefile` (no overwrite) and exit |
+| `--endpoint` | — | `GOOSE_ENDPOINT` | none | Remote coordinator URL |
+| `--token` / `--token-file` | — | `GOOSE_TOKEN` / `GOOSE_TOKEN_FILE` | none | Bearer auth (mutually exclusive) |
+| `--threads` | — | `GOOSE_THREADS` | host CPUs | Worker thread count (`>= 1`) |
+| `--memory-limit` | — | `GOOSE_MEMORY_LIMIT` | unbounded (`L / 2` `sql`, `L / 8` `serve`/`worker` in cgroup) | Per-query memory limit |
+| `--scratch-dir` | — | `GOOSE_SCRATCH_DIR` | none | Enables `<DIR>/spill` and defaults cache to `<DIR>/cache` (except on Linux `tmpfs`/`ramfs`) |
+| `--cache-dir` | — | `GOOSE_CACHE_DIR` | `<scratch-dir>/cache` | Object cache under `<DIR>/sql` |
+| `--cache-disk` / `--cache-memory` | — | `GOOSE_CACHE_DISK` / `GOOSE_CACHE_MEMORY` | `1GiB` / `256MiB` | Object cache disk and RAM limits (`256 KiB` blocks) |
 | `--format` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, `line` |
 | `--explain` / `--profile` | — | — | `false` | Print plans or White-Box profile to `stderr` (`json` embeds `profile`) |
 | `--command` / `--file` / `<SQL>` | `-c` / `-f` | — | interactive REPL | Non-interactive SQL input (`-f -` reads `stdin`) |
 
-### `brisk serve`
+### `goose serve`
 
-Accepts shared warehouse, `-w`/`--workspace` (`BRISK_WORKSPACE`, `[server].workspace`), `--token*`, `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-*` flags plus:
+Accepts shared warehouse, `-w`/`--workspace` (`GOOSE_WORKSPACE`, `[server].workspace`), `--token*`, `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-*` flags plus:
 
 | Flag | Env Var | TOML Key | Default |
 | --- | --- | --- | --- |
-| `--config <FILE>` | `BRISK_SERVER_CONFIG` | — | none |
-| `--http <HOST:PORT>` (`--listen`) | `BRISK_HTTP_ADDR` | `[server].http` | `127.0.0.1:8080` (non-loopback requires auth) |
-| `--cluster-token-file <PATH>` | `BRISK_CLUSTER_TOKEN_FILE` | `[auth].cluster_token_file` | none (falls back to single static `--token*` only) |
+| `--config <FILE>` | `GOOSE_SERVER_CONFIG` | — | none |
+| `--http <HOST:PORT>` (`--listen`) | `GOOSE_HTTP_ADDR` | `[server].http` | `127.0.0.1:8080` (non-loopback requires auth) |
+| `--cluster-token-file <PATH>` | `GOOSE_CLUSTER_TOKEN_FILE` | `[auth].cluster_token_file` | none (falls back to single static `--token*` only) |
 | `--dev-token` | — | — | `false` (prints one-time 256-bit token to `stderr`) |
-| `--insecure-no-auth` | `BRISK_INSECURE_NO_AUTH` | — | `false` (unauthenticated non-loopback with `WARN`) |
-| `--allow-local-paths` | `BRISK_ALLOW_LOCAL_PATHS` | `[server].allow_local_paths` | `false` |
-| `--cors-allow-origin <ORIGIN>` | `BRISK_CORS_ALLOW_ORIGIN` | `[server].cors_allow_origins` | `[]` |
+| `--insecure-no-auth` | `GOOSE_INSECURE_NO_AUTH` | — | `false` (unauthenticated non-loopback with `WARN`) |
+| `--allow-local-paths` | `GOOSE_ALLOW_LOCAL_PATHS` | `[server].allow_local_paths` | `false` |
+| `--cors-allow-origin <ORIGIN>` | `GOOSE_CORS_ALLOW_ORIGIN` | `[server].cors_allow_origins` | `[]` |
 | `--shuffle-mode <MODE>` | — | `[server].shuffle_mode` | `auto` (`direct-tcp`, `object-store`) |
 | `--shuffle-uri <URI>` | — | `[server].shuffle_uri` | none |
 | `--default-timeout-secs <N>` | — | `[server].default_timeout_secs` | none |
-| `--default-max-scan <SIZE>` | `BRISK_DEFAULT_MAX_SCAN` | `[server].default_max_scan` | none |
+| `--default-max-scan <SIZE>` | `GOOSE_DEFAULT_MAX_SCAN` | `[server].default_max_scan` | none |
 | `--auto-compact` | — | `[server].auto_compact` | `false` |
-| `--drain-timeout-secs <N>` / `--idle-exit-secs <N>` | `BRISK_DRAIN_TIMEOUT_SECS` / `BRISK_IDLE_EXIT_SECS` | `[server].*_secs` | `25` / none |
-| `--provisioner <KIND>` | `BRISK_PROVISIONER` | `[pool].provisioner` | `manual` (`webhook`) |
-| `--min-workers` / `--max-workers` / `--idle-ttl-secs` | `BRISK_MIN_WORKERS` / `BRISK_MAX_WORKERS` / `BRISK_IDLE_TTL_SECS` | `[pool].*` | `0` / `16` / `120` |
-| `--scale-out-threshold <SIZE>` | `BRISK_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` |
+| `--drain-timeout-secs <N>` / `--idle-exit-secs <N>` | `GOOSE_DRAIN_TIMEOUT_SECS` / `GOOSE_IDLE_EXIT_SECS` | `[server].*_secs` | `25` / none |
+| `--provisioner <KIND>` | `GOOSE_PROVISIONER` | `[pool].provisioner` | `manual` (`webhook`) |
+| `--min-workers` / `--max-workers` / `--idle-ttl-secs` | `GOOSE_MIN_WORKERS` / `GOOSE_MAX_WORKERS` / `GOOSE_IDLE_TTL_SECS` | `[pool].*` | `0` / `16` / `120` |
+| `--scale-out-threshold <SIZE>` | `GOOSE_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` |
 
-`brisk serve` never auto-loads `./Briskfile` (pass `-w Briskfile`). See [Security & Deployment](/cluster/security-and-deployment) and [Coordinator & Workers](/cluster/coordinator-and-workers) for `[auth]`, `[pool]`, webhook (`--provisioner-webhook*`), and `brisk worker` flags.
+`goose serve` never auto-loads `./Goosefile` (pass `-w Goosefile`). See [Security & Deployment](/cluster/security-and-deployment) and [Coordinator & Workers](/cluster/coordinator-and-workers) for `[auth]`, `[pool]`, webhook (`--provisioner-webhook*`), and `goose worker` flags.
 
 ## Catalog Discovery
 
@@ -124,7 +124,7 @@ CSV, TSV, JSON, line, and `--profile` runs emit `ETL Sink Commit` on `stderr`. S
 
 ## Interactive REPL
 
-Prompts show `brisk (local:.../...)> ` or `brisk (remote:.../...)> ` with `   ..> ` multiline continuation, a 3-line starter guide when empty, and single-line `stderr` progress for queries over `150 ms`. Enter [Workspace DSL](/guide/workspace-dsl) statements inline or switch endpoints with `.connect <target> [--token <tok> | --token-file <path>]`.
+Prompts show `goose (local:.../...)> ` or `goose (remote:.../...)> ` with `   ..> ` multiline continuation, a 3-line starter guide when empty, and single-line `stderr` progress for queries over `150 ms`. Enter [Workspace DSL](/guide/workspace-dsl) statements inline or switch endpoints with `.connect <target> [--token <tok> | --token-file <path>]`.
 
 | Group | Command | Aliases | Behavior |
 | --- | --- | --- | --- |
@@ -134,7 +134,7 @@ Prompts show `brisk (local:.../...)> ` or `brisk (remote:.../...)> ` with `   ..
 | **Catalog** | `.schema [table]` | `\d` | List tables or run `DESCRIBE <table>` |
 | **Catalog** | `.describe <table>` | — | Run `DESCRIBE <table>` |
 | **Catalog** | `.summarize <table>` | — | Run `SUMMARIZE <table>` |
-| **Workspace** | `.workspace [show\|init [path]\|load <file>\|reset]` | — | Inspect redacted workspace, scaffold `Briskfile`, load file, or reset overrides |
+| **Workspace** | `.workspace [show\|init [path]\|load <file>\|reset]` | — | Inspect redacted workspace, scaffold `Goosefile`, load file, or reset overrides |
 | **Display** | `.mode [format]` | `.format` | Show or set output mode |
 | **Display** | `.maxrows [N\|off]` | — | Row cap in human modes (`40` TTY, unlimited piped) |
 | **Display** | `.width [cols\|auto]` | — | Override output width |
@@ -144,7 +144,7 @@ Prompts show `brisk (local:.../...)> ` or `brisk (remote:.../...)> ` with `   ..
 | **Display** | `.profile [on\|off]` | — | Toggle operator profile |
 | **Display** | `.explain [on\|off]` | — | Toggle plan output |
 | **Display** | `.echo [on\|off]` | — | Echo SQL before execution |
-| **Session** | `.connect <target> [--token <tok> \| --token-file <path>]` | — | Switch live between `:memory:`, local `.brisk`/dir, or HTTP(S) coordinator |
+| **Session** | `.connect <target> [--token <tok> \| --token-file <path>]` | — | Switch live between `:memory:`, local `.goose`/dir, or HTTP(S) coordinator |
 | **Session** | `.output [path\|stdout]` | — | Redirect query output |
 | **Session** | `.once <path>` | — | Redirect next statement only |
 | **Session** | `.read <path>` | `\i` | Execute SQL file |
@@ -153,4 +153,4 @@ Prompts show `brisk (local:.../...)> ` or `brisk (remote:.../...)> ` with `   ..
 | **Session** | `.clear` | `clear` | Clear terminal screen |
 | **Session** | `.quit` | `.exit`, `\q`, `quit`, `exit` | Exit REPL |
 
-History saves to `$BRISK_HISTORY` (default `~/.brisk_history`, `2,000` entries, mode `0600`) and skips leading-space lines, `secret ...` blocks, URIs with userinfo/`?`/`#`, and credential keywords (`PASSWORD`, `ACCESS_KEY`, `SECRET_KEY`, `KEY_ID`, `CLIENT_SECRET`, `SAS_TOKEN`, `SESSION_TOKEN`, `REFRESH_TOKEN`, `API_KEY`, `PRIVATE_KEY`, `BEARER`, `AUTHORIZATION`, `X-AMZ-SIGNATURE`, `X-AMZ-CREDENTIAL`, `X-GOOG-SIGNATURE`).
+History saves to `$GOOSE_HISTORY` (default `~/.goose_history`, `2,000` entries, mode `0600`) and skips leading-space lines, `secret ...` blocks, URIs with userinfo/`?`/`#`, and credential keywords (`PASSWORD`, `ACCESS_KEY`, `SECRET_KEY`, `KEY_ID`, `CLIENT_SECRET`, `SAS_TOKEN`, `SESSION_TOKEN`, `REFRESH_TOKEN`, `API_KEY`, `PRIVATE_KEY`, `BEARER`, `AUTHORIZATION`, `X-AMZ-SIGNATURE`, `X-AMZ-CREDENTIAL`, `X-GOOG-SIGNATURE`).

@@ -22,11 +22,11 @@ import tempfile
 import threading
 from pathlib import Path
 
-binary = Path(__file__).resolve().parents[1] / "target" / "debug" / ("brisk.exe" if os.name == "nt" else "brisk")
+binary = Path(__file__).resolve().parents[1] / "target" / "debug" / ("goose.exe" if os.name == "nt" else "goose")
 with tempfile.TemporaryDirectory() as tmp:
     token_file = Path(tmp, "token")
     token_file.write_text("sdk-test-fixture", encoding="utf-8")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("BRISK_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GOOSE_")}
     command = [str(binary), "serve", "--http", "127.0.0.1:0", "--token-file", str(token_file), "--threads", "2"]
     proc = subprocess.Popen(command, cwd=tmp, env=env, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, text=True)

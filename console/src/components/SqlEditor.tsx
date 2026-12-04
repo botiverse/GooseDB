@@ -29,7 +29,7 @@ interface SqlEditorProps {
   catalog: CatalogView | null;
 }
 
-const briskHighlightStyle = HighlightStyle.define([
+const gooseHighlightStyle = HighlightStyle.define([
   { tag: [tags.keyword, tags.operatorKeyword, tags.controlKeyword], color: "var(--syn-kw)", fontWeight: "700" },
   { tag: [tags.function(tags.variableName), tags.standard(tags.name)], color: "var(--syn-fn)", fontWeight: "600" },
   { tag: [tags.string, tags.special(tags.string)], color: "var(--syn-str)" },
@@ -125,7 +125,7 @@ export const SqlEditor = forwardRef<SqlEditorHandle, SqlEditorProps>(function Sq
         history(),
         bracketMatching(),
         autocompletion({ activateOnTyping: true }),
-        syntaxHighlighting(briskHighlightStyle),
+        syntaxHighlighting(gooseHighlightStyle),
         sqlCompartmentRef.current.of(
           sql({
             dialect: PostgreSQL,

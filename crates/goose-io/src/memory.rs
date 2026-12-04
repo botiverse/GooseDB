@@ -1,0 +1,100 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+pub use goose_vector::MemoryTableSource;
+
+/// A lease on the process-wide cgroup budget for memory retained by an I/O resource.
+#[derive(Default)]
+pub(crate) struct IoMemoryCharge {
+    budget: Option<goose_vector::ContainerMemory>,
+    bytes: usize,
+    spill_workspace: bool,
+}
+
+impl IoMemoryCharge {
+    pub(crate) fn new(budget: Option<goose_vector::ContainerMemory>) -> Self {
+        Self {
+            budget,
+            bytes: 0,
+            spill_workspace: false,
+        }
+    }
+
+    pub(crate) fn spill_workspace(budget: Option<goose_vector::ContainerMemory>) -> Self {
+        Self {
+            budget,
+            bytes: 0,
+            spill_workspace: true,
+        }
+    }
+
+    pub(crate) fn temporary_workspace(&self) -> Self {
+        Self::spill_workspace(self.budget.clone())
+    }
+
+    pub(crate) fn is_metered(&self) -> bool {
+        self.budget.is_some()
+    }
+
+    pub(crate) fn shrink_to(&mut self, bytes: usize) {
+        if let Some(budget) = &self.budget {
+            let release = self.bytes.saturating_sub(bytes);
+            budget.release(release);
+            self.bytes -= release;
+        }
+    }
+
+    pub(crate) fn grow_to(&mut self, bytes: usize, owner: &str) -> exn::Result<(), crate::IoError> {
+        if let Some(budget) = &self.budget {
+            let delta = bytes.saturating_sub(self.bytes);
+            if self.spill_workspace {
+                budget.try_reserve_spill_workspace(delta, owner)
+            } else {
+                budget.try_reserve(delta, owner)
+            }
+            .map_err(crate::IoError::from_vector)?;
+            self.bytes = self.bytes.max(bytes);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for IoMemoryCharge {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.release(self.bytes);
+        }
+    }
+}
+
+pub(crate) fn memory_backed(file: &std::fs::File) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: file holds a live descriptor and stat is writable for this syscall.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: fstatfs succeeded and initialized the structure.
+        let stat = unsafe { stat.assume_init() };
+        const RAMFS_MAGIC: u32 = 0x8584_58f6; // linux/magic.h
+        Ok(stat.f_type == libc::TMPFS_MAGIC || stat.f_type as u32 == RAMFS_MAGIC)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}

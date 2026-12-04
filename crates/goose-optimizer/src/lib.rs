@@ -1,0 +1,651 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Three-stage RBO/CBO fixed-point query optimizer (normalization, main cost/rule rewrites, and
+//! common-subplan sharing) with catalog-based cardinality, join fanout, and NDV estimation.
+
+pub mod cardinality;
+pub mod rules;
+
+#[cfg(test)]
+mod test_utils;
+
+use goose_ir::IrError;
+use goose_ir::LogicalPlan;
+use goose_ir::StatisticsProvider;
+
+use crate::rules::ConstantFolding;
+use crate::rules::FilterMerge;
+use crate::rules::JoinReorder;
+use crate::rules::LimitPushdown;
+use crate::rules::PredicatePushdown;
+use crate::rules::ProjectionPruning;
+use crate::rules::RedundantElimination;
+
+pub trait OptimizerRule: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError>;
+    fn optimize_with_stats(
+        &self,
+        plan: LogicalPlan,
+        _stats: Option<&dyn StatisticsProvider>,
+    ) -> Result<(LogicalPlan, bool), IrError> {
+        self.optimize(plan)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RuleTraceEntry {
+    pub iteration: usize,
+    pub rule_name: &'static str,
+    pub changed: bool,
+    pub plan_tree: String,
+}
+
+/// Topology-independent work retained while a coordinator prices and admits the query.
+pub struct PreRoutingPlan {
+    pub plan: LogicalPlan,
+    pub trace: Option<Vec<RuleTraceEntry>>,
+    next_iteration: usize,
+}
+
+fn record(
+    trace: &mut Vec<RuleTraceEntry>,
+    iteration: usize,
+    rule_name: &'static str,
+    changed: bool,
+    plan: &LogicalPlan,
+) {
+    trace.push(RuleTraceEntry {
+        iteration,
+        rule_name,
+        changed,
+        plan_tree: if changed {
+            plan.display_tree()
+        } else {
+            String::new()
+        },
+    });
+}
+
+#[derive(Debug, Clone)]
+pub struct OptimizationResult {
+    pub plan: LogicalPlan,
+    pub trace: Vec<RuleTraceEntry>,
+}
+
+impl OptimizationResult {
+    pub fn format_trace(&self) -> String {
+        let mut out = String::new();
+        for entry in &self.trace {
+            if entry.changed {
+                out.push_str(&format!(
+                    "[iter {}] Rule {} APPLIED:\n{}\n",
+                    entry.iteration, entry.rule_name, entry.plan_tree
+                ));
+            }
+        }
+        if out.is_empty() {
+            out.push_str("No RBO rules modified the plan.\n");
+        }
+        out
+    }
+}
+
+/// Staged Rule-Based & Cost-Based Optimizer with per-rule trace logging.
+pub struct Optimizer {
+    topology: Option<JoinReorder>,
+    normalize_rules: Vec<Box<dyn OptimizerRule>>,
+    rules: Vec<Box<dyn OptimizerRule>>,
+    max_iterations: usize,
+}
+
+impl Default for Optimizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Optimizer {
+    pub fn new() -> Self {
+        Self::for_worker_pool(1, 0)
+    }
+
+    pub fn for_worker_pool(workers: usize, broadcast_threshold: u64) -> Self {
+        Self {
+            topology: Some(JoinReorder {
+                workers,
+                broadcast_threshold,
+            }),
+            // Stage 1: Decorrelate subqueries and inline single-use CTEs before RBO/CBO.
+            normalize_rules: vec![
+                Box::new(rules::SubqueryDecorrelation),
+                Box::new(rules::InlineSingleUseCte),
+            ],
+            // Stage 2: Main RBO/CBO fixed-point without CommonSubplans CTE barriers.
+            rules: vec![
+                Box::new(rules::SubqueryDecorrelation),
+                Box::new(rules::InlineSingleUseCte),
+                Box::new(rules::fuse_aggregates::MergeSameTableAggregates),
+                Box::new(ConstantFolding),
+                Box::new(FilterMerge),
+                Box::new(rules::join_reductions::JoinReductions),
+                Box::new(rules::EquivalencePropagation),
+                Box::new(PredicatePushdown),
+                Box::new(rules::cte::SharedCteFilters),
+                Box::new(rules::WindowTopNPushdown),
+                Box::new(ProjectionPruning),
+                Box::new(rules::existential::ExistentialSelfJoin),
+                Box::new(LimitPushdown),
+                Box::new(RedundantElimination),
+            ],
+            max_iterations: 8,
+        }
+    }
+
+    pub fn with_rules(rules: Vec<Box<dyn OptimizerRule>>, max_iterations: usize) -> Self {
+        Self {
+            topology: None,
+            normalize_rules: Vec::new(),
+            rules,
+            max_iterations,
+        }
+    }
+
+    pub fn optimize(&self, plan: LogicalPlan) -> Result<LogicalPlan, IrError> {
+        self.optimize_with_stats(plan, None)
+    }
+
+    pub fn optimize_with_stats(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+    ) -> Result<LogicalPlan, IrError> {
+        self.optimize_with_observer(plan, stats, |_, _, _, _| {})
+    }
+
+    pub fn optimize_with_trace(&self, plan: LogicalPlan) -> Result<OptimizationResult, IrError> {
+        self.optimize_with_trace_and_stats(plan, None)
+    }
+
+    pub fn optimize_with_trace_and_stats(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+    ) -> Result<OptimizationResult, IrError> {
+        let mut trace = Vec::new();
+        let plan =
+            self.optimize_with_observer(plan, stats, |iteration, rule_name, changed, p| {
+                record(&mut trace, iteration, rule_name, changed, p);
+            })?;
+        Ok(OptimizationResult { plan, trace })
+    }
+
+    pub fn optimize_pre_routing(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+        trace: bool,
+    ) -> Result<PreRoutingPlan, IrError> {
+        let mut trace = trace.then(Vec::new);
+        let (plan, next_iteration) =
+            self.normalize(plan, stats, &mut |iteration, name, changed, plan| {
+                if let Some(trace) = &mut trace {
+                    record(trace, iteration, name, changed, plan);
+                }
+            })?;
+        Ok(PreRoutingPlan {
+            plan,
+            trace,
+            next_iteration,
+        })
+    }
+
+    /// Complete the optimizer exactly once after the worker topology is known.
+    pub fn finalize_for_topology(
+        &self,
+        prepared: PreRoutingPlan,
+        workers: usize,
+        broadcast_threshold: u64,
+        stats: Option<&dyn StatisticsProvider>,
+    ) -> Result<OptimizationResult, IrError> {
+        let PreRoutingPlan {
+            plan,
+            mut trace,
+            next_iteration,
+        } = prepared;
+        let pool = self.topology.map(|_| JoinReorder {
+            workers,
+            broadcast_threshold,
+        });
+        let plan = self.finish(
+            plan,
+            pool,
+            stats,
+            next_iteration,
+            &mut |iteration, name, changed, plan| {
+                if let Some(trace) = &mut trace {
+                    record(trace, iteration, name, changed, plan);
+                }
+            },
+        )?;
+        Ok(OptimizationResult {
+            plan,
+            trace: trace.unwrap_or_default(),
+        })
+    }
+
+    /// Run the standard optimizer and borrow the plan after each rule, including
+    /// unchanged applications. Observers can inspect structured plans without
+    /// cloning them or parsing EXPLAIN text.
+    pub fn optimize_with_observer(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+        mut observe: impl FnMut(usize, &'static str, bool, &LogicalPlan),
+    ) -> Result<LogicalPlan, IrError> {
+        let (plan, next_iteration) = self.normalize(plan, stats, &mut observe)?;
+        self.finish(plan, self.topology, stats, next_iteration, &mut observe)
+    }
+
+    fn normalize(
+        &self,
+        mut plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+        observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
+    ) -> Result<(LogicalPlan, usize), IrError> {
+        for rule in &self.normalize_rules {
+            let (next_plan, changed) = rule.optimize_with_stats(plan, stats)?;
+            observe(0, rule.name(), changed, &next_plan);
+            plan = next_plan;
+        }
+        let mut next_iter = 0usize;
+        for iteration in 0..self.max_iterations {
+            next_iter = iteration + 1;
+            let mut any_changed = false;
+            for rule in &self.rules {
+                let (next_plan, changed) = rule.optimize_with_stats(plan, stats)?;
+                observe(iteration, rule.name(), changed, &next_plan);
+                plan = next_plan;
+                any_changed |= changed;
+            }
+            if !any_changed {
+                break;
+            }
+        }
+        // Admission and execution must see the same materialized scans and
+        // projected widths, including common subplans and grouped membership.
+        if self.topology.is_some() {
+            for rule in [
+                &rules::aggregate_membership::GroupedMembership as &dyn OptimizerRule,
+                &rules::common_subplans::CommonSubplans,
+                &rules::cte::SharedCteFilters,
+                &rules::projection_pruning::FinalProjectionPruning,
+                &RedundantElimination,
+            ] {
+                let (next, changed) = rule.optimize_with_stats(plan, stats)?;
+                observe(next_iter, rule.name(), changed, &next);
+                plan = next;
+            }
+        }
+        Ok((plan, next_iter))
+    }
+
+    fn finish(
+        &self,
+        mut plan: LogicalPlan,
+        pool: Option<JoinReorder>,
+        stats: Option<&dyn StatisticsProvider>,
+        next_iter: usize,
+        observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
+    ) -> Result<LogicalPlan, IrError> {
+        if let Some(rule) = pool {
+            let (next, changed) = rule.optimize_with_stats(plan, stats)?;
+            observe(next_iter, rule.name(), changed, &next);
+            plan = next;
+            // Reordering exposes new join inputs for predicate and aggregate
+            // placement. Revisit those rules without starting a second search.
+            if changed {
+                for dependent in [
+                    &PredicatePushdown as &dyn OptimizerRule,
+                    &rules::join_reductions::JoinReductions,
+                    &rules::existential::ExistentialSelfJoin,
+                    // Independent join searches can expose the same filtered
+                    // dimension after their candidate trees have been reordered.
+                    &rules::common_subplans::CommonSubplans,
+                    &rules::cte::SharedCteFilters,
+                    &rules::projection_pruning::FinalProjectionPruning,
+                    &RedundantElimination,
+                ] {
+                    let (next, changed) = dependent.optimize_with_stats(plan, stats)?;
+                    observe(next_iter + 1, dependent.name(), changed, &next);
+                    plan = next;
+                }
+            }
+        }
+        Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::col;
+    use goose_ir::lit;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::LogicalPlan;
+    use goose_ir::Schema;
+    use goose_ir::TableScanSpec;
+
+    use super::*;
+    use crate::test_utils::inner_join;
+    use crate::test_utils::MockStats;
+
+    fn orders_schema() -> Schema {
+        Schema::new(vec![
+            Field::new("o_orderkey", DataType::Int64, false),
+            Field::new("o_custkey", DataType::Int64, false),
+            Field::new("o_totalprice", DataType::Float64, false),
+            Field::new("o_comment", DataType::Utf8, true),
+        ])
+    }
+
+    fn customer_schema() -> Schema {
+        Schema::new(vec![
+            Field::new("c_custkey", DataType::Int64, false),
+            Field::new("c_mktsegment", DataType::Utf8, false),
+            Field::new("c_acctbal", DataType::Float64, false),
+        ])
+    }
+
+    #[test]
+    fn expand_prunes_uniformly_and_pushes_only_invariant_keys() {
+        use goose_ir::Expr;
+        use goose_ir::ScalarValue;
+        let source = LogicalPlan::TableScan(TableScanSpec::new("orders", orders_schema()));
+        let sets = vec![
+            vec![
+                col("o_custkey"),
+                col("o_orderkey"),
+                col("o_totalprice"),
+                lit(0_i64),
+            ],
+            vec![
+                col("o_custkey"),
+                Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                col("o_totalprice"),
+                lit(1_i64),
+            ],
+        ];
+        let names = ["fixed", "rolled", "price", "set_id"].map(str::to_owned);
+        let schema = goose_ir::plan::expand_schema(&source.schema(), &sets, &names).unwrap();
+        assert!(schema.field(1).nullable);
+        let expand = LogicalPlan::Expand {
+            input: Box::new(source),
+            projections: sets,
+            schema,
+        };
+        let pred = col("fixed")
+            .eq(lit(1_i64))
+            .and(col("rolled").gt(lit(1_i64)))
+            .and(col("set_id").eq(lit(0_i64)));
+        let plan = LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(expand),
+                predicate: pred,
+            }),
+            exprs: vec![col("rolled")],
+            schema: Schema::new(vec![Field::new("rolled", DataType::Int64, true)]),
+        };
+        let optimized = Optimizer::new().optimize(plan).unwrap();
+        fn find(p: &LogicalPlan) -> Option<&LogicalPlan> {
+            if matches!(p, LogicalPlan::Expand { .. }) {
+                Some(p)
+            } else {
+                p.children().into_iter().find_map(find)
+            }
+        }
+        let Some(LogicalPlan::Expand {
+            projections,
+            schema,
+            input,
+        }) = find(&optimized)
+        else {
+            panic!("Expand missing")
+        };
+        assert!(projections.iter().all(|p| p.len() == schema.len()));
+        assert!(schema.index_of("price").is_none());
+        assert!(schema.index_of("fixed").is_none());
+        assert!(input.any_expr(&mut |e| e == &col("o_custkey").eq(lit(1_i64))));
+        assert!(!input.any_expr(&mut |e| e == &col("o_orderkey").gt(lit(1_i64))));
+        assert!(optimized.any_expr(&mut |e| e == &col("set_id").eq(lit(0_i64))));
+        assert!(optimized.any_expr(&mut |e| e == &col("rolled").gt(lit(1_i64))));
+    }
+
+    #[test]
+    fn test_cost_based_join_reorder_star_schema_and_outer_safety() {
+        let stats = MockStats::rows([
+            ("lineorder", 6_000_000),
+            ("ddate", 2_557),
+            ("part", 200_000),
+            ("supplier", 2_000),
+        ]);
+
+        let lo_s = Schema::new(vec![
+            Field::new("lo_orderdate", DataType::Int32, false),
+            Field::new("lo_partkey", DataType::Int64, false),
+            Field::new("lo_suppkey", DataType::Int64, false),
+            Field::new("lo_revenue", DataType::Int64, false),
+        ]);
+        let dd_s = Schema::new(vec![
+            Field::new("d_datekey", DataType::Int32, false),
+            Field::new("d_year", DataType::Int32, false),
+        ]);
+        let p_s = Schema::new(vec![
+            Field::new("p_partkey", DataType::Int64, false),
+            Field::new("p_brand1", DataType::Utf8, false),
+        ]);
+        let s_s = Schema::new(vec![
+            Field::new("s_suppkey", DataType::Int64, false),
+            Field::new("s_region", DataType::Utf8, false),
+        ]);
+
+        let lo = LogicalPlan::TableScan(TableScanSpec::new("lineorder", lo_s.clone()));
+        let dd = LogicalPlan::TableScan(TableScanSpec::new("ddate", dd_s.clone()));
+        let part = LogicalPlan::TableScan(TableScanSpec::new("part", p_s.clone()));
+        let supp = LogicalPlan::TableScan(TableScanSpec::new("supplier", s_s.clone()));
+
+        // Original bad order: ((lineorder JOIN unfiltered_ddate) JOIN filtered_part) JOIN
+        // filtered_supplier
+        let j1 = inner_join(lo, dd, vec![(col("lo_orderdate"), col("d_datekey"))]);
+        let j2 = inner_join(j1, part, vec![(col("lo_partkey"), col("p_partkey"))]);
+        let j3 = inner_join(j2, supp, vec![(col("lo_suppkey"), col("s_suppkey"))]);
+        let top_filter = LogicalPlan::Filter {
+            input: Box::new(j3.clone()),
+            predicate: col("p_brand1")
+                .eq(lit("MFGR#2239"))
+                .and(col("s_region").eq(lit("EUROPE"))),
+        };
+        let proj_schema = Schema::new(vec![
+            Field::new("d_year", DataType::Int32, false),
+            Field::new("lo_revenue", DataType::Int64, false),
+        ]);
+        let root = LogicalPlan::Project {
+            input: Box::new(top_filter),
+            exprs: vec![col("d_year"), col("lo_revenue")],
+            schema: proj_schema.clone(),
+        };
+
+        let optimizer = Optimizer::new();
+        let res = optimizer
+            .optimize_with_trace_and_stats(root, Some(&stats))
+            .unwrap();
+        assert!(
+            res.trace.iter().any(|step| {
+                step.rule_name == "FinalProjectionPruning"
+                    && step.iteration < optimizer.max_iterations
+            }),
+            "join reordering and projection pruning must converge"
+        );
+        let tree = res.plan.display_tree();
+        // Selective supplier and part joins MUST run before unfiltered ddate!
+        let pos_supp = tree.find("supplier").unwrap();
+        let pos_part = tree.find("part").unwrap();
+        let pos_ddate = tree.find("ddate").unwrap();
+        assert!(
+            pos_supp < pos_ddate && pos_part < pos_ddate,
+            "tree:\n{tree}"
+        );
+        assert_eq!(res.plan.schema(), proj_schema);
+    }
+
+    #[test]
+    fn test_optimizer_rules_through_sink_preserve_output_and_prune_deep() {
+        use goose_ir::ParquetEncoderProfile;
+        use goose_ir::SinkFormat;
+        use goose_ir::SinkOptions;
+        use goose_ir::SinkSpec;
+        use goose_ir::SinkWriteMode;
+
+        let orders = LogicalPlan::TableScan(TableScanSpec::new("orders", orders_schema()));
+        let customer = LogicalPlan::TableScan(TableScanSpec::new("customer", customer_schema()));
+        let join = inner_join(orders, customer, vec![(col("o_custkey"), col("c_custkey"))]);
+        let filtered = LogicalPlan::Filter {
+            input: Box::new(join),
+            predicate: col("o_totalprice")
+                .gt(lit(100.0) + lit(50.0))
+                .and(col("c_mktsegment").eq(lit("BUILDING"))),
+        };
+        let proj_schema = Schema::new(vec![
+            Field::new("o_orderkey", DataType::Int64, false),
+            Field::new("c_mktsegment", DataType::Utf8, false),
+        ]);
+        let proj = LogicalPlan::Project {
+            input: Box::new(filtered),
+            exprs: vec![col("o_orderkey"), col("c_mktsegment")],
+            schema: proj_schema.clone(),
+        };
+        let mut spec = SinkSpec::new(
+            "/tmp/sink_out",
+            SinkFormat::Parquet,
+            SinkWriteMode::Overwrite,
+        );
+        spec.partition_by = vec!["c_mktsegment".into()];
+        spec.options = SinkOptions::new().with_profile(ParquetEncoderProfile::FastQuery);
+        let sink = LogicalPlan::Sink {
+            input: Box::new(proj),
+            spec,
+        };
+
+        let opt = Optimizer::new().optimize_with_trace(sink).unwrap();
+        let tree = opt.plan.display_tree();
+        // Sink stays at root with its 4-column summary schema
+        assert!(
+            tree.starts_with("Sink: target='/tmp/sink_out'"),
+            "tree:\n{tree}"
+        );
+        assert_eq!(opt.plan.schema(), SinkSpec::output_schema());
+        // Sink input keeps both projected columns (o_orderkey, c_mktsegment)
+        let LogicalPlan::Sink { input, .. } = &opt.plan else {
+            panic!("expected Sink");
+        };
+        assert_eq!(input.schema(), proj_schema);
+        // Constant folded (100 + 50 -> 150) and predicates pushed into TableScans!
+        assert!(
+            tree.contains("filters=[(o_totalprice > 150)]"),
+            "tree:\n{tree}"
+        );
+        assert!(
+            tree.contains("filters=[(c_mktsegment = 'BUILDING')]"),
+            "tree:\n{tree}"
+        );
+        // Unused columns o_comment and c_acctbal were pruned from TableScans!
+        assert!(!tree.contains("o_comment"), "tree:\n{tree}");
+        assert!(!tree.contains("c_acctbal"), "tree:\n{tree}");
+    }
+
+    #[test]
+    fn test_join_reorder_seeds_by_estimated_rows_not_raw_base_rows() {
+        // `huge` has 10M base rows, but a very selective filter reduces est_rows dramatically below
+        // `mid` (500K unfiltered).
+        let stats = MockStats::rows([("huge", 10_000_000), ("mid", 500_000), ("tiny", 1_000)]);
+
+        let h_s = Schema::new(vec![
+            Field::new("h_k", DataType::Int64, false),
+            Field::new("h_a", DataType::Int64, false),
+            Field::new("h_b", DataType::Int64, false),
+            Field::new("h_c", DataType::Int64, false),
+        ]);
+        let m_s = Schema::new(vec![
+            Field::new("m_k", DataType::Int64, false),
+            Field::new("m_t", DataType::Int64, false),
+        ]);
+        let t_s = Schema::new(vec![Field::new("t_k", DataType::Int64, false)]);
+
+        // Three equality predicates on `huge`: 10_000_000 * 0.05^3 = 1_250 est_rows << 500_000
+        // (`mid`)!
+        let huge = LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                "huge",
+                h_s.clone(),
+            ))),
+            predicate: col("h_a")
+                .eq(lit(1_i64))
+                .and(col("h_b").eq(lit(2_i64)))
+                .and(col("h_c").eq(lit(3_i64))),
+        };
+        let mid = LogicalPlan::TableScan(TableScanSpec::new("mid", m_s.clone()));
+        let tiny = LogicalPlan::TableScan(TableScanSpec::new("tiny", t_s.clone()));
+
+        let j1 = inner_join(huge, mid, vec![(col("h_k"), col("m_k"))]);
+        let j2 = inner_join(j1, tiny, vec![(col("m_t"), col("t_k"))]);
+
+        let window = goose_ir::WindowExpr {
+            func: goose_ir::WindowFunc::RowNumber,
+            args: vec![],
+            partition_by: vec![],
+            order_by: vec![],
+            frame: None,
+            filter: None,
+            output_name: "rownum".into(),
+            data_type: DataType::Int64,
+        };
+        let windowed = LogicalPlan::Window {
+            schema: goose_ir::WindowExpr::stage_schema(
+                std::slice::from_ref(&window),
+                None,
+                &j2.schema(),
+            )
+            .unwrap(),
+            window_exprs: vec![window],
+            partition_limit: None,
+            input: Box::new(j2.clone()),
+        };
+        let expanded = LogicalPlan::Expand {
+            projections: vec![vec![col("h_k")]],
+            schema: Schema::new(vec![Field::new("h_k", DataType::Int64, false)]),
+            input: Box::new(j2.clone()),
+        };
+        for plan in [expanded, windowed, j2] {
+            let tree = Optimizer::new()
+                .optimize_with_stats(plan, Some(&stats))
+                .unwrap()
+                .display_tree();
+            assert!(
+                tree.find("TableScan: mid").unwrap() < tree.find("TableScan: huge").unwrap(),
+                "expected mid ahead of the selective huge scan:\n{tree}"
+            );
+        }
+    }
+}

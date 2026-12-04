@@ -1,6 +1,6 @@
 # Coordinator & Workers
 
-Scale SQL horizontally across stateless active-active coordinators (`brisk serve`) and direct-TCP elastic workers (`brisk worker`).
+Scale SQL horizontally across stateless active-active coordinators (`goose serve`) and direct-TCP elastic workers (`goose worker`).
 
 ## Starting a Coordinator & Workers
 
@@ -9,26 +9,26 @@ Scale SQL horizontally across stateless active-active coordinators (`brisk serve
 docker compose -f deploy/compose.yaml up --build
 
 # Or run natively (loopback runs unauthenticated; non-loopback requires client auth, --dev-token, or --insecure-no-auth)
-brisk serve -w /etc/brisk/Briskfile --http 127.0.0.1:8080 \
-  --cluster-token-file /etc/brisk-auth/cluster-token
+goose serve -w /etc/goose/Goosefile --http 127.0.0.1:8080 \
+  --cluster-token-file /etc/goose-auth/cluster-token
 
 # Direct-TCP worker (binds 0.0.0.0:0 and auto-detects its coordinator-facing IP by default;
 # pass --direct-bind 0.0.0.0:9001 or --advertise <HOST:PORT> for fixed firewall/NetworkPolicy ports)
-brisk worker --join http://127.0.0.1:8080 \
-  --cluster-token-file /etc/brisk-auth/cluster-token --threads 4 --idle-exit-secs 120
+goose worker --join http://127.0.0.1:8080 \
+  --cluster-token-file /etc/goose-auth/cluster-token --threads 4 --idle-exit-secs 120
 ```
 
-See [Operations Runbook](/cluster/operations-runbook) for production Kubernetes manifests, Prometheus alerts, Grafana dashboards, hot `Briskfile` reload, and upgrade procedures.
+See [Operations Runbook](/cluster/operations-runbook) for production Kubernetes manifests, Prometheus alerts, Grafana dashboards, hot `Goosefile` reload, and upgrade procedures.
 
-**Shared outputs**: `brisk serve` rejects relative local output paths (`COPY ... TO './out.brisk'`); write to a mounted catalog, object-store URI, or absolute shared path.
+**Shared outputs**: `goose serve` rejects relative local output paths (`COPY ... TO './out.goose'`); write to a mounted catalog, object-store URI, or absolute shared path.
 
 ### Worker Transport & Isolation
 
 | Setting | Flags / Env | Registration & Liveness |
 | --- | --- | --- |
-| **Direct TCP P2P (Default)** | `--join <COORDINATOR_URL>` (or `BRISK_COORDINATOR_URL`), optional `--direct-bind <HOST:PORT>` (defaults to `0.0.0.0:0` with cluster auth or `BRISK_INSECURE_NO_AUTH=true`, else loopback `127.0.0.1:0`), optional `--advertise <HOST:PORT>` / `BRISK_ADVERTISE_HOST` / `POD_IP`, and `--cluster-token-file <PATH>` | Discovers coordinator metadata from `GET /api/v1/internal/worker/bootstrap`, registers via `POST /api/v1/internal/worker/register`, authenticates RPCs with the cluster token, heartbeats every `3s` (`30s` eviction), and drains via `POST /api/v1/internal/worker/{id}/drain` (or `/api/v1/admin/workers/{id}/drain` for `cluster:admin`). |
+| **Direct TCP P2P (Default)** | `--join <COORDINATOR_URL>` (or `GOOSE_COORDINATOR_URL`), optional `--direct-bind <HOST:PORT>` (defaults to `0.0.0.0:0` with cluster auth or `GOOSE_INSECURE_NO_AUTH=true`, else loopback `127.0.0.1:0`), optional `--advertise <HOST:PORT>` / `GOOSE_ADVERTISE_HOST` / `POD_IP`, and `--cluster-token-file <PATH>` | Discovers coordinator metadata from `GET /api/v1/internal/worker/bootstrap`, registers via `POST /api/v1/internal/worker/register`, authenticates RPCs with the cluster token, heartbeats every `3s` (`30s` eviction), and drains via `POST /api/v1/internal/worker/{id}/drain` (or `/api/v1/admin/workers/{id}/drain` for `cluster:admin`). |
 
-`--cluster-token-file` (`BRISK_CLUSTER_TOKEN_FILE`, `[auth].cluster_token_file`) isolates worker HTTP and direct TCP RPCs from client Bearer auth. When `--advertise`, `BRISK_ADVERTISE_HOST`, and `POD_IP` are unset on a wildcard bind (`0.0.0.0` / `::`), the worker selects its outbound local IP toward the coordinator automatically via UDP route lookup. Workers hold no catalog state or host secrets: the coordinator embeds pre-pruned scan descriptors and table-scoped storage grants per stage, receives live progress updates, and drains active stage handlers on cancellation.
+`--cluster-token-file` (`GOOSE_CLUSTER_TOKEN_FILE`, `[auth].cluster_token_file`) isolates worker HTTP and direct TCP RPCs from client Bearer auth. When `--advertise`, `GOOSE_ADVERTISE_HOST`, and `POD_IP` are unset on a wildcard bind (`0.0.0.0` / `::`), the worker selects its outbound local IP toward the coordinator automatically via UDP route lookup. Workers hold no catalog state or host secrets: the coordinator embeds pre-pruned scan descriptors and table-scoped storage grants per stage, receives live progress updates, and drains active stage handlers on cancellation.
 
 ## Adaptive Scale-Up & Shuffle
 
@@ -53,7 +53,7 @@ Tenants (`tenant_id`, default `"default"`, `weight` `1..=10_000`, default `100`)
 
 ## Provisioners & Pool Flags
 
-Select an autoscaler with `--provisioner <KIND>` (`BRISK_PROVISIONER`, `[pool].provisioner`):
+Select an autoscaler with `--provisioner <KIND>` (`GOOSE_PROVISIONER`, `[pool].provisioner`):
 
 | Provisioner | Flags | Behavior |
 | --- | --- | --- |
@@ -72,18 +72,18 @@ Defaults also manage cold scale-out (`1 GiB`), worker sizing (`256 MiB`/worker, 
 
 ## TOML Configuration & `SIGHUP` Reload
 
-Pass `--config /etc/brisk/server.toml` (`BRISK_SERVER_CONFIG`); unknown keys fail startup:
+Pass `--config /etc/goose/server.toml` (`GOOSE_SERVER_CONFIG`); unknown keys fail startup:
 
 ```toml
 [server]
 http = "0.0.0.0:8080"
-workspace = "/etc/brisk/Briskfile"
+workspace = "/etc/goose/Goosefile"
 scratch_dir = "/scratch"
 shuffle_mode = "auto"
 drain_timeout_secs = 25
 [auth]
-cluster_token_file = "/etc/brisk-auth/cluster-token"
-token_file = "/etc/brisk-auth/token" # or [[auth.tokens]], hmac_* (HS256), oidc_* (RS256/ES256 JWKS; see /cluster/security-and-deployment)
+cluster_token_file = "/etc/goose-auth/cluster-token"
+token_file = "/etc/goose-auth/token" # or [[auth.tokens]], hmac_* (HS256), oidc_* (RS256/ES256 JWKS; see /cluster/security-and-deployment)
 [execution]
 threads = 4
 memory_limit = "512MiB" # optional; defaults to cgroup / 8 per slot (4 slots)
@@ -96,6 +96,6 @@ max_workers = 16
 idle_ttl_secs = 120
 ```
 
-On Unix, `SIGHUP` re-validates `-w`/`--workspace` (`Briskfile`) and swaps it atomically without interrupting running queries or discarding the prior config on failure.
+On Unix, `SIGHUP` re-validates `-w`/`--workspace` (`Goosefile`) and swaps it atomically without interrupting running queries or discarding the prior config on failure.
 
 **Multi-coordinator sticky routing**: Coordinators hold job state in memory only with no peer state sharing; route `/api/v1/jobs/{id}*` on `X-Brisk-Coordinator-Id` (or load-balancer stickiness).

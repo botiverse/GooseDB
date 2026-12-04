@@ -1,0 +1,1051 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Radix-partitioned external spill for grouped `HashAggExec`.
+//!
+//! When a driver's partial aggregation table exceeds the query `MemoryPool` limit and a
+//! `SpillRuntime` is configured (`--scratch-dir`), the driver flushes its accumulated partial
+//! state into radix-partitioned LZ4-compressed `GooseFrame` spill files and resets its
+//! in-memory hash table. After all input morsels finish, Phase 2 reads each partition
+//! into independently budgeted partition tables (recursively re-partitioning up to
+//! `MAX_SPILL_DEPTH` on skew) and emits the finalized aggregate batches.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use fastant::Instant;
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_vector::hash_vector;
+use goose_vector::RowVector;
+use goose_vector::SpillFileReader;
+use goose_vector::SpillFileWriter;
+use goose_vector::SpillRuntime;
+use goose_vector::Vector;
+use parking_lot::Mutex;
+
+use super::DriverAggState;
+use super::HashAggExec;
+use super::HashAggMode;
+use crate::error::ExecError;
+use crate::memory_pool::spill_partitions;
+use crate::memory_pool::MemoryPool;
+use crate::memory_pool::MemoryReservation;
+use crate::spill_buffer::charge_batch;
+use crate::spill_buffer::finish_spill_partitions;
+use crate::spill_buffer::spill_working_bytes;
+use crate::spill_buffer::BatchStream;
+use crate::spill_buffer::PartitionResult;
+use crate::spill_buffer::SpillableBatchBuffer;
+
+/// Maximum recursive re-partitioning depth when a single skewed partition overflows memory.
+const MAX_SPILL_DEPTH: u8 = 6;
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn check_cancelled(
+    cancelled: Option<&AtomicBool>,
+    parent_cancelled: Option<&AtomicBool>,
+) -> exn::Result<(), ExecError> {
+    if goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
+        || cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
+        || parent_cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        return Err(exn::Exn::new(ExecError::cancelled("Query cancelled")));
+    }
+    Ok(())
+}
+
+fn partition_batch_by_leading_keys(
+    batch: &RowVector,
+    num_keys: usize,
+    seed: u64,
+    hash_buf: &mut Vec<u64>,
+    parts: usize,
+) -> Vec<Vec<u32>> {
+    let n = batch.num_rows;
+    hash_buf.resize(n, 0);
+    for (ki, col) in batch.columns[..num_keys].iter().enumerate() {
+        hash_vector(col, hash_buf, ki > 0);
+    }
+    let seed_mix = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut buckets: Vec<Vec<u32>> = (0..parts).map(|_| Vec::new()).collect();
+    for (row, &h) in hash_buf.iter().enumerate() {
+        // Use the in-memory partition bits on the first pass. Partial batches
+        // from an already-partitioned table can then go to one writer intact.
+        // Recursive passes need independent bits to split oversized buckets.
+        let mixed = if seed == 0 {
+            h >> 48
+        } else {
+            splitmix64(h ^ seed_mix)
+        };
+        let part = (mixed as usize) & (parts - 1);
+        buckets[part].push(row as u32);
+    }
+    buckets
+}
+
+/// Admit indexed frames before decoding. Readers without an index expose their
+/// actual backing allocations immediately after the read.
+fn read_partial(
+    reader: &dyn SpillFileReader,
+    index: usize,
+    pool: Option<Arc<MemoryPool>>,
+) -> exn::Result<(RowVector, MemoryReservation), ExecError> {
+    let mut decode = MemoryReservation::new(pool.clone(), "HashAggSpillDecode");
+    if let Some(bytes) = reader.read_working_bytes(index) {
+        decode.try_grow(bytes)?;
+    }
+    let batch = reader.read_batch(index).map_err(ExecError::from_io)?;
+    let charge = charge_batch(&batch, pool, "HashAggSpillInput", Some(&mut decode))?;
+    Ok((batch, charge))
+}
+
+type EmitPartition<'a> = dyn FnMut(RowVector) -> exn::Result<(), ExecError> + 'a;
+
+/// Shared coordinator managing radix-partitioned spill files for a single `HashAggExec`.
+pub(crate) struct AggSpillCoordinator {
+    pub(super) exec: Arc<HashAggExec>,
+    pub(super) partial_schema: Arc<Schema>,
+    spill_runtime: Arc<dyn SpillRuntime>,
+    pub(super) batch_size: usize,
+    writers: Vec<Mutex<Option<Box<dyn SpillFileWriter>>>>,
+    drivers: usize,
+    spilled: AtomicBool,
+}
+
+impl AggSpillCoordinator {
+    pub(crate) fn new(
+        exec: Arc<HashAggExec>,
+        spill_runtime: Arc<dyn SpillRuntime>,
+        batch_size: usize,
+        pool: Option<&MemoryPool>,
+        drivers: usize,
+    ) -> Self {
+        let parts = spill_partitions(
+            batch_size
+                .saturating_mul(exec.est_entry_bytes)
+                .saturating_mul(exec.num_partitions),
+            pool,
+        )
+        .max(drivers.clamp(1, 64).next_power_of_two());
+        let partial_schema = exec.partial_state_schema();
+        let writers = (0..parts).map(|_| Mutex::new(None)).collect();
+        Self {
+            exec,
+            partial_schema,
+            spill_runtime,
+            batch_size: batch_size.max(1),
+            writers,
+            drivers,
+            spilled: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn has_spilled(&self) -> bool {
+        self.spilled.load(Ordering::Acquire)
+    }
+
+    /// Flushes a driver's accumulated partial hash table into the radix spill files.
+    pub(crate) fn spill_driver_state(
+        &self,
+        state: DriverAggState,
+        charge: &mut MemoryReservation,
+    ) -> exn::Result<(), ExecError> {
+        if !state.has_groups() {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let mut hash_buf = Vec::new();
+        state.for_each_batch(
+            &self.exec,
+            &self.partial_schema,
+            &HashAggMode::Partial,
+            self.batch_size,
+            charge,
+            |batch, _| self.write_radix_partial(batch, &mut hash_buf),
+        )?;
+        self.exec
+            .metrics
+            .add_wall_ns(t0.elapsed().as_nanos() as u64);
+        Ok(())
+    }
+
+    pub(super) fn write_radix_partial(
+        &self,
+        batch: RowVector,
+        hashes: &mut Vec<u64>,
+    ) -> exn::Result<(), ExecError> {
+        if batch.num_rows > 0 {
+            self.write_partitioned_batch(&batch, self.exec.group_exprs.len(), 0, hashes)?;
+            self.spilled.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handles_finalization(
+        &self,
+        states: &[(DriverAggState, MemoryReservation)],
+    ) -> bool {
+        self.has_spilled()
+            || states
+                .iter()
+                .any(|(state, _)| matches!(state, DriverAggState::Radix(_)))
+    }
+
+    pub(crate) fn finalize(
+        &self,
+        states: Vec<(DriverAggState, MemoryReservation)>,
+        completed: Option<super::FinalGroupSink<'_>>,
+        pool: Option<Arc<MemoryPool>>,
+        cancelled: Option<&AtomicBool>,
+        parent_cancelled: Option<&AtomicBool>,
+    ) -> exn::Result<BatchStream, ExecError> {
+        if self.has_spilled() {
+            return self.finalize_spilled(states, completed, pool, cancelled, parent_cancelled);
+        }
+        let t0 = Instant::now();
+        let (states, charges): (Vec<_>, Vec<_>) = states.into_iter().unzip();
+        let buffer = Mutex::new(SpillableBatchBuffer::new(
+            pool.clone(),
+            Some(self.spill_runtime.clone()),
+            self.exec.metrics.clone(),
+            "HashAggOutput",
+        ));
+        let emit = |batch: RowVector| {
+            check_cancelled(cancelled, parent_cancelled)?;
+            self.exec.metrics.add_rows_out(batch.num_rows as u64);
+            self.exec.metrics.add_batches_out(1);
+            let batch = match completed {
+                Some(sink) => sink(batch)?,
+                None => Some(batch),
+            };
+            if let Some(batch) = batch {
+                buffer.lock().push(batch)?;
+            }
+            Ok(None)
+        };
+        self.exec.finalize_radix(
+            states,
+            self.drivers,
+            self.batch_size,
+            Some(&emit),
+            pool.as_ref(),
+            Some(self),
+        )?;
+        drop(charges);
+        let output = buffer.into_inner().finish()?;
+        self.exec
+            .metrics
+            .add_wall_ns(t0.elapsed().as_nanos() as u64);
+        if self.has_spilled() {
+            let external =
+                self.finalize_spilled(Vec::new(), completed, pool, cancelled, parent_cancelled)?;
+            Ok(BatchStream::concat([output, external]))
+        } else {
+            Ok(output)
+        }
+    }
+
+    fn write_partial(
+        &self,
+        writer: &mut dyn SpillFileWriter,
+        batch: &RowVector,
+    ) -> exn::Result<(), ExecError> {
+        if batch.num_rows > 1
+            && self.exec.memory_limit().is_some_and(|limit| {
+                goose_vector::GooseFrame::encode_workspace_bound(batch) > limit
+            })
+        {
+            // Keep frames independently replayable on a constrained reader. A
+            // single row is indivisible and the codec index supplies its exact read size.
+            let mid = batch.num_rows / 2;
+            self.write_partial(writer, &batch.slice(0, mid))?;
+            return self.write_partial(writer, &batch.slice(mid, batch.num_rows - mid));
+        }
+        let written = writer
+            .write_streaming_batch(batch)
+            .map_err(ExecError::from_io)?;
+        self.exec.metrics.add_spilled_bytes(written);
+        Ok(())
+    }
+
+    fn write_partitioned_batch(
+        &self,
+        batch: &RowVector,
+        num_keys: usize,
+        seed: u64,
+        hash_buf: &mut Vec<u64>,
+    ) -> exn::Result<(), ExecError> {
+        self.exec
+            .check_payloads(&batch.columns, batch, "spill partial")?;
+        let buckets =
+            partition_batch_by_leading_keys(batch, num_keys, seed, hash_buf, self.writers.len());
+        for (part, rows) in buckets.into_iter().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            let sub_batch = if rows.len() == batch.num_rows {
+                batch.clone()
+            } else {
+                batch.take(&rows)
+            };
+            let mut slot = self.writers[part].lock();
+            if slot.is_none() {
+                let tag = format!("hash_agg_d{seed}_p{part}");
+                let w = self
+                    .spill_runtime
+                    .create_spill_file(&tag)
+                    .map_err(ExecError::from_io)?;
+                self.exec.metrics.add_spill_files(1);
+                *slot = Some(w);
+            }
+            let writer = slot.as_mut().expect("spill writer initialized");
+            self.write_partial(writer.as_mut(), &sub_batch)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes any remaining driver states, seals all radix spill files, and merges each
+    /// partition under the shared query memory budget.
+    pub(crate) fn finalize_spilled(
+        &self,
+        remaining_states: Vec<(DriverAggState, MemoryReservation)>,
+        completed: Option<super::FinalGroupSink<'_>>,
+        memory_pool: Option<Arc<MemoryPool>>,
+        cancelled: Option<&AtomicBool>,
+        parent_cancelled: Option<&AtomicBool>,
+    ) -> exn::Result<BatchStream, ExecError> {
+        let t0 = Instant::now();
+        for (state, mut reservation) in remaining_states {
+            check_cancelled(cancelled, parent_cancelled)?;
+            if state.has_groups() {
+                self.spill_driver_state(state, &mut reservation)?;
+            }
+            drop(reservation);
+        }
+
+        let mut readers = Vec::new();
+        for slot in &self.writers {
+            if let Some(writer) = slot.lock().take() {
+                readers.push(writer.finish().map_err(ExecError::from_io)?);
+            }
+        }
+        let count = readers.len();
+        let result = finish_spill_partitions(
+            readers,
+            self.drivers,
+            memory_pool.as_deref(),
+            |reader| spill_working_bytes(reader.as_ref(), 3),
+            |reader, parallel| {
+                check_cancelled(cancelled, parent_cancelled)?;
+                let mut out = SpillableBatchBuffer::new(
+                    memory_pool.clone(),
+                    Some(self.spill_runtime.clone()),
+                    self.exec.metrics.clone(),
+                    "HashAggSpillOutput",
+                )
+                .split_budget(count);
+                if let Some(reader) = self.process_partition(
+                    reader,
+                    0,
+                    parallel,
+                    memory_pool.clone(),
+                    cancelled,
+                    parent_cancelled,
+                    &mut |batch| {
+                        let batch = match completed {
+                            Some(consume) => consume(batch)?,
+                            None => Some(batch),
+                        };
+                        if let Some(batch) = batch {
+                            // The partition table remains live while it emits batches.
+                            out.push(batch)?;
+                        }
+                        Ok(())
+                    },
+                )? {
+                    return Ok(PartitionResult::Retry(reader));
+                }
+                Ok(PartitionResult::Complete(out.finish()?))
+            },
+        )?;
+        self.exec
+            .metrics
+            .add_wall_ns(t0.elapsed().as_nanos() as u64);
+        Ok(result)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Partition replay shares the query budget, cancellation and output"
+    )]
+    fn process_partition(
+        &self,
+        reader: Box<dyn SpillFileReader>,
+        depth: u8,
+        parallel: bool,
+        memory_pool: Option<Arc<MemoryPool>>,
+        cancelled: Option<&AtomicBool>,
+        parent_cancelled: Option<&AtomicBool>,
+        emit: &mut EmitPartition<'_>,
+    ) -> exn::Result<Option<Box<dyn SpillFileReader>>, ExecError> {
+        let attempt = || -> exn::Result<_, ExecError> {
+            let mut state = self.exec.new_driver_state();
+            let mut reservation =
+                MemoryReservation::new(memory_pool.clone(), "HashAggSpillPartition");
+            for index in 0..reader.num_batches() {
+                check_cancelled(cancelled, parent_cancelled)?;
+                let (batch, _input_charge) =
+                    read_partial(reader.as_ref(), index, memory_pool.clone())?;
+                check_cancelled(cancelled, parent_cancelled)?;
+                if batch.num_rows == 0 {
+                    continue;
+                }
+                if parallel {
+                    reservation
+                        .try_grow(batch.num_rows.saturating_mul(self.exec.est_entry_bytes))?;
+                }
+                self.exec.ingest_partial_batch(&mut state, &batch)?;
+                let (private, slabs) = state.memory_breakdown();
+                reservation.resize_state(private, slabs)?;
+            }
+            Ok((state, reservation))
+        };
+        let (state, mut reservation) = match attempt() {
+            Ok(ready) => ready,
+            Err(error) if error.code != ErrorCode::MemoryLimitExceeded => return Err(error),
+            Err(_) if parallel => return Ok(Some(reader)),
+            Err(_) if depth < MAX_SPILL_DEPTH => {
+                // No output has been published. Discard the failed table and its
+                // lease together, then repartition the original immutable partials.
+                self.repartition_and_process(
+                    reader,
+                    depth + 1,
+                    memory_pool,
+                    cancelled,
+                    parent_cancelled,
+                    emit,
+                )?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+
+        drop(reader);
+        if state.has_groups() {
+            let emit_mode = if self.exec.mode == HashAggMode::Partial {
+                HashAggMode::Partial
+            } else {
+                HashAggMode::Final
+            };
+            state.for_each_batch(
+                &self.exec,
+                &self.exec.output_schema,
+                &emit_mode,
+                self.batch_size,
+                &mut reservation,
+                |batch, _| {
+                    check_cancelled(cancelled, parent_cancelled)?;
+                    self.exec.metrics.add_rows_out(batch.num_rows as u64);
+                    self.exec.metrics.add_batches_out(1);
+                    emit(batch)
+                },
+            )?;
+        }
+        drop(reservation);
+        Ok(None)
+    }
+
+    fn repartition_and_process(
+        &self,
+        reader: Box<dyn SpillFileReader>,
+        next_depth: u8,
+        memory_pool: Option<Arc<MemoryPool>>,
+        cancelled: Option<&AtomicBool>,
+        parent_cancelled: Option<&AtomicBool>,
+        emit: &mut EmitPartition<'_>,
+    ) -> exn::Result<(), ExecError> {
+        let num_keys = self.exec.group_exprs.len();
+        let seed = next_depth as u64;
+        let parts = spill_partitions(
+            spill_working_bytes(reader.as_ref(), 2).unwrap_or(0),
+            memory_pool.as_deref(),
+        );
+        let mut counts = vec![0usize; parts];
+        let mut sub_writers: Vec<Option<Box<dyn SpillFileWriter>>> =
+            (0..parts).map(|_| None).collect();
+        let mut hash_buf = Vec::new();
+
+        let mut write_sub = |batch: &RowVector,
+                             sub_writers: &mut [Option<Box<dyn SpillFileWriter>>],
+                             hash_buf: &mut Vec<u64>|
+         -> exn::Result<(), ExecError> {
+            let buckets = partition_batch_by_leading_keys(batch, num_keys, seed, hash_buf, parts);
+            for (part, rows) in buckets.into_iter().enumerate() {
+                if rows.is_empty() {
+                    continue;
+                }
+                let sub_batch = if rows.len() == batch.num_rows {
+                    batch.clone()
+                } else {
+                    batch.take(&rows)
+                };
+                counts[part] += rows.len();
+                if sub_writers[part].is_none() {
+                    let tag = format!("hash_agg_d{next_depth}_p{part}");
+                    let w = self
+                        .spill_runtime
+                        .create_spill_file(&tag)
+                        .map_err(ExecError::from_io)?;
+                    self.exec.metrics.add_spill_files(1);
+                    sub_writers[part] = Some(w);
+                }
+                let writer = sub_writers[part].as_mut().expect("sub writer initialized");
+                self.write_partial(writer.as_mut(), &sub_batch)?;
+            }
+            Ok(())
+        };
+
+        for batch_idx in 0..reader.num_batches() {
+            check_cancelled(cancelled, parent_cancelled)?;
+            let (batch, _input_charge) =
+                read_partial(reader.as_ref(), batch_idx, memory_pool.clone())?;
+            if batch.num_rows > 0 {
+                write_sub(&batch, &mut sub_writers, &mut hash_buf)?;
+            }
+        }
+        drop(reader);
+
+        if counts.iter().filter(|&&n| n > 0).count() <= 1 {
+            exn::bail!(ExecError::memory_limit_exceeded(
+                "Aggregate spill partition made no progress"
+            ));
+        }
+        let mut sub_readers = Vec::with_capacity(parts);
+        for writer_opt in sub_writers {
+            if let Some(writer) = writer_opt {
+                sub_readers.push(Some(writer.finish().map_err(ExecError::from_io)?));
+            } else {
+                sub_readers.push(None);
+            }
+        }
+
+        for reader_opt in sub_readers {
+            let Some(sub_reader) = reader_opt else {
+                continue;
+            };
+            check_cancelled(cancelled, parent_cancelled)?;
+            self.process_partition(
+                sub_reader,
+                next_depth,
+                false,
+                memory_pool.clone(),
+                cancelled,
+                parent_cancelled,
+                emit,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Replayable raw input is necessary because independently finalized DISTINCT
+/// states cannot be added when their value sets overlap.
+pub(crate) struct DistinctAggregation<'a> {
+    pub(crate) exec: &'a HashAggExec,
+    pub(crate) resources: crate::operators::distinct::SetResources,
+    pub(crate) batch_size: usize,
+    pub(crate) cancelled: Option<&'a AtomicBool>,
+    pub(crate) parent_cancelled: Option<&'a AtomicBool>,
+}
+impl DistinctAggregation<'_> {
+    pub(crate) fn evaluate(
+        &self,
+        input: BatchStream,
+        drivers: usize,
+    ) -> exn::Result<BatchStream, ExecError> {
+        let mut out = SpillableBatchBuffer::new(
+            self.resources.pool.clone(),
+            self.resources.spill.clone(),
+            self.resources.metrics.clone(),
+            "DistinctAggregationOutput",
+        );
+        if drivers > 1 {
+            if let Some(batches) = input.memory_batches().filter(|b| b.len() > 1) {
+                match self.aggregate_parallel(&batches, drivers) {
+                    Ok(result) => {
+                        drop(input);
+                        out.extend(result)?;
+                        return out.finish();
+                    }
+                    Err(e) if e.code == ErrorCode::MemoryLimitExceeded => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        self.evaluate_into(input, 0, &mut out)?;
+        out.finish()
+    }
+
+    /// The charged raw projection remains replayable until all private states merge.
+    /// A budget miss can therefore switch to external aggregation without rescanning
+    /// a table, repeating a volatile expression or exposing partial results.
+    fn aggregate_parallel(
+        &self,
+        batches: &[RowVector],
+        drivers: usize,
+    ) -> exn::Result<Vec<RowVector>, ExecError> {
+        let count = drivers.min(batches.len());
+        let work = crate::pool::MorselThreadPool::global().map(count, count, |i| {
+            let mut state = self.exec.new_driver_state();
+            let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
+            for batch in &batches[i * batches.len() / count..(i + 1) * batches.len() / count] {
+                check_cancelled(self.cancelled, self.parent_cancelled)?;
+                self.exec
+                    .ingest_batch_impl(&mut state, batch, false, false, true)?;
+                let (private, slabs) = state.memory_breakdown();
+                charge.resize_state(private, slabs)?;
+            }
+            Ok((state, charge))
+        });
+        let pairs = work
+            .into_iter()
+            .collect::<exn::Result<Vec<_>, ExecError>>()?;
+        let (states, charges): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        let mut merge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinctMerge");
+        // Merging driver-local keys and accumulators can temporarily duplicate them.
+        merge.try_resize(
+            charges
+                .iter()
+                .fold(0usize, |n, charge| n.saturating_add(charge.bytes())),
+        )?;
+        check_cancelled(self.cancelled, self.parent_cancelled)?;
+        self.exec.finalize_batches(states, count, self.batch_size)
+    }
+
+    fn evaluate_into(
+        &self,
+        input: BatchStream,
+        depth: u32,
+        out: &mut SpillableBatchBuffer,
+    ) -> exn::Result<(), ExecError> {
+        let mut state = self.exec.new_driver_state();
+        let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggDistinct");
+        let attempt = input.visit_batches(self.resources.pool.as_ref(), |batch| {
+            check_cancelled(self.cancelled, self.parent_cancelled)?;
+            self.exec
+                .ingest_batch_impl(&mut state, &batch, false, false, false)?;
+            charge.try_resize(state.approx_memory_bytes())
+        });
+        match attempt {
+            Ok(()) => {
+                match state {
+                    DriverAggState::Global { accs, .. } => {
+                        let columns = accs.emit_columns(0, 1, self.exec.mode.clone())?;
+                        let row =
+                            RowVector::new_with_rows(self.exec.output_schema.clone(), columns, 1)
+                                .map_err(ExecError::from_vector)?;
+                        out.push(row)?;
+                    }
+                    DriverAggState::Radix(_) => {
+                        out.extend(
+                            self.exec
+                                .finalize_batches(vec![state], 1, self.batch_size)?,
+                        )?;
+                    }
+                    _ => out.extend(state.emit_final_batches(
+                        &self.exec.output_schema,
+                        &self.exec.mode,
+                        self.batch_size,
+                    )?)?,
+                }
+                return Ok(());
+            }
+            Err(e) if e.code == ErrorCode::MemoryLimitExceeded => (),
+            Err(e) => return Err(e),
+        }
+        let fan = spill_partitions(state.approx_memory_bytes(), self.resources.pool.as_deref());
+        drop(state);
+        drop(charge);
+        if self.exec.group_exprs.is_empty() {
+            return out.push(self.finish_group(&input, &[])?);
+        }
+        let mut children = (0..fan)
+            .map(|_| self.resources.collector(fan))
+            .collect::<Vec<_>>();
+        let mut first = None;
+        let mut single_group = true;
+        input.visit_batches(self.resources.pool.as_ref(), |batch| {
+            check_cancelled(self.cancelled, self.parent_cancelled)?;
+            let batch = batch.compact();
+            if batch.num_rows == 0 {
+                return Ok(());
+            }
+            let keys = self
+                .exec
+                .group_exprs
+                .iter()
+                .map(|e| crate::expr_eval::eval_expr(e, &batch))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut hash = vec![0; batch.num_rows];
+            for (i, key) in keys.iter().enumerate() {
+                hash_vector(key, &mut hash, i > 0);
+            }
+            let mut rows = vec![Vec::new(); fan];
+            for (r, h) in hash.into_iter().enumerate() {
+                if single_group {
+                    let key: Vec<_> = keys.iter().map(|v| v.get_scalar(r)).collect();
+                    if let Some(ref previous) = first {
+                        single_group = previous == &key;
+                    } else {
+                        first = Some(key);
+                    }
+                }
+                let p = splitmix64(h ^ u64::from(depth).wrapping_mul(0x9e3779b97f4a7c15)) as usize
+                    & (fan - 1);
+                rows[p].push(r as u32);
+            }
+            for (part, indices) in children.iter_mut().zip(rows) {
+                if !indices.is_empty() {
+                    part.push(if indices.len() == batch.num_rows {
+                        batch.clone()
+                    } else {
+                        batch.take(&indices)
+                    })?;
+                }
+            }
+            Ok(())
+        })?;
+        drop(input);
+        if !single_group && depth >= u32::from(MAX_SPILL_DEPTH) {
+            exn::bail!(ExecError::memory_limit_exceeded(
+                "Distinct aggregate spill could not separate group keys"
+            ));
+        }
+        for part in children {
+            let part = part.finish()?;
+            if part.num_rows() == 0 {
+                continue;
+            }
+            if single_group {
+                out.push(self.finish_group(&part, first.as_deref().unwrap_or_default())?)?;
+            } else {
+                self.evaluate_into(part, depth + 1, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_group(
+        &self,
+        raw: &BatchStream,
+        key: &[goose_ir::ScalarValue],
+    ) -> exn::Result<RowVector, ExecError> {
+        use crate::operators::distinct::SetOperation;
+        let mut columns = key
+            .iter()
+            .map(|v| Arc::new(Vector::new_constant(v.clone(), 1)))
+            .collect::<Vec<_>>();
+        for original in self.exec.agg_specs.iter() {
+            if original.func.is_holistic() {
+                let sample = match original.func {
+                    goose_ir::AggFunc::Mode | goose_ir::AggFunc::PercentileDisc => {
+                        self.spilled_ordered_set(raw, original)?
+                    }
+                    _ => self.spilled_quantile(raw, original)?,
+                };
+                columns.push(Arc::new(Vector::new_constant(sample, 1)));
+                continue;
+            }
+            let specs = Arc::new(vec![original.clone()]);
+            let mut accs = super::ColumnarAccs::new(specs);
+            accs.push_group();
+            let mut charge = MemoryReservation::new(self.resources.pool.clone(), "HashAggReplay");
+            if original.distinct {
+                let schema = Arc::new(Schema::new(vec![goose_ir::Field::new(
+                    "value",
+                    original.input_type.clone(),
+                    true,
+                )]));
+                let mut values = self.resources.collector(1);
+                raw.visit_batches(self.resources.pool.as_ref(), |b| {
+                    check_cancelled(self.cancelled, self.parent_cancelled)?;
+                    let b = select_input(b, original)?;
+                    if b.num_rows == 0 {
+                        return Ok(());
+                    }
+                    let expr = original
+                        .arg_expr
+                        .as_ref()
+                        .ok_or_else(|| ExecError::internal("Missing distinct argument"))?;
+                    let arg = crate::expr_eval::eval_expr(expr, &b)?;
+                    values.push(
+                        RowVector::new(schema.clone(), vec![arg])
+                            .map_err(ExecError::from_vector)?,
+                    )
+                })?;
+                let dedup = SetOperation {
+                    cancelled: self.cancelled,
+                    parent_cancelled: self.parent_cancelled,
+                    resources: self.resources.clone(),
+                    schema,
+                    op: goose_ir::SetOp::Except,
+                    all: false,
+                    batch_size: self.batch_size,
+                };
+                let empty = self.resources.collector(1).finish()?;
+                let mut spec = original.clone();
+                spec.distinct = false;
+                accs = super::ColumnarAccs::new(Arc::new(vec![spec.clone()]));
+                accs.push_group();
+                dedup.evaluate(values.finish()?, empty, 0)?.visit_batches(
+                    self.resources.pool.as_ref(),
+                    |b| {
+                        check_cancelled(self.cancelled, self.parent_cancelled)?;
+                        accs.cols[0].update_global(&spec, b.num_rows, &[], Some(b.column(0)));
+                        charge.try_resize(accs.approx_memory_bytes())
+                    },
+                )?;
+            } else {
+                raw.visit_batches(self.resources.pool.as_ref(), |b| {
+                    check_cancelled(self.cancelled, self.parent_cancelled)?;
+                    let b = b.compact();
+                    let args = super::filtered::arguments(&accs.specs, &b)?;
+                    super::filtered::update(&mut accs, b.num_rows, None, &[], &args);
+                    charge.try_resize(accs.approx_memory_bytes())
+                })?;
+            }
+            columns.extend(accs.cols[0].emit_slice(0, 1, &accs.specs[0], HashAggMode::Single)?);
+        }
+        RowVector::new(self.exec.output_schema.clone(), columns).map_err(ExecError::from_vector)
+    }
+
+    fn spilled_ordered_set(
+        &self,
+        raw: &BatchStream,
+        spec: &super::AggSpec,
+    ) -> exn::Result<ScalarValue, ExecError> {
+        use crate::operators::sort::finish_sort_states_with_spill_output;
+        use crate::operators::sort::FinishSortParams;
+        use crate::operators::sort::LocalSortState;
+
+        let null = ScalarValue::Null(spec.output_type.clone());
+        let q = spec.quantile();
+        if spec.func == goose_ir::AggFunc::PercentileDisc && q.is_none() {
+            return Ok(null);
+        }
+        let arg = spec
+            .arg_expr
+            .as_ref()
+            .ok_or_else(|| ExecError::invalid_sql("Missing ordered-set argument"))?;
+        let [sort] = &*spec.order_by else {
+            exn::bail!(ExecError::invalid_sql("Expected a single WITHIN GROUP key"));
+        };
+        let field = goose_ir::Field::new("value", spec.input_type.clone(), false);
+        let order = Arc::new(vec![goose_ir::SortExpr::new(
+            goose_ir::col_ref(&field),
+            sort.asc,
+            sort.nulls_first,
+        )]);
+        let schema = Arc::new(Schema::new(vec![field]));
+        let mut sorter = LocalSortState::new(
+            schema.clone(),
+            order.clone(),
+            self.batch_size,
+            self.resources.pool.clone(),
+            self.resources.spill.clone(),
+            self.resources.metrics.clone(),
+        );
+        let mut count = 0;
+        raw.visit_batches(self.resources.pool.as_ref(), |batch| {
+            check_cancelled(self.cancelled, self.parent_cancelled)?;
+            let batch = select_input(batch, spec)?;
+            let values = crate::expr_eval::eval_expr(arg, &batch)?;
+            let indices = (0..values.len())
+                .filter(|&i| !values.is_null(i))
+                .map(|i| i as u32)
+                .collect::<Vec<_>>();
+            if indices.is_empty() {
+                return Ok(());
+            }
+            count += indices.len();
+            let values = if indices.len() == values.len() {
+                values
+            } else {
+                Arc::new(values.take(&indices))
+            };
+            sorter.ingest(
+                RowVector::new(schema.clone(), vec![values]).map_err(ExecError::from_vector)?,
+            )
+        })?;
+        if count == 0 {
+            return Ok(null);
+        }
+        let sorted = finish_sort_states_with_spill_output(
+            vec![sorter],
+            FinishSortParams {
+                schema,
+                skip: 0,
+                sort_exprs: &order,
+                batch_size: self.batch_size,
+                drivers: 1,
+                fetch: None,
+                memory_pool: self.resources.pool.clone(),
+                spill_runtime: self.resources.spill.clone(),
+                cancelled: self.cancelled,
+                parent_cancelled: self.parent_cancelled,
+                metrics: &self.resources.metrics,
+            },
+            true,
+        )?;
+        let mut answer = null;
+        let mut offset = 0;
+        let mut current = None;
+        let mut run = 0;
+        let mut longest = 0;
+        let rank = q.map(|q| super::ordered::discrete_index(count, q));
+        sorted.visit_batches(self.resources.pool.as_ref(), |batch| {
+            check_cancelled(self.cancelled, self.parent_cancelled)?;
+            let values = batch.column(0);
+            if let Some(rank) = rank {
+                if (offset..offset + batch.num_rows).contains(&rank) {
+                    answer = values.get_scalar(rank - offset);
+                }
+                offset += batch.num_rows;
+            } else {
+                for row in 0..batch.num_rows {
+                    let value = values.get_scalar(row);
+                    if current.as_ref() == Some(&value) {
+                        run += 1;
+                    } else {
+                        current = Some(value.clone());
+                        run = 1;
+                    }
+                    if run > longest {
+                        longest = run;
+                        answer = value;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(answer)
+    }
+
+    fn spilled_quantile(
+        &self,
+        raw: &BatchStream,
+        spec: &super::AggSpec,
+    ) -> exn::Result<ScalarValue, ExecError> {
+        let Some(q) = spec.quantile() else {
+            return Ok(ScalarValue::Null(DataType::Float64));
+        };
+        // Fixed-width radix selection locates both adjacent ranks in replayable spill
+        // input without growing state with the size of a skewed group.
+        let mut charge = MemoryReservation::new(self.resources.pool.clone(), "QuantileRanks");
+        charge.try_grow(2 * 256 * std::mem::size_of::<usize>())?;
+        let mut counts = [[0_usize; 256]; 2];
+        let mut prefixes = [0_u64; 2];
+        let mut ranks = [0_usize; 2];
+        let mut fraction = 0.0;
+        for shift in (0..=56).rev().step_by(8) {
+            counts.iter_mut().for_each(|b| b.fill(0));
+            raw.visit_batches(self.resources.pool.as_ref(), |batch| {
+                check_cancelled(self.cancelled, self.parent_cancelled)?;
+                let batch = select_input(batch, spec)?;
+                if batch.num_rows == 0 {
+                    return Ok(());
+                }
+                let expr = spec
+                    .arg_expr
+                    .as_ref()
+                    .ok_or_else(|| ExecError::internal("Missing quantile argument"))?;
+                let values = crate::expr_eval::eval_expr(expr, &batch)?;
+                for row in 0..values.len() {
+                    let Some(value) = super::extended::quantile_sample(&values.get_scalar(row))
+                    else {
+                        continue;
+                    };
+                    let key = ordered_float_key(value);
+                    let head = (key >> shift) & !0xff;
+                    let byte = ((key >> shift) & 0xff) as usize;
+                    for (idx, prefix) in prefixes.iter().enumerate() {
+                        if head == (*prefix >> shift) {
+                            counts[idx][byte] += 1;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            if shift == 56 {
+                let total = counts[0].iter().sum();
+                if total == 0 {
+                    return Ok(ScalarValue::Null(DataType::Float64));
+                }
+                let (lo, hi, t) = super::extended::quantile_index(total, q);
+                ranks = [lo, hi];
+                fraction = t;
+            }
+            for ((prefix, rank), count) in prefixes.iter_mut().zip(&mut ranks).zip(counts.iter()) {
+                for (byte, &n) in count.iter().enumerate() {
+                    if *rank < n {
+                        *prefix |= (byte as u64) << shift;
+                        break;
+                    }
+                    *rank -= n;
+                }
+            }
+        }
+        Ok(ScalarValue::Float64(super::extended::interpolate(
+            float_from_key(prefixes[0]),
+            float_from_key(prefixes[1]),
+            fraction,
+        )))
+    }
+}
+
+fn select_input(batch: RowVector, spec: &super::AggSpec) -> exn::Result<RowVector, ExecError> {
+    if let Some(pred) = &spec.filter_expr {
+        let selected = super::filtered::strict_selection(pred, &batch)?;
+        Ok(batch.with_selection(selected).compact())
+    } else {
+        Ok(batch.compact())
+    }
+}
+
+const SIGN: u64 = 1 << 63;
+
+fn ordered_float_key(value: f64) -> u64 {
+    let bits = value.to_bits();
+    if bits & SIGN == 0 {
+        bits ^ SIGN
+    } else {
+        !bits
+    }
+}
+
+fn float_from_key(key: u64) -> f64 {
+    f64::from_bits(if key & SIGN == 0 { !key } else { key ^ SIGN })
+}

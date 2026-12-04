@@ -132,11 +132,11 @@ export const SQL_SNIPPETS: SqlSnippet[] = [
     isTemplate: true,
   },
   {
-    id: "read-brisk",
+    id: "read-goose",
     category: "External Files",
-    label: "Read Brisk DB",
-    description: "Native .brisk container table scan",
-    sql: "SELECT * FROM read_brisk('/data/app.brisk', 'events') LIMIT 50;",
+    label: "Read Goose DB",
+    description: "Native .goose container table scan",
+    sql: "SELECT * FROM read_goose('/data/app.goose', 'events') LIMIT 50;",
     isTemplate: true,
   },
   {
@@ -156,11 +156,11 @@ export const SQL_SNIPPETS: SqlSnippet[] = [
     isTemplate: true,
   },
   {
-    id: "copy-brisk",
+    id: "copy-goose",
     category: "External Files",
-    label: "Copy to Brisk",
-    description: "Materialize query into native .brisk",
-    sql: "COPY (SELECT * FROM sample.market.trades LIMIT 1000) TO '/data/trades.brisk';",
+    label: "Copy to Goose",
+    description: "Materialize query into native .goose",
+    sql: "COPY (SELECT * FROM sample.market.trades LIMIT 1000) TO '/data/trades.goose';",
     isTemplate: true,
   },
 ];
@@ -190,7 +190,7 @@ export function tokenizePlan(src: string): TokenSpan[] {
 }
 
 const SQL_TOK =
-  /(--[^\n]*)|('(?:''|[^'])*')|\b(SELECT|FROM|WHERE|JOIN|INNER|LEFT|RIGHT|FULL|ASOF|ON|GROUP|ORDER|BY|LIMIT|OFFSET|AS|AND|OR|NOT|IN|IS|NULL|DESC|ASC|ALL|DISTINCT|CALL|EXPLAIN|ANALYZE|VERBOSE|SHOW|STATS|TIMESTAMP|DATE|OPTIMIZE|TABLE|WITH|CASE|WHEN|THEN|ELSE|END|QUALIFY|PIVOT|SUMMARIZE|COPY|TO|OVER|PARTITION)\b|\b(COUNT|SUM|AVG|MIN|MAX|ROUND|DATE_TRUNC|COALESCE|ROW_NUMBER|read_parquet|read_brisk|read_csv|read_jsonl)\b|\b(\d+(?:\.\d+)?)\b/gi;
+  /(--[^\n]*)|('(?:''|[^'])*')|\b(SELECT|FROM|WHERE|JOIN|INNER|LEFT|RIGHT|FULL|ASOF|ON|GROUP|ORDER|BY|LIMIT|OFFSET|AS|AND|OR|NOT|IN|IS|NULL|DESC|ASC|ALL|DISTINCT|CALL|EXPLAIN|ANALYZE|VERBOSE|SHOW|STATS|TIMESTAMP|DATE|OPTIMIZE|TABLE|WITH|CASE|WHEN|THEN|ELSE|END|QUALIFY|PIVOT|SUMMARIZE|COPY|TO|OVER|PARTITION)\b|\b(COUNT|SUM|AVG|MIN|MAX|ROUND|DATE_TRUNC|COALESCE|ROW_NUMBER|read_parquet|read_goose|read_csv|read_jsonl)\b|\b(\d+(?:\.\d+)?)\b/gi;
 
 export function tokenizeSql(src: string): TokenSpan[] {
   const spans: TokenSpan[] = [];

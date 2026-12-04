@@ -20,7 +20,7 @@ repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
-unset BRISK_LIB_PATH PYTHONPATH
+unset GOOSE_LIB_PATH PYTHONPATH
 python3 -m venv venv
 python3 -I "$repo/scripts/verify-python-package.py" "$wheel"
 venv/bin/python -m pip install --no-deps --no-index "$wheel"
@@ -28,13 +28,13 @@ venv/bin/python - <<'PYTHON'
 from pathlib import Path
 import sys
 
-import brisk
-from brisk import _ffi
+import goose
+from goose import _ffi
 
-package = Path(brisk.__file__).resolve().parent
+package = Path(goose.__file__).resolve().parent
 assert package.is_relative_to(Path(sys.prefix).resolve()), package
 assert _ffi._library_path().parent == package / "_lib", _ffi._library_path()
-print(brisk.version())
+print(goose.version())
 PYTHON
 venv/bin/python -m pip install pyarrow polars
-BRISK_TEST_INSTALLED=1 venv/bin/python -m unittest discover -s "$repo/python/tests"
+GOOSE_TEST_INSTALLED=1 venv/bin/python -m unittest discover -s "$repo/python/tests"

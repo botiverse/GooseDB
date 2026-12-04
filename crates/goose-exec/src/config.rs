@@ -1,0 +1,268 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+pub use goose_ir::StageExecutionMode;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionMode {
+    Local,
+    DistributedInProcess { num_workers: usize },
+    DistributedTcp { worker_addrs: Vec<String> },
+}
+
+/// Strategy used to transfer intermediate exchange chunks between distributed workers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShuffleMode {
+    /// Uses direct worker-to-worker TCP.
+    #[default]
+    Auto,
+    /// Direct worker-to-worker P2P TCP shuffle (`write_vectored`).
+    DirectTcp,
+    /// Object-store shuffle via `ShuffleStore` (`<shuffle_uri>/job_<id>/...`).
+    ObjectStore,
+}
+
+/// Coordinator-selected inputs to split enumeration, shared by every stage participant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageSplitPolicy {
+    /// Healthy physical identities in logical shard order, frozen across fragment replay.
+    pub worker_ring: std::sync::Arc<[u64]>,
+    /// A replay on a different physical cache may hit existing pages but must not displace its
+    /// owner's data.
+    pub replay_off_owner: bool,
+    pub all_loopback: bool,
+    pub base_morsel_size: usize,
+    pub target_morsel_bytes: usize,
+    pub target_drivers: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecutionConfig {
+    pub num_drivers: usize,
+    pub morsel_size: usize,
+    pub batch_size: usize,
+    pub hash_partitions: usize,
+    pub compaction_threshold: f64,
+    pub worker_inbox_limit_bytes: usize,
+    pub broadcast_threshold_bytes: u64,
+    pub aqe_enabled: bool,
+    pub aqe_broadcast_join_threshold_bytes: u64,
+    pub aqe_target_stage_bytes_per_worker: u64,
+    pub aqe_skew_bucket_min_bytes: u64,
+    pub aqe_skew_factor: u64,
+    pub virtual_shuffle_buckets: usize,
+    pub pipeline_overlap_enabled: bool,
+    pub exchange_credit_window_bytes: usize,
+    /// Optional per-query memory limit enforced across stateful operators (`HashAgg`, `HashJoin`,
+    /// `Sort`, `TopN`, `Window`). `None` leaves execution unbounded.
+    pub memory_limit_bytes: Option<usize>,
+    pub query_deadline: goose_vector::QueryDeadline,
+    pub scan_byte_budget: goose_vector::ScanByteBudget,
+    pub execution_mode: ExecutionMode,
+    pub stage_execution_mode: StageExecutionMode,
+    pub shuffle_mode: ShuffleMode,
+    pub shuffle_uri: Option<String>,
+    pub shuffle_credentials: Vec<goose_vector::WireGrantEntry>,
+}
+
+impl Default for ExecutionConfig {
+    fn default() -> Self {
+        let cpus = goose_ir::GlobalContext::current().available_parallelism();
+        Self {
+            num_drivers: cpus,
+            morsel_size: 65_536,
+            batch_size: 4_096,
+            hash_partitions: cpus.saturating_mul(4).next_power_of_two().clamp(16, 256),
+            compaction_threshold: 0.25,
+            worker_inbox_limit_bytes: 2 * 1024 * 1024 * 1024,
+            broadcast_threshold_bytes: 16 * 1024 * 1024,
+            aqe_enabled: true,
+            aqe_broadcast_join_threshold_bytes: 16 * 1024 * 1024,
+            aqe_target_stage_bytes_per_worker: 64 * 1024 * 1024,
+            aqe_skew_bucket_min_bytes: 64 * 1024 * 1024,
+            aqe_skew_factor: 8,
+            virtual_shuffle_buckets: 64,
+            pipeline_overlap_enabled: true,
+            exchange_credit_window_bytes: 32 * 1024 * 1024,
+            memory_limit_bytes: None,
+            query_deadline: Default::default(),
+            scan_byte_budget: Default::default(),
+            execution_mode: ExecutionMode::Local,
+            stage_execution_mode: StageExecutionMode::Auto,
+            shuffle_mode: ShuffleMode::Auto,
+            shuffle_uri: None,
+            shuffle_credentials: Vec::new(),
+        }
+    }
+}
+
+impl ExecutionConfig {
+    pub(crate) fn aggregate_partitions(&self) -> usize {
+        // Exchange partition counts are independent of local accumulator tables.
+        let cap = self.hash_partitions.max(1);
+        let desired = self.num_drivers.max(1).saturating_mul(4).min(cap);
+        let power = desired.checked_next_power_of_two().unwrap_or(usize::MAX);
+        if power <= cap {
+            power
+        } else {
+            1usize << cap.ilog2()
+        }
+    }
+
+    pub(crate) fn target_morsel_bytes(&self) -> usize {
+        const DEFAULT_TARGET_MORSEL_BYTES: usize = 32 * 1024 * 1024;
+        match self.memory_limit_bytes.filter(|&l| l < usize::MAX) {
+            Some(limit) => (limit / self.num_drivers.max(1).saturating_mul(8))
+                .clamp(4 * 1024 * 1024, DEFAULT_TARGET_MORSEL_BYTES),
+            None => DEFAULT_TARGET_MORSEL_BYTES,
+        }
+    }
+
+    pub fn stage_split_policy(&self, num_participants: usize) -> StageSplitPolicy {
+        // Canonicalize to the wire widths before either local or remote workers see the policy.
+        StageSplitPolicy {
+            worker_ring: Default::default(),
+            replay_off_owner: false,
+            all_loopback: false,
+            base_morsel_size: self.morsel_size.clamp(1, u32::MAX as usize),
+            target_morsel_bytes: self.target_morsel_bytes(),
+            target_drivers: num_participants
+                .max(1)
+                .saturating_mul(self.num_drivers.max(1))
+                .min(u32::MAX as usize),
+        }
+    }
+
+    /// Scales `morsel_size` down automatically for wide unfiltered schemas so each morsel stays
+    /// within a bounded per-driver memory budget while preserving whole-row-group Parquet scans
+    /// on normal analytical widths and late-materialized filtered scans.
+    pub(crate) fn effective_morsel_size(
+        &self,
+        schema: &goose_ir::Schema,
+        projection: Option<&[usize]>,
+        has_filters: bool,
+    ) -> usize {
+        Self::morsel_size_for_policy(&self.stage_split_policy(1), schema, projection, has_filters)
+    }
+
+    pub fn morsel_size_for_policy(
+        policy: &StageSplitPolicy,
+        schema: &goose_ir::Schema,
+        projection: Option<&[usize]>,
+        has_filters: bool,
+    ) -> usize {
+        let base = policy.base_morsel_size.max(1);
+        if has_filters {
+            // Filtered scans use late materialization (decoding only filter columns across the
+            // morsel and emitting output in `batch_size` slices), so keeping `base` preserves
+            // whole-row-group Parquet scanning without re-seeking/re-decompressing pages.
+            return base;
+        }
+        let row_bytes = schema.projected_nominal_row_bytes(projection);
+        let target_rows = (policy.target_morsel_bytes / row_bytes).max(4_096);
+        target_rows.min(base)
+    }
+
+    pub fn with_num_drivers(mut self, num_drivers: usize) -> Self {
+        self.num_drivers = num_drivers.max(1);
+        self
+    }
+
+    pub fn with_morsel_size(mut self, morsel_size: usize) -> Self {
+        self.morsel_size = morsel_size.max(1);
+        self
+    }
+
+    pub fn with_batch_size(mut self, batch_size: usize) -> Self {
+        self.batch_size = batch_size.max(1);
+        self
+    }
+
+    pub fn with_hash_partitions(mut self, hash_partitions: usize) -> Self {
+        self.hash_partitions = hash_partitions.max(1).next_power_of_two();
+        self
+    }
+
+    /// Effective pool size, including workers requested from the provisioner.
+    pub fn planning_workers(&self, target_workers: usize) -> usize {
+        match &self.execution_mode {
+            ExecutionMode::Local => 1,
+            ExecutionMode::DistributedInProcess { num_workers } => (*num_workers).max(1),
+            ExecutionMode::DistributedTcp { worker_addrs } => {
+                worker_addrs.len().max(target_workers).max(1)
+            }
+        }
+    }
+
+    pub fn with_execution_mode(mut self, mode: ExecutionMode) -> Self {
+        self.execution_mode = mode;
+        self
+    }
+
+    pub fn with_memory_limit_bytes(mut self, limit: Option<usize>) -> Self {
+        self.memory_limit_bytes = limit;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+
+    use super::*;
+
+    #[test]
+    fn effective_morsel_size_adapts_to_projected_width_and_caps_at_configured_size() {
+        let cfg = ExecutionConfig::default();
+        let narrow = Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int64, false),
+        ]);
+        assert_eq!(
+            cfg.effective_morsel_size(&narrow, None, false),
+            cfg.morsel_size
+        );
+
+        // 50 wide Utf8 columns (~1,200 B/row) scale down below 65,536 when unfiltered.
+        let wide = Schema::new(
+            (0..50)
+                .map(|i| Field::new(format!("c{i}"), DataType::Utf8, true))
+                .collect(),
+        );
+        let wide_morsel = cfg.effective_morsel_size(&wide, None, false);
+        assert!(wide_morsel < cfg.morsel_size && wide_morsel >= 4_096);
+        // Late-materialized filtered scans keep full morsel size to preserve whole-RG Parquet
+        // scans.
+        assert_eq!(
+            cfg.effective_morsel_size(&wide, None, true),
+            cfg.morsel_size
+        );
+        // Projecting just 2 columns keeps full morsel size.
+        assert_eq!(
+            cfg.effective_morsel_size(&wide, Some(&[0, 1]), false),
+            cfg.morsel_size
+        );
+        // Tight memory limit further scales down unfiltered wide morsels.
+        let tight = cfg
+            .clone()
+            .with_num_drivers(8)
+            .with_memory_limit_bytes(Some(128 * 1024 * 1024));
+        assert!(tight.effective_morsel_size(&wide, None, false) <= wide_morsel);
+        // Explicitly small configured morsel_size is never increased.
+        let small = cfg.clone().with_morsel_size(1_024);
+        assert_eq!(small.effective_morsel_size(&wide, None, false), 1_024);
+    }
+}

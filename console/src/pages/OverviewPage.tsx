@@ -15,7 +15,7 @@ import type {
   QueryRecord,
 } from "../types";
 
-const QUICKSTART_DISMISSED_KEY = "brisk_console_quickstart_dismissed";
+const QUICKSTART_DISMISSED_KEY = "goose_console_quickstart_dismissed";
 
 interface OverviewPageProps {
   cluster: ClusterResponse | null;
@@ -62,21 +62,21 @@ export function OverviewPage({
   const authRequired = Boolean(cluster?.sandbox?.auth_required);
   const snippets: Record<typeof qcTab, string> = {
     cli: authRequired
-      ? `brisk sql --endpoint ${origin} \\\n  --auth-token "$BRISK_TOKEN" \\\n  -c "CALL tpch(6)"`
-      : `brisk sql --endpoint ${origin} \\\n  -c "CALL tpch(6)"`,
+      ? `goose sql --endpoint ${origin} \\\n  --auth-token "$GOOSE_TOKEN" \\\n  -c "CALL tpch(6)"`
+      : `goose sql --endpoint ${origin} \\\n  -c "CALL tpch(6)"`,
     python: authRequired
-      ? `import brisk, os\n\ncon = brisk.connect("${origin}", token=os.environ["BRISK_TOKEN"])\ndf = con.sql("CALL tpch(6)").to_polars()`
-      : `import brisk\n\ncon = brisk.connect("${origin}")\ndf = con.sql("CALL tpch(6)").to_polars()`,
+      ? `import goose, os\n\ncon = goose.connect("${origin}", token=os.environ["GOOSE_TOKEN"])\ndf = con.sql("CALL tpch(6)").to_polars()`
+      : `import goose\n\ncon = goose.connect("${origin}")\ndf = con.sql("CALL tpch(6)").to_polars()`,
     ts: authRequired
-      ? `import { BriskClient } from "@brisk-db/client";\n\nconst client = new BriskClient("${origin}", {\n  token: process.env.BRISK_TOKEN,\n});\nconst rows = await client.query("CALL tpch(6)");`
-      : `import { BriskClient } from "@brisk-db/client";\n\nconst client = new BriskClient("${origin}");\nconst rows = await client.query("CALL tpch(6)");`,
+      ? `import { GooseClient } from "@goose/client";\n\nconst client = new GooseClient("${origin}", {\n  token: process.env.GOOSE_TOKEN,\n});\nconst rows = await client.query("CALL tpch(6)");`
+      : `import { GooseClient } from "@goose/client";\n\nconst client = new GooseClient("${origin}");\nconst rows = await client.query("CALL tpch(6)");`,
     go: authRequired
-      ? `client := brisk.NewClient("${origin}", brisk.WithToken(os.Getenv("BRISK_TOKEN")))\nres, err := client.Query(ctx, "CALL tpch(6)")`
-      : `client := brisk.NewClient("${origin}")\nres, err := client.Query(ctx, "CALL tpch(6)")`,
+      ? `client := goose.NewClient("${origin}", goose.WithToken(os.Getenv("GOOSE_TOKEN")))\nres, err := client.Query(ctx, "CALL tpch(6)")`
+      : `client := goose.NewClient("${origin}")\nres, err := client.Query(ctx, "CALL tpch(6)")`,
     http: authRequired
-      ? `curl -X POST ${origin}/api/v1/jobs \\\n  -H "Authorization: Bearer $BRISK_TOKEN" \\\n  -H 'Content-Type: application/json' \\\n  -d '{"sql":"CALL tpch(6)","wait_ms":5000}'`
+      ? `curl -X POST ${origin}/api/v1/jobs \\\n  -H "Authorization: Bearer $GOOSE_TOKEN" \\\n  -H 'Content-Type: application/json' \\\n  -d '{"sql":"CALL tpch(6)","wait_ms":5000}'`
       : `curl -X POST ${origin}/api/v1/jobs \\\n  -H 'Content-Type: application/json' \\\n  -d '{"sql":"CALL tpch(6)","wait_ms":5000}'`,
-    worker: `brisk worker \\\n  --join ${origin} \\\n  --cluster-token-file /etc/brisk/cluster.token \\\n  --scratch-dir /var/lib/brisk/scratch`,
+    worker: `goose worker \\\n  --join ${origin} \\\n  --cluster-token-file /etc/goose/cluster.token \\\n  --scratch-dir /var/lib/goose/scratch`,
   };
 
   const rangeCfg = TIME_RANGE_CONFIG[timeRange];
@@ -308,7 +308,7 @@ export function OverviewPage({
               </div>
             </div>
             <div className="nb-scroll-body max-h-[520px]">
-              <table className="brisk-table">
+              <table className="goose-table">
                 <thead>
                   <tr>
                     <th>ID</th>
