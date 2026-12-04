@@ -273,14 +273,7 @@ pub fn cast_vector_with_active(
     if let Vector::Dictionary(dict) = vec {
         if dict.values.len() < len {
             // Only represented, selected codes may raise a conversion error.
-            let valid = crate::kernels::combine_nulls(dict.nulls.as_ref(), active);
-            let mut used = MutableBitmap::new_all_unset(dict.values.len());
-            for (row, &code) in dict.indices.as_slice().iter().enumerate() {
-                if valid.as_ref().is_none_or(|mask| mask.is_set(row)) {
-                    used.set(code as usize);
-                }
-            }
-            let used = used.freeze();
+            let (valid, used) = dict.active_codes(active);
             if !used.any_set() {
                 return Ok(Vector::new_null(target.clone(), len));
             }

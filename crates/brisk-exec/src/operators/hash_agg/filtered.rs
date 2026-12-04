@@ -16,6 +16,7 @@
 //! update ordinary typed accumulators without scattering CASE results into a vector.
 use brisk_vector::SelectivityVector;
 
+use super::shifted_sum::ShiftedSum;
 use super::*;
 use crate::error::ExecError;
 use crate::expr_eval::eval_on_rows;
@@ -24,6 +25,7 @@ use crate::expr_eval::integer::IntegerProgram;
 use crate::expr_eval::simple_predicate;
 
 pub(super) enum Argument {
+    GlobalSum(Option<i128>),
     Ordinary(Option<Arc<Vector>>),
     Extended {
         selected: Option<SelectivityVector>,
@@ -184,6 +186,7 @@ fn predicate_mask<'a>(
 
 #[derive(Clone)]
 enum Program {
+    ShiftedSum(ShiftedSum),
     Integer(IntegerProgram),
     // Reuse the finished vector of a previous unfiltered aggregate in this batch.
     Binary {
@@ -199,7 +202,7 @@ pub(super) struct PreparedArguments {
 }
 
 impl PreparedArguments {
-    pub(super) fn compile(specs: &Arc<Vec<AggSpec>>) -> Option<Self> {
+    pub(super) fn compile(specs: &Arc<Vec<AggSpec>>, global: bool) -> Option<Self> {
         let mut completed = std::collections::HashMap::<&Expr, usize>::new();
         let programs: Vec<_> = specs
             .iter()
@@ -207,6 +210,12 @@ impl PreparedArguments {
             .map(|(index, spec)| {
                 if spec.filter_expr.is_some() || spec.func.is_extended() {
                     return None;
+                }
+                if global {
+                    if let Some(sum) = ShiftedSum::compile(spec) {
+                        // A subtotal cannot be reused as a materialized binary operand.
+                        return Some(Program::ShiftedSum(sum));
+                    }
                 }
                 let expr = spec.arg_expr.as_ref()?;
                 let Expr::BinaryExpr {
@@ -266,6 +275,7 @@ fn arguments_with_programs<'a>(
     batch: &RowVector,
     programs: &[Option<Program>],
 ) -> exn::Result<Vec<Argument>, ExecError> {
+    let mut subtotals = std::collections::HashMap::new();
     let mut masks = Vec::new();
     let mut cache: Vec<(&Expr, Arc<Vector>)> = Vec::new();
     let mut build = |index: usize,
@@ -391,6 +401,11 @@ fn arguments_with_programs<'a>(
             }
         }
         match programs.get(index).and_then(Option::as_ref) {
+            Some(Program::ShiftedSum(sum)) => {
+                if let Some(value) = sum.evaluate(batch, &mut subtotals) {
+                    return Ok(Argument::GlobalSum(value));
+                }
+            }
             Some(Program::Integer(program)) => {
                 return Ok(Argument::Ordinary(Some(program.evaluate(batch)?)))
             }
@@ -548,6 +563,17 @@ pub(super) fn update(
         let col = &mut accs.cols[i];
         let spec = &accs.specs[i];
         let (selected, value, zero) = match arg {
+            Argument::GlobalSum(subtotal) => {
+                debug_assert!(gids.is_none());
+                let TypedAccCol::SumI64 { sums, has_val } = col else {
+                    unreachable!("signed SUM state")
+                };
+                if let Some(value) = subtotal {
+                    sums[0] = sums[0].saturating_add(*value);
+                    has_val[0] = 1;
+                }
+                continue;
+            }
             Argument::Filtered {
                 selected,
                 value,
@@ -841,7 +867,7 @@ mod tests {
                 .map(|e| AggSpec::from_expr(&brisk_ir::sum(e), &schema).unwrap())
                 .to_vec(),
         );
-        let prepared = PreparedArguments::compile(&specs).unwrap();
+        let prepared = PreparedArguments::compile(&specs, false).unwrap();
         assert!(matches!(
             prepared.programs[1],
             Some(Program::Binary {
@@ -867,7 +893,7 @@ mod tests {
             }
         }
         Arc::make_mut(&mut specs)[0].filter_expr = Some(lit(false));
-        assert!(PreparedArguments::compile(&specs).is_none());
+        assert!(PreparedArguments::compile(&specs, false).is_none());
     }
 
     #[test]

@@ -15,6 +15,8 @@
 //! Deterministic fixed-seed 8-workload benchmark suite & baseline regression gate for
 //! `cargo x bench`.
 
+mod input;
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
@@ -41,6 +43,7 @@ use brisk_test_utils::fixtures::SplitMixRng;
 use brisk_vector::RowVector;
 use brisk_vector::Vector;
 use fastant::Instant;
+pub use input::QuerySuite;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -52,7 +55,7 @@ pub const QUICK_BENCH_ROWS: usize = 100_000;
 pub const DEFAULT_ROW_GROUP_SIZE: usize = 32_768;
 pub const DEFAULT_WARMUP: usize = 1;
 pub const DEFAULT_ITERATIONS: usize = 5;
-pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 15.0;
+pub const DEFAULT_MAX_REGRESSION_PCT: f64 = 10.0;
 const MANIFEST_VERSION: u32 = 1;
 
 #[derive(Debug, Clone)]
@@ -64,6 +67,7 @@ pub struct BenchConfig {
     pub warmup: usize,
     pub iterations: usize,
     pub data_dir: Option<PathBuf>,
+    pub query_suite: Option<PathBuf>,
     pub save_baseline: Option<PathBuf>,
     pub compare_baseline: Option<PathBuf>,
     pub allow_cross_config: bool,
@@ -82,6 +86,7 @@ impl Default for BenchConfig {
             warmup: DEFAULT_WARMUP,
             iterations: DEFAULT_ITERATIONS,
             data_dir: None,
+            query_suite: None,
             save_baseline: None,
             compare_baseline: None,
             allow_cross_config: false,
@@ -133,6 +138,8 @@ pub struct WorkloadResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_suite: Option<QuerySuite>,
     pub git_sha: String,
     pub os: String,
     pub arch: String,
@@ -150,6 +157,7 @@ pub struct BenchReport {
 pub enum ComparisonVerdict {
     Ok,
     Faster,
+    WithinNoise,
     Regression,
     ChecksumMismatch,
     MissingInBaseline,
@@ -160,6 +168,7 @@ impl ComparisonVerdict {
         match self {
             Self::Ok => "OK",
             Self::Faster => "FASTER",
+            Self::WithinNoise => "WITHIN_NOISE",
             Self::Regression => "REGRESSION",
             Self::ChecksumMismatch => "CHECKSUM_MISMATCH",
             Self::MissingInBaseline => "NEW",
@@ -174,6 +183,8 @@ pub struct ComparisonRow {
     pub curr_median_ms: f64,
     pub delta_pct: Option<f64>,
     pub verdict: ComparisonVerdict,
+    /// MAD divided by median for the two reports, when a slowdown falls within the noise band.
+    pub noise_pct: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +194,26 @@ pub struct ComparisonSummary {
     pub passed: bool,
     pub max_regression_pct: f64,
     pub checksum_enforced: bool,
+}
+
+impl ComparisonSummary {
+    /// Identity and result failures are final. Only timing regressions get a second run.
+    pub fn has_hard_failure(&self, allow_cross_config: bool) -> bool {
+        (!allow_cross_config && !self.config_mismatches.is_empty())
+            || self.rows.iter().any(|r| {
+                r.verdict == ComparisonVerdict::ChecksumMismatch
+                    || (!allow_cross_config && r.verdict == ComparisonVerdict::MissingInBaseline)
+            })
+    }
+
+    pub fn repeats_regression(&self, first: &Self) -> bool {
+        self.rows.iter().any(|r| {
+            r.verdict == ComparisonVerdict::Regression
+                && first.rows.iter().any(|old| {
+                    old.workload == r.workload && old.verdict == ComparisonVerdict::Regression
+                })
+        })
+    }
 }
 
 struct TempDirGuard {
@@ -568,13 +599,13 @@ pub fn generate_or_load_dataset(
     })
 }
 
-pub struct WorkloadDef {
-    pub name: &'static str,
-    pub sql: &'static str,
+pub struct WorkloadDef<'a> {
+    pub name: &'a str,
+    pub sql: &'a str,
     pub spill_workload: bool,
 }
 
-pub fn benchmark_workloads() -> &'static [WorkloadDef] {
+pub fn benchmark_workloads() -> &'static [WorkloadDef<'static>] {
     &[
         WorkloadDef {
             name: "q01_scan_filter_prune",
@@ -1078,22 +1109,6 @@ fn detect_git_sha() -> String {
 
 /// Runs the configured benchmark workloads and returns a structured [`BenchReport`].
 pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), BenchError> {
-    let temp_guard = if cfg.data_dir.is_none() {
-        let p = std::env::temp_dir().join(format!(
-            "brisk_bench_run_{}_{}",
-            std::process::id(),
-            brisk_io::new_run_id()
-        ));
-        TempDirGuard { path: Some(p) }
-    } else {
-        TempDirGuard { path: None }
-    };
-    let data_root = cfg
-        .data_dir
-        .clone()
-        .unwrap_or_else(|| temp_guard.path.clone().expect("temp dir initialized"));
-    let dataset = generate_or_load_dataset(&data_root, cfg.seed, cfg.rows, cfg.row_group_size)?;
-
     let spill_guard = TempDirGuard {
         path: Some(std::env::temp_dir().join(format!(
             "brisk_bench_spill_{}_{}",
@@ -1103,34 +1118,86 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
     };
     let spill_dir = spill_guard.path.as_ref().expect("spill dir initialized");
 
-    let normal_ctx = build_context(&dataset, cfg.threads, None, None)?;
-    // Scale spill memory cap so q08_external_lz4_spill reliably triggers DiskSpillRuntime
-    // across both quick (100k), default (500k), and small test (4k) row counts!
-    let spill_mem_limit = if cfg.rows <= 10_000 {
-        48 * 1024
-    } else if cfg.rows <= 150_000 {
-        1024 * 1024
-    } else {
-        4 * 1024 * 1024
-    };
-    let spill_ctx = build_context(
-        &dataset,
-        cfg.threads.min(4),
-        Some(spill_dir),
-        Some(spill_mem_limit),
-    )?;
+    let external = cfg
+        .query_suite
+        .as_deref()
+        .map(QuerySuite::load)
+        .transpose()?;
+    let mut external_workloads = Vec::new();
+    let temp_guard;
+    let (normal_ctx, spill_ctx, rows, total_bytes, cache_reused, workloads) =
+        if let Some((suite, root)) = &external {
+            external_workloads.extend(suite.queries.iter().map(|(name, sql)| WorkloadDef {
+                name,
+                sql,
+                spill_workload: false,
+            }));
+            let ctx = suite.context(root, spill_dir, cfg.threads)?;
+            (
+                ctx,
+                None,
+                suite.input_rows,
+                suite.input_bytes,
+                true,
+                external_workloads.as_slice(),
+            )
+        } else {
+            temp_guard = if cfg.data_dir.is_none() {
+                let p = std::env::temp_dir().join(format!(
+                    "brisk_bench_run_{}_{}",
+                    std::process::id(),
+                    brisk_io::new_run_id()
+                ));
+                TempDirGuard { path: Some(p) }
+            } else {
+                TempDirGuard { path: None }
+            };
+            let data_root = cfg
+                .data_dir
+                .clone()
+                .unwrap_or_else(|| temp_guard.path.clone().expect("temp dir initialized"));
+            let dataset =
+                generate_or_load_dataset(&data_root, cfg.seed, cfg.rows, cfg.row_group_size)?;
 
+            let normal_ctx = build_context(&dataset, cfg.threads, None, None)?;
+            // Scale spill memory cap so q08_external_lz4_spill reliably triggers DiskSpillRuntime
+            // across both quick (100k), default (500k), and small test (4k) row counts!
+            let spill_mem_limit = if cfg.rows <= 10_000 {
+                48 * 1024
+            } else if cfg.rows <= 150_000 {
+                1024 * 1024
+            } else {
+                4 * 1024 * 1024
+            };
+            let spill_ctx = build_context(
+                &dataset,
+                cfg.threads.min(4),
+                Some(spill_dir),
+                Some(spill_mem_limit),
+            )?;
+
+            (
+                normal_ctx,
+                Some(spill_ctx),
+                cfg.rows,
+                dataset.total_bytes,
+                dataset.cache_reused,
+                benchmark_workloads(),
+            )
+        };
     let mut results = Vec::new();
     let iterations = cfg.iterations.max(1);
 
-    for wl in benchmark_workloads() {
+    for wl in workloads {
         if let Some(ref f) = cfg.filter {
             if !wl.name.contains(f.as_str()) {
                 continue;
             }
         }
         let ctx = if wl.spill_workload {
-            &spill_ctx
+            spill_ctx
+                .as_ref()
+                .expect("built-in spill workload has a dedicated context")
         } else {
             &normal_ctx
         };
@@ -1139,7 +1206,10 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
             .query_logical_plan(wl.sql)
             .map_err(BenchError::from_dataframe)?;
         let session = Database::from_context(ctx.fork())
-            .session(Default::default())
+            .session(brisk_dataframe::SessionOptions {
+                read_only: external.is_some(),
+                ..Default::default()
+            })
             .map_err(BenchError::from_dataframe)?;
         let mut expected: Option<ResultSignature> = None;
         for _ in 0..cfg.warmup {
@@ -1187,7 +1257,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
 
         if wl.spill_workload && last_spilled == 0 {
             exn::bail!(BenchError::internal(format!(
-                "Workload {} expected spilled_bytes > 0 under memory_limit={spill_mem_limit}",
+                "Workload {} expected spilled_bytes > 0 under its spill limit",
                 wl.name
             )));
         }
@@ -1202,8 +1272,8 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
         abs_devs.sort_by(|a, b| a.total_cmp(b));
         let mad_ms = median_sorted(&abs_devs);
         let secs = (median_ms / 1000.0).max(1e-9);
-        let rows_per_sec = (cfg.rows as f64) / secs;
-        let mib_per_sec = (dataset.total_bytes as f64 / (1024.0 * 1024.0)) / secs;
+        let rows_per_sec = (rows as f64) / secs;
+        let mib_per_sec = (total_bytes as f64 / (1024.0 * 1024.0)) / secs;
 
         results.push(WorkloadResult {
             name: wl.name.to_owned(),
@@ -1223,21 +1293,32 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
         });
     }
 
+    if external.is_some() && results.is_empty() {
+        exn::bail!(BenchError::internal(
+            "No queries matched the requested filter"
+        ));
+    }
+    let (seed, row_group_size) = if external.is_some() {
+        (0, 0)
+    } else {
+        (cfg.seed, cfg.row_group_size)
+    };
     let report = BenchReport {
+        query_suite: external.map(|(suite, _)| suite),
         git_sha: detect_git_sha(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         threads: cfg.threads,
-        rows: cfg.rows,
-        seed: cfg.seed,
-        row_group_size: cfg.row_group_size,
+        rows,
+        seed,
+        row_group_size,
         warmup: cfg.warmup,
         iterations,
-        dataset_bytes: dataset.total_bytes,
+        dataset_bytes: total_bytes,
         workloads: results,
     };
 
-    Ok((report, dataset.cache_reused))
+    Ok((report, cache_reused))
 }
 
 pub fn save_baseline(path: &Path, report: &BenchReport) -> exn::Result<(), BenchError> {
@@ -1306,7 +1387,13 @@ pub fn compare_reports_with_options(
             config_mismatches.push(format!("{name} differs (baseline {old}, current {new})"));
         }
     }
-    let checksum_enforced = baseline.seed == current.seed && baseline.rows == current.rows;
+    let same_suite = baseline.query_suite == current.query_suite;
+    if !same_suite {
+        config_mismatches
+            .push("input dataset, query definitions or memory budget differ".to_owned());
+    }
+    let checksum_enforced =
+        same_suite && baseline.seed == current.seed && baseline.rows == current.rows;
     let mut rows = Vec::with_capacity(current.workloads.len());
     let mut passed = allow_cross_config || config_mismatches.is_empty();
 
@@ -1321,6 +1408,7 @@ pub fn compare_reports_with_options(
                     curr_median_ms: curr.median_ms,
                     delta_pct: None,
                     verdict: ComparisonVerdict::MissingInBaseline,
+                    noise_pct: None,
                 });
             }
             Some(base) => {
@@ -1333,8 +1421,12 @@ pub fn compare_reports_with_options(
                     passed = false;
                     ComparisonVerdict::ChecksumMismatch
                 } else if delta_pct > max_regression_pct {
-                    passed = false;
-                    ComparisonVerdict::Regression
+                    if curr.median_ms - base.median_ms > 3.0 * (base.mad_ms + curr.mad_ms) {
+                        passed = false;
+                        ComparisonVerdict::Regression
+                    } else {
+                        ComparisonVerdict::WithinNoise
+                    }
                 } else if delta_pct < -5.0 {
                     ComparisonVerdict::Faster
                 } else {
@@ -1345,6 +1437,12 @@ pub fn compare_reports_with_options(
                     base_median_ms: Some(base.median_ms),
                     curr_median_ms: curr.median_ms,
                     delta_pct: Some(delta_pct),
+                    noise_pct: (verdict == ComparisonVerdict::WithinNoise).then(|| {
+                        (
+                            100.0 * base.mad_ms / base.median_ms,
+                            100.0 * curr.mad_ms / curr.median_ms,
+                        )
+                    }),
                     verdict,
                 });
             }
@@ -1361,17 +1459,29 @@ pub fn compare_reports_with_options(
 }
 
 pub fn print_report_table(report: &BenchReport, cache_reused: bool) {
+    let source = report.query_suite.as_ref().map_or_else(
+        || {
+            format!(
+                "seed={:#x}, cache={}",
+                report.seed,
+                if cache_reused { "reused" } else { "generated" }
+            )
+        },
+        |suite| format!("input={}", suite.dataset),
+    );
     println!(
-        "=== Brisk Reproducible Benchmark (git={}, {}/{}, threads={}, rows={}, seed={:#x}, dataset={:.2} MiB, cache={}) ===",
+        "=== Brisk Reproducible Benchmark (git={}, {}/{}, threads={}, rows={}, {}, dataset={:.2} MiB) ===",
         report.git_sha,
         report.os,
         report.arch,
         report.threads,
         report.rows,
-        report.seed,
-        report.dataset_bytes as f64 / (1024.0 * 1024.0),
-        if cache_reused { "reused" } else { "generated" }
+        source,
+        report.dataset_bytes as f64 / (1024.0 * 1024.0)
     );
+    if report.query_suite.is_some() {
+        println!("Rows/s and MiB/s use the declared input rows and bytes.");
+    }
     println!(
         "{:<28} | {:>8} | {:>8} | {:>8} | {:>7} | {:>10} | {:>8} | {:>18}",
         "Workload", "Min(ms)", "Med(ms)", "P95(ms)", "MAD", "Rows/s", "MiB/s", "Checksum"
@@ -1428,6 +1538,25 @@ pub fn print_comparison_table(summary: &ComparisonSummary) {
             delta_s,
             row.verdict.as_str()
         );
+    }
+    let noisy: Vec<_> = summary
+        .rows
+        .iter()
+        .filter_map(|r| r.noise_pct.map(|pct| (&r.workload, pct)))
+        .collect();
+    if !noisy.is_empty() {
+        println!(
+            "{} workloads within the timing noise band (baseline/current MAD as % of median):",
+            noisy.len()
+        );
+        for (name, (base, current)) in noisy {
+            let warning = if base.max(current) > 5.0 {
+                " (high noise; timing gate inconclusive)"
+            } else {
+                ""
+            };
+            println!("  {name}: {base:.2}% / {current:.2}%{warning}");
+        }
     }
 }
 
