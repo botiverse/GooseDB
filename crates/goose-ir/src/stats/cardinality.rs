@@ -76,6 +76,32 @@ pub fn source_column<'a>(p: &'a LogicalPlan, expr: &Expr) -> Option<(&'a str, St
     Some((origin.table, origin.column))
 }
 
+/// Grouping can duplicate a key through a join, but only NULL padding can add a
+/// value to the source domain. A row estimate or point sketch is not a hard cap.
+fn group_bound(
+    plan: &LogicalPlan,
+    keys: &[Expr],
+    stats: &dyn StatisticsProvider,
+    ctes: &HashMap<u64, &LogicalPlan>,
+) -> Option<u64> {
+    let mut scans = HashMap::<*const TableScanSpec, u64>::new();
+    let mut product = 1_u64;
+    for key in keys {
+        let origin = expression_origin(plan, key, ctes)?;
+        let rows = stats.table_stats(origin.table)?.num_rows?.upper_bound()?;
+        let limit = rows.checked_add(u64::from(origin.null_padded))?;
+        if let Some(scan) = origin.tuple_scan {
+            // Direct columns from the same scan occurrence form at most one
+            // tuple per input row. Separate occurrences in a self join can mix.
+            let entry = scans.entry(std::ptr::from_ref(scan)).or_default();
+            *entry = (*entry).max(limit);
+        } else {
+            product = product.checked_mul(limit)?;
+        }
+    }
+    scans.values().try_fold(product, |p, n| p.checked_mul(*n))
+}
+
 fn expression_origin<'a>(
     p: &'a LogicalPlan,
     mut expr: &Expr,
@@ -97,6 +123,7 @@ fn expression_origin<'a>(
 }
 
 struct ColumnOrigin<'a> {
+    tuple_scan: Option<&'a TableScanSpec>,
     table: &'a str,
     column: String,
     null_padded: bool,
@@ -120,6 +147,7 @@ fn resolve_column_origin<'a>(
                 .map(|i| proj.field(i).name.as_str())
                 .unwrap_or(name);
             Some(ColumnOrigin {
+                tuple_scan: Some(spec),
                 table: &spec.table_name,
                 column: col_name.to_owned(),
                 null_padded: false,
@@ -168,11 +196,17 @@ fn resolve_column_origin<'a>(
                 }
             }
             let mut origin = expression_origin(input, source?, ctes)?;
+            // Expansion can independently null individual keys of the same tuple.
+            origin.tuple_scan = None;
             origin.null_padded = true;
             Some(origin)
         }
-        LogicalPlan::Unnest { input, .. }
-        | LogicalPlan::Limit { input, .. }
+        LogicalPlan::Unnest { input, .. } => {
+            // Appended element and ordinality columns have no base-table domain.
+            let pos = p.schema_ref().resolve_column(id, qualifier, name)?;
+            join_column_origin(input, pos, false, ctes)
+        }
+        LogicalPlan::Limit { input, .. }
         | LogicalPlan::TopN { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Distinct { input } => {
@@ -221,13 +255,16 @@ fn resolve_column_origin<'a>(
             let pos = schema.resolve_column(id, qualifier, name)?;
             let def_schema = def.schema_ref();
             let field = def_schema.fields.get(pos)?;
-            resolve_column_origin(
+            let mut origin = resolve_column_origin(
                 def,
                 field.column_id(),
                 field.qualifier.as_deref(),
                 &field.name,
                 &scope,
-            )
+            )?;
+            // Multiple references can read independent rows of the same CTE.
+            origin.tuple_scan = None;
+            Some(origin)
         }
         LogicalPlan::Join {
             left,
@@ -557,10 +594,8 @@ pub struct LogicalCardinalities<'a> {
 }
 
 impl LogicalCardinalities<'_> {
-    pub fn get(&self, node: &LogicalPlan) -> Option<CardinalityEstimate> {
-        self.rows
-            .get(&std::ptr::from_ref(node))
-            .map(|e| e.cardinality())
+    pub fn get(&self, node: &LogicalPlan) -> Option<RowEstimate> {
+        self.rows.get(&std::ptr::from_ref(node)).copied()
     }
 }
 
@@ -723,7 +758,9 @@ fn estimate_node<'a>(
         | LogicalPlan::Distinct { input }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::TopN { input, .. } => {
-            let child = child_estimate(input, ctes);
+            let input_estimate = assess(input, ctes);
+            used_default = input_estimate.uses_default();
+            let child = input_estimate.cardinality();
             let definitions = std::cell::OnceCell::new();
             let est_rows = unary_rows(plan, child.est_rows, |key| {
                 key_ndv_expr_with_ctes(
@@ -733,6 +770,49 @@ fn estimate_node<'a>(
                     definitions.get_or_init(|| cte_definitions(ctes)),
                 )
             });
+            let bound = match plan {
+                LogicalPlan::Aggregate {
+                    group_exprs,
+                    default_groups,
+                    ..
+                } if !group_exprs.is_empty() && default_groups.is_empty() => {
+                    stats.and_then(|stats| {
+                        group_bound(
+                            input,
+                            group_exprs,
+                            stats,
+                            definitions.get_or_init(|| cte_definitions(ctes)),
+                        )
+                    })
+                }
+                _ => None,
+            };
+            if let Some(limit) = bound {
+                let upper = Estimate::Upper {
+                    limit,
+                    source: Provenance::GroupDomain,
+                }
+                .as_rows();
+                let limit = upper.costing_value();
+                let output = if limit < est_rows {
+                    upper
+                } else {
+                    Estimate::Capped {
+                        point: est_rows,
+                        point_source: if used_default {
+                            Provenance::MixedDefault
+                        } else {
+                            Provenance::Logical
+                        },
+                        limit,
+                        limit_source: Provenance::GroupDomain,
+                    }
+                };
+                return RowEstimate {
+                    base: input_estimate.base,
+                    output,
+                };
+            }
             CardinalityEstimate { est_rows, ..child }
         }
         LogicalPlan::SetOperation { inputs, .. } | LogicalPlan::Union { inputs, .. } => {

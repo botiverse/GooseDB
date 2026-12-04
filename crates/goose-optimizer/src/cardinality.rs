@@ -51,6 +51,146 @@ mod tests {
 
     use crate::test_utils::MockStats;
     #[test]
+    fn groups_from_a_join_are_bounded_by_the_source_domain_and_padding() {
+        use goose_ir::col_ref;
+        use goose_ir::TableStatistics;
+
+        use crate::test_utils::join;
+        use crate::test_utils::scan;
+
+        struct Inputs(Option<u64>);
+        impl StatisticsProvider for Inputs {
+            fn table_stats(&self, table: &str) -> Option<TableStatistics> {
+                use goose_ir::stats::Estimate;
+                use goose_ir::stats::Provenance;
+                let count = match (table, self.0) {
+                    ("labels", Some(limit)) => Estimate::Upper {
+                        limit,
+                        source: Provenance::Catalog,
+                    },
+                    _ => Estimate::Point {
+                        value: if table == "labels" { 25 } else { 1_000_000 },
+                        source: Provenance::Catalog,
+                    },
+                };
+                Some(TableStatistics {
+                    num_rows: Some(count),
+                    total_byte_size: None,
+                })
+            }
+            fn column_distinct_count(&self, _: &str, _: &str) -> Option<u64> {
+                None
+            }
+        }
+        let grouped = |kind, bound| {
+            let labels = scan("labels", &["label_key", "label"]);
+            let events = scan("events", &["event_key"]);
+            let key = col_ref(labels.schema_ref().field(1));
+            let on = vec![(
+                col_ref(events.schema_ref().field(0)),
+                col_ref(labels.schema_ref().field(0)),
+            )];
+            let input = join(events, labels, kind, on, None);
+            let plan = LogicalPlan::Aggregate {
+                schema: Schema::new(vec![key.to_field(&input.schema()).unwrap()]),
+                input: Box::new(input),
+                group_exprs: vec![key],
+                aggr_exprs: vec![],
+                default_groups: vec![],
+            };
+            let counts = goose_ir::stats::cardinality::profile_cardinalities(&plan, &Inputs(bound));
+            counts.get(&plan).unwrap().output
+        };
+        use goose_ir::stats::Estimate;
+        use goose_ir::stats::Provenance;
+        assert_eq!(
+            grouped(JoinType::Inner, Some(25)),
+            Estimate::Upper {
+                limit: 25.,
+                source: Provenance::GroupDomain
+            }
+        );
+        assert_eq!(
+            grouped(JoinType::Left, Some(25)),
+            Estimate::Upper {
+                limit: 26.,
+                source: Provenance::GroupDomain
+            }
+        );
+        assert!(grouped(JoinType::Inner, None).costing_value() > 25.);
+    }
+
+    #[test]
+    fn group_certificates_follow_scan_occurrences_and_exclude_unnest_elements() {
+        use goose_ir::col_ref;
+        use goose_ir::lit;
+        use goose_ir::DataType;
+        use goose_ir::Field;
+
+        use crate::test_utils::join;
+        use crate::test_utils::scan;
+
+        fn grouping(
+            input: LogicalPlan,
+            keys: Vec<Expr>,
+            stats: &MockStats,
+        ) -> goose_ir::stats::Estimate<f64> {
+            let schema = Schema::new(
+                keys.iter()
+                    .map(|key| key.to_field(&input.schema()).unwrap())
+                    .collect(),
+            );
+            let plan = LogicalPlan::Aggregate {
+                input: Box::new(input),
+                group_exprs: keys,
+                aggr_exprs: vec![],
+                default_groups: vec![],
+                schema,
+            };
+            let counts = goose_ir::stats::cardinality::profile_cardinalities(&plan, stats);
+            counts.get(&plan).unwrap().output
+        }
+        let stats = MockStats::rows([("t", 25)]).with_ndvs(vec![("t", "a", 2), ("t", "b", 3)]);
+        let table = scan("t", &["a", "b"]);
+        let keys: Vec<_> = table.schema_ref().fields.iter().map(col_ref).collect();
+        let estimate = grouping(table.clone(), keys.clone(), &stats);
+        assert_eq!(estimate.upper_bound(), Some(25.));
+        assert!(estimate.point().unwrap() < 25.);
+        let other = scan("t", &["other"]);
+        let other_key = col_ref(other.schema_ref().field(0));
+        let pair = join(table, other, JoinType::Cross, vec![], None);
+        assert_eq!(
+            grouping(pair, vec![keys[0].clone(), other_key], &stats).upper_bound(),
+            Some(625.)
+        );
+
+        let array = Field::new("arr", DataType::Variant, true).with_id(goose_ir::next_column_id());
+        let element =
+            Field::new("elem", DataType::Variant, true).with_id(goose_ir::next_column_id());
+        let input = LogicalPlan::TableScan(TableScanSpec::new(
+            "arrays",
+            Schema::new(vec![array.clone()]),
+        ));
+        let stats = MockStats::rows([("arrays", 1)]);
+        for outer_on in [None, Some(lit(true))] {
+            let unnest = LogicalPlan::Unnest {
+                input: Box::new(input.clone()),
+                exprs: vec![col_ref(&array)],
+                fields: vec![element.clone()],
+                outer_on,
+            };
+            assert_eq!(
+                grouping(unnest.clone(), vec![col_ref(&element)], &stats).upper_bound(),
+                None
+            );
+            assert_eq!(
+                grouping(unnest, vec![col_ref(&array)], &stats).upper_bound(),
+                Some(1.)
+            );
+        }
+    }
+
+    #[test]
     fn bounded_stats_apply_to_stacked_scan_filters_and_projected_cte_columns() {
         use goose_ir::col_ref;
         use goose_ir::lit;

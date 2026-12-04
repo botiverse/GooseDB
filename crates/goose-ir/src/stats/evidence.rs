@@ -37,6 +37,7 @@ pub enum Provenance {
     PredicateDefault,
     Mixed,
     MixedDefault,
+    GroupDomain,
     Limit,
     Logical,
     DefaultFloor,
@@ -77,6 +78,7 @@ impl fmt::Display for Provenance {
             Self::PredicateDefault => f.write_str("default:predicate-selectivity"),
             Self::MixedDefault => f.write_str("mixed:statistics-and-default"),
             Self::Mixed => f.write_str("mixed:predicate-statistics"),
+            Self::GroupDomain => f.write_str("bound:groups-by-source-rows"),
             Self::Limit => f.write_str("derived:limit"),
             Self::Logical => f.write_str("derived:logical-cardinality"),
             Self::DefaultFloor => f.write_str("default:one-row-floor"),
@@ -168,7 +170,15 @@ impl Estimate<u64> {
                 source,
             } => Estimate::Sketch {
                 point: point as f64,
-                interval: interval.map(|(lo, hi)| (lo as f64, upper(hi))),
+                interval: interval.map(|(lo, hi)| {
+                    let x = lo as f64;
+                    let lower = if x as u128 > u128::from(lo) {
+                        x.next_down()
+                    } else {
+                        x
+                    };
+                    (lower, upper(hi))
+                }),
                 source,
             },
         }
@@ -186,6 +196,14 @@ impl<T: Copy> Estimate<T> {
         }
     }
 
+    /// Observed or modeled point, when the evidence supplies one.
+    pub fn point(self) -> Option<T> {
+        match self {
+            Self::Upper { .. } => None,
+            _ => Some(self.costing_value()),
+        }
+    }
+
     /// Legacy scalar used by existing cost formulas. An upper bound on NDV in
     /// the denominator of a join formula can underestimate the output rows.
     pub fn costing_value(self) -> T {
@@ -197,10 +215,21 @@ impl<T: Copy> Estimate<T> {
     }
 
     pub fn upper_bound(self) -> Option<T> {
+        self.certificate().map(|(limit, _)| limit)
+    }
+
+    pub fn certificate(self) -> Option<(T, Provenance)> {
         match self {
-            Self::Exact { value, .. }
-            | Self::Upper { limit: value, .. }
-            | Self::Capped { limit: value, .. } => Some(value),
+            Self::Exact { value, source }
+            | Self::Upper {
+                limit: value,
+                source,
+            } => Some((value, source)),
+            Self::Capped {
+                limit,
+                limit_source,
+                ..
+            } => Some((limit, limit_source)),
             Self::Point { .. } | Self::Sketch { .. } => None,
         }
     }
@@ -299,6 +328,17 @@ mod tests {
         .as_rows();
         assert_eq!(estimate.costing_value() as u64, n - 1);
         assert_eq!(estimate.upper_bound().unwrap() as u64, n + 1);
+        let lo = (1_u64 << 53) + 3;
+        let sketch = Estimate::Sketch {
+            point: lo,
+            interval: Some((lo, lo + 2)),
+            source: Provenance::Catalog,
+        }
+        .as_rows();
+        assert!(
+            matches!(sketch, Estimate::Sketch { interval: Some((lower, upper)), .. }
+            if lower as u64 == lo - 1 && upper as u64 == lo + 3)
+        );
     }
     #[test]
     fn confidence_intervals_do_not_prove_cardinality_bounds() {

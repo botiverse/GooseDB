@@ -17,6 +17,7 @@ use std::fmt::Write;
 
 use goose_ir::stats::cardinality::profile_cardinalities;
 use goose_ir::stats::cardinality::LogicalCardinalities;
+use goose_ir::stats::Estimate;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
 
@@ -30,9 +31,9 @@ use super::ProfileOperatorKind;
 /// can otherwise assign a plausible-looking error to the wrong operator.
 #[derive(Default)]
 pub struct CardinalityProfile {
-    estimates: HashMap<Key, Option<f64>>,
+    estimates: HashMap<Key, Option<Estimate<f64>>>,
     domains: HashMap<Key, usize>,
-    result_rows: f64,
+    result_rows: Option<Estimate<f64>>,
 }
 
 type Key = (ProfileOperatorKind, Vec<usize>);
@@ -54,7 +55,7 @@ impl CardinalityProfile {
     pub fn new(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> Self {
         let mut result = Self::default();
         let rows = profile_cardinalities(plan, stats);
-        result.result_rows = rows.get(plan).expect("root was visited").est_rows;
+        result.result_rows = rows.get(plan).map(|estimate| estimate.output);
         result.collect(plan, &rows);
         result
     }
@@ -110,7 +111,7 @@ impl CardinalityProfile {
                 if matches!(p, L::TableScan(spec) if spec.limit.is_some()) {
                     None
                 } else {
-                    rows.get(p).map(|e| e.est_rows)
+                    rows.get(p).map(|e| e.output)
                 }
             });
         domain
@@ -133,6 +134,7 @@ impl CardinalityProfile {
         let mut maximum: Option<f64> = None;
         let mut matched = 0;
         let mut zero_actual = 0;
+        let mut bound_violations = 0;
         for (key, node) in &records {
             let actual = node.metrics.rows_out;
             zero_actual += usize::from(actual == 0);
@@ -149,19 +151,40 @@ impl CardinalityProfile {
                 .as_ref()
                 .is_some_and(|root| std::ptr::eq(root, *node))
             {
-                Some(self.result_rows)
+                self.result_rows
             } else {
                 estimated
             };
-            if let Some(rows) = estimated {
-                let error = q_error(rows, actual as f64);
-                matched += 1;
-                maximum = Some(maximum.map_or(error, |m| m.max(error)));
-                writeln!(out,"operator={} estimated={rows} actual={actual} q_error={error} source=logical-cardinality",node.operator).unwrap();
+            if let Some(estimate) = estimated {
+                write!(out, "operator={} ", node.operator).unwrap();
+                if let Some(rows) = estimate.point() {
+                    let error = q_error(rows, actual as f64);
+                    matched += 1;
+                    maximum = Some(maximum.map_or(error, |m| m.max(error)));
+                    write!(
+                        out,
+                        "estimated={rows} actual={actual} q_error={error} source={}",
+                        estimate.source()
+                    )
+                    .unwrap();
+                } else {
+                    write!(out, "actual={actual}").unwrap();
+                }
+                if let Some((limit, source)) = estimate.certificate() {
+                    let within = u128::from(actual) <= limit as u128;
+                    bound_violations += usize::from(!within);
+                    write!(
+                        out,
+                        " bound={limit} within_bound={within} bound_source={source}"
+                    )
+                    .unwrap();
+                }
+                out.push('\n');
             } else {
                 writeln!(out,"operator={} estimated=unknown actual={actual} q_error=unknown source=unmatched",node.operator).unwrap();
             }
         }
+        writeln!(out, "bound_violations={bound_violations}").unwrap();
         writeln!(
             out,
             "max_q_error={} matched={matched} operators={} zero_actual={zero_actual}",
@@ -224,6 +247,46 @@ fn q_error(estimate: f64, actual: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profiles_check_certificates_independently_of_point_errors() {
+        use goose_ir::stats::Provenance;
+        let profile = ExecutionProfile {
+            root: Some(ExecutionProfileNode {
+                kind: ProfileOperatorKind::Project,
+                operator: "test".into(),
+                metrics: crate::metrics::MetricsSnapshot {
+                    rows_out: 5,
+                    ..Default::default()
+                },
+                rf_meta: Default::default(),
+                children: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        let render = |estimate| {
+            CardinalityProfile {
+                result_rows: Some(estimate),
+                ..Default::default()
+            }
+            .format(&profile)
+        };
+        let bound = render(Estimate::Upper {
+            limit: 25.,
+            source: Provenance::GroupDomain,
+        });
+        assert!(bound.contains("actual=5 bound=25 within_bound=true"));
+        assert!(bound.contains("max_q_error=unknown matched=0"));
+        let capped = render(Estimate::Capped {
+            point: 2.,
+            point_source: Provenance::Logical,
+            limit: 4.,
+            limit_source: Provenance::GroupDomain,
+        });
+        assert!(capped.contains("estimated=2 actual=5 q_error=2.5"));
+        assert!(capped.contains("bound=4 within_bound=false"));
+        assert!(capped.contains("bound_violations=1"));
+    }
+
     #[test]
     fn early_grouping_changes_join_input_domain() {
         use ProfileOperatorKind as K;

@@ -278,12 +278,29 @@ pub fn scan_cardinality(
             }
         }
     };
-    if let Some(n) = spec.limit.filter(|&n| (n as f64) < output.costing_value()) {
-        output = Estimate::Upper {
+    if let Some(n) = spec.limit {
+        let limit = Estimate::Upper {
             limit: n as u64,
             source: Provenance::Limit,
         }
         .as_rows();
+        if limit.costing_value() < output.costing_value() {
+            output = limit;
+        }
+    }
+    if let Estimate::Point {
+        value,
+        source: point_source,
+    } = output
+    {
+        if let Some((limit, limit_source)) = base.certificate() {
+            output = Estimate::Capped {
+                point: value.min(limit),
+                point_source,
+                limit,
+                limit_source,
+            };
+        }
     }
     Some(RowEstimate { base, output })
 }
