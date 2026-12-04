@@ -531,7 +531,7 @@ fn reorder_component(
         }
     });
     let price_pairs = |edges: &[EquiEdge]| {
-        composite_discounts(&leaves, &ests, edges, stats, cte_plans, cx.trace.is_some())
+        price_join_pairs(&leaves, &ests, edges, stats, cte_plans, cx.trace.is_some())
     };
     let tree = match path {
         SearchPath::Binary => {
@@ -919,9 +919,8 @@ fn single_key_factor(
     None
 }
 
-/// Estimate multi-column fact-to-fact discounts, single-key FK overlap adjustments, and M:N
-/// non-unique join fanout factors.
-fn composite_discounts(
+/// Price equality keys using measured factors or an explicit model of the unknown domain.
+fn price_join_pairs(
     leaves: &[LogicalPlan],
     estimates: &[CardinalityEstimate],
     edges: &[EquiEdge],
@@ -952,6 +951,35 @@ fn composite_discounts(
                     key_domain(&leaves[j], r, cte_plans, lookup),
                 ]
             };
+            let keys: Vec<_> = keys
+                .into_iter()
+                .map(|(l, r)| (l, r, domains(l, r)))
+                .collect();
+            let limits = || [i, j].map(|leaf| input_row_limit(&leaves[leaf], stats?));
+            let tuple_size = ei.base_rows.min(ej.base_rows);
+            let uncertainty = match keys.as_slice() {
+                [(l, _, evidence)] => {
+                    let size = bare_column_key(l)
+                        .and_then(|key| domain_sizes.get(&(i, key)).copied())
+                        .unwrap_or(tuple_size);
+                    uncertain_join(ei, ej, size, *evidence, limits())
+                }
+                // Marginal caps do not give a point for the joint tuple. With an
+                // incomplete composite key, use the same prior on the tuple domain.
+                keys if keys.iter().any(|(_, _, evidence)| {
+                    evidence
+                        .iter()
+                        .any(|n| n.and_then(Estimate::point).is_none())
+                }) =>
+                {
+                    uncertain_join(ei, ej, tuple_size, [None; 2], limits())
+                }
+                _ => None,
+            };
+            if let Some(estimate) = uncertainty {
+                risks.push(((1 << i) | (1 << j), estimate));
+                return None;
+            }
             let mut ndvs = |l: &Expr, r: &Expr, values: [Option<Estimate<u64>>; 2]| {
                 let [Some(a), Some(b)] = values else {
                     return None;
@@ -961,17 +989,8 @@ fn composite_discounts(
                 }
                 Some((a.costing_value(), b.costing_value()))
             };
-            let (factor, model, fanout_key_cols) = if let [(l, r)] = keys.as_slice() {
-                let values = domains(l, r);
-                let size = bare_column_key(l)
-                    .and_then(|key| domain_sizes.get(&(i, key)).copied())
-                    .unwrap_or_else(|| ei.base_rows.min(ej.base_rows));
-                let limits = [i, j].map(|leaf| input_row_limit(&leaves[leaf], stats?));
-                if let Some(estimate) = uncertain_join(ei, ej, size, values, limits) {
-                    risks.push(((1 << i) | (1 << j), estimate));
-                    return None;
-                }
-                let (a, b) = ndvs(l, r, values)?;
+            let (factor, model, fanout_key_cols) = if let [(l, r, values)] = keys.as_slice() {
+                let (a, b) = ndvs(l, r, *values)?;
                 let (factor, model) = single_key_factor(ei, ej, a, b)?;
                 let cols = bare_column_key(l).zip(bare_column_key(r));
                 (factor, model, cols)
@@ -979,11 +998,11 @@ fn composite_discounts(
                 let mut domain = 1.;
                 let mut left_keys = HashSet::new();
                 let mut right_keys = HashSet::new();
-                for (l, r) in keys {
+                for (l, r, values) in keys {
                     if !left_keys.insert(column_key(l)?) || !right_keys.insert(column_key(r)?) {
                         return None;
                     }
-                    let (a, b) = ndvs(l, r, domains(l, r))?;
+                    let (a, b) = ndvs(l, r, values)?;
                     // A near-key often has dependent attributes. Avoid multiplying their domains.
                     if a as f64 * 2. >= ei.base_rows || b as f64 * 2. >= ej.base_rows {
                         return None;
