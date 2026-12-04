@@ -76,6 +76,14 @@ pub struct ExecutionConfig {
     pub shuffle_credentials: Vec<goose_vector::WireGrantEntry>,
 }
 
+// Overpartition each driver so skewed hash buckets can be scheduled independently.
+const HASH_PARTITIONS_PER_DRIVER: usize = 4;
+// Bound the default partition directories on very small and very large hosts.
+const MIN_DEFAULT_HASH_PARTITIONS: usize = 16;
+const MAX_DEFAULT_HASH_PARTITIONS: usize = 256;
+// Planning and adaptive join selection start with the same broadcast byte budget.
+const DEFAULT_BROADCAST_BYTES: u64 = 16 * 1024 * 1024;
+
 impl Default for ExecutionConfig {
     fn default() -> Self {
         let cpus = goose_ir::GlobalContext::current().available_parallelism();
@@ -83,12 +91,15 @@ impl Default for ExecutionConfig {
             num_drivers: cpus,
             morsel_size: 65_536,
             batch_size: 4_096,
-            hash_partitions: cpus.saturating_mul(4).next_power_of_two().clamp(16, 256),
+            hash_partitions: cpus
+                .saturating_mul(HASH_PARTITIONS_PER_DRIVER)
+                .next_power_of_two()
+                .clamp(MIN_DEFAULT_HASH_PARTITIONS, MAX_DEFAULT_HASH_PARTITIONS),
             compaction_threshold: 0.25,
             worker_inbox_limit_bytes: 2 * 1024 * 1024 * 1024,
-            broadcast_threshold_bytes: 16 * 1024 * 1024,
+            broadcast_threshold_bytes: DEFAULT_BROADCAST_BYTES,
             aqe_enabled: true,
-            aqe_broadcast_join_threshold_bytes: 16 * 1024 * 1024,
+            aqe_broadcast_join_threshold_bytes: DEFAULT_BROADCAST_BYTES,
             aqe_target_stage_bytes_per_worker: 64 * 1024 * 1024,
             aqe_skew_bucket_min_bytes: 64 * 1024 * 1024,
             aqe_skew_factor: 8,
@@ -111,7 +122,11 @@ impl ExecutionConfig {
     pub(crate) fn aggregate_partitions(&self) -> usize {
         // Exchange partition counts are independent of local accumulator tables.
         let cap = self.hash_partitions.max(1);
-        let desired = self.num_drivers.max(1).saturating_mul(4).min(cap);
+        let desired = self
+            .num_drivers
+            .max(1)
+            .saturating_mul(HASH_PARTITIONS_PER_DRIVER)
+            .min(cap);
         let power = desired.checked_next_power_of_two().unwrap_or(usize::MAX);
         if power <= cap {
             power
@@ -121,10 +136,17 @@ impl ExecutionConfig {
     }
 
     pub(crate) fn target_morsel_bytes(&self) -> usize {
+        // Reserve headroom for decoded inputs and operator state on each driver.
+        const PER_DRIVER_BUDGET_DIVISOR: usize = 8;
+        const MIN_TARGET_MORSEL_BYTES: usize = 4 * 1024 * 1024;
         const DEFAULT_TARGET_MORSEL_BYTES: usize = 32 * 1024 * 1024;
         match self.memory_limit_bytes.filter(|&l| l < usize::MAX) {
-            Some(limit) => (limit / self.num_drivers.max(1).saturating_mul(8))
-                .clamp(4 * 1024 * 1024, DEFAULT_TARGET_MORSEL_BYTES),
+            Some(limit) => (limit
+                / self
+                    .num_drivers
+                    .max(1)
+                    .saturating_mul(PER_DRIVER_BUDGET_DIVISOR))
+            .clamp(MIN_TARGET_MORSEL_BYTES, DEFAULT_TARGET_MORSEL_BYTES),
             None => DEFAULT_TARGET_MORSEL_BYTES,
         }
     }

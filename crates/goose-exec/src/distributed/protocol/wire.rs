@@ -993,8 +993,6 @@ pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     ))
 }
 
-const ERROR: u8 = 7;
-
 fn read_stage_snapshot(r: &mut BufReader<'_>) -> exn::Result<[u64; 5], DistributedError> {
     if r.remaining() == 0 {
         return Ok([0; 5]);
@@ -1080,9 +1078,52 @@ impl WireMessage {
         (self.encode(), &[])
     }
 
-    pub(crate) const CREDITED_CHUNK_TAG: u8 = 68;
-    pub(crate) const RESULT_BATCH_TAG: u8 = 76;
+    // The first byte identifies the v1 message on every transport, including direct payload writes.
+    const PUSH_SHUFFLE_ACK_TAG: u8 = 2;
+    const STAGE_RESULT_TAG: u8 = 4;
+    const CLEAR_JOB_TAG: u8 = 5;
+    const ACK_TAG: u8 = 6;
+    const ERROR_TAG: u8 = 7;
+    const SHUTDOWN_TAG: u8 = 8;
+    const PING_TAG: u8 = 9;
+    const PONG_TAG: u8 = 10;
+    const SINK_STAGE_RESULT_TAG: u8 = 19;
+    const RUN_COMPACTION_TASK_TAG: u8 = 20;
+    const COMPACTION_TASK_RESULT_TAG: u8 = 21;
+    pub(crate) const PUSH_SHUFFLE_CHUNK_TAG: u8 = 22;
+    const CANCEL_JOB_TAG: u8 = 23;
+    const OPEN_JOB_TAG: u8 = 24;
+    const TAKE_EXCHANGE_CHUNKS_TAG: u8 = 44;
+    const EXCHANGE_CHUNKS_TAG: u8 = 45;
+    const OPEN_STREAM_EXCHANGE_TAG: u8 = 46;
+    const FINISH_SHUFFLE_STREAM_TAG: u8 = 47;
+    const PUSH_SHUFFLE_BACKPRESSURE_TAG: u8 = 48;
+    const RUN_STAGE_TAG: u8 = 49;
+    const RUN_SINK_STAGE_TAG: u8 = 51;
+    const AUTHENTICATE_TAG: u8 = 53;
+    const STATIC_PROGRESS_TAG: u8 = 55;
+    const READ_STATIC_PROGRESS_TAG: u8 = 56;
+    const READ_WORKER_SLOTS_TAG: u8 = 57;
+    const WORKER_SLOTS_TAG: u8 = 58;
+    const READ_COMMITTED_CHUNK_TAG: u8 = 59;
     pub(crate) const COMMITTED_CHUNK_TAG: u8 = 60;
+    const PREPARE_PIPELINE_STAGE_TAG: u8 = 61;
+    const PIPELINE_BUSY_TAG: u8 = 62;
+    const CHARGE_SCAN_BYTES_TAG: u8 = 64;
+    const OPEN_SHUFFLE_MUX_TAG: u8 = 65;
+    const OPEN_SHUFFLE_MUX_ACK_TAG: u8 = 66;
+    const MUX_STREAM_OPEN_TAG: u8 = 67;
+    pub(crate) const CREDITED_CHUNK_TAG: u8 = 68;
+    const MUX_STREAM_FINISH_TAG: u8 = 69;
+    const MUX_STREAM_ABORT_TAG: u8 = 70;
+    const MUX_GRANT_CREDIT_TAG: u8 = 71;
+    const MUX_STREAM_FINISH_ACK_TAG: u8 = 72;
+    const MUX_STREAM_RESET_TAG: u8 = 73;
+    const MUX_PING_TAG: u8 = 74;
+    const MUX_PONG_TAG: u8 = 75;
+    pub(crate) const RESULT_BATCH_TAG: u8 = 76;
+    const RESULT_CREDIT_TAG: u8 = 77;
+    const STOP_RESULT_STREAM_TAG: u8 = 78;
 
     pub(crate) fn decode_owned(
         owner: impl AsRef<[u8]> + Send + Sync + 'static,
@@ -1122,25 +1163,25 @@ impl WireMessage {
                 tenant,
                 deadline,
             } => {
-                w.u8(61);
+                w.u8(Self::PREPARE_PIPELINE_STAGE_TAG);
                 w.u64(*job_id);
                 w.u64(*stage_id);
                 w.u8(u8::from(*reserve));
                 write_stage_tail(&mut w, None, None, *deadline, None, tenant);
             }
-            WireMessage::PipelineBusy => w.u8(62),
+            WireMessage::PipelineBusy => w.u8(Self::PIPELINE_BUSY_TAG),
             WireMessage::Authenticate { token } => {
-                w.u8(53);
+                w.u8(Self::AUTHENTICATE_TAG);
                 w.str(token.value());
             }
             Self::OpenShuffleMux => {
-                w.u8(65);
+                w.u8(Self::OPEN_SHUFFLE_MUX_TAG);
             }
             Self::OpenShuffleMuxAck => {
-                w.u8(66);
+                w.u8(Self::OPEN_SHUFFLE_MUX_ACK_TAG);
             }
             Self::MuxStreamOpen { stream, producers } => {
-                w.u8(67);
+                w.u8(Self::MUX_STREAM_OPEN_TAG);
                 stream.write(&mut w);
                 w.u16(*producers);
             }
@@ -1150,19 +1191,19 @@ impl WireMessage {
                 bucket,
                 bytes,
             } => {
-                w.u8(68);
+                w.u8(Self::CREDITED_CHUNK_TAG);
                 stream.write(&mut w);
                 w.u64(*sequence);
                 w.u16(*bucket);
                 w.bytes(bytes);
             }
             Self::MuxStreamFinish { stream, sequence } => {
-                w.u8(69);
+                w.u8(Self::MUX_STREAM_FINISH_TAG);
                 stream.write(&mut w);
                 w.u64(*sequence);
             }
             Self::MuxStreamAbort { stream } => {
-                w.u8(70);
+                w.u8(Self::MUX_STREAM_ABORT_TAG);
                 stream.write(&mut w);
             }
             Self::MuxGrantCredit {
@@ -1170,25 +1211,25 @@ impl WireMessage {
                 credit_bytes,
                 acked_seq,
             } => {
-                w.u8(71);
+                w.u8(Self::MUX_GRANT_CREDIT_TAG);
                 stream.write(&mut w);
                 w.u64(*credit_bytes);
                 w.u64(*acked_seq);
             }
             Self::MuxStreamFinishAck { stream } => {
-                w.u8(72);
+                w.u8(Self::MUX_STREAM_FINISH_ACK_TAG);
                 stream.write(&mut w);
             }
             Self::MuxStreamReset { stream, code } => {
-                w.u8(73);
+                w.u8(Self::MUX_STREAM_RESET_TAG);
                 stream.write(&mut w);
                 w.u8(code.as_u8());
             }
             Self::MuxPing => {
-                w.u8(74);
+                w.u8(Self::MUX_PING_TAG);
             }
             Self::MuxPong => {
-                w.u8(75);
+                w.u8(Self::MUX_PONG_TAG);
             }
             WireMessage::PushShuffleChunk {
                 job_id,
@@ -1196,7 +1237,7 @@ impl WireMessage {
                 bucket_id,
                 chunk_bytes,
             } => {
-                w.u8(22);
+                w.u8(Self::PUSH_SHUFFLE_CHUNK_TAG);
                 w.u64(*job_id);
                 w.u64(*exchange_id);
                 w.u16(*bucket_id);
@@ -1207,7 +1248,7 @@ impl WireMessage {
                 worker,
                 bytes,
             } => {
-                w.u8(64);
+                w.u8(Self::CHARGE_SCAN_BYTES_TAG);
                 w.u64(*job_id);
                 w.str(worker);
                 w.u64(*bytes);
@@ -1217,7 +1258,7 @@ impl WireMessage {
                 scan_credit,
                 read_limits,
             } => {
-                w.u8(24);
+                w.u8(Self::OPEN_JOB_TAG);
                 w.u64(*job_id);
                 w.write_opt(scan_credit.as_ref(), |w, (worker, endpoint)| {
                     w.str(worker);
@@ -1229,16 +1270,16 @@ impl WireMessage {
                 );
             }
             WireMessage::CancelJob { job_id } => {
-                w.u8(23);
+                w.u8(Self::CANCEL_JOB_TAG);
                 w.u64(*job_id);
             }
-            WireMessage::PushShuffleAck => w.u8(2),
+            WireMessage::PushShuffleAck => w.u8(Self::PUSH_SHUFFLE_ACK_TAG),
             WireMessage::StageResultBatch { bytes } => {
                 w.u8(Self::RESULT_BATCH_TAG);
                 w.bytes(bytes);
             }
-            WireMessage::ResultCredit => w.u8(77),
-            WireMessage::StopResultStream => w.u8(78),
+            WireMessage::ResultCredit => w.u8(Self::RESULT_CREDIT_TAG),
+            WireMessage::StopResultStream => w.u8(Self::STOP_RESULT_STREAM_TAG),
             WireMessage::RunStage {
                 stream_results,
                 job_id,
@@ -1256,7 +1297,7 @@ impl WireMessage {
                 max_scan_bytes,
                 tenant,
             } => {
-                w.u8(49);
+                w.u8(Self::RUN_STAGE_TAG);
                 w.u64(*job_id);
                 w.u64(*stage_id);
                 w.u32(*worker_id as u32);
@@ -1283,7 +1324,7 @@ impl WireMessage {
                 peak_memory_bytes,
                 bucket_stats,
             } => {
-                w.u8(4);
+                w.u8(Self::STAGE_RESULT_TAG);
                 w.bytes(batches_bytes);
                 encode_profile_node(&mut w, profile);
                 w.u64(*peak_memory_bytes);
@@ -1293,33 +1334,33 @@ impl WireMessage {
                 }
             }
             WireMessage::ReadStaticProgress { job_id } => {
-                w.u8(56);
+                w.u8(Self::READ_STATIC_PROGRESS_TAG);
                 w.u64(*job_id);
             }
             WireMessage::StaticProgress { sample } => {
-                w.u8(55);
+                w.u8(Self::STATIC_PROGRESS_TAG);
                 for value in sample {
                     w.u64(*value);
                 }
             }
             WireMessage::ClearJob { job_id } => {
-                w.u8(5);
+                w.u8(Self::CLEAR_JOB_TAG);
                 w.u64(*job_id);
             }
-            WireMessage::Ack => w.u8(6),
+            WireMessage::Ack => w.u8(Self::ACK_TAG),
             WireMessage::Error { code, message } => {
-                w.u8(ERROR);
+                w.u8(Self::ERROR_TAG);
                 w.u8(code.as_u8());
                 w.str(message);
             }
-            WireMessage::Shutdown => w.u8(8),
+            WireMessage::Shutdown => w.u8(Self::SHUTDOWN_TAG),
             WireMessage::ReadCommittedChunk {
                 job,
                 attempt,
                 bucket,
                 seq,
             } => {
-                w.u8(59);
+                w.u8(Self::READ_COMMITTED_CHUNK_TAG);
                 w.u64(*job);
                 w.u64(*attempt);
                 w.u16(*bucket);
@@ -1330,14 +1371,14 @@ impl WireMessage {
                 w.bytes(bytes);
             }
             WireMessage::ReadWorkerSlots { after } => {
-                w.u8(57);
+                w.u8(Self::READ_WORKER_SLOTS_TAG);
                 w.u64(*after);
             }
             WireMessage::WorkerSlots {
                 instance_id,
                 snapshot,
             } => {
-                w.u8(58);
+                w.u8(Self::WORKER_SLOTS_TAG);
                 w.u64(*instance_id);
                 w.u64(snapshot.elapsed_ns);
                 w.u32(snapshot.capacity as u32);
@@ -1369,7 +1410,7 @@ impl WireMessage {
                 }
             }
             WireMessage::Ping { version } => {
-                w.u8(9);
+                w.u8(Self::PING_TAG);
                 w.u32(*version);
             }
             WireMessage::Pong {
@@ -1378,7 +1419,7 @@ impl WireMessage {
                 slot_capacity,
                 active_tasks,
             } => {
-                w.u8(10);
+                w.u8(Self::PONG_TAG);
                 w.u32(PROTOCOL_VERSION);
                 w.u64(*instance_id);
                 w.u32(*cpu_cores);
@@ -1402,7 +1443,7 @@ impl WireMessage {
                 max_scan_bytes,
                 tenant,
             } => {
-                w.u8(51);
+                w.u8(Self::RUN_SINK_STAGE_TAG);
                 w.u64(*job_id);
                 w.u64(*stage_id);
                 w.u32(*worker_id as u32);
@@ -1428,7 +1469,7 @@ impl WireMessage {
                 profile,
                 peak_memory_bytes,
             } => {
-                w.u8(19);
+                w.u8(Self::SINK_STAGE_RESULT_TAG);
                 w.bytes(outcomes_json);
                 encode_profile_node(&mut w, profile);
                 w.u64(*peak_memory_bytes);
@@ -1437,24 +1478,24 @@ impl WireMessage {
                 }
             }
             WireMessage::RunCompactionTask { job_id, task_json } => {
-                w.u8(20);
+                w.u8(Self::RUN_COMPACTION_TASK_TAG);
                 w.u64(*job_id);
                 w.bytes(task_json);
             }
             WireMessage::CompactionTaskResult { outcome_json } => {
-                w.u8(21);
+                w.u8(Self::COMPACTION_TASK_RESULT_TAG);
                 w.bytes(outcome_json);
             }
             WireMessage::TakeExchangeChunks {
                 job_id,
                 exchange_id,
             } => {
-                w.u8(44);
+                w.u8(Self::TAKE_EXCHANGE_CHUNKS_TAG);
                 w.u64(*job_id);
                 w.u64(*exchange_id);
             }
             WireMessage::ExchangeChunks { chunks } => {
-                w.u8(45);
+                w.u8(Self::EXCHANGE_CHUNKS_TAG);
                 w.write_slice(chunks, |w, (bid, data)| {
                     w.u16(*bid);
                     w.bytes(data);
@@ -1466,7 +1507,7 @@ impl WireMessage {
                 expected_producers,
                 credit_window_bytes,
             } => {
-                w.u8(46);
+                w.u8(Self::OPEN_STREAM_EXCHANGE_TAG);
                 w.u64(*job_id);
                 w.u64(*exchange_id);
                 w.u16(*expected_producers);
@@ -1477,13 +1518,13 @@ impl WireMessage {
                 exchange_id,
                 producer_id,
             } => {
-                w.u8(47);
+                w.u8(Self::FINISH_SHUFFLE_STREAM_TAG);
                 w.u64(*job_id);
                 w.u64(*exchange_id);
                 w.u16(*producer_id);
             }
             WireMessage::PushShuffleBackpressure { retry_micros } => {
-                w.u8(48);
+                w.u8(Self::PUSH_SHUFFLE_BACKPRESSURE_TAG);
                 w.u32(*retry_micros);
             }
         }
@@ -1493,60 +1534,60 @@ impl WireMessage {
     pub fn decode(data: &[u8]) -> exn::Result<Self, DistributedError> {
         let mut r = BufReader::new(data);
         let message = match r.u8()? {
-            65 => Ok(Self::OpenShuffleMux),
-            66 => Ok(Self::OpenShuffleMuxAck),
-            67 => Ok(Self::MuxStreamOpen {
+            Self::OPEN_SHUFFLE_MUX_TAG => Ok(Self::OpenShuffleMux),
+            Self::OPEN_SHUFFLE_MUX_ACK_TAG => Ok(Self::OpenShuffleMuxAck),
+            Self::MUX_STREAM_OPEN_TAG => Ok(Self::MuxStreamOpen {
                 stream: ShuffleStreamId::read(&mut r)?,
                 producers: r.u16()?,
             }),
-            68 => Ok(Self::MuxShuffleChunk {
+            Self::CREDITED_CHUNK_TAG => Ok(Self::MuxShuffleChunk {
                 stream: ShuffleStreamId::read(&mut r)?,
                 sequence: r.u64()?,
                 bucket: r.u16()?,
                 bytes: r.bytes()?,
             }),
-            69 => Ok(Self::MuxStreamFinish {
+            Self::MUX_STREAM_FINISH_TAG => Ok(Self::MuxStreamFinish {
                 stream: ShuffleStreamId::read(&mut r)?,
                 sequence: r.u64()?,
             }),
-            70 => Ok(Self::MuxStreamAbort {
+            Self::MUX_STREAM_ABORT_TAG => Ok(Self::MuxStreamAbort {
                 stream: ShuffleStreamId::read(&mut r)?,
             }),
-            71 => Ok(Self::MuxGrantCredit {
+            Self::MUX_GRANT_CREDIT_TAG => Ok(Self::MuxGrantCredit {
                 stream: ShuffleStreamId::read(&mut r)?,
                 credit_bytes: r.u64()?,
                 acked_seq: r.u64()?,
             }),
-            72 => Ok(Self::MuxStreamFinishAck {
+            Self::MUX_STREAM_FINISH_ACK_TAG => Ok(Self::MuxStreamFinishAck {
                 stream: ShuffleStreamId::read(&mut r)?,
             }),
-            73 => Ok(Self::MuxStreamReset {
+            Self::MUX_STREAM_RESET_TAG => Ok(Self::MuxStreamReset {
                 stream: ShuffleStreamId::read(&mut r)?,
                 code: ErrorCode::from_u8(r.u8()?).ok_or_else(|| {
                     DistributedError::data_corruption("Unknown shuffle reset code")
                 })?,
             }),
-            74 => Ok(Self::MuxPing),
-            75 => Ok(Self::MuxPong),
-            22 => Ok(WireMessage::PushShuffleChunk {
+            Self::MUX_PING_TAG => Ok(Self::MuxPing),
+            Self::MUX_PONG_TAG => Ok(Self::MuxPong),
+            Self::PUSH_SHUFFLE_CHUNK_TAG => Ok(WireMessage::PushShuffleChunk {
                 job_id: r.u64()?,
                 exchange_id: r.u64()?,
                 bucket_id: r.u16()?,
                 chunk_bytes: r.bytes()?,
             }),
-            24 => Ok(WireMessage::OpenJob {
+            Self::OPEN_JOB_TAG => Ok(WireMessage::OpenJob {
                 job_id: r.u64()?,
                 scan_credit: r.read_opt(|r| Ok((r.str()?, read_credit_endpoint(r)?)))?,
                 read_limits: r.read_opt(read_limits)?.unwrap_or_default(),
             }),
-            23 => Ok(WireMessage::CancelJob { job_id: r.u64()? }),
-            2 => Ok(WireMessage::PushShuffleAck),
+            Self::CANCEL_JOB_TAG => Ok(WireMessage::CancelJob { job_id: r.u64()? }),
+            Self::PUSH_SHUFFLE_ACK_TAG => Ok(WireMessage::PushShuffleAck),
             Self::RESULT_BATCH_TAG => Ok(Self::StageResultBatch {
                 bytes: r.bytes()?.into(),
             }),
-            77 => Ok(Self::ResultCredit),
-            78 => Ok(Self::StopResultStream),
-            49 => {
+            Self::RESULT_CREDIT_TAG => Ok(Self::ResultCredit),
+            Self::STOP_RESULT_STREAM_TAG => Ok(Self::StopResultStream),
+            Self::RUN_STAGE_TAG => {
                 let job_id = r.u64()?;
                 let stage_id = r.u64()?;
                 let worker_id = r.u32()? as usize;
@@ -1587,25 +1628,27 @@ impl WireMessage {
                     tenant: tail.tenant,
                 })
             }
-            64 => Ok(WireMessage::ChargeScanBytes {
+            Self::CHARGE_SCAN_BYTES_TAG => Ok(WireMessage::ChargeScanBytes {
                 job_id: r.u64()?,
                 worker: r.str()?,
                 bytes: r.u64()?,
             }),
-            4 => Ok(WireMessage::StageResult {
+            Self::STAGE_RESULT_TAG => Ok(WireMessage::StageResult {
                 batches_bytes: r.bytes()?,
                 profile: decode_profile_node(&mut r)?,
                 peak_memory_bytes: r.u64()?,
                 bucket_stats: read_bucket_stats(&mut r)?,
                 progress: read_stage_snapshot(&mut r)?,
             }),
-            56 => Ok(WireMessage::ReadStaticProgress { job_id: r.u64()? }),
-            55 => Ok(WireMessage::StaticProgress {
+            Self::READ_STATIC_PROGRESS_TAG => {
+                Ok(WireMessage::ReadStaticProgress { job_id: r.u64()? })
+            }
+            Self::STATIC_PROGRESS_TAG => Ok(WireMessage::StaticProgress {
                 sample: [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?],
             }),
-            5 => Ok(WireMessage::ClearJob { job_id: r.u64()? }),
-            6 => Ok(WireMessage::Ack),
-            ERROR => {
+            Self::CLEAR_JOB_TAG => Ok(WireMessage::ClearJob { job_id: r.u64()? }),
+            Self::ACK_TAG => Ok(WireMessage::Ack),
+            Self::ERROR_TAG => {
                 let code = ErrorCode::from_u8(r.u8()?).ok_or_else(|| {
                     DistributedError::data_corruption("Unknown wire ErrorCode tag")
                 })?;
@@ -1614,8 +1657,8 @@ impl WireMessage {
                     message: r.str()?,
                 })
             }
-            8 => Ok(WireMessage::Shutdown),
-            61 => {
+            Self::SHUTDOWN_TAG => Ok(WireMessage::Shutdown),
+            Self::PREPARE_PIPELINE_STAGE_TAG => {
                 let job_id = r.u64()?;
                 let stage_id = r.u64()?;
                 let reserve = r.u8()? != 0;
@@ -1628,8 +1671,8 @@ impl WireMessage {
                     deadline: tail.deadline,
                 })
             }
-            62 => Ok(WireMessage::PipelineBusy),
-            59 => Ok(WireMessage::ReadCommittedChunk {
+            Self::PIPELINE_BUSY_TAG => Ok(WireMessage::PipelineBusy),
+            Self::READ_COMMITTED_CHUNK_TAG => Ok(WireMessage::ReadCommittedChunk {
                 job: r.u64()?,
                 attempt: r.u64()?,
                 bucket: r.u16()?,
@@ -1638,8 +1681,8 @@ impl WireMessage {
             Self::COMMITTED_CHUNK_TAG => Ok(WireMessage::CommittedChunk {
                 bytes: r.bytes()?.into(),
             }),
-            57 => Ok(WireMessage::ReadWorkerSlots { after: r.u64()? }),
-            58 => {
+            Self::READ_WORKER_SLOTS_TAG => Ok(WireMessage::ReadWorkerSlots { after: r.u64()? }),
+            Self::WORKER_SLOTS_TAG => {
                 use crate::distributed::slots::SlotEvent;
                 use crate::distributed::slots::SlotSnapshot;
                 let instance_id = r.u64()?;
@@ -1701,10 +1744,10 @@ impl WireMessage {
                     },
                 })
             }
-            9 => Ok(WireMessage::Ping {
+            Self::PING_TAG => Ok(WireMessage::Ping {
                 version: if r.remaining() == 0 { 0 } else { r.u32()? },
             }),
-            10 => {
+            Self::PONG_TAG => {
                 let version = if r.remaining() >= 20 { r.u32()? } else { 0 };
                 if version != PROTOCOL_VERSION {
                     return Err(incompatible_version(version).into());
@@ -1740,7 +1783,7 @@ impl WireMessage {
             | 40..=43 => Err(exn::Exn::new(DistributedError::data_corruption(
                 "Distributed wire protocol changed; use matching worker and coordinator versions",
             ))),
-            51 => {
+            Self::RUN_SINK_STAGE_TAG => {
                 let job_id = r.u64()?;
                 let stage_id = r.u64()?;
                 let worker_id = r.u32()? as usize;
@@ -1770,41 +1813,41 @@ impl WireMessage {
                     tenant: tail.tenant,
                 })
             }
-            53 => Ok(WireMessage::Authenticate {
+            Self::AUTHENTICATE_TAG => Ok(WireMessage::Authenticate {
                 token: crate::distributed::transport::RpcAuthToken::new(r.str()?),
             }),
-            19 => Ok(WireMessage::SinkStageResult {
+            Self::SINK_STAGE_RESULT_TAG => Ok(WireMessage::SinkStageResult {
                 outcomes_json: r.bytes()?,
                 profile: decode_profile_node(&mut r)?,
                 peak_memory_bytes: r.u64()?,
                 progress: read_stage_snapshot(&mut r)?,
             }),
-            20 => Ok(WireMessage::RunCompactionTask {
+            Self::RUN_COMPACTION_TASK_TAG => Ok(WireMessage::RunCompactionTask {
                 job_id: r.u64()?,
                 task_json: r.bytes()?,
             }),
-            21 => Ok(WireMessage::CompactionTaskResult {
+            Self::COMPACTION_TASK_RESULT_TAG => Ok(WireMessage::CompactionTaskResult {
                 outcome_json: r.bytes()?,
             }),
-            44 => Ok(WireMessage::TakeExchangeChunks {
+            Self::TAKE_EXCHANGE_CHUNKS_TAG => Ok(WireMessage::TakeExchangeChunks {
                 job_id: r.u64()?,
                 exchange_id: r.u64()?,
             }),
-            45 => Ok(WireMessage::ExchangeChunks {
+            Self::EXCHANGE_CHUNKS_TAG => Ok(WireMessage::ExchangeChunks {
                 chunks: r.read_vec(|r| Ok((r.u16()?, r.bytes()?)))?,
             }),
-            46 => Ok(WireMessage::OpenStreamExchange {
+            Self::OPEN_STREAM_EXCHANGE_TAG => Ok(WireMessage::OpenStreamExchange {
                 job_id: r.u64()?,
                 exchange_id: r.u64()?,
                 expected_producers: r.u16()?,
                 credit_window_bytes: r.u64()?,
             }),
-            47 => Ok(WireMessage::FinishShuffleStream {
+            Self::FINISH_SHUFFLE_STREAM_TAG => Ok(WireMessage::FinishShuffleStream {
                 job_id: r.u64()?,
                 exchange_id: r.u64()?,
                 producer_id: r.u16()?,
             }),
-            48 => Ok(WireMessage::PushShuffleBackpressure {
+            Self::PUSH_SHUFFLE_BACKPRESSURE_TAG => Ok(WireMessage::PushShuffleBackpressure {
                 retry_micros: r.u32()?,
             }),
             t => Err(exn::Exn::new(DistributedError::data_corruption(format!(
