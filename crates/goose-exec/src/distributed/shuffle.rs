@@ -532,9 +532,14 @@ impl DriverShuffleWriter<'_> {
                 let hashes = &mut scratch[..rows];
                 for (index, column) in batch.columns.iter().enumerate() {
                     if rows == batch.num_rows {
-                        goose_vector::hash_vector(column, hashes, index != 0);
+                        goose_vector::hash_key_column(column, hashes, index, batch.columns.len());
                     } else {
-                        goose_vector::hash_vector(&column.slice(start, rows), hashes, index != 0);
+                        goose_vector::hash_key_column(
+                            &column.slice(start, rows),
+                            hashes,
+                            index,
+                            batch.columns.len(),
+                        );
                     }
                 }
                 let sum = hashes.iter().copied().fold(0u64, u64::wrapping_add);

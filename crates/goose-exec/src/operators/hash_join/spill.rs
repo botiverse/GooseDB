@@ -28,7 +28,6 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::Schema;
-use goose_vector::hash_vector;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::RuntimeFilter;
@@ -290,7 +289,7 @@ fn partition_batch_by_exprs(
     }
     hash_buf.resize(n, 0);
     for (ki, kv) in key_vecs.iter().enumerate() {
-        hash_vector(kv, hash_buf, ki > 0);
+        goose_vector::hash_key_column(kv, hash_buf, ki, key_vecs.len());
     }
     let seed_mix = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut buckets: Vec<Vec<u32>> = (0..parts).map(|_| Vec::new()).collect();

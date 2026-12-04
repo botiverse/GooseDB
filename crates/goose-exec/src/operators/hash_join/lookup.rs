@@ -18,7 +18,6 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 use goose_ir::DataType;
-use goose_vector::hash_vector;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -466,7 +465,7 @@ fn hash_wide(v: u128) -> u64 {
 
 fn hashed(keys: &[FlatVector], start: usize, out: &mut [u64]) {
     for (i, v) in keys.iter().enumerate() {
-        hash_vector(&Vector::Flat(v.slice(start, out.len())), out, i > 0);
+        goose_vector::hash_key_column(&Vector::Flat(v.slice(start, out.len())), out, i, keys.len());
     }
 }
 

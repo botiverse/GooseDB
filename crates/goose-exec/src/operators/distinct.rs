@@ -17,7 +17,6 @@ use std::sync::Arc;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
 use goose_ir::SetOp;
-use goose_vector::hash_vector;
 use goose_vector::RowVector;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
@@ -102,11 +101,12 @@ impl SetOperation<'_> {
                 scratch.try_resize(slice.decoded_bytes().saturating_add(n.saturating_mul(24)))?;
                 let mut dense = slice.compact();
                 let mut hashes = vec![0; dense.num_rows];
+                let width = dense.columns.len();
                 for (i, col) in dense.columns.iter_mut().enumerate() {
                     if matches!(col.as_ref(), Vector::Dictionary(_)) {
                         *col = Arc::new(Vector::Flat(col.to_flat()));
                     }
-                    hash_vector(col, &mut hashes, i != 0);
+                    goose_vector::hash_key_column(col, &mut hashes, i, width);
                 }
                 visit(&dense, &hashes)?;
             }

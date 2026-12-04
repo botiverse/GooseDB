@@ -795,7 +795,7 @@ impl<'a> WindowPartitionWriters<'a> {
             let vector = eval_expr(key, batch)?;
             let key_bytes = vector_bytes(&vector, &mut input_allocations(batch));
             scratch.try_grow(key_bytes)?;
-            hash_vector(&vector, &mut hashes, index != 0);
+            goose_vector::hash_key_column(&vector, &mut hashes, index, keys.len());
             drop(vector);
             scratch.shrink(key_bytes);
         }

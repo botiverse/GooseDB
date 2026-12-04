@@ -112,6 +112,7 @@ pub use kernels::eval_string_length;
 pub use kernels::eval_string_upper_lower;
 pub use kernels::eval_unary_neg;
 pub use kernels::eval_unary_not;
+pub use kernels::hash_key_column;
 pub use kernels::hash_vector;
 pub use kernels::select_boolean;
 pub use kernels::try_cast_vector;
@@ -222,6 +223,48 @@ mod tests {
             kernels::hash_vector(&Vector::Flat(dict.to_flat()), &mut reference, combine);
             kernels::hash_vector(&dict, &mut actual, combine);
             assert_eq!(actual, reference);
+            let mut flat_pair = [17; 6];
+            let mut dictionary_pair = flat_pair;
+            let index = usize::from(combine);
+            kernels::hash_key_column(&Vector::Flat(dict.to_flat()), &mut flat_pair, index, 2);
+            kernels::hash_key_column(&dict, &mut dictionary_pair, index, 2);
+            assert_eq!(dictionary_pair, flat_pair);
+        }
+    }
+
+    #[test]
+    fn paired_integer_keys_hash_the_concatenated_words_across_encodings() {
+        let first = Vector::Constant(ConstantVector {
+            value: ScalarValue::Int32(-3),
+            len: 3,
+        });
+        let ints = Vector::from_scalars(
+            &DataType::Int64,
+            &[ScalarValue::Int64(7), ScalarValue::Int64(-8)],
+        )
+        .unwrap();
+        let second = Vector::Dictionary(DictionaryVector {
+            values: Arc::new(ints),
+            indices: AlignedBuffer::from_slice(&[1, 0, 1]),
+            nulls: None,
+        });
+        let expected = [-8_i64, 7, -8].map(|n| {
+            let mut bytes = [0_u8; 16];
+            bytes[..8].copy_from_slice(&(-3_i64).to_le_bytes());
+            bytes[8..].copy_from_slice(&n.to_le_bytes());
+            goose_ir::hash::hash_bytes(&bytes)
+        });
+        for (left, right) in [
+            (first.clone(), second.clone()),
+            (
+                Vector::Flat(first.to_flat()),
+                Vector::Flat(second.to_flat()),
+            ),
+        ] {
+            let mut hashes = [0; 3];
+            hash_key_column(&left, &mut hashes, 0, 2);
+            hash_key_column(&right, &mut hashes, 1, 2);
+            assert_eq!(hashes, expected);
         }
     }
 

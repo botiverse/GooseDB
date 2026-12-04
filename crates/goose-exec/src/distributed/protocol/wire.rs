@@ -984,9 +984,9 @@ fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedE
 /// Current worker RPC envelope version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Exchange keys use XXH3-64 over canonical key bytes and high-bit Bloom probes.
+/// Exchange keys use XXH3-64, including one 16-byte digest for a pair of key words.
 /// A peer must agree before reporting itself ready or admitting the job.
-const EXCHANGE_HASH_CONTRACT: u32 = u32::from_le_bytes(*b"X3H1");
+const EXCHANGE_HASH_CONTRACT: u32 = u32::from_le_bytes(*b"X3P1");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

@@ -35,15 +35,54 @@ fn combine_hash(prefix: u64, next: u64) -> u64 {
 
 /// Vectorized XXH3 over canonical key bytes for scalar and vector encodings.
 pub fn hash_vector(vec: &Vector, hashes: &mut [u64], combine: bool) {
+    fill_hashes::<false>(vec, hashes, combine);
+}
+
+/// Feed one column of a known-width key in order, reusing the row hash buffer.
+/// For two columns the first pass stores canonical words. The second hashes both
+/// words together, so two integer keys cost one XXH3 over exactly 16 bytes.
+/// Fixed-width values use their normalized bits. Variable-width components use
+/// their content digest, preserving field boundaries and bounding scratch space.
+pub fn hash_key_column(vec: &Vector, hashes: &mut [u64], index: usize, width: usize) {
+    assert!(index < width);
+    if width == 2 {
+        fill_hashes::<true>(vec, hashes, index != 0);
+    } else {
+        hash_vector(vec, hashes, index != 0);
+    }
+}
+
+#[inline]
+fn integer_word<const PAIR: bool>(bits: u64) -> u64 {
+    if PAIR {
+        bits
+    } else {
+        hash_u64(bits)
+    }
+}
+
+#[inline]
+fn extend<const PAIR: bool>(first: u64, next: u64) -> u64 {
+    if PAIR {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&first.to_le_bytes());
+        bytes[8..].copy_from_slice(&next.to_le_bytes());
+        hash_bytes(&bytes)
+    } else {
+        combine_hash(first, next)
+    }
+}
+
+fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool) {
     assert_eq!(vec.len(), hashes.len());
     let flat_holder;
     let flat = match vec {
         Vector::Flat(f) => f,
         Vector::Constant(c) => {
-            let h = hash_scalar(&c.value);
+            let h = hash_scalar::<PAIR>(&c.value);
             if combine {
                 for dst in hashes.iter_mut() {
-                    *dst = combine_hash(*dst, h);
+                    *dst = extend::<PAIR>(*dst, h);
                 }
             } else {
                 hashes.fill(h);
@@ -55,14 +94,14 @@ pub fn hash_vector(vec: &Vector, hashes: &mut [u64], combine: bool) {
                 && matches!(dict.values.as_ref(), Vector::Flat(_)) =>
         {
             let mut values = vec![0; dict.values.len()];
-            hash_vector(&dict.values, &mut values, false);
+            fill_hashes::<PAIR>(&dict.values, &mut values, false);
             for (row, (dst, &index)) in hashes.iter_mut().zip(dict.indices.as_slice()).enumerate() {
                 let h = if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
                     NULL_HASH
                 } else {
                     values[index as usize]
                 };
-                *dst = if combine { combine_hash(*dst, h) } else { h };
+                *dst = if combine { extend::<PAIR>(*dst, h) } else { h };
             }
             return;
         }
@@ -83,7 +122,7 @@ pub fn hash_vector(vec: &Vector, hashes: &mut [u64], combine: bool) {
                 }
                 (None, true) => {
                     for (dst, item) in hashes.iter_mut().zip(slice.iter()) {
-                        *dst = combine_hash(*dst, $hash_item(item));
+                        *dst = extend::<PAIR>(*dst, $hash_item(item));
                     }
                 }
                 (Some(n), false) => {
@@ -102,7 +141,7 @@ pub fn hash_vector(vec: &Vector, hashes: &mut [u64], combine: bool) {
                         } else {
                             NULL_HASH
                         };
-                        *dst = combine_hash(*dst, h);
+                        *dst = extend::<PAIR>(*dst, h);
                     }
                 }
             }
@@ -115,47 +154,55 @@ pub fn hash_vector(vec: &Vector, hashes: &mut [u64], combine: bool) {
                 let h = if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
                     NULL_HASH
                 } else {
-                    hash_u64(u64::from(values.is_set(i)) ^ BOOLEAN_HASH_DOMAIN)
+                    integer_word::<PAIR>(u64::from(values.is_set(i)) ^ BOOLEAN_HASH_DOMAIN)
                 };
-                *dst = if combine { combine_hash(*dst, h) } else { h };
+                *dst = if combine { extend::<PAIR>(*dst, h) } else { h };
             }
         }
         FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &i32| hash_u64(
+            hash_slice_items!(values.as_slice(), nulls, |&val: &i32| integer_word::<PAIR>(
                 val as i64 as u64
             ));
         }
         FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &i64| hash_u64(val as u64));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &i64| integer_word::<PAIR>(
+                val as u64
+            ));
         }
         FlatVector::Int8 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &i8| hash_u64(val as u64));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &i8| integer_word::<PAIR>(
+                val as u64
+            ));
         }
         FlatVector::Int16 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &i16| hash_u64(val as u64));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &i16| integer_word::<PAIR>(
+                val as u64
+            ));
         }
         FlatVector::UInt8 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &u8| hash_u64(u64::from(
-                val
-            )));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &u8| integer_word::<PAIR>(
+                u64::from(val)
+            ));
         }
         FlatVector::UInt16 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &u16| hash_u64(u64::from(
-                val
-            )));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &u16| integer_word::<PAIR>(
+                u64::from(val)
+            ));
         }
         FlatVector::UInt32 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &u32| hash_u64(u64::from(
-                val
-            )));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &u32| integer_word::<PAIR>(
+                u64::from(val)
+            ));
         }
         FlatVector::UInt64 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &u64| hash_u64(val));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &u64| integer_word::<PAIR>(
+                val
+            ));
         }
         FlatVector::Float32 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &f32| hash_u64(u64::from(
-                canonical_f32_bits(val)
-            )));
+            hash_slice_items!(values.as_slice(), nulls, |&val: &f32| integer_word::<PAIR>(
+                u64::from(canonical_f32_bits(val))
+            ));
         }
         FlatVector::Decimal128 {
             values,
@@ -163,12 +210,14 @@ pub fn hash_vector(vec: &Vector, hashes: &mut [u64], combine: bool) {
             scale,
             ..
         } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &i128| hash_u64(
-                decimal_hash_bits(val, *scale)
-            ));
+            hash_slice_items!(
+                values.as_slice(),
+                nulls,
+                |&val: &i128| integer_word::<PAIR>(decimal_hash_bits(val, *scale))
+            );
         }
         FlatVector::Float64 { values, nulls } => {
-            hash_slice_items!(values.as_slice(), nulls, |&val: &f64| hash_u64(
+            hash_slice_items!(values.as_slice(), nulls, |&val: &f64| integer_word::<PAIR>(
                 canonical_f64_bits(val)
             ));
         }
@@ -215,21 +264,21 @@ fn decimal_hash_bits(v: i128, s: i8) -> u64 {
     combine_hash(v as u64, combine_hash((v >> 64) as u64, s as u64))
 }
 
-fn hash_scalar(v: &ScalarValue) -> u64 {
+fn hash_scalar<const PAIR: bool>(v: &ScalarValue) -> u64 {
     match v {
         ScalarValue::Null(_) => NULL_HASH,
-        ScalarValue::Boolean(b) => hash_u64(u64::from(*b) ^ BOOLEAN_HASH_DOMAIN),
-        ScalarValue::Int32(x) | ScalarValue::Date32(x) => hash_u64(*x as i64 as u64),
-        ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => hash_u64(*x as u64),
-        ScalarValue::Int8(x) => hash_u64(*x as u64),
-        ScalarValue::Int16(x) => hash_u64(*x as u64),
-        ScalarValue::UInt8(x) => hash_u64(u64::from(*x)),
-        ScalarValue::UInt16(x) => hash_u64(u64::from(*x)),
-        ScalarValue::UInt32(x) => hash_u64(u64::from(*x)),
-        ScalarValue::UInt64(x) => hash_u64(*x),
-        ScalarValue::Float32(x) => hash_u64(u64::from(canonical_f32_bits(*x))),
-        ScalarValue::Decimal128(v, _, s) => hash_u64(decimal_hash_bits(*v, *s)),
-        ScalarValue::Float64(x) => hash_u64(canonical_f64_bits(*x)),
+        ScalarValue::Boolean(b) => integer_word::<PAIR>(u64::from(*b) ^ BOOLEAN_HASH_DOMAIN),
+        ScalarValue::Int32(x) | ScalarValue::Date32(x) => integer_word::<PAIR>(*x as i64 as u64),
+        ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => integer_word::<PAIR>(*x as u64),
+        ScalarValue::Int8(x) => integer_word::<PAIR>(*x as u64),
+        ScalarValue::Int16(x) => integer_word::<PAIR>(*x as u64),
+        ScalarValue::UInt8(x) => integer_word::<PAIR>(u64::from(*x)),
+        ScalarValue::UInt16(x) => integer_word::<PAIR>(u64::from(*x)),
+        ScalarValue::UInt32(x) => integer_word::<PAIR>(u64::from(*x)),
+        ScalarValue::UInt64(x) => integer_word::<PAIR>(*x),
+        ScalarValue::Float32(x) => integer_word::<PAIR>(u64::from(canonical_f32_bits(*x))),
+        ScalarValue::Decimal128(v, _, s) => integer_word::<PAIR>(decimal_hash_bits(*v, *s)),
+        ScalarValue::Float64(x) => integer_word::<PAIR>(canonical_f64_bits(*x)),
         ScalarValue::Utf8(s) => hash_bytes(s.as_bytes()),
         ScalarValue::Binary(b) => hash_bytes(b),
         ScalarValue::Variant(v) => hash_value(v.as_ref()),

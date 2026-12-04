@@ -30,7 +30,6 @@ use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::hash_vector;
 use goose_vector::RowVector;
 use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
@@ -81,7 +80,7 @@ fn partition_batch_by_leading_keys(
     let n = batch.num_rows;
     hash_buf.resize(n, 0);
     for (ki, col) in batch.columns[..num_keys].iter().enumerate() {
-        hash_vector(col, hash_buf, ki > 0);
+        goose_vector::hash_key_column(col, hash_buf, ki, num_keys);
     }
     let seed_mix = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut buckets: Vec<Vec<u32>> = (0..parts).map(|_| Vec::new()).collect();
@@ -705,7 +704,7 @@ impl DistinctAggregation<'_> {
                 .collect::<Result<Vec<_>, _>>()?;
             let mut hash = vec![0; batch.num_rows];
             for (i, key) in keys.iter().enumerate() {
-                hash_vector(key, &mut hash, i > 0);
+                goose_vector::hash_key_column(key, &mut hash, i, keys.len());
             }
             let mut rows = vec![Vec::new(); fan];
             for (r, h) in hash.into_iter().enumerate() {
