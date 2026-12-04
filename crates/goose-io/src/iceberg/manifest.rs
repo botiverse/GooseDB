@@ -49,8 +49,8 @@ pub struct ManifestListEntry {
     pub added_files_count: i32,
     pub existing_files_count: i32,
     pub deleted_files_count: i32,
-    pub added_rows_count: i64,
-    pub existing_rows_count: i64,
+    pub added_rows_count: Option<i64>,
+    pub existing_rows_count: Option<i64>,
     pub deleted_rows_count: i64,
     /// Per-partition-field lower/upper bounds for manifest pruning (`field-id: 507`).
     pub partitions: Option<Vec<PartitionFieldSummary>>,
@@ -429,11 +429,15 @@ pub fn write_manifest_list_to_bytes(
             ),
             (
                 "added_rows_count".into(),
-                AvroValue::Long(e.added_rows_count),
+                AvroValue::Long(e.added_rows_count.ok_or_else(|| {
+                    IoError::data_corruption("Missing added_rows_count in output manifest list")
+                })?),
             ),
             (
                 "existing_rows_count".into(),
-                AvroValue::Long(e.existing_rows_count),
+                AvroValue::Long(e.existing_rows_count.ok_or_else(|| {
+                    IoError::data_corruption("Missing existing_rows_count in output manifest list")
+                })?),
             ),
             (
                 "deleted_rows_count".into(),
@@ -525,8 +529,8 @@ fn parse_manifest_list_reader<R: std::io::Read>(
             added_files_count: get_i32(&map, "added_files_count").unwrap_or(0),
             existing_files_count: get_i32(&map, "existing_files_count").unwrap_or(0),
             deleted_files_count: get_i32(&map, "deleted_files_count").unwrap_or(0),
-            added_rows_count: get_i64(&map, "added_rows_count").unwrap_or(0),
-            existing_rows_count: get_i64(&map, "existing_rows_count").unwrap_or(0),
+            added_rows_count: get_i64(&map, "added_rows_count").filter(|&n| n >= 0),
+            existing_rows_count: get_i64(&map, "existing_rows_count").filter(|&n| n >= 0),
             deleted_rows_count: get_i64(&map, "deleted_rows_count").unwrap_or(0),
             partitions,
             first_row_id: get_i64(&map, "first_row_id"),
@@ -1204,6 +1208,36 @@ fn get_i64(map: &HashMap<&str, &AvroValue>, key: &str) -> Option<i64> {
 #[cfg(test)]
 mod lineage_tests {
     use super::*;
+    #[test]
+    fn optional_v1_manifest_list_counts_distinguish_zero_from_missing() {
+        let schema = AvroSchema::parse_str(r#"{"name":"legacy","type":"record","fields":[{"name":"manifest_path","type":"string"},{"name":"added_rows_count","type":["null","long"]}]}"#).unwrap();
+        let mut writer = AvroWriter::new(&schema, Vec::new()).unwrap();
+        for count in [None, Some(0_i64), Some(12)] {
+            writer
+                .append_value(AvroValue::Record(vec![
+                    (
+                        "manifest_path".into(),
+                        AvroValue::String("legacy.avro".into()),
+                    ),
+                    ("added_rows_count".into(), avro_opt(count, AvroValue::Long)),
+                ]))
+                .unwrap();
+        }
+        let entries = parse_manifest_list_reader(
+            std::io::Cursor::new(writer.into_inner().unwrap()),
+            "v1 fixture",
+        )
+        .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|m| m.added_rows_count)
+                .collect::<Vec<_>>(),
+            [None, Some(0), Some(12)]
+        );
+        assert!(entries.iter().all(|m| m.existing_rows_count.is_none()));
+    }
+
     #[test]
     fn inherited_ids_include_deleted_predecessors_and_skip_already_assigned_files() {
         let data = DataFileEntry {

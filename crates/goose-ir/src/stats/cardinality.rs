@@ -341,13 +341,25 @@ pub fn estimate_cardinality_with_ctes<'a>(
     ctes: &HashMap<u64, CardinalityEstimate>,
     cte_plan: impl Fn(u64) -> Option<&'a LogicalPlan>,
 ) -> CardinalityEstimate {
-    estimate_with_evidence(plan, stats, ctes, cte_plan).cardinality()
+    let estimates = ctes
+        .iter()
+        .map(|(&id, &rows)| {
+            (
+                id,
+                (
+                    RowEstimate::modeled(rows, Provenance::Logical),
+                    cte_plan(id),
+                ),
+            )
+        })
+        .collect();
+    estimate_with_ctes(plan, stats, &estimates).cardinality()
 }
 
 pub fn estimate_with_evidence<'a>(
     plan: &'a LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
-    ctes: &HashMap<u64, CardinalityEstimate>,
+    ctes: &HashMap<u64, RowEstimate>,
     cte_plan: impl Fn(u64) -> Option<&'a LogicalPlan>,
 ) -> RowEstimate {
     let estimates = ctes
@@ -518,7 +530,7 @@ pub fn join_rows(
         _ => unreachable!("join row estimate requires a join"),
     }
 }
-type CteEstimates<'a> = HashMap<u64, (CardinalityEstimate, Option<&'a LogicalPlan>)>;
+type CteEstimates<'a> = HashMap<u64, (RowEstimate, Option<&'a LogicalPlan>)>;
 
 fn cte_definitions<'a>(ctes: &CteEstimates<'a>) -> HashMap<u64, &'a LogicalPlan> {
     ctes.iter()
@@ -593,24 +605,35 @@ fn estimate_node<'a>(
     ctes: &CteEstimates<'a>,
     assess: &mut impl FnMut(&'a LogicalPlan, &CteEstimates<'a>) -> RowEstimate,
 ) -> RowEstimate {
-    let mut child_estimate =
-        |p: &'a LogicalPlan, scope: &CteEstimates<'a>| assess(p, scope).cardinality();
+    let mut used_default = false;
+    let mut child_estimate = |p: &'a LogicalPlan, scope: &CteEstimates<'a>| {
+        let child = assess(p, scope);
+        used_default |= child.uses_default();
+        child.cardinality()
+    };
     let rows = match plan {
         LogicalPlan::WithCtes { ctes: defs, body } => {
             let mut scoped = ctes.clone();
             for def in defs {
-                let est = child_estimate(&def.plan, &scoped);
+                let est = assess(&def.plan, &scoped);
                 scoped.insert(def.id, (est, Some(&def.plan)));
             }
             return assess(body, &scoped);
         }
-        LogicalPlan::CteRef { id, .. } => ctes.get(id).map_or(
-            CardinalityEstimate {
-                est_rows: DEFAULT_BASE_ROWS,
-                base_rows: DEFAULT_BASE_ROWS,
-            },
-            |(estimate, _)| *estimate,
-        ),
+        LogicalPlan::CteRef { id, .. } => {
+            return ctes.get(id).map_or_else(
+                || {
+                    RowEstimate::modeled(
+                        CardinalityEstimate {
+                            est_rows: DEFAULT_BASE_ROWS,
+                            base_rows: DEFAULT_BASE_ROWS,
+                        },
+                        Provenance::DefaultBase,
+                    )
+                },
+                |(est, _)| *est,
+            )
+        }
         LogicalPlan::TableScan(spec) => return estimate_scan(spec, &spec.filters, stats),
         LogicalPlan::Values { .. }
         | LogicalPlan::EmptyRelation { .. }
@@ -662,9 +685,7 @@ fn estimate_node<'a>(
                             base: child.base,
                             output: Estimate::Point {
                                 value: (child.output.costing_value() * sel).max(1.0),
-                                source: if used_default.get()
-                                    || child.output.source().uses_default()
-                                {
+                                source: if used_default.get() || child.uses_default() {
                                     Provenance::MixedDefault
                                 } else {
                                     Provenance::Distribution
@@ -745,5 +766,12 @@ fn estimate_node<'a>(
             })
         }
     };
-    RowEstimate::modeled(rows, Provenance::Logical)
+    RowEstimate::modeled(
+        rows,
+        if used_default {
+            Provenance::MixedDefault
+        } else {
+            Provenance::Logical
+        },
+    )
 }

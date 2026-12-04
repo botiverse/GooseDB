@@ -1,26 +1,26 @@
 join component=0 path=dynamic-programming leaves=4
-leaf id=0 table=lineorder base=6000000 rows=6000000 base_source=catalog rows_source=catalog
-leaf id=1 table=ddate base=2557 rows=2557 base_source=catalog rows_source=catalog
-leaf id=2 table=part base=200000 rows=10000 base_source=catalog rows_source=default:predicate-selectivity
-leaf id=3 table=supplier base=2000 rows=100 base_source=catalog rows_source=default:predicate-selectivity
+leaf id=0 table=lineorder base=6000000 rows=6000000 base_evidence=exact(catalog):point=6000000 rows_evidence=exact(catalog):point=6000000
+leaf id=1 table=ddate base=2557 rows=2557 base_evidence=exact(catalog):point=2557 rows_evidence=exact(catalog):point=2557
+leaf id=2 table=part base=200000 rows=10000 base_evidence=exact(catalog):point=200000 rows_evidence=stats(default:predicate-selectivity):point=10000
+leaf id=3 table=supplier base=2000 rows=100 base_evidence=exact(catalog):point=2000 rows_evidence=stats(default:predicate-selectivity):point=100
 edge left=0 right=1 keys=lo_orderdate=d_datekey
 edge left=0 right=2 keys=lo_partkey=p_partkey
 edge left=0 right=3 keys=lo_suppkey=s_suppkey
 factor basis=0 mask=9 multiplier=1.0540925533894596 model=fk-overlap keys=lo_suppkey=s_suppkey ndv_left=stats(unspecified):point=1800 ndv_right=stats(unspecified):point=2000
-subset mask=1 rows=6000000 source=catalog
-subset mask=2 rows=2557 source=catalog
+subset mask=1 rows=6000000 source=exact(catalog):point=6000000
+subset mask=2 rows=2557 source=exact(catalog):point=2557
 subset mask=3 rows=6000000 source=default:max-base-selectivity
-subset mask=4 rows=10000 source=default:predicate-selectivity
-subset mask=5 rows=300000 source=default:max-base-selectivity
+subset mask=4 rows=10000 source=stats(default:predicate-selectivity):point=10000
+subset mask=5 rows=300000 source=default:max-base-selectivity-with-default-inputs
 subset mask=6 rows=n/a source=unreachable:disconnected
-subset mask=7 rows=300000 source=default:max-base-selectivity
-subset mask=8 rows=100 source=default:predicate-selectivity
-subset mask=9 rows=316227.7660168379 source=mixed:default-input-and-join-factors
+subset mask=7 rows=300000 source=default:max-base-selectivity-with-default-inputs
+subset mask=8 rows=100 source=stats(default:predicate-selectivity):point=100
+subset mask=9 rows=316227.7660168379 source=mixed:statistics-and-default
 subset mask=10 rows=n/a source=unreachable:disconnected
-subset mask=11 rows=316227.7660168379 source=mixed:default-input-and-join-factors
+subset mask=11 rows=316227.7660168379 source=mixed:statistics-and-default
 subset mask=12 rows=n/a source=unreachable:disconnected
-subset mask=13 rows=15811.388300841898 source=mixed:default-input-and-join-factors
+subset mask=13 rows=15811.388300841898 source=mixed:statistics-and-default
 subset mask=14 rows=n/a source=unreachable:disconnected
-subset mask=15 rows=15811.388300841898 source=mixed:default-input-and-join-factors
+subset mask=15 rows=15811.388300841898 source=mixed:statistics-and-default
 candidate basis=0 tree=(((0,2),3),1) cost=6682240.914902525
 chosen tree=(((0,2),3),1)

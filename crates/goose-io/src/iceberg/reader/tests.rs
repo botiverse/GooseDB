@@ -167,15 +167,15 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     older.active_snapshot_summary.remove("total-records");
     assert_eq!(
         older.estimated_row_count(),
-        Some(Estimate::Point {
-            value: 6,
+        Some(Estimate::Upper {
+            limit: 6,
             source: Provenance::IcebergManifestList
         })
     );
-    for &i in &older.data_manifest_indices {
-        older.manifest_list[i].added_rows_count = 0;
-        older.manifest_list[i].existing_rows_count = 0;
-    }
+    assert!(older.data_manifest_indices.len() > 1);
+    // One missing count invalidates the total, even when the remaining
+    // manifests have known positive counts.
+    older.manifest_list[older.data_manifest_indices[0]].added_rows_count = None;
     assert_eq!(older.estimated_row_count(), None);
     assert_eq!(older.loaded_manifest_count(), 0);
     older.try_data_files().unwrap();
@@ -258,8 +258,8 @@ fn legacy_calendar_year_partition_bound_does_not_falsely_prune_manifest() {
         added_files_count: 1,
         existing_files_count: 0,
         deleted_files_count: 0,
-        added_rows_count: 1,
-        existing_rows_count: 0,
+        added_rows_count: Some(1),
+        existing_rows_count: Some(0),
         deleted_rows_count: 0,
         partitions: Some(vec![PartitionFieldSummary {
             contains_null: false,

@@ -192,6 +192,10 @@ pub struct RowEstimate {
 }
 
 impl RowEstimate {
+    pub fn uses_default(self) -> bool {
+        self.base.source().uses_default() || self.output.source().uses_default()
+    }
+
     pub fn cardinality(self) -> super::CardinalityEstimate {
         super::CardinalityEstimate {
             base_rows: self.base.costing_value(),
@@ -202,7 +206,7 @@ impl RowEstimate {
         Self {
             base: Estimate::Point {
                 value: rows.base_rows,
-                source: Provenance::Logical,
+                source,
             },
             output: Estimate::Point {
                 value: rows.est_rows,
@@ -228,10 +232,7 @@ pub fn scan_cardinality(
     let base = source
         .total
         .or_else(|| stats?.table_stats(table)?.num_rows)
-        .map(|n| Estimate::Point {
-            value: n.costing_value() as f64,
-            source: n.source(),
-        })
+        .map(Estimate::as_rows)
         .or_else(|| {
             fallback.map(|value| Estimate::Point {
                 value,
@@ -245,39 +246,44 @@ pub fn scan_cardinality(
             })
         })?;
     let base_rows = base.costing_value();
-    let base_source = base.source();
-    let (mut rows, mut rows_source) = source.matching.map_or_else(
-        || {
-            let (fraction, origin) = filter_domains(
-                filters,
-                Some((spec, base_rows)),
-                |name| {
-                    stats
-                        .and_then(|s| s.column_stats(table, name))
-                        .or_else(|| column(name))
-                },
-                |name| ndv(name).or_else(|| stats?.column_distinct_count(table, name)),
-            );
-            (
-                base_rows * fraction,
-                if origin == Provenance::Unfiltered {
-                    base_source
+    let mut output = if let Some(value) = source.matching {
+        Estimate::Point {
+            value,
+            source: Provenance::SourceMatching,
+        }
+    } else {
+        let (fraction, origin) = filter_domains(
+            filters,
+            Some((spec, base_rows)),
+            |name| {
+                stats
+                    .and_then(|s| s.column_stats(table, name))
+                    .or_else(|| column(name))
+            },
+            |name| ndv(name).or_else(|| stats?.column_distinct_count(table, name)),
+        );
+        if origin == Provenance::Unfiltered {
+            base
+        } else {
+            Estimate::Point {
+                value: base_rows * fraction,
+                source: if (base.source().uses_default()
+                    || base.source() == Provenance::SourceMatching)
+                    && !origin.uses_default()
+                {
+                    Provenance::MixedDefault
                 } else {
                     origin
                 },
-            )
-        },
-        |n| (n, Provenance::SourceMatching),
-    );
-    if let Some(limit) = spec.limit.filter(|&n| (n as f64) < rows) {
-        rows = limit as f64;
-        rows_source = Provenance::Limit;
+            }
+        }
+    };
+    if let Some(n) = spec.limit.filter(|&n| (n as f64) < output.costing_value()) {
+        output = Estimate::Upper {
+            limit: n as u64,
+            source: Provenance::Limit,
+        }
+        .as_rows();
     }
-    Some(RowEstimate {
-        base,
-        output: Estimate::Point {
-            value: rows,
-            source: rows_source,
-        },
-    })
+    Some(RowEstimate { base, output })
 }

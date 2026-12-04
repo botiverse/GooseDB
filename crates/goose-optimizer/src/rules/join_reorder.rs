@@ -22,10 +22,11 @@ use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::map_plan_children;
 use goose_ir::split_conjunction;
+use goose_ir::stats::cardinality::estimate_with_evidence;
 use goose_ir::stats::cardinality::foreign_key_overlap;
 use goose_ir::stats::cardinality::key_domain;
 use goose_ir::stats::Estimate;
-use goose_ir::stats::Provenance;
+use goose_ir::stats::RowEstimate;
 use goose_ir::ColumnKey;
 use goose_ir::Expr;
 use goose_ir::JoinType;
@@ -37,7 +38,6 @@ use goose_ir::Transformed;
 use super::bindings::column_key;
 use super::bindings::substitute_by_key;
 use super::bindings::unalias;
-use crate::cardinality::estimate_cardinality_with_ctes;
 use crate::cardinality::CardinalityEstimate;
 use crate::OptimizerRule;
 
@@ -159,7 +159,7 @@ fn reorder(
     mut plan: LogicalPlan,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
-    cte_ests: &HashMap<u64, CardinalityEstimate>,
+    cte_ests: &HashMap<u64, RowEstimate>,
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
     let stats = cx.stats;
     match &mut plan {
@@ -170,7 +170,7 @@ fn reorder(
             for cte in ctes {
                 let r = reorder(cte.plan.take(), cx, &scoped_plans, &scoped_ests)?;
                 changed |= r.transformed;
-                let est = estimate_cardinality_with_ctes(&r.data, stats, &scoped_ests, |id| {
+                let est = estimate_with_evidence(&r.data, stats, &scoped_ests, |id| {
                     scoped_plans.get(&id).copied()
                 });
                 scoped_ests.insert(cte.id, est);
@@ -347,6 +347,7 @@ impl SearchPath {
 enum SubsetSource {
     Leaf,
     Uniform,
+    UniformDefaultInputs,
     Factors,
     Mixed,
     Disconnected,
@@ -356,9 +357,10 @@ impl SubsetSource {
     fn label(self) -> &'static str {
         match self {
             Self::Leaf => "leaf",
+            Self::UniformDefaultInputs => "default:max-base-selectivity-with-default-inputs",
             Self::Uniform => "default:max-base-selectivity",
             Self::Factors => "derived:join-factors",
-            Self::Mixed => "mixed:default-input-and-join-factors",
+            Self::Mixed => "mixed:statistics-and-default",
             Self::Disconnected => "unreachable:disconnected",
         }
     }
@@ -368,7 +370,7 @@ fn reorder_component(
     orig_plan: LogicalPlan,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
-    cte_ests: &HashMap<u64, CardinalityEstimate>,
+    cte_ests: &HashMap<u64, RowEstimate>,
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
     use std::fmt::Write;
     let stats = cx.stats;
@@ -473,11 +475,9 @@ fn reorder_component(
         .iter()
         .map(|leaf| {
             let estimate =
-                goose_ir::stats::cardinality::estimate_with_evidence(leaf, stats, cte_ests, |id| {
-                    cte_plans.get(&id).copied()
-                });
+                estimate_with_evidence(leaf, stats, cte_ests, |id| cte_plans.get(&id).copied());
             if let Some(sources) = &mut sources {
-                sources.push((estimate.base.source(), estimate.output.source()));
+                sources.push(estimate);
             }
             estimate.cardinality()
         })
@@ -501,7 +501,7 @@ fn reorder_component(
         .unwrap();
     }
     report(&|out| {
-        for (i, ((leaf, est), &(base, rows))) in leaves
+        for (i, ((leaf, est), evidence)) in leaves
             .iter()
             .zip(&ests)
             .zip(sources.as_ref().unwrap())
@@ -510,8 +510,8 @@ fn reorder_component(
             let table = admission_leaf(leaf).unwrap_or("<subplan>");
             writeln!(
                 out,
-                "leaf id={i} table={table} base={} rows={} base_source={base} rows_source={rows}",
-                est.base_rows, est.est_rows
+                "leaf id={i} table={table} base={} rows={} base_evidence={} rows_evidence={}",
+                est.base_rows, est.est_rows, evidence.base, evidence.output
             )
             .unwrap();
         }
@@ -618,7 +618,7 @@ fn reorder_component(
                         writeln!(
                             out,
                             "subset mask={mask} rows={estimate} source={}",
-                            sources.as_ref().unwrap()[i].1
+                            sources.as_ref().unwrap()[i].output
                         )
                         .unwrap();
                     } else {
@@ -984,7 +984,7 @@ fn price_subsets(
     ests: &[CardinalityEstimate],
     edges: &[EquiEdge],
     discounts: &[PairFactor],
-    sources: Option<&[(Provenance, Provenance)]>,
+    sources: Option<&[RowEstimate]>,
 ) -> (Vec<usize>, Vec<f64>, Vec<SubsetSource>) {
     let size = 1usize << ests.len();
     let mut origins = if sources.is_some() {
@@ -997,8 +997,8 @@ fn price_subsets(
             .unwrap_or_default()
             .iter()
             .enumerate()
-            .fold(0, |mask, (i, (base, rows))| {
-                if base.uses_default() || rows.uses_default() {
+            .fold(0, |mask, (i, evidence)| {
+                if evidence.uses_default() {
                     mask | (1 << i)
                 } else {
                     mask
@@ -1049,6 +1049,8 @@ fn price_subsets(
                 SubsetSource::Mixed
             } else if priced_keys > 0 {
                 SubsetSource::Factors
+            } else if set & default_inputs != 0 {
+                SubsetSource::UniformDefaultInputs
             } else {
                 SubsetSource::Uniform
             };

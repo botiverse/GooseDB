@@ -920,7 +920,8 @@ impl ControlPlane {
                 logical_tree,
                 opt_plan,
                 cardinality,
-                if let Some(trace) = admission_trace {
+                if let Some(trace) = admission_trace.filter(|trace| !trace.borrow().text.is_empty())
+                {
                     format!(
                         "Admission join search\n{}Final join search\n{}",
                         trace.into_inner().text,

@@ -773,11 +773,12 @@ pub(super) fn assign_compaction_manifest_row_ids(
     for manifest in manifests {
         if manifest.content == 0 {
             manifest.first_row_id = Some(cursor);
-            if manifest.added_rows_count > 0 {
-                cursor = cursor
-                    .checked_add(manifest.added_rows_count)
-                    .ok_or_else(|| IoError::overflow("Iceberg row ID overflow"))?;
-            }
+            let added = manifest.added_rows_count.ok_or_else(|| {
+                IoError::data_corruption("Missing added rows for row ID assignment")
+            })?;
+            cursor = cursor
+                .checked_add(added)
+                .ok_or_else(|| IoError::overflow("Iceberg row ID overflow"))?;
         } else {
             manifest.first_row_id = None;
         }
@@ -1028,8 +1029,8 @@ pub(super) fn write_snapshot_manifests(
                     added_files_count: added_files,
                     existing_files_count: existing_files,
                     deleted_files_count: 0,
-                    added_rows_count: added_rows,
-                    existing_rows_count: existing_rows,
+                    added_rows_count: Some(added_rows),
+                    existing_rows_count: Some(existing_rows),
                     deleted_rows_count: 0,
                     partitions: part_summaries,
                     first_row_id: None,

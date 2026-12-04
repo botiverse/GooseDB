@@ -87,6 +87,40 @@ mod tests {
             col_ref(&key).lt(lit(30_i64)),
         );
         assert_eq!(estimate_cardinality(&combined, Some(&stats)).est_rows, 10.0);
+        let partial = MockStats {
+            column: stats.column.clone(),
+            ..Default::default()
+        };
+        let evidence = |plan: &LogicalPlan| {
+            goose_ir::stats::cardinality::estimate_with_evidence(
+                plan,
+                Some(&partial),
+                &HashMap::new(),
+                |_| None,
+            )
+        };
+        use goose_ir::stats::Provenance;
+        assert_eq!(
+            evidence(&combined).output.source(),
+            Provenance::MixedDefault
+        );
+        let aggregate = LogicalPlan::Distinct {
+            input: Box::new(combined.clone()),
+        };
+        assert!(evidence(&aggregate).uses_default());
+        let missing = LogicalPlan::CteRef {
+            id: 99,
+            schema: schema.clone(),
+        };
+        assert_eq!(evidence(&missing).output.source(), Provenance::DefaultBase);
+        let cte = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 99,
+                plan: aggregate,
+            }],
+            body: Box::new(missing),
+        };
+        assert_eq!(evidence(&cte).output.source(), Provenance::MixedDefault);
         let impossible = filter(combined, col_ref(&key).gt(lit(100_i64)));
         assert_eq!(
             estimate_cardinality(&impossible, Some(&stats)).est_rows,
