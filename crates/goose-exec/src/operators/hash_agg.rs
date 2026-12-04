@@ -61,7 +61,7 @@ use goose_vector::RowVector;
 #[cfg(test)]
 use goose_vector::StringView;
 use goose_vector::Vector;
-pub(crate) use numeric::WideDecimal;
+pub use numeric::WideDecimal;
 pub use slot::AggSlot;
 pub use slot::AggSpec;
 pub use slot::ColumnarAccs;

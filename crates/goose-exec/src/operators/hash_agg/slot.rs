@@ -63,6 +63,19 @@ pub struct AggSpec {
 }
 
 impl AggSpec {
+    fn needs_wide_sum(func: AggFunc, input: &DataType) -> bool {
+        func == AggFunc::Sum && matches!(input, DataType::Decimal(p, _) if *p > 18)
+    }
+
+    /// Once values have been deduplicated, replay uses ordinary aggregate state.
+    pub(super) fn after_dedup(&self) -> Self {
+        Self {
+            distinct: false,
+            wide_decimal_sum: Self::needs_wide_sum(self.func, &self.input_type),
+            ..self.clone()
+        }
+    }
+
     pub fn from_expr(expr: &Expr, input_schema: &Schema) -> exn::Result<Self, ExecError> {
         let (inner, name) = match expr {
             Expr::Alias { expr: inner, name } => (inner.as_ref(), name.clone()),
@@ -122,9 +135,7 @@ impl AggSpec {
             filter_expr: filter.as_deref().cloned(),
             order_by: order_by.clone().into(),
             distinct: *distinct,
-            wide_decimal_sum: *func == AggFunc::Sum
-                && !*distinct
-                && matches!(input_type, DataType::Decimal(p, _) if p > 18),
+            wide_decimal_sum: !*distinct && Self::needs_wide_sum(*func, &input_type),
             input_type,
             output_type,
             name,
@@ -340,7 +351,7 @@ pub enum AggSlot {
     },
     DecimalAvg(DecimalAverage),
     DecimalSum {
-        sum: Option<i128>,
+        sum: WideDecimal,
         seen: bool,
     },
     Stddev {
@@ -374,11 +385,9 @@ pub enum AggSlot {
 impl AggSlot {
     pub fn new(spec: &AggSpec) -> Self {
         if spec.distinct && spec.func != AggFunc::Count {
-            let mut inner = spec.clone();
-            inner.distinct = false;
             return Self::Distinct {
                 seen: HashSet::new(),
-                inner: Box::new(Self::new(&inner)),
+                inner: Box::new(Self::new(&spec.after_dedup())),
             };
         }
         match spec.func {
@@ -399,7 +408,7 @@ impl AggSlot {
                     has_val: false,
                 },
                 DataType::Decimal(..) => Self::DecimalSum {
-                    sum: Some(0),
+                    sum: WideDecimal::default(),
                     seen: false,
                 },
                 _ => Self::SumF64 {
@@ -465,7 +474,7 @@ impl AggSlot {
             }
             Self::DecimalSum { sum, seen } => {
                 if let ScalarValue::Decimal128(v, ..) = sv {
-                    *sum = sum.and_then(|a| a.checked_add(*v));
+                    sum.add(*v);
                     *seen = true;
                 }
             }
@@ -531,7 +540,7 @@ impl AggSlot {
             (Self::DecimalAvg(a), Self::DecimalAvg(b)) => a.merge(b.total, b.count),
             (Self::DecimalSum { sum, seen }, Self::DecimalSum { sum: b, seen: hb }) => {
                 *seen |= hb;
-                *sum = sum.zip(*b).and_then(|(x, y)| x.checked_add(y));
+                sum.merge(*b);
             }
             (
                 Self::Stddev { n, mean, m2 },
@@ -599,12 +608,8 @@ impl AggSlot {
                             "Decimal SUM type mismatch",
                         )));
                     };
-                    return goose_ir::decimal::checked(
-                        sum.ok_or_else(|| ExecError::overflow("Decimal SUM overflow"))?,
-                        *p,
-                        *s,
-                    )
-                    .map_err(|e| exn::Exn::new(ExecError::from(e)));
+                    return goose_ir::decimal::checked(sum.sum()?, *p, *s)
+                        .map_err(|e| exn::Exn::new(ExecError::from(e)));
                 }
             }
             Self::Stddev { n, m2, .. } => {
@@ -2105,6 +2110,61 @@ mod partial_merge_tests {
         assert_eq!((selected, present), (0, 0));
         update_narrow_sum(&mut selected, &mut present, &values, Some(&valid), &[1, 2]);
         assert_eq!((selected, present), (i128::from(i32::MIN), 1));
+    }
+
+    #[test]
+    fn decimal_totals_survive_every_merge_order() {
+        let ty = DataType::Decimal(38, 0);
+        let schema = Schema::new(vec![Field::new("v", ty.clone(), true)]);
+        let max = 10i128.pow(38) - 1;
+        for expr in [
+            goose_ir::sum(goose_ir::col("v")),
+            goose_ir::avg(goose_ir::col("v")),
+        ] {
+            let mut spec = AggSpec::from_expr(&expr, &schema).unwrap();
+            for distinct in [false, true] {
+                spec.distinct = distinct;
+                for sign in [1, -1] {
+                    let values = [sign * max, sign * (max - 1), -sign * max];
+                    let parts = values.map(|v| {
+                        let mut slot = AggSlot::new(&spec);
+                        slot.add_scalar(&ScalarValue::Decimal128(v, 38, 0));
+                        slot
+                    });
+                    for order in [
+                        [0, 1, 2],
+                        [0, 2, 1],
+                        [1, 0, 2],
+                        [1, 2, 0],
+                        [2, 0, 1],
+                        [2, 1, 0],
+                    ] {
+                        let mut total = AggSlot::new(&spec);
+                        for index in order {
+                            total.merge(&parts[index]);
+                        }
+                        let expected = match spec.func {
+                            AggFunc::Sum => ScalarValue::Decimal128(values[1], 38, 0),
+                            AggFunc::Avg => ScalarValue::Float64(values[1] as f64 / 3.0),
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(total.finalize(&spec.output_type).unwrap(), expected);
+                    }
+                    if spec.func == AggFunc::Sum {
+                        for order in [[0, 1], [1, 0]] {
+                            let mut total = AggSlot::new(&spec);
+                            for index in order {
+                                total.merge(&parts[index]);
+                            }
+                            assert_eq!(
+                                total.finalize(&ty).unwrap_err().code,
+                                goose_ir::ErrorCode::Overflow
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
