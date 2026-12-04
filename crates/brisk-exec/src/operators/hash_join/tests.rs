@@ -22,6 +22,22 @@ use brisk_vector::Vector;
 use super::*;
 use crate::operators::tests::scalar_batch;
 
+#[test]
+fn direct_index_budget_tracks_headroom() {
+    let mib = 1024 * 1024;
+    let pool = MemoryPool::new(1024 * mib);
+    assert_eq!(direct_memory_budget_from_pool(Some(&pool)), 512 * mib);
+    let mut other = MemoryReservation::new(Some(pool.clone()), "other join");
+    other.try_grow(896 * mib).unwrap();
+    assert_eq!(direct_memory_budget_from_pool(Some(&pool)), 64 * mib);
+    for unbounded in [None, Some(MemoryPool::new(usize::MAX))] {
+        assert_eq!(
+            direct_memory_budget_from_pool(unbounded.as_ref()),
+            lookup::DEFAULT_MAX_DIRECT_BYTES
+        );
+    }
+}
+
 fn assert_unmatched_probe_rows(rows: &[ScalarValue]) {
     assert_eq!(rows.len(), 3);
     assert!(rows.contains(&ScalarValue::Float64(2.5)));
