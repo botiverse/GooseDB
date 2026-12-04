@@ -1117,7 +1117,7 @@ impl ControlPlane {
             response.explain_text = Some(format!(
                 "== Logical Plan ==\n{}\n== Optimized Logical Plan ==\n{}\n== Physical Plan ({routing_mode:?}) ==\n{}\n== Execution Profile ==\n{}",
                 response.logical_plan, response.optimized_plan, response.physical_plan,
-                goose_io::redact_uri_in_text(&format!("{}{}{}",profile.format_tree(),cardinality.as_ref().map(|c|c.format(&profile)).unwrap_or_default(),join_trace))
+                goose_io::redact_uri_in_text(&format!("{}{}{}",profile.format_tree(),cardinality.map(|c|c.format(&profile)).unwrap_or_default(),join_trace))
             ));
         } else {
             (

@@ -29,35 +29,48 @@ use super::ProfileOperatorKind;
 /// can otherwise assign a plausible-looking error to the wrong operator.
 #[derive(Default)]
 pub struct CardinalityProfile {
-    estimates: HashMap<(ProfileOperatorKind, Vec<String>), Option<f64>>,
+    estimates: HashMap<Key, Option<f64>>,
+    domains: HashMap<Key, usize>,
+    result_rows: f64,
 }
 
-type Key = (ProfileOperatorKind, Vec<String>);
+type Key = (ProfileOperatorKind, Vec<usize>);
+
+// Intern row-changing subtrees. A partial aggregate pushed below a join changes
+// the input of that join, even when the same tables occur on both sides.
+fn output_domain(domains: &mut HashMap<Key, usize>, key: &Key) -> usize {
+    use ProfileOperatorKind as K;
+    if let ([child], K::Sort | K::Project | K::ExchangeSource { .. } | K::ShuffleExchange) =
+        (key.1.as_slice(), &key.0)
+    {
+        return *child;
+    }
+    let next = domains.len() + 1;
+    *domains.entry(key.clone()).or_insert(next)
+}
 
 impl CardinalityProfile {
     pub fn new(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> Self {
         let mut result = Self::default();
+        result.result_rows = estimate_cardinality(plan, Some(stats)).est_rows;
         result.collect(plan, stats);
         result
     }
 
     #[stacksafe::stacksafe]
-    fn collect(&mut self, p: &LogicalPlan, stats: &dyn StatisticsProvider) -> Vec<String> {
+    fn collect(&mut self, p: &LogicalPlan, stats: &dyn StatisticsProvider) -> usize {
         use LogicalPlan as L;
         use ProfileOperatorKind as K;
         let mut sources: Vec<_> = p
             .children()
             .into_iter()
-            .flat_map(|c| self.collect(c, stats))
+            .map(|c| self.collect(c, stats))
             .collect();
-        sources.sort_unstable();
+
         let kind = match p {
-            L::TableScan(s) => {
-                sources.push(s.table_name.clone());
-                K::Scan {
-                    table_name: s.table_name.clone(),
-                }
-            }
+            L::TableScan(s) => K::Scan {
+                table_name: s.table_name.clone(),
+            },
             L::Filter { .. } => K::Filter,
             L::Project { .. } => K::Project,
             L::Aggregate { .. } => K::HashAgg(ProfileHashAggMode::Single),
@@ -77,20 +90,24 @@ impl CardinalityProfile {
                 goose_ir::SetOp::Intersect => K::Intersect,
                 goose_ir::SetOp::Except => K::Except,
             },
-            L::CteRef { id, .. } => {
-                sources.push(format!("cte:{id}"));
-                return sources;
-            }
-            L::SubqueryAlias { .. } | L::WithCtes { .. } | L::Sink { .. } => return sources,
+            L::CteRef { .. } => return 0,
+            L::SubqueryAlias { .. } => return sources[0],
+            L::WithCtes { .. } => return *sources.last().expect("CTE body"),
+            L::Sink { .. } => K::Sink,
         };
+        if matches!(kind, K::HashJoin) {
+            sources.sort_unstable();
+        }
+        let key = (kind, sources);
+        let domain = output_domain(&mut self.domains, &key);
         self.estimates
-            .entry((kind, sources.clone()))
+            .entry(key)
             .and_modify(|v| *v = None)
             .or_insert_with(|| Some(estimate_cardinality(p, Some(stats)).est_rows));
-        sources
+        domain
     }
 
-    pub fn format(&self, profile: &ExecutionProfile) -> String {
+    pub fn format(mut self, profile: &ExecutionProfile) -> String {
         let mut records = vec![];
         let mut counts = HashMap::<Key, usize>::new();
         if let Some(root) = &profile.root {
@@ -100,6 +117,7 @@ impl CardinalityProfile {
                 &mut counts,
                 &profile.exchange_profiles,
                 &mut HashMap::new(),
+                &mut self.domains,
             );
         }
         let mut out = String::from("Cardinality estimates (optimizer rows vs observed rows)\n");
@@ -113,6 +131,17 @@ impl CardinalityProfile {
                 .copied()
                 .flatten()
                 .filter(|_| counts.get(key) == Some(&1));
+            // The executed root emits the query result even when physical planning
+            // fuses or splits its logical operators.
+            let estimated = if profile
+                .root
+                .as_ref()
+                .is_some_and(|root| std::ptr::eq(root, *node))
+            {
+                Some(self.result_rows)
+            } else {
+                estimated
+            };
             if let Some(rows) = estimated {
                 let error = q_error(rows, actual as f64);
                 matched += 1;
@@ -139,37 +168,37 @@ fn observed<'a>(
     records: &mut Vec<(Key, &'a ExecutionProfileNode)>,
     counts: &mut HashMap<Key, usize>,
     stages: &'a HashMap<u64, ExecutionProfileNode>,
-    visited: &mut HashMap<u64, Vec<String>>,
-) -> Vec<String> {
-    let mut sources: Vec<_> = node
+    visited: &mut HashMap<u64, usize>,
+    domains: &mut HashMap<Key, usize>,
+) -> usize {
+    use ProfileOperatorKind as K;
+    let mut children: Vec<_> = node
         .children
         .iter()
-        .flat_map(|c| observed(c, records, counts, stages, visited))
+        .map(|c| observed(c, records, counts, stages, visited, domains))
         .collect();
-    if let ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind {
-        if let Some(names) = visited.get(&exchange_id) {
-            sources.extend(names.iter().cloned());
+    if let K::ExchangeSource { exchange_id } = node.kind {
+        if let Some(&id) = visited.get(&exchange_id) {
+            children.push(id);
         } else if let Some(stage) = stages.get(&exchange_id) {
-            visited.insert(exchange_id, Vec::new());
-            let names = observed(stage, records, counts, stages, visited);
-            sources.extend(names.iter().cloned());
-            visited.insert(exchange_id, names);
+            visited.insert(exchange_id, 0);
+            let id = observed(stage, records, counts, stages, visited, domains);
+            visited.insert(exchange_id, id);
+            children.push(id);
         }
     }
-    if let ProfileOperatorKind::Scan { table_name } = &node.kind {
-        sources.push(table_name.clone());
-    }
-    sources.sort_unstable();
     let kind = match &node.kind {
-        ProfileOperatorKind::HashAgg(ProfileHashAggMode::Final) => {
-            ProfileOperatorKind::HashAgg(ProfileHashAggMode::Single)
-        }
+        K::HashAgg(ProfileHashAggMode::Final) => K::HashAgg(ProfileHashAggMode::Single),
         k => k.clone(),
     };
-    let key = (kind, sources.clone());
+    if matches!(kind, K::HashJoin) {
+        children.sort_unstable();
+    }
+    let key = (kind, children);
+    let domain = output_domain(domains, &key);
     *counts.entry(key.clone()).or_default() += 1;
     records.push((key, node));
-    sources
+    domain
 }
 
 fn q_error(estimate: f64, actual: f64) -> f64 {
@@ -183,6 +212,41 @@ fn q_error(estimate: f64, actual: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_grouping_changes_join_input_domain() {
+        use ProfileOperatorKind as K;
+        let mut domains = HashMap::new();
+        let fact = output_domain(
+            &mut domains,
+            &(
+                K::Scan {
+                    table_name: "fact".into(),
+                },
+                vec![],
+            ),
+        );
+        let dimension = output_domain(
+            &mut domains,
+            &(
+                K::Scan {
+                    table_name: "dimension".into(),
+                },
+                vec![],
+            ),
+        );
+        let projected = output_domain(&mut domains, &(K::Project, vec![fact]));
+        let grouped = output_domain(
+            &mut domains,
+            &(K::HashAgg(ProfileHashAggMode::Partial), vec![fact]),
+        );
+        assert_eq!(fact, projected);
+        let join = output_domain(&mut domains, &(K::HashJoin, vec![fact, dimension]));
+        assert_ne!(
+            join,
+            output_domain(&mut domains, &(K::HashJoin, vec![grouped, dimension]))
+        );
+    }
+
     #[test]
     fn zero_and_symmetric_errors() {
         assert_eq!(q_error(0., 0.), 1.);
