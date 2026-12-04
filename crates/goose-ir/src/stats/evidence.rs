@@ -196,6 +196,14 @@ impl<T: Copy> Estimate<T> {
         }
     }
 
+    /// Observed or modeled point, when the evidence supplies one.
+    pub fn point(self) -> Option<T> {
+        match self {
+            Self::Upper { .. } => None,
+            _ => Some(self.costing_value()),
+        }
+    }
+
     /// Legacy scalar used by existing cost formulas. An upper bound on NDV in
     /// the denominator of a join formula can underestimate the output rows.
     pub fn costing_value(self) -> T {
