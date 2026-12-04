@@ -48,6 +48,7 @@ OPTIONS:
     --warmup <N>                  Warmup runs per workload (default: {DEFAULT_WARMUP})
     --iterations <N>              Timed runs per workload (default: {DEFAULT_ITERATIONS})
     --row-group-size <N>          Parquet row group size (default: {DEFAULT_ROW_GROUP_SIZE})
+    --query-suite <PATH.json>      Run SQL from a manifest on existing Parquet or Iceberg tables
     --data-dir <DIR>              Cache generated dataset in DIR (default: ephemeral temp dir)
     --save-baseline <PATH.json>   Export structured JSON baseline report
     --compare-baseline <PATH>     Compare against baseline JSON and fail on regression
@@ -103,6 +104,9 @@ fn parse_args() -> exn::Result<Option<BenchConfig>, BenchError> {
             }
             "--row-group-size" => {
                 cfg.row_group_size = parse_next_arg(&args, &mut i, "--row-group-size")?;
+            }
+            "--query-suite" => {
+                cfg.query_suite = Some(PathBuf::from(next_arg(&args, &mut i, "--query-suite")?));
             }
             "--data-dir" => {
                 cfg.data_dir = Some(PathBuf::from(next_arg(&args, &mut i, "--data-dir")?))

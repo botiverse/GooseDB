@@ -32,7 +32,27 @@ Use `cargo x lint --fix` to apply safe Clippy fixes, format Rust and TOML, and u
 ```sh
 cargo x bench --quick
 cargo x bench --save-baseline target/bench-before.json
-cargo x bench --compare-baseline target/bench-before.json --max-regression-pct 15
+cargo x bench --compare-baseline target/bench-before.json --max-regression-pct 10
+```
+
+Use `--query-suite suite.json` to run SQL against an immutable local dataset. Paths resolve relative to the manifest. For example, this manifest benchmarks one Parquet table.
+
+```json
+{
+  "dataset": "events-2026-01-01",
+  "input_rows": 100000,
+  "input_bytes": 3145728,
+  "memory_limit_bytes": 1073741824,
+  "tables": {"events": {"format": "parquet", "files": ["events.parquet"]}},
+  "queries": {"event_count": "SELECT COUNT(*) FROM events"}
+}
+```
+
+For an Iceberg table, supply `{"format":"iceberg","root":"events","snapshot_id":123}` as the table entry. Pin the snapshot for repeatable runs. The throughput columns use the declared size of the whole input. The baseline records the manifest, query checksums and timings. Compare runs with the same manifest and execution settings.
+
+```sh
+cargo x bench --query-suite suite.json --save-baseline before.json
+cargo x bench --query-suite suite.json --compare-baseline before.json
 ```
 
 ## Crate Dependency Boundaries

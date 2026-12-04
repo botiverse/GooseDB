@@ -248,3 +248,47 @@ fn bench_cli_save_and_compare_baseline_exit_codes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn local_query_manifest_validates_input_identity_results_and_regression_limit() {
+    use brisk_bench::suite::DEFAULT_MAX_REGRESSION_PCT;
+    let dir = temp_bench_dir("manifest");
+    let ds = generate_or_load_dataset(&dir, DEFAULT_BENCH_SEED, 1024, 256).unwrap();
+    let path = dir.join("suite.json");
+    let mut suite = serde_json::json!({
+        "dataset": "fixture-v1", "input_rows": 1024, "input_bytes": ds.total_bytes,
+        "memory_limit_bytes": 64 << 20,
+        "tables": {"events": {"format": "parquet", "files": ["fact_events.parquet"]}},
+        "queries": {"all": "SELECT COUNT(*) FROM events"}
+    });
+    std::fs::write(&path, suite.to_string()).unwrap();
+    let cfg = BenchConfig {
+        query_suite: Some(path.clone()),
+        threads: 1,
+        iterations: 1,
+        warmup: 0,
+        ..Default::default()
+    };
+    let (mut base, _) = run_benchmark(&cfg).unwrap();
+    assert_eq!(base.rows, 1024);
+    assert_eq!(base.workloads[0].rows_out, 1);
+    assert_eq!(base.workloads[0].name, "all");
+    base.workloads[0].median_ms = 100.0;
+    let mut current = base.clone();
+    current.workloads[0].median_ms = 110.0;
+    assert!(compare_reports(&base, &current, DEFAULT_MAX_REGRESSION_PCT).passed);
+    current.workloads[0].median_ms = 110.001;
+    assert!(!compare_reports(&base, &current, DEFAULT_MAX_REGRESSION_PCT).passed);
+    suite["dataset"] = "fixture-v2".into();
+    std::fs::write(&path, suite.to_string()).unwrap();
+    let (other, _) = run_benchmark(&cfg).unwrap();
+    assert!(!compare_reports(&base, &other, 1000.0)
+        .config_mismatches
+        .is_empty());
+    assert!(run_benchmark(&BenchConfig {
+        filter: Some("missing".into()),
+        ..cfg
+    })
+    .is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
