@@ -53,7 +53,12 @@ enum Segment {
 #[derive(Clone)]
 enum BatchBacking {
     Resident(Arc<VecDeque<BufferedBatch>>),
-    Disk(Arc<dyn SpillFileReader>),
+    Disk(Arc<DiskInput>),
+}
+
+struct DiskInput {
+    reader: Box<dyn SpillFileReader>,
+    _registration: Option<crate::spill_arbiter::ReplayInput>,
 }
 
 #[derive(Clone)]
@@ -68,7 +73,7 @@ impl BatchCursor {
     fn end(&self) -> usize {
         match &self.backing {
             BatchBacking::Resident(batches) => batches.len(),
-            BatchBacking::Disk(reader) => reader.num_batches(),
+            BatchBacking::Disk(input) => input.reader.num_batches(),
         }
     }
 
@@ -82,12 +87,9 @@ impl BatchCursor {
         let mut decode = MemoryReservation::new(pool.clone(), label);
         let batch = match &self.backing {
             BatchBacking::Resident(batches) => batches[index].batch.clone(),
-            BatchBacking::Disk(reader) => {
-                if let Some(bytes) = self
-                    .replay_pool
-                    .as_ref()
-                    .and_then(|_| reader.read_working_bytes(index))
-                {
+            BatchBacking::Disk(input) => {
+                let reader = &input.reader;
+                if let Some(bytes) = pool.as_ref().and_then(|_| reader.read_working_bytes(index)) {
                     decode.try_grow(bytes)?;
                 }
                 reader.read_batch(index).map_err(ExecError::from_io)?
@@ -459,12 +461,13 @@ impl BatchStream {
         // The shared cursor already points past this frame. Keep the claimed index until
         // decoding succeeds, so reclaiming memory cannot duplicate or skip any rows.
         let read = || cursor.read(cursor.next, pool.clone(), label);
-        let mut slot = match (&cursor.backing, &cursor.replay_pool) {
-            (BatchBacking::Disk(_), Some(owner)) => pool
-                .as_ref()
-                .unwrap_or(owner)
-                .spill_arbiter
-                .retry(read, check_cancelled)?,
+        let mut slot = match (
+            &cursor.backing,
+            pool.as_ref().or(cursor.replay_pool.as_ref()),
+        ) {
+            (BatchBacking::Disk(_), Some(owner)) => {
+                owner.spill_arbiter.retry(read, check_cancelled)?
+            }
             _ => read()?,
         };
         if let Some(schema) = schema {
@@ -752,7 +755,15 @@ impl SpillableBatchBuffer {
             let reader = writer.finish().map_err(ExecError::from_io)?;
             segments.push_back((
                 Segment::Indexed(BatchCursor {
-                    backing: BatchBacking::Disk(Arc::from(reader)),
+                    backing: BatchBacking::Disk(Arc::new(DiskInput {
+                        reader,
+                        _registration: self
+                            .pool
+                            .as_ref()
+                            .map(|p| p.spill_arbiter.track_disk_input()),
+                    })),
+                    // Single-pass consumers supply their own destination pool. Shared
+                    // CTE cursors also carry a pool for borrowing consumers.
                     replay_pool: None,
                     next: 0,
                 }),
@@ -781,7 +792,7 @@ mod tests {
 
     impl SpillConsumer for Mutex<MemoryReservation> {
         fn reclaimable_bytes(&self) -> usize {
-            self.lock().reclaimable_bytes()
+            self.lock().reclaimable_bytes(None)
         }
 
         fn spill(
@@ -789,7 +800,7 @@ mod tests {
             _work: &mut crate::spill_arbiter::SpillWork,
         ) -> exn::Result<usize, ExecError> {
             let mut reservation = self.lock();
-            let freed = reservation.reclaimable_bytes();
+            let freed = reservation.releasable_charge();
             reservation.clear();
             Ok(freed)
         }
@@ -968,6 +979,43 @@ mod tests {
         let error = reader.next_batch().unwrap_err();
         assert_eq!(error.code, ErrorCode::MemoryLimitExceeded);
         assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+    }
+
+    #[test]
+    fn disk_backed_operator_output_arbitrates_without_a_cte() {
+        let parent = MemoryPool::new(32 * 1024);
+        let first = MemoryPool::for_execution(Some(&parent), None);
+        let second = MemoryPool::for_execution(Some(&parent), None);
+        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
+        let mut buffer = SpillableBatchBuffer::new(
+            Some(first.clone()),
+            Some(runtime),
+            OperatorMetrics::new_arc(),
+            "Rollup output",
+        )
+        .spill_output(true);
+        buffer.push(batch(42, 1)).unwrap();
+        let stream = buffer.finish().unwrap();
+        assert!(first.spill_arbiter.has_disk_input());
+        assert!(!second.spill_arbiter.has_disk_input());
+        let victim = Arc::new(Mutex::new(MemoryReservation::new(
+            Some(first.clone()),
+            "victim",
+        )));
+        victim.lock().try_grow(parent.limit_bytes()).unwrap();
+        let _registration = first.spill_arbiter.register(&victim);
+        assert_eq!(
+            stream
+                .next_charged_batch(Some(first.clone()), "Rollup")
+                .unwrap()
+                .unwrap()
+                .0
+                .get_row(0),
+            [ScalarValue::Int64(42)]
+        );
+        assert!(!first.spill_arbiter.has_disk_input());
+        assert_eq!(victim.lock().bytes(), 0);
+        assert_eq!(parent.reserved_bytes(), 0);
     }
 
     #[test]

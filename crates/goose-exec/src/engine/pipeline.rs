@@ -812,9 +812,7 @@ fn build_one_join(
         // intermediate input it materializes before producing a row.
         const MIN_DOWNSTREAM_HEADROOM_DIVISOR: usize = 10;
         const MAX_PROBE_HEADROOM_DIVISOR: usize = 4;
-        let mut replays_cte = false;
-        left.visit(&mut |node| replays_cte |= matches!(node, PhysicalPlan::CteRef { .. }));
-        let replay_floor = if replays_cte {
+        let replay_floor = if pool.spill_arbiter.has_disk_input() {
             available / MIN_DOWNSTREAM_HEADROOM_DIVISOR
         } else {
             0

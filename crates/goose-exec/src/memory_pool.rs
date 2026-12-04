@@ -71,13 +71,32 @@ impl MemoryPool {
         })
     }
 
+    pub(crate) fn for_execution(parent: Option<&Arc<Self>>, limit: Option<usize>) -> Arc<Self> {
+        let limit = limit.unwrap_or(usize::MAX);
+        match parent {
+            Some(parent) => {
+                let limit = limit.min(parent.limit_bytes);
+                parent.subpool(limit, Arc::new(SpillArbiter::new(limit)))
+            }
+            None => Self::new(limit),
+        }
+    }
+
     /// Limits a group's retained state while charging every reservation to the
     /// enclosing query. The parent remains available for transient source work.
     pub(crate) fn child(self: &Arc<Self>, limit_bytes: usize) -> Arc<Self> {
+        self.subpool(limit_bytes, self.spill_arbiter.clone())
+    }
+
+    fn subpool(
+        self: &Arc<Self>,
+        limit_bytes: usize,
+        spill_arbiter: Arc<SpillArbiter>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             limit_bytes: limit_bytes.min(self.limit_bytes),
             container: None,
-            spill_arbiter: self.spill_arbiter.clone(),
+            spill_arbiter,
             parent: Some(self.clone()),
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
@@ -230,8 +249,17 @@ impl MemoryReservation {
         self.bytes
     }
 
-    /// Dropping a shared slab frees its charge only when this is the last lease.
-    pub(crate) fn reclaimable_bytes(&self) -> usize {
+    /// Rank only charged bytes whose physical owner can release them. A row collector
+    /// can hold externally borrowed vector buffers not represented by another pool lease.
+    pub(crate) fn reclaimable_bytes(&self, batches: Option<&[RowVector]>) -> usize {
+        let charged = self.releasable_charge();
+        batches.map_or(charged, |batches| {
+            charged.min(batches.iter().map(RowVector::exclusive_bytes).sum())
+        })
+    }
+
+    /// Charge returned by dropping this reservation and any slabs it alone leases.
+    pub(crate) fn releasable_charge(&self) -> usize {
         let Some(pool) = &self.pool else { return 0 };
         let shared = pool.slabs.lock();
         self.slabs

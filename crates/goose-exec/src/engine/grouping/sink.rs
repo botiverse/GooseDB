@@ -32,12 +32,14 @@ use crate::spill_arbiter::SpillWork;
 pub(in crate::engine) struct AggregateDriver {
     exec: Arc<HashAggExec>,
     state: DriverAggState,
+    failure: Option<ExecError>,
     reservation: MemoryReservation,
     spill: Option<Arc<AggSpillCoordinator>>,
 }
 
 impl AggregateDriver {
     fn ingest(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
+        self.check_live()?;
         self.exec.ingest_batch(&mut self.state, batch)?;
         let (private, slabs) = self.state.memory_breakdown();
         match self.reservation.resize_state(private, slabs) {
@@ -52,10 +54,20 @@ impl AggregateDriver {
         }
     }
 
+    fn check_live(&self) -> exn::Result<(), ExecError> {
+        match &self.failure {
+            Some(error) => Err(exn::Exn::new(error.clone())),
+            None => Ok(()),
+        }
+    }
+
     fn spill_groups(&mut self, work: Option<&mut SpillWork>) -> exn::Result<(), ExecError> {
         let spill = self.spill.as_ref().expect("registered aggregate can spill");
         let state = std::mem::replace(&mut self.state, self.exec.new_driver_state());
-        spill.spill_driver_state(state, &mut self.reservation, work)?;
+        if let Err(error) = spill.spill_driver_state(state, &mut self.reservation, work) {
+            self.failure = Some((*error).clone());
+            return Err(error);
+        }
         self.reservation.clear();
         Ok(())
     }
@@ -64,8 +76,8 @@ impl AggregateDriver {
 impl SpillConsumer for Mutex<AggregateDriver> {
     fn reclaimable_bytes(&self) -> usize {
         let driver = self.lock();
-        if driver.state.has_groups() {
-            driver.reservation.reclaimable_bytes()
+        if driver.failure.is_none() && driver.state.has_groups() {
+            driver.reservation.reclaimable_bytes(None)
         } else {
             0
         }
@@ -73,10 +85,11 @@ impl SpillConsumer for Mutex<AggregateDriver> {
 
     fn spill(&self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
         let mut driver = self.lock();
+        driver.check_live()?;
         if !driver.state.has_groups() {
             return Ok(0);
         }
-        let freed = driver.reservation.reclaimable_bytes();
+        let freed = driver.reservation.releasable_charge();
         driver.spill_groups(Some(work))?;
         Ok(freed)
     }
@@ -99,6 +112,7 @@ impl AggregateSink {
             .map(|pool| &pool.spill_arbiter);
         let driver = AggregateDriver {
             state: exec.new_driver_state(),
+            failure: None,
             exec,
             spill,
             reservation: MemoryReservation::new(pool.clone(), "HashAggExec"),
@@ -134,6 +148,7 @@ impl AggregateSink {
                     .into_inner()
             }
         };
+        driver.check_live()?;
         driver.state.finish_ingest(&mut driver.reservation)?;
         Ok((driver.state, driver.reservation))
     }
@@ -182,13 +197,38 @@ mod tests {
             Some(&pool),
             1,
         ));
-        let mut sink = AggregateSink::new(exec, Some(coordinator.clone()), Some(pool.clone()));
+        let mut sink =
+            AggregateSink::new(exec.clone(), Some(coordinator.clone()), Some(pool.clone()));
         let keys = (0..65536)
             .map(goose_ir::ScalarValue::Int64)
             .collect::<Vec<_>>();
         let column = Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap());
         let input = RowVector::new(schema, vec![column]).unwrap();
         sink.ingest(&input).unwrap();
+        let fail_scratch = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let fail_writer = Arc::new(AggSpillCoordinator::new(
+            exec.clone(),
+            fail_scratch.clone(),
+            4096,
+            Some(&pool),
+            1,
+        ));
+        let mut failed = AggregateSink::new(exec, Some(fail_writer), Some(pool.clone()));
+        failed.ingest(&input).unwrap();
+        let AggregateSink::Spillable(driver, _) = &failed else {
+            unreachable!()
+        };
+        let mut work = SpillWork::new(0, &|| Ok(()));
+        assert_eq!(
+            driver.spill(&mut work).unwrap_err().code,
+            ErrorCode::MemoryLimitExceeded
+        );
+        assert!(fail_scratch.bytes_spilled() > 0);
+        assert_eq!(
+            failed.ingest(&input).unwrap_err().code,
+            ErrorCode::MemoryLimitExceeded
+        );
+        assert!(failed.finish().is_err());
         assert_eq!(scratch.bytes_spilled(), 0);
         let needed = pool.available_bytes() + 1;
         let lease = pool
