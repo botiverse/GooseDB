@@ -330,13 +330,17 @@ struct Job {
 
 impl Job {
     fn new(spill_runtime: Option<Arc<dyn SpillRuntime>>) -> Self {
+        let cancelled = Arc::<AtomicBool>::default();
         Self {
             mux_producers: HashMap::new(),
             pipeline_tickets: HashMap::new(),
             active_stages: 0,
-            static_progress: brisk_vector::ScanByteBudget::tracked(None),
+            static_progress: brisk_vector::ScanByteBudget::tracked_with_cancellation(
+                None,
+                Some(cancelled.clone()),
+            ),
             scan_charge: None,
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled,
             spill_runtime,
             exchanges: HashMap::new(),
         }

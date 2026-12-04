@@ -2087,11 +2087,14 @@ fn range_grouping_preserves_complete_groups_during_spill() {
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Int64, false),
     ]);
-    let keys = 8192;
+    // One range exceeds the quota on its own. The small neighbours allow
+    // concurrent work without two large spill merges competing for the quota.
+    let wide_keys = 32_768;
     let mut paths = Vec::new();
     for run in 0..8 {
+        let keys = if run == 0 { wide_keys } else { 256 };
         let values = (0..keys * 2)
-            .map(|i| ScalarValue::Int64(run * keys + (i * 7919) % keys))
+            .map(|i| ScalarValue::Int64(run * wide_keys + (i * 7919) % keys))
             .collect();
         let batch = row_batch(
             &schema,
@@ -2103,23 +2106,28 @@ fn range_grouping_preserves_complete_groups_during_spill() {
             ],
         );
         let path = dir.join(format!("{run}.parquet"));
-        write_parquet_file(&path, &schema, &[batch], 2048).unwrap();
+        write_parquet_file(&path, &schema, &[batch], 8192).unwrap();
         paths.push(path);
     }
-    let mut ctx = SessionContext::with_config(
-        ExecutionConfig::default()
-            .with_num_drivers(2)
-            .with_memory_limit_bytes(Some(768 << 10)),
-    )
-    .with_spill_dir(dir.path());
-    ctx.register_parquet("items", paths).unwrap();
-    let sql = "SELECT COUNT(*) FROM (SELECT k FROM items GROUP BY k HAVING SUM(v)=4) q";
-    let profile = ctx.fixture_query(sql).unwrap().explain_analyze().unwrap();
-    assert!(
-        profile.contains("disjoint key ranges=") && profile.contains("spilled="),
-        "{profile}"
-    );
-    assert_eq!(collect_formatted(&ctx, sql), vec![vec!["8".to_owned()]]);
+    for drivers in [1, 2] {
+        let mut ctx = SessionContext::with_config(
+            ExecutionConfig::default()
+                .with_num_drivers(drivers)
+                .with_memory_limit_bytes(Some(768 << 10)),
+        )
+        .with_spill_dir(dir.path());
+        ctx.register_parquet("items", paths.clone()).unwrap();
+        let sql = "SELECT COUNT(*) FROM (SELECT k FROM items GROUP BY k HAVING SUM(v)=4) q";
+        let query = ctx.fixture_query(sql).unwrap();
+        let (batches, profile) = query.collect_with_profile().unwrap();
+        let tree = profile.format_tree();
+        assert!(
+            tree.contains("disjoint key ranges=") && profile.aggregate_spilled_bytes() > 0,
+            "{drivers} driver(s): {tree}"
+        );
+        let rows = concat_batches_to_rows(Arc::new(query.schema()), &batches).unwrap();
+        assert_eq!(format_rows(rows), [["8"]]);
+    }
 }
 
 #[test]
