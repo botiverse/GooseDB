@@ -1566,6 +1566,10 @@ impl TableSource for GooseTableSource {
         )
     }
 
+    fn row_count_upper_bound(&self) -> Option<u64> {
+        self.estimated_row_count()
+    }
+
     fn estimated_row_count(&self) -> Option<u64> {
         Some(
             self.scan

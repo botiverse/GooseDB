@@ -436,6 +436,10 @@ impl SessionContext {
 }
 
 impl StatisticsProvider for SessionContext {
+    fn row_count_upper_bound(&self, table: &str) -> Option<u64> {
+        self.resident_source(table)?.row_count_upper_bound()
+    }
+
     fn statistics_source(&self, table: &str) -> &'static str {
         self.resident_source(table)
             .map_or("unknown", |s| s.statistics_source())

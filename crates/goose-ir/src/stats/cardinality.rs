@@ -84,6 +84,19 @@ pub fn source_column<'a>(p: &'a LogicalPlan, expr: &Expr) -> Option<(&'a str, St
     Some((origin.table, origin.column))
 }
 
+/// Grouping can duplicate a key through a join, but only NULL padding can add a
+/// value to the source domain. A row estimate or point sketch is not a hard cap.
+fn group_key_bound(
+    plan: &LogicalPlan,
+    key: &Expr,
+    stats: &dyn StatisticsProvider,
+    ctes: &HashMap<u64, &LogicalPlan>,
+) -> Option<u64> {
+    let origin = expression_origin(plan, key, ctes)?;
+    let rows = stats.row_count_upper_bound(origin.table)?;
+    Some(rows.saturating_add(u64::from(origin.null_padded)))
+}
+
 fn expression_origin<'a>(
     p: &'a LogicalPlan,
     mut expr: &Expr,
@@ -667,6 +680,28 @@ fn estimate_node<'a>(
                     definitions.get_or_init(|| cte_definitions(ctes)),
                 )
             });
+            let est_rows = if let LogicalPlan::Aggregate {
+                group_exprs,
+                default_groups,
+                ..
+            } = plan
+            {
+                if group_exprs.is_empty() || !default_groups.is_empty() {
+                    est_rows
+                } else {
+                    let bound = group_exprs.iter().try_fold(1_u64, |product, key| {
+                        Some(product.saturating_mul(group_key_bound(
+                            input,
+                            key,
+                            stats?,
+                            definitions.get_or_init(|| cte_definitions(ctes)),
+                        )?))
+                    });
+                    bound.map_or(est_rows, |bound| est_rows.min(bound as f64))
+                }
+            } else {
+                est_rows
+            };
             CardinalityEstimate { est_rows, ..child }
         }
         LogicalPlan::SetOperation { inputs, .. } | LogicalPlan::Union { inputs, .. } => {

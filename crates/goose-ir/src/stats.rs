@@ -125,6 +125,11 @@ impl std::fmt::Display for Estimate<u64> {
 
 /// Read-only statistics provider used by cost-based optimization rules and physical planning.
 pub trait StatisticsProvider: Send + Sync {
+    /// Guaranteed maximum row count for this snapshot, including rows later filtered or deleted.
+    fn row_count_upper_bound(&self, _table: &str) -> Option<u64> {
+        None
+    }
+
     fn statistics_source(&self, _table: &str) -> &'static str {
         "catalog"
     }

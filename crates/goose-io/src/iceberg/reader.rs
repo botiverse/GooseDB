@@ -1520,6 +1520,18 @@ impl TableSource for IcebergTableSource {
         Some(stats)
     }
 
+    fn row_count_upper_bound(&self) -> Option<u64> {
+        if self.data_manifest_indices.is_empty() {
+            return Some(0);
+        }
+        // The snapshot's total data records include rows covered by delete files.
+        // Optional per-manifest counts may be absent in older metadata.
+        self.active_snapshot_summary
+            .get("total-records")?
+            .parse()
+            .ok()
+    }
+
     fn estimated_row_count(&self) -> Option<u64> {
         if let Some(rc) = self
             .active_snapshot_summary
