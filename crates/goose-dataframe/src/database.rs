@@ -1371,6 +1371,10 @@ mod tests {
             "",
             DatabaseOptions {
                 scratch_dir: Some(root.join("scratch")),
+                cache_settings: Some(goose_io::CacheSettings {
+                    cache_dir: Some(root.join("scratch").join("cache")),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -1415,6 +1419,10 @@ mod tests {
                 "",
                 DatabaseOptions {
                     scratch_dir: Some(dir.join(name)),
+                    cache_settings: Some(goose_io::CacheSettings {
+                        cache_dir: Some(dir.join(name).join("cache")),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
             )
