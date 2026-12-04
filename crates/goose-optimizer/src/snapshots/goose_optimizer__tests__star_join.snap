@@ -1,6 +1,5 @@
 ---
 source: crates/goose-optimizer/src/lib.rs
-assertion_line: 556
 expression: tree
 ---
 Project: [d_year, lo_revenue]

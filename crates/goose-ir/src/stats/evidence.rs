@@ -37,6 +37,9 @@ pub enum Provenance {
     PredicateDefault,
     Mixed,
     MixedDefault,
+    UniformJoin,
+    KeyDomain,
+    InputRowProduct,
     GroupDomain,
     Limit,
     Logical,
@@ -51,6 +54,7 @@ impl Provenance {
         matches!(
             self,
             Self::StageFallback
+                | Self::UniformJoin
                 | Self::DefaultBase
                 | Self::DefaultFloor
                 | Self::PredicateDefault
@@ -78,6 +82,9 @@ impl fmt::Display for Provenance {
             Self::PredicateDefault => f.write_str("default:predicate-selectivity"),
             Self::MixedDefault => f.write_str("mixed:statistics-and-default"),
             Self::Mixed => f.write_str("mixed:predicate-statistics"),
+            Self::UniformJoin => f.write_str("default:max-base-selectivity"),
+            Self::KeyDomain => f.write_str("derived:key-domain"),
+            Self::InputRowProduct => f.write_str("bound:input-row-product"),
             Self::GroupDomain => f.write_str("bound:groups-by-source-rows"),
             Self::Limit => f.write_str("derived:limit"),
             Self::Logical => f.write_str("derived:logical-cardinality"),

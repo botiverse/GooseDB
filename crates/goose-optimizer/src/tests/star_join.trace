@@ -6,7 +6,7 @@ leaf id=3 table=supplier base=2000 rows=100 base_evidence=exact(catalog):point=2
 edge left=0 right=1 keys=lo_orderdate=d_datekey
 edge left=0 right=2 keys=lo_partkey=p_partkey
 edge left=0 right=3 keys=lo_suppkey=s_suppkey
-join estimate basis=0 mask=5 assumed_domain=200000 point=300000 point_source=default:max-base-selectivity risk=3834987.2431288874 risk_source=risk:unknown-key-multiplicity upper=1200000000000 upper_source=bound:input-row-product
+join estimate basis=0 mask=5 assumed_domain=200000 capped_floor=300000 floor_source=default:max-base-selectivity risk=3834987.2431288874 risk_source=risk:unknown-key-multiplicity upper=1200000000000 upper_source=bound:input-row-product
 factor basis=0 mask=9 multiplier=1.0540925533894596 model=fk-overlap keys=lo_suppkey=s_suppkey ndv_left=stats(unspecified):point=1800 ndv_right=stats(unspecified):point=2000
 subset mask=1 rows=6000000 source=exact(catalog):point=6000000
 subset mask=2 rows=2557 source=exact(catalog):point=2557

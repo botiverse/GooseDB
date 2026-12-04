@@ -31,7 +31,6 @@ use crate::TableScanSpec;
 pub const DEFAULT_BASE_ROWS: f64 = 10_000.0;
 
 mod join_risk;
-pub use join_risk::input_row_limit;
 pub use join_risk::price_join_uncertainty;
 pub use join_risk::uncertain_join;
 pub use join_risk::JoinEstimate;
@@ -678,7 +677,16 @@ fn estimate_node<'a>(
         LogicalPlan::TableScan(spec) => return estimate_scan(spec, &spec.filters, stats),
         LogicalPlan::Values { .. }
         | LogicalPlan::EmptyRelation { .. }
-        | LogicalPlan::Sink { .. } => literal_rows(plan),
+        | LogicalPlan::Sink { .. } => {
+            let rows = Estimate::Exact {
+                value: literal_rows(plan).est_rows,
+                source: Provenance::Logical,
+            };
+            return RowEstimate {
+                base: rows,
+                output: rows,
+            };
+        }
         LogicalPlan::Filter { input, predicate } => {
             if let Some(stats) = stats {
                 let (cur, mut filters) = filter_chain(input, predicate);
@@ -776,6 +784,36 @@ fn estimate_node<'a>(
                     definitions.get_or_init(|| cte_definitions(ctes)),
                 )
             });
+            if let LogicalPlan::Limit {
+                fetch: Some(fetch), ..
+            }
+            | LogicalPlan::TopN { fetch, .. } = plan
+            {
+                let fetch = Estimate::Upper {
+                    limit: *fetch as u64,
+                    source: Provenance::Limit,
+                }
+                .as_rows();
+                let (limit, limit_source) = input_estimate
+                    .output
+                    .certificate()
+                    .filter(|(n, _)| *n < fetch.costing_value())
+                    .unwrap_or((fetch.costing_value(), Provenance::Limit));
+                let output = Estimate::Capped {
+                    point: est_rows.min(limit),
+                    point_source: if used_default {
+                        Provenance::MixedDefault
+                    } else {
+                        Provenance::Logical
+                    },
+                    limit,
+                    limit_source,
+                };
+                return RowEstimate {
+                    base: input_estimate.base,
+                    output,
+                };
+            }
             let bound = match plan {
                 LogicalPlan::Aggregate {
                     group_exprs,

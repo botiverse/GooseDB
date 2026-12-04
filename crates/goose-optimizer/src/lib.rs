@@ -526,6 +526,17 @@ mod tests {
         };
 
         let optimizer = Optimizer::new();
+        let no_catalog = optimizer.optimize_with_trace(root.clone()).unwrap();
+        let risk_edges = no_catalog
+            .join_trace
+            .lines()
+            .filter(|line| line.starts_with("join estimate "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        insta::assert_snapshot!(
+            "star_join_without_statistics",
+            format!("{}\n{risk_edges}", no_catalog.plan.display_tree())
+        );
         let plain = optimizer
             .optimize_pre_routing(root.clone(), Some(&stats), false)
             .unwrap();

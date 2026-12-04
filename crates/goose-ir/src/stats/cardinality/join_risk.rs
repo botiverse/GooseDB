@@ -14,64 +14,32 @@
 
 use crate::stats::CardinalityEstimate;
 use crate::stats::Estimate;
-use crate::LogicalPlan;
-use crate::StatisticsProvider;
+use crate::stats::Provenance;
 
-/// Row limits survive projection, renaming and filtering. Table providers may
-/// omit a limit when the snapshot only contains a statistical row estimate.
-pub fn input_row_limit(mut plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> Option<u64> {
-    loop {
-        match plan {
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::SubqueryAlias { input, .. }
-            | LogicalPlan::Filter { input, .. } => plan = input,
-            LogicalPlan::TableScan(scan) => {
-                return stats.table_stats(&scan.table_name)?.num_rows?.upper_bound()
-            }
-            _ => return None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum JoinRowsSource {
-    Uniform,
-    KeyDomain,
-    UnknownMultiplicity,
-    InputProduct,
-}
-
-impl std::fmt::Display for JoinRowsSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Uniform => "default:max-base-selectivity",
-            Self::KeyDomain => "derived:key-domain",
-            Self::UnknownMultiplicity => "risk:unknown-key-multiplicity",
-            Self::InputProduct => "bound:input-row-product",
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct JoinRows<T> {
-    pub rows: T,
-    pub source: JoinRowsSource,
-}
-
+/// Cost sensitivity to one unmeasured equality domain, independent of the
+/// certified maximum number of result rows.
 #[derive(Debug, Clone, Copy)]
 pub struct JoinEstimate {
     pub assumed_domain: f64,
     uniform_rows: f64,
-    pub point: JoinRows<f64>,
-    pub risk: JoinRows<f64>,
-    pub upper: Option<JoinRows<u128>>,
+    pub capped_floor: Estimate<f64>,
+    pub risk: f64,
+    pub upper: Option<Estimate<u128>>,
 }
 
-fn input_product(limits: [Option<u64>; 2]) -> Option<JoinRows<u128>> {
-    let (a, b) = limits[0].zip(limits[1])?;
-    Some(JoinRows {
-        rows: u128::from(a) * u128::from(b),
-        source: JoinRowsSource::InputProduct,
+impl JoinEstimate {
+    pub const RISK_SOURCE: &'static str = "risk:unknown-key-multiplicity";
+}
+
+fn input_product(limits: [Option<f64>; 2]) -> Option<Estimate<u128>> {
+    // RowEstimate already rounds integer upper bounds outwards. Keep the
+    // resulting integer product exact; an unrepresentable certificate is absent.
+    let integer = |n: f64| (n >= 0. && n < (u128::MAX as f64)).then(|| n.ceil() as u128);
+    let a = integer(limits[0]?)?;
+    let b = integer(limits[1]?)?;
+    Some(Estimate::Upper {
+        limit: a.checked_mul(b)?,
+        source: Provenance::InputRowProduct,
     })
 }
 
@@ -86,7 +54,7 @@ pub fn uncertain_join(
     right: CardinalityEstimate,
     class_size: f64,
     domains: [Option<Estimate<u64>>; 2],
-    limits: [Option<u64>; 2],
+    limits: [Option<f64>; 2],
 ) -> Option<JoinEstimate> {
     let measured = domains.map(|value| value.and_then(Estimate::point).map(|n| n.max(1) as f64));
     if measured.iter().all(Option::is_some) {
@@ -108,28 +76,26 @@ pub fn uncertain_join(
         Some(k) => (1. + harmonic(size) - harmonic(k)) / size,
     };
     let product = left.est_rows * right.est_rows;
-    let uniform_rows = product / left.base_rows.min(right.base_rows).max(1.);
-    let point_domain = cap
-        .map_or(left.base_rows.min(right.base_rows), |n| n as f64)
+    let base_domain = left.base_rows.min(right.base_rows).max(1.);
+    let uniform_rows = product / base_domain;
+    let capped_domain = cap
+        .map_or(base_domain, |n| base_domain.min(n as f64))
         .max(1.);
-    let point = product / point_domain;
     let upper = input_product(limits);
-    let safe = |rows: f64| upper.map_or(rows, |bound| rows.min(bound.rows as f64));
+    let safe = |rows: f64| upper.map_or(rows, |bound| rows.min(bound.costing_value() as f64));
+    let floor = safe(product / capped_domain);
     Some(JoinEstimate {
         assumed_domain: size,
         uniform_rows,
-        point: JoinRows {
-            rows: safe(point),
-            source: if cap.is_some() {
-                JoinRowsSource::KeyDomain
+        capped_floor: Estimate::Point {
+            value: floor,
+            source: if capped_domain < base_domain {
+                Provenance::KeyDomain
             } else {
-                JoinRowsSource::Uniform
+                Provenance::UniformJoin
             },
         },
-        risk: JoinRows {
-            rows: safe(product * match_rate.min(1.)).max(safe(point)),
-            source: JoinRowsSource::UnknownMultiplicity,
-        },
+        risk: safe(product * match_rate.min(1.)).max(floor),
         upper,
     })
 }
@@ -152,7 +118,7 @@ pub fn price_join_uncertainty(point: f64, alternatives: impl Iterator<Item = Joi
         if estimate.uniform_rows == 0. {
             largest
         } else {
-            largest.max(point * (estimate.risk.rows / estimate.uniform_rows))
+            largest.max(point * (estimate.risk / estimate.uniform_rows))
         }
     })
 }
@@ -160,7 +126,6 @@ pub fn price_join_uncertainty(point: f64, alternatives: impl Iterator<Item = Joi
 #[cfg(test)]
 mod uncertainty_tests {
     use super::*;
-    use crate::stats::Provenance;
 
     #[test]
     fn uniform_domain_prior_is_the_mean_of_the_conditional_match_rates() {
@@ -171,10 +136,10 @@ mod uncertainty_tests {
         for n in [1u32, 2, 25, 33, 1024] {
             let expected = (1..=n).map(|d| 128. * 128. / f64::from(d)).sum::<f64>() / f64::from(n);
             let evidence =
-                uncertain_join(rows, rows, f64::from(n), [None; 2], [Some(1024); 2]).unwrap();
-            assert!((evidence.risk.rows - expected).abs() < expected * 2e-8);
-            assert_eq!(evidence.point.rows, 16.);
-            assert_eq!(evidence.upper.unwrap().rows, 1024 * 1024);
+                uncertain_join(rows, rows, f64::from(n), [None; 2], [Some(1024.); 2]).unwrap();
+            assert!((evidence.risk - expected).abs() < expected * 2e-8);
+            assert_eq!(evidence.capped_floor.costing_value(), 16.);
+            assert_eq!(evidence.upper.unwrap().costing_value(), 1024 * 1024);
         }
     }
 
@@ -192,22 +157,31 @@ mod uncertainty_tests {
         };
         let unknown = uncertain_join(rows, rows, 100., [None; 2], [None; 2]).unwrap();
         let one_cap = uncertain_join(rows, rows, 100., [bound(3), None], [None; 2]).unwrap();
-        assert_eq!(one_cap.risk.rows, unknown.risk.rows);
+        assert_eq!(one_cap.risk, unknown.risk);
         assert!(one_cap.upper.is_none());
-        let both =
-            uncertain_join(rows, rows, 100., [bound(3), bound(5)], [Some(u64::MAX); 2]).unwrap();
-        assert_eq!(both.point.rows, 500.);
-        assert!(both.risk.rows > one_cap.risk.rows);
-        assert_eq!(both.upper.unwrap().rows, u128::from(u64::MAX).pow(2));
+        let both = uncertain_join(
+            rows,
+            rows,
+            100.,
+            [bound(3), bound(5)],
+            [Some((1u64 << 62) as f64); 2],
+        )
+        .unwrap();
+        assert_eq!(both.capped_floor.costing_value(), 500.);
+        assert!(both.risk > one_cap.risk);
+        assert_eq!(both.upper.unwrap().costing_value(), 1u128 << 124);
+        let loose = uncertain_join(rows, rows, 100., [bound(256); 2], [None; 2]).unwrap();
+        assert_eq!(loose.capped_floor, unknown.capped_floor);
+        assert_eq!(input_product([Some(2f64.powi(64)); 2]), None);
         let point = Estimate::Point {
             value: 7,
             source: Provenance::Catalog,
         };
         let partial = uncertain_join(rows, rows, 25., [Some(point), None], [None; 2]).unwrap();
         let expected = (1..=25).map(|d| 2500. / f64::from(d.max(7))).sum::<f64>() / 25.;
-        assert!((partial.risk.rows - expected).abs() < 1e-8);
+        assert!((partial.risk - expected).abs() < 1e-8);
         assert!(uncertain_join(rows, rows, 100., [Some(point); 2], [None; 2]).is_none());
-        let empty = uncertain_join(rows, rows, 100., [None; 2], [Some(0), Some(100)]).unwrap();
-        assert_eq!((empty.risk.rows, empty.point.rows), (0., 0.));
+        let empty = uncertain_join(rows, rows, 100., [None; 2], [Some(0.), Some(100.)]).unwrap();
+        assert_eq!((empty.risk, empty.capped_floor.costing_value()), (0., 0.));
     }
 }

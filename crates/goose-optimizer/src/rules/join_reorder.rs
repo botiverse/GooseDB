@@ -24,7 +24,6 @@ use goose_ir::map_plan_children;
 use goose_ir::split_conjunction;
 use goose_ir::stats::cardinality::estimate_with_evidence;
 use goose_ir::stats::cardinality::foreign_key_overlap;
-use goose_ir::stats::cardinality::input_row_limit;
 use goose_ir::stats::cardinality::key_domain;
 use goose_ir::stats::cardinality::price_join_uncertainty;
 use goose_ir::stats::cardinality::uncertain_join;
@@ -366,7 +365,7 @@ impl SubsetSource {
             Self::Uniform => "default:max-base-selectivity",
             Self::Factors => "derived:join-factors",
             Self::Mixed => "mixed:statistics-and-default",
-            Self::Uncertain => "risk:unknown-key-multiplicity",
+            Self::Uncertain => JoinEstimate::RISK_SOURCE,
             Self::Disconnected => "unreachable:disconnected",
         }
     }
@@ -476,18 +475,11 @@ fn reorder_component(
         .into_iter()
         .map(|leaf| reorder(leaf.clone(), cx, cte_plans, cte_ests).map(|r| r.data))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut sources = cx.trace.map(|_| Vec::with_capacity(leaves.len()));
-    let ests: Vec<_> = leaves
+    let sources: Vec<_> = leaves
         .iter()
-        .map(|leaf| {
-            let estimate =
-                estimate_with_evidence(leaf, stats, cte_ests, |id| cte_plans.get(&id).copied());
-            if let Some(sources) = &mut sources {
-                sources.push(estimate);
-            }
-            estimate.cardinality()
-        })
+        .map(|leaf| estimate_with_evidence(leaf, stats, cte_ests, |id| cte_plans.get(&id).copied()))
         .collect();
+    let ests: Vec<_> = sources.iter().map(|e| e.cardinality()).collect();
     let path = match leaves.len() {
         2 => SearchPath::Binary,
         _ if cx.admission => SearchPath::Admission,
@@ -507,12 +499,7 @@ fn reorder_component(
         .unwrap();
     }
     report(&|out| {
-        for (i, ((leaf, est), evidence)) in leaves
-            .iter()
-            .zip(&ests)
-            .zip(sources.as_ref().unwrap())
-            .enumerate()
-        {
+        for (i, ((leaf, est), evidence)) in leaves.iter().zip(&ests).zip(&sources).enumerate() {
             let table = admission_leaf(leaf).unwrap_or("<subplan>");
             writeln!(
                 out,
@@ -531,7 +518,15 @@ fn reorder_component(
         }
     });
     let price_pairs = |edges: &[EquiEdge]| {
-        price_join_pairs(&leaves, &ests, edges, stats, cte_plans, cx.trace.is_some())
+        price_join_pairs(
+            &leaves,
+            &ests,
+            &sources,
+            edges,
+            stats,
+            cte_plans,
+            cx.trace.is_some(),
+        )
     };
     let tree = match path {
         SearchPath::Binary => {
@@ -582,8 +577,12 @@ fn reorder_component(
                             out.push('\n');
                         }
                     });
-                    let (neighbors, rows, origin) =
-                        price_subsets(&ests, &basis, &pricing, sources.as_deref());
+                    let (neighbors, rows, origin) = price_subsets(
+                        &ests,
+                        &basis,
+                        &pricing,
+                        cx.trace.map(|_| sources.as_slice()),
+                    );
                     if let Some(evidence) = &mut evidence {
                         evidence.push(origin);
                     }
@@ -624,7 +623,7 @@ fn reorder_component(
                         writeln!(
                             out,
                             "subset mask={mask} rows={estimate} source={}",
-                            sources.as_ref().unwrap()[i].output
+                            sources[i].output
                         )
                         .unwrap();
                     } else {
@@ -820,9 +819,15 @@ impl PairPricing {
     fn write_risks(&self, out: &mut String, basis: usize) {
         use std::fmt::Write;
         for (mask, e) in &self.risks {
-            write!(out, "join estimate basis={basis} mask={mask} assumed_domain={} point={} point_source={} risk={} risk_source={}", e.assumed_domain, e.point.rows, e.point.source, e.risk.rows, e.risk.source).unwrap();
+            write!(out, "join estimate basis={basis} mask={mask} assumed_domain={} capped_floor={} floor_source={} risk={} risk_source={}", e.assumed_domain, e.capped_floor.costing_value(), e.capped_floor.source(), e.risk, JoinEstimate::RISK_SOURCE).unwrap();
             if let Some(upper) = e.upper {
-                writeln!(out, " upper={} upper_source={}", upper.rows, upper.source).unwrap();
+                writeln!(
+                    out,
+                    " upper={} upper_source={}",
+                    upper.costing_value(),
+                    upper.source()
+                )
+                .unwrap();
             } else {
                 out.push_str(" upper=unknown\n");
             }
@@ -923,6 +928,7 @@ fn single_key_factor(
 fn price_join_pairs(
     leaves: &[LogicalPlan],
     estimates: &[CardinalityEstimate],
+    sources: &[RowEstimate],
     edges: &[EquiEdge],
     stats: Option<&dyn StatisticsProvider>,
     cte_plans: &HashMap<u64, &LogicalPlan>,
@@ -955,14 +961,14 @@ fn price_join_pairs(
                 .into_iter()
                 .map(|(l, r)| (l, r, domains(l, r)))
                 .collect();
-            let limits = || [i, j].map(|leaf| input_row_limit(&leaves[leaf], stats?));
+            let limits = [i, j].map(|leaf| sources[leaf].output.upper_bound());
             let tuple_size = ei.base_rows.min(ej.base_rows);
             let uncertainty = match keys.as_slice() {
                 [(l, _, evidence)] => {
                     let size = bare_column_key(l)
                         .and_then(|key| domain_sizes.get(&(i, key)).copied())
                         .unwrap_or(tuple_size);
-                    uncertain_join(ei, ej, size, *evidence, limits())
+                    uncertain_join(ei, ej, size, *evidence, limits)
                 }
                 // Marginal caps do not give a point for the joint tuple. With an
                 // incomplete composite key, use the same prior on the tuple domain.
@@ -972,7 +978,7 @@ fn price_join_pairs(
                         .any(|n| n.and_then(Estimate::point).is_none())
                 }) =>
                 {
-                    uncertain_join(ei, ej, tuple_size, [None; 2], limits())
+                    uncertain_join(ei, ej, tuple_size, [None; 2], limits)
                 }
                 _ => None,
             };
@@ -1421,6 +1427,66 @@ mod tests {
         insta::assert_snapshot!(
             "binary_unmeasured",
             format!("{}\n{}", plan.display_tree(), trace.into_inner().text)
+        );
+    }
+
+    #[test]
+    fn cte_literal_count_and_limit_bound_an_unmeasured_composite_join() {
+        use goose_ir::CteDef;
+        use goose_ir::DataType;
+        use goose_ir::Field;
+        use goose_ir::ScalarValue;
+        use goose_ir::Schema;
+
+        use crate::test_utils::inner_join;
+        use crate::test_utils::scan;
+
+        let schema = Schema::new(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Int64, false),
+        ]);
+        let values = LogicalPlan::Values {
+            schema: schema.clone(),
+            rows: vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(2)]; 3],
+        };
+        let right = LogicalPlan::Limit {
+            input: Box::new(scan("events", &["a", "b"])),
+            skip: 0,
+            fetch: Some(7),
+        };
+        let body = inner_join(
+            LogicalPlan::CteRef { id: 1, schema },
+            right,
+            vec![(col("x"), col("a")), (col("y"), col("b"))],
+        );
+        let plan = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                plan: values,
+            }],
+            body: Box::new(body),
+        };
+        let trace = std::cell::RefCell::new(JoinTrace::default());
+        reorder(
+            plan,
+            Context {
+                stats: None,
+                pool: JoinReorder::LOCAL,
+                admission: false,
+                trace: Some(&trace),
+            },
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        let text = trace.into_inner().text;
+        let price = text
+            .lines()
+            .find(|line| line.starts_with("join estimate "))
+            .unwrap();
+        assert!(
+            price.ends_with("upper=21 upper_source=bound:input-row-product"),
+            "{text}"
         );
     }
 
