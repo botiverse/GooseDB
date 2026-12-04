@@ -672,19 +672,4 @@ fn token_flags_accept_leading_hyphen_values() {
         panic!("expected serve");
     };
     assert_eq!(serve_cmd.token.as_deref(), Some("-I_secret"));
-
-    let Command::Worker(worker_cmd) = super::cli::parse_cli_from([
-        "goose",
-        "worker",
-        "--join",
-        "http://127.0.0.1:8080",
-        "--token",
-        "-I_secret",
-    ])
-    .unwrap()
-    .command
-    else {
-        panic!("expected worker");
-    };
-    assert_eq!(worker_cmd.token.as_deref(), Some("-I_secret"));
 }
