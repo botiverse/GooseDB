@@ -99,7 +99,15 @@ pub(crate) fn start() -> Result<(), &'static str> {
             data: Mutex::default(),
         })
         .map_err(|_| "a capture is already active")?;
-    goose_ir::timeline::install(record).map_err(|_| "a trace observer is already installed")
+    // The calibration run measures process counters over the same SQL boundary
+    // with event collection disabled. Both runs still use an isolated child.
+    if goose_ir::GlobalContext::current()
+        .env_var_os("GOOSE_PROFILE_COUNTERS_ONLY")
+        .is_none()
+    {
+        goose_ir::timeline::install(record).map_err(|_| "a trace observer is already installed")?;
+    }
+    Ok(())
 }
 
 fn record(event: Event) {

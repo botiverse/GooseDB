@@ -193,3 +193,8 @@ Prompts show `goose (local:.../...)> ` or `goose (remote:.../...)> ` with `   ..
 | **Session** | `.quit` | `.exit`, `\q`, `quit`, `exit` | Exit REPL |
 
 History saves to `$GOOSE_HISTORY` (default `~/.goose_history`, `2,000` entries, mode `0600`) and skips leading-space lines, `secret ...` blocks, URIs with userinfo/`?`/`#`, and credential keywords (`PASSWORD`, `ACCESS_KEY`, `SECRET_KEY`, `KEY_ID`, `CLIENT_SECRET`, `SAS_TOKEN`, `SESSION_TOKEN`, `REFRESH_TOKEN`, `API_KEY`, `PRIVATE_KEY`, `BEARER`, `AUTHORIZATION`, `X-AMZ-SIGNATURE`, `X-AMZ-CREDENTIAL`, `X-GOOG-SIGNATURE`).
+
+To measure the instruction cost of interval recording on macOS, repeat the
+same profile with `GOOSE_PROFILE_COUNTERS_ONLY=1` and a fresh output directory.
+The calibration run skips interval recording and reads the same two process
+counters over the same execution window.
