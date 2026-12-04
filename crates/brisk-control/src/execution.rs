@@ -217,6 +217,11 @@ impl ControlPlane {
                 )
                 .with_ambient_limit()
             });
+        if scan_budget.read_limits().is_none() {
+            scan_budget
+                .set_read_limits(self.query_read_limits(None, None)?)
+                .map_err(ControlError::from_io)?;
+        }
         let _scan_scope = scan_budget.enter();
         let started_at_ms = now_epoch_ms();
         let t0 = Instant::now();

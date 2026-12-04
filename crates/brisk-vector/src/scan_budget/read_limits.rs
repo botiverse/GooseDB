@@ -26,6 +26,21 @@ pub struct ReadLimits {
 }
 
 impl ReadLimits {
+    /// Combine independently configured ceilings without relaxing either authority.
+    pub fn intersect(&mut self, other: Self) {
+        self.max_inflight = self
+            .max_inflight
+            .into_iter()
+            .chain(other.max_inflight)
+            .min();
+        for (key, limit) in other.stores {
+            self.stores
+                .entry(key)
+                .and_modify(|old| *old = (*old).min(limit))
+                .or_insert(limit);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.max_inflight.is_none() && self.stores.is_empty()
     }

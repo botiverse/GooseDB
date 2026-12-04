@@ -528,6 +528,14 @@ impl Session {
         // Progress, cancellation and the producer belong to one query generation.
         // Releasing an older handle therefore cannot cancel its successor.
         let state = Arc::new(QueryState::default());
+        let limits = ctx
+            .workspace()
+            .read_limits()
+            .map_err(DataFrameError::from_io)?;
+        state
+            .scans
+            .set_read_limits(limits)
+            .map_err(DataFrameError::from_io)?;
         let previous = std::mem::replace(
             &mut *self.state.lock().unwrap_or_else(|e| e.into_inner()),
             state.clone(),
@@ -546,14 +554,6 @@ impl Session {
         let tenant = ctx.tenant().clone();
         let _tenant = tenant.enter();
         state.phase.store(1, Ordering::Release);
-        let limits = ctx
-            .workspace()
-            .read_limits()
-            .map_err(DataFrameError::from_io)?;
-        state
-            .scans
-            .set_read_limits(limits)
-            .map_err(DataFrameError::from_io)?;
         let budget = state.scans.with_ambient_limit();
         let _scan = budget.enter();
         let old_budget = std::mem::replace(&mut ctx.config.scan_byte_budget, budget);

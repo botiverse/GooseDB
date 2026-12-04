@@ -270,6 +270,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn third_read_waits_and_cancelled_waiter_returns_its_bucket_permit() {
+        let host = Arc::new(WeightedIoLimiter::new(4));
+        let slots = Arc::new(Semaphore::new(4));
+        let tag = TenantTag::default();
+        let query = Arc::new(WeightedIoLimiter::new(2));
+        let bucket = Arc::new(WeightedIoLimiter::new(3));
+        let limits = [Some(bucket.clone()), Some(query.clone())];
+        let first = acquire_wire(&host, &slots, &tag, 1, None, &limits).await;
+        let second = acquire_wire(&host, &slots, &tag, 1, None, &limits).await;
+        let mut waiting = Box::pin(acquire_wire(&host, &slots, &tag, 1, None, &limits));
+        assert!(poll(waiting.as_mut()).is_pending());
+        assert_eq!(bucket.available(), 0);
+        drop(waiting);
+        assert_eq!(bucket.available(), 1);
+        drop((first, second));
+        assert_eq!(
+            (query.available(), bucket.available(), host.available()),
+            (2, 3, 4)
+        );
+    }
+
+    #[tokio::test]
     async fn wire_admission_only_charges_attempts_that_were_issued() {
         let queue = Arc::new(WeightedIoLimiter::new(1));
         let slots = Arc::new(Semaphore::new(1));
