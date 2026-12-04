@@ -12,171 +12,130 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use sqlparser::dialect::GenericDialect;
-use sqlparser::keywords::Keyword;
-use sqlparser::tokenizer::Token;
-use sqlparser::tokenizer::TokenWithSpan;
-use sqlparser::tokenizer::Tokenizer;
+use crate::syntax::lex;
+use crate::syntax::Kind;
+use crate::syntax::Token;
+use crate::SqlError;
 
-use crate::error::SqlError;
-
-fn tokens(sql: &str) -> exn::Result<Vec<TokenWithSpan>, SqlError> {
-    Tokenizer::new(&GenericDialect {}, sql)
-        .tokenize_with_location()
-        .map_err(|e| SqlError::invalid_sql(e.to_string()).into())
-}
-
-fn positional_index(token: &Token) -> exn::Result<Option<usize>, SqlError> {
-    if let Token::Placeholder(s) = token {
-        if let Some(digits) = s.strip_prefix('$') {
-            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                let index = digits.parse::<usize>().map_err(|_| {
-                    SqlError::invalid_sql("Positional parameter index is out of range")
-                })?;
-                if index == 0 {
-                    exn::bail!(SqlError::invalid_sql("Positional parameters start at $1"));
-                }
-                return Ok(Some(index));
-            }
-        }
+fn positional_index(token: Token<'_>, sql: &str) -> exn::Result<Option<usize>, SqlError> {
+    let Some(digits) = token
+        .text
+        .strip_prefix('$')
+        .filter(|s| token.kind == Kind::Parameter && s.bytes().all(|b| b.is_ascii_digit()))
+    else {
+        return Ok(None);
+    };
+    let index = digits.parse().map_err(|_| {
+        SqlError::invalid_sql("Positional parameter index is out of range").at(sql, token.span)
+    })?;
+    if index == 0 {
+        exn::bail!(SqlError::invalid_sql("Positional parameters start at $1").at(sql, token.span));
     }
-    Ok(None)
+    Ok(Some(index))
 }
 
-/// Returns the highest positional parameter index outside quoted text and comments.
 pub fn max_positional_parameter(sql: &str) -> exn::Result<usize, SqlError> {
     let mut max = 0;
-    for t in tokens(sql)? {
-        if let Some(index) = positional_index(&t.token)? {
-            max = max.max(index);
-        }
+    for token in lex(sql)? {
+        max = max.max(positional_index(token, sql)?.unwrap_or(0));
     }
     Ok(max)
 }
 
-/// Replaces positional parameters with trusted SQL literals, preserving the rest of the SQL.
 pub fn bind_positional_literals(
     sql: &str,
     mut literal: impl FnMut(usize) -> exn::Result<String, SqlError>,
 ) -> exn::Result<String, SqlError> {
-    rewrite_literals(sql, |t, _| match positional_index(&t.token)? {
-        Some(index) => {
-            let Token::Placeholder(s) = &t.token else {
-                unreachable!()
-            };
-            Ok(Some((&s[1..], literal(index)?)))
-        }
-        None => Ok(None),
+    rewrite(sql, |token, _| {
+        Ok(match positional_index(token, sql)? {
+            Some(index) => Some((token.span.end, literal(index)?)),
+            None => None,
+        })
     })
 }
 
-/// Replaces named tokens using the same lexer as the binder. Preserve the original
-/// bytes outside replacements, including quoted identifiers and comments.
 pub fn bind_named_literals(
     sql: &str,
     mut literal: impl FnMut(&str) -> exn::Result<String, SqlError>,
 ) -> exn::Result<String, SqlError> {
-    let mut subscripts = Vec::new();
-    let mut can_subscript = false;
-    rewrite_literals(sql, |t, tokens| {
-        match &t.token {
-            Token::Whitespace(_) => return Ok(None),
-            Token::LBracket => subscripts.push(can_subscript),
-            Token::LParen => subscripts.push(false),
-            Token::RBracket | Token::RParen => {
-                subscripts.pop();
+    let mut brackets = Vec::new();
+    let mut may_subscript = false;
+    rewrite(sql, |t, rest| {
+        if t.kind == Kind::Trivia {
+            return Ok(None);
+        }
+        match t.text {
+            "[" => brackets.push(may_subscript),
+            "(" => brackets.push(false),
+            "]" | ")" => {
+                brackets.pop();
             }
             _ => {}
         }
-        can_subscript = match &t.token {
-            Token::Word(w) => {
-                w.quote_style.is_some()
-                    || !matches!(
-                        w.keyword,
-                        Keyword::SELECT
-                            | Keyword::ARRAY
-                            | Keyword::WHERE
-                            | Keyword::WHEN
-                            | Keyword::THEN
-                            | Keyword::ELSE
-                            | Keyword::BY
-                            | Keyword::AS
-                            | Keyword::AND
-                            | Keyword::OR
-                            | Keyword::IN
-                            | Keyword::RETURNING
-                            | Keyword::DISTINCT
-                            | Keyword::ALL
-                    )
-            }
-            Token::Placeholder(_)
-            | Token::Number(..)
-            | Token::RBracket
-            | Token::RParen
-            | Token::SingleQuotedString(_) => true,
-            _ => false,
+        may_subscript = match t.kind {
+            Kind::Identifier | Kind::String | Kind::Number | Kind::Parameter => true,
+            Kind::Word => ![
+                "SELECT",
+                "ARRAY",
+                "WHERE",
+                "WHEN",
+                "THEN",
+                "ELSE",
+                "BY",
+                "AS",
+                "AND",
+                "OR",
+                "IN",
+                "RETURNING",
+                "DISTINCT",
+                "ALL",
+            ]
+            .iter()
+            .any(|k| t.text.eq_ignore_ascii_case(k)),
+            _ => matches!(t.text, "]" | ")"),
         };
-        let name = match &t.token {
-            Token::Placeholder(s) if s.starts_with('$') => &s[1..],
-            Token::Colon if subscripts.last() != Some(&true) => {
-                match tokens.peek().map(|t| &t.token) {
-                    Some(Token::Word(w)) if w.quote_style.is_none() => {
-                        tokens.next();
-                        can_subscript = true;
-                        &w.value
-                    }
-                    _ => return Ok(None),
-                }
+        let (name, end) = if t.kind == Kind::Parameter {
+            (&t.text[1..], t.span.end)
+        } else if t.text == ":" && brackets.last() != Some(&true) {
+            let Some(next) = rest.peek().filter(|n| n.kind == Kind::Word) else {
+                return Ok(None);
+            };
+            let name = next.text;
+            let end = next.span.end;
+            if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Ok(None);
             }
-            _ => return Ok(None),
+            rest.next();
+            may_subscript = true;
+            (name, end)
+        } else {
+            return Ok(None);
         };
-        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Ok(None);
         }
-        Ok(Some((name, literal(name)?)))
+        Ok(Some((end, literal(name)?)))
     })
 }
 
-fn rewrite_literals(
-    sql: &str,
-    mut resolve: impl for<'a> FnMut(
-        &'a TokenWithSpan,
-        &mut std::iter::Peekable<std::slice::Iter<'a, TokenWithSpan>>,
-    ) -> exn::Result<Option<(&'a str, String)>, SqlError>,
+fn rewrite<'a>(
+    sql: &'a str,
+    mut replacement: impl FnMut(
+        Token<'a>,
+        &mut std::iter::Peekable<std::vec::IntoIter<Token<'a>>>,
+    ) -> exn::Result<Option<(usize, String)>, SqlError>,
 ) -> exn::Result<String, SqlError> {
-    let tokens = tokens(sql)?;
-    let mut chars = sql.char_indices().peekable();
-    let (mut line, mut column) = (1, 1);
-    let mut copied = 0;
     let mut output = String::with_capacity(sql.len());
-    let mut tokens = tokens.iter().peekable();
-    while let Some(t) = tokens.next() {
-        let Some((name, replacement)) = resolve(t, &mut tokens)? else {
-            continue;
-        };
-        while (line, column) < (t.span.start.line, t.span.start.column) {
-            match chars.next() {
-                Some((_, '\n')) => {
-                    line += 1;
-                    column = 1;
-                }
-                Some(_) => column += 1,
-                None => exn::bail!(SqlError::invalid_sql("Invalid parameter location")),
-            }
+    let mut copied = 0;
+    let mut tokens = lex(sql)?.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        if let Some((end, literal)) = replacement(token, &mut tokens)? {
+            output.push_str(&sql[copied..token.span.start]);
+            output.push(' ');
+            output.push_str(&literal);
+            output.push(' ');
+            copied = end;
         }
-        let offset = chars
-            .peek()
-            .ok_or_else(|| SqlError::invalid_sql("Invalid parameter offset"))?
-            .0;
-        if sql.get(offset + 1..offset + 1 + name.len()) != Some(name) {
-            exn::bail!(SqlError::invalid_sql("Invalid parameter span"));
-        }
-        output.push_str(&sql[copied..offset]);
-        // Surround each literal with whitespace to keep adjacent tokens disjoint.
-        output.push(' ');
-        output.push_str(&replacement);
-        output.push(' ');
-        copied = offset + name.len() + 1;
     }
     output.push_str(&sql[copied..]);
     Ok(output)

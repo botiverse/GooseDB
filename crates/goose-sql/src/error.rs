@@ -24,6 +24,8 @@ use goose_ir::IrError;
 pub struct SqlError {
     pub code: ErrorCode,
     pub message: String,
+    /// Byte range in the original UTF-8 SQL, when available.
+    pub span: Option<crate::SourceSpan>,
 }
 
 impl SqlError {
@@ -31,7 +33,19 @@ impl SqlError {
         Self {
             code,
             message: message.into(),
+            span: None,
         }
+    }
+
+    pub fn at(mut self, sql: &str, span: crate::SourceSpan) -> Self {
+        if self.span.is_none() {
+            if let Some((line, column)) = span.line_column(sql) {
+                self.message
+                    .push_str(&format!(" at line {line}, column {column}"));
+                self.span = Some(span);
+            }
+        }
+        self
     }
 
     pub fn invalid_sql(message: impl Into<String>) -> Self {

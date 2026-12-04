@@ -27,6 +27,9 @@ use crate::error::SqlError;
 
 #[stacksafe]
 pub(super) fn parse_one_statement(sql: &str) -> exn::Result<Statement, SqlError> {
+    if let Ok(statement) = crate::syntax::parser::parse(sql) {
+        return Ok(statement);
+    }
     let normalized = super::exploratory::normalize_asof(sql)?;
     let sql = normalized.as_deref().unwrap_or(sql);
     let dialect = GenericDialect {};

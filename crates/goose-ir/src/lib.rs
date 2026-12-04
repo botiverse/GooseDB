@@ -23,6 +23,8 @@ pub mod expr;
 mod global;
 pub mod plan;
 pub mod properties;
+mod span;
+pub use span::SourceSpan;
 pub mod stats;
 pub mod tenant;
 pub mod wfq;

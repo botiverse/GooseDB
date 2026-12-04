@@ -74,6 +74,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "goose-function",
             "goose-ir",
             "exn",
+            "nom",
             "sqlparser",
             "stacksafe",
         ]),

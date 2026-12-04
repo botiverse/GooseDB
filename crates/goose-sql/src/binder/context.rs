@@ -18,10 +18,10 @@ use std::fmt;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
-use sqlparser::dialect::GenericDialect;
-use sqlparser::tokenizer::Token;
-use sqlparser::tokenizer::Tokenizer;
 
+use crate::syntax::lex;
+use crate::syntax::Kind;
+use crate::syntax::Token;
 use crate::SqlError;
 
 pub type ContextOptions = BTreeMap<String, String>;
@@ -103,16 +103,29 @@ pub fn parse_context_sql(sql: &str) -> exn::Result<Option<ContextStatement>, Sql
     {
         return Ok(None);
     }
-    let sig: Vec<Token> = Tokenizer::new(&GenericDialect {}, sql)
-        .tokenize()
-        .map_err(|_| SqlError::invalid_sql("Invalid SQL token"))?
+    let sig: Vec<_> = lex(sql)?
         .into_iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
+        .filter(|t| t.kind != Kind::Trivia)
         .collect();
     let mut cursor = Cursor {
         tokens: &sig,
         pos: 0,
     };
+    parse_context(&mut cursor).map_err(|err| {
+        let span = cursor
+            .tokens
+            .get(cursor.pos)
+            .map(|t| t.span)
+            .unwrap_or(crate::SourceSpan {
+                start: sql.len(),
+                end: sql.len(),
+            });
+        let diagnostic = (*err).clone().at(sql, span);
+        err.raise(diagnostic)
+    })
+}
+
+fn parse_context(cursor: &mut Cursor<'_>) -> exn::Result<Option<ContextStatement>, SqlError> {
     if cursor.eat_word("CREATE") || cursor.eat_word("DROP") {
         if cursor.eat_word("OR") {
             cursor.eat_word("REPLACE");
@@ -141,11 +154,13 @@ pub fn parse_context_sql(sql: &str) -> exn::Result<Option<ContextStatement>, Sql
             OptimizeKind::Auto
         };
         let target = match cursor.peek() {
-            Some(Token::SingleQuotedString(path)) => {
+            Some(t) if t.kind == Kind::String && t.text.starts_with('\'') => {
                 cursor.pos += 1;
-                Some(ContextTarget::Location(path.clone()))
+                Some(ContextTarget::Location(t.value()))
             }
-            Some(Token::Word(_)) => Some(ContextTarget::Name(cursor.qualified(3)?)),
+            Some(t) if matches!(t.kind, Kind::Word | Kind::Identifier) => {
+                Some(ContextTarget::Name(cursor.qualified(3)?))
+            }
             _ => None,
         };
         ContextStatement::Optimize {
@@ -179,7 +194,7 @@ pub fn parse_context_sql(sql: &str) -> exn::Result<Option<ContextStatement>, Sql
     } else {
         return Ok(None);
     };
-    while cursor.eat(&Token::SemiColon) {}
+    while cursor.eat(";") {}
     if cursor.peek().is_some() {
         exn::bail!(SqlError::invalid_sql(
             "Unexpected tokens after the session statement"
@@ -189,23 +204,17 @@ pub fn parse_context_sql(sql: &str) -> exn::Result<Option<ContextStatement>, Sql
 }
 
 struct Cursor<'a> {
-    tokens: &'a [Token],
+    tokens: &'a [Token<'a>],
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn peek(&self) -> Option<&'a Token> {
-        self.tokens.get(self.pos)
+    fn peek(&self) -> Option<Token<'a>> {
+        self.tokens.get(self.pos).copied()
     }
 
-    fn next(&mut self) -> Option<&'a Token> {
-        let token = self.peek()?;
-        self.pos += 1;
-        Some(token)
-    }
-
-    fn eat(&mut self, token: &Token) -> bool {
-        if self.peek() == Some(token) {
+    fn eat(&mut self, token: &str) -> bool {
+        if self.peek().is_some_and(|t| t.text == token) {
             self.pos += 1;
             true
         } else {
@@ -214,8 +223,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn eat_word(&mut self, word: &str) -> bool {
-        if matches!(self.peek(), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
-        {
+        if self.peek().is_some_and(|t| t.word(word)) {
             self.pos += 1;
             true
         } else {
@@ -230,22 +238,27 @@ impl<'a> Cursor<'a> {
     }
 
     fn identifier(&mut self) -> exn::Result<String, SqlError> {
-        let Some(Token::Word(word)) = self.next() else {
+        let Some(token) = self
+            .peek()
+            .filter(|t| matches!(t.kind, Kind::Word | Kind::Identifier))
+        else {
             exn::bail!(SqlError::invalid_sql("Expected a session identifier"));
         };
-        if word.value.is_empty() {
-            exn::bail!(SqlError::invalid_sql("Session identifiers cannot be empty"));
+        let value = token.value();
+        if value.is_empty() {
+            exn::bail!(SqlError::invalid_sql("Session identifiers cannot be empty"))
         }
-        if word.quote_style.is_some() {
-            Ok(word.value.clone())
+        self.pos += 1;
+        Ok(if token.kind == Kind::Word {
+            value.to_ascii_lowercase()
         } else {
-            Ok(word.value.to_ascii_lowercase())
-        }
+            value
+        })
     }
 
     fn qualified(&mut self, maximum: usize) -> exn::Result<Vec<String>, SqlError> {
         let mut parts = vec![self.identifier()?];
-        while self.eat(&Token::Period) {
+        while self.eat(".") {
             if parts.len() == maximum {
                 exn::bail!(SqlError::invalid_sql(
                     "Too many parts in the session identifier"
@@ -262,26 +275,27 @@ impl<'a> Cursor<'a> {
     }
 
     fn scalar(&mut self) -> exn::Result<String, SqlError> {
-        Ok(match self.next() {
-            Some(
-                Token::SingleQuotedString(value)
-                | Token::DoubleQuotedString(value)
-                | Token::Number(value, _),
-            ) => value.clone(),
-            Some(Token::Word(word)) => word.value.clone(),
-            _ => exn::bail!(SqlError::invalid_sql(
+        let Some(token) = self.peek().filter(|t| {
+            matches!(
+                t.kind,
+                Kind::Word | Kind::Number | Kind::String | Kind::Identifier
+            )
+        }) else {
+            exn::bail!(SqlError::invalid_sql(
                 "Expected a scalar session option value"
-            )),
-        })
+            ))
+        };
+        self.pos += 1;
+        Ok(token.value())
     }
 
     fn option_value(&mut self) -> exn::Result<String, SqlError> {
-        if self.eat(&Token::LParen) {
+        if self.eat("(") {
             let mut values = vec![self.scalar()?];
-            while self.eat(&Token::Comma) {
+            while self.eat(",") {
                 values.push(self.scalar()?);
             }
-            if !self.eat(&Token::RParen) {
+            if !self.eat(")") {
                 exn::bail!(SqlError::invalid_sql(
                     "Expected a closing option list delimiter"
                 ));
@@ -293,14 +307,13 @@ impl<'a> Cursor<'a> {
 
     fn options(&mut self) -> exn::Result<ContextOptions, SqlError> {
         let mut options = ContextOptions::new();
-        if !self.eat(&Token::LParen) || self.eat(&Token::RParen) {
+        if !self.eat("(") || self.eat(")") {
             return Ok(options);
         }
         loop {
             let key = self.identifier()?.to_ascii_lowercase();
-            let has_equals = self.eat(&Token::Eq);
-            let value = if !has_equals && matches!(self.peek(), Some(Token::Comma | Token::RParen))
-            {
+            let has_equals = self.eat("=");
+            let value = if !has_equals && self.peek().is_some_and(|t| matches!(t.text, "," | ")")) {
                 "true".into()
             } else {
                 self.option_value()?
@@ -308,10 +321,10 @@ impl<'a> Cursor<'a> {
             if options.insert(key, value).is_some() {
                 exn::bail!(SqlError::invalid_sql("Duplicate session option"));
             }
-            if self.eat(&Token::RParen) {
+            if self.eat(")") {
                 break;
             }
-            if !self.eat(&Token::Comma) {
+            if !self.eat(",") {
                 exn::bail!(SqlError::invalid_sql(
                     "Expected a comma or a closing option delimiter"
                 ));

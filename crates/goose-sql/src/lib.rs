@@ -20,6 +20,7 @@ pub mod binder;
 pub mod error;
 mod parameters;
 mod split;
+mod syntax;
 
 pub use binder::load_sample_result_schema;
 pub use binder::mutates_temp_tables;
@@ -45,6 +46,7 @@ pub use split::split_sql_prefix;
 pub use split::split_sql_statement_ranges;
 pub use split::split_sql_statements;
 pub use split::strip_leading_sql_comments;
+pub use syntax::SourceSpan;
 
 pub fn sql_to_plan(
     sql: &str,
