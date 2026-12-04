@@ -809,8 +809,7 @@ impl DistinctAggregation<'_> {
                     batch_size: self.batch_size,
                 };
                 let empty = self.resources.collector(1).finish()?;
-                let mut spec = original.clone();
-                spec.distinct = false;
+                let spec = original.after_dedup();
                 accs = super::ColumnarAccs::new(Arc::new(vec![spec.clone()]));
                 accs.push_group();
                 dedup.evaluate(values.finish()?, empty, 0)?.visit_batches(

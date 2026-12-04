@@ -26,7 +26,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Execution Engine & Types
 
 - Vectorized columnar execution with 64-byte aligned buffers, `Flat`, `Dictionary`, and `Constant` vectors, 16-byte `StringView` and `BinaryView`, binary `Variant`, lazy `SelectivityVector`, and `GooseFrame` wire encoding.
-- Native `Binary` (`BYTEA`/`VARBINARY`/`BLOB`, `X'...'` hex literals, `OCTET_LENGTH`, `HEX`, `UNHEX`, strict UTF-8 validation on `CAST(... AS VARCHAR)`) and narrow/unsigned fixed-width integers (`Int8`/`TINYINT`, `Int16`/`SMALLINT`, `UInt8`/`UTINYINT`, `UInt16`/`USMALLINT`, `UInt32`/`UINTEGER`, `UInt64`/`UBIGINT`) with checked arithmetic, `Decimal(20, 0)` promotion for mixed signed/`UInt64` expressions, overflow-safe `SUM` over `UInt64`, and bitwise operators (`&`, `|`, `^`, `<<`, `>>`, `~`).
+- Native `Binary` (`BYTEA`/`VARBINARY`/`BLOB`, `X'...'` hex literals, `OCTET_LENGTH`, `HEX`, `UNHEX`, strict UTF-8 validation on `CAST(... AS VARCHAR)`) and narrow/unsigned fixed-width integers (`Int8`/`TINYINT`, `Int16`/`SMALLINT`, `UInt8`/`UTINYINT`, `UInt16`/`USMALLINT`, `UInt32`/`UINTEGER`, `UInt64`/`UBIGINT`) with checked arithmetic, `Decimal(20, 0)` promotion for mixed signed/`UInt64` expressions, overflow-safe `SUM` over `UInt64`, order-independent `SUM(DISTINCT decimal)` with overflow checked on the final total, and bitwise operators (`&`, `|`, `^`, `<<`, `>>`, `~`).
 - Three-stage fixed-point RBO/CBO optimizer with runtime filters and cross-run profile-guided cardinality estimates.
 - Per-query `MemoryPool` budgets and optional LZ4 disk spill under `--scratch-dir` for external sort, radix hash aggregation, Grace hash join, `MEDIAN`, and `PERCENTILE_CONT`.
 
