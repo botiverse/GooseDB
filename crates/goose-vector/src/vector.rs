@@ -202,6 +202,20 @@ pub struct DictionaryVector {
     pub nulls: Option<Bitmap>,
 }
 
+impl DictionaryVector {
+    /// Return the valid output lanes and the codes referenced by those lanes.
+    pub fn active_codes(&self, active: Option<&Bitmap>) -> (Option<Bitmap>, Bitmap) {
+        let valid = crate::kernels::combine_nulls(self.nulls.as_ref(), active);
+        let mut used = MutableBitmap::new_all_unset(self.values.len());
+        for (row, &code) in self.indices.as_slice().iter().enumerate() {
+            if valid.as_ref().is_none_or(|mask| mask.is_set(row)) {
+                used.set(code as usize);
+            }
+        }
+        (valid, used.freeze())
+    }
+}
+
 /// Column vector with flat, constant, or dictionary encoding.
 #[derive(Clone, Debug)]
 pub enum Vector {
