@@ -41,6 +41,9 @@ impl PhysicalPlan {
                 };
                 let _ = writeln!(out, "{pad}MorselScanExec: {} {proj}", spec.table_name);
             }
+            PhysicalPlan::OrderedProducer { .. } => {
+                let _ = writeln!(out, "{pad}OrderedProducerExec");
+            }
             PhysicalPlan::Values { rows, .. } => {
                 let _ = writeln!(out, "{pad}ValuesExec: {} rows", rows.len());
             }

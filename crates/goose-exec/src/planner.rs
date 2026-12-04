@@ -79,6 +79,19 @@ fn all_field_keys(schema: &Schema) -> HashSet<ColumnKey> {
     schema.fields.iter().map(Field::key).collect()
 }
 
+fn uses_cte_as_asof_build(plan: &LogicalPlan) -> bool {
+    plan.try_visit(&mut |node| -> Result<(), ()> {
+        if let LogicalPlan::AsofJoin { right, .. } = node {
+            right.try_visit(&mut |input| match input {
+                LogicalPlan::CteRef { .. } => Err(()),
+                _ => Ok(()),
+            })?;
+        }
+        Ok(())
+    })
+    .is_err()
+}
+
 fn default_key_positions(default_groups: &[Vec<ScalarValue>], positions: &[usize]) -> Vec<usize> {
     if default_groups.is_empty() {
         Vec::new()
@@ -294,6 +307,17 @@ impl<'a> PhysicalPlanner<'a> {
                     window_exprs: window_exprs.clone(),
                     partition_limit: *partition_limit,
                     schema: phys_schema,
+                })
+            }
+            // A shared definition read by the order-sensitive side must be evaluated
+            // once, in the same order for every reference. Keep its binding scope
+            // together instead of reading only one shard of a distributed CTE.
+            LogicalPlan::WithCtes { .. } if num_workers > 1 && uses_cte_as_asof_build(logical) => {
+                Ok(PhysicalPlan::Exchange {
+                    input: Box::new(PhysicalPlan::OrderedProducer {
+                        input: Box::new(self.plan_node(logical, 1, sizes)?),
+                    }),
+                    partitioning: Partitioning::Single,
                 })
             }
             LogicalPlan::WithCtes { ctes, body } => sizes.in_cte_scope(ctes, |sizes| {

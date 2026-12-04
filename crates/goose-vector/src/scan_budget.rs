@@ -15,6 +15,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -58,6 +59,7 @@ pub struct FragmentAttempt {
 
 #[derive(Debug, Default)]
 struct ScanProgress {
+    cancelled: Option<Arc<AtomicBool>>,
     attempts: Mutex<VecDeque<FragmentAttempt>>,
     distributed_execution_id: AtomicU64,
     stages: AtomicU64,
@@ -267,9 +269,24 @@ impl ScanByteBudget {
     }
 
     pub fn tracked(limit: Option<u64>) -> Self {
+        Self::tracked_with_cancellation(limit, None)
+    }
+
+    /// Share the execution flag with storage reads on asynchronous I/O threads.
+    pub fn tracked_with_cancellation(
+        limit: Option<u64>,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let mut budget = Self::new(limit);
-        budget.1 = Some(Arc::default());
+        budget.1 = Some(Arc::new(ScanProgress {
+            cancelled,
+            ..ScanProgress::default()
+        }));
         budget
+    }
+
+    pub fn read_cancellation(&self) -> Option<&AtomicBool> {
+        self.1.as_ref()?.cancelled.as_deref()
     }
 
     /// Uses this observer with the entered caller's shared byte limit.

@@ -338,3 +338,41 @@ fn delegated_ranges_reuse_one_host_slot_without_double_charging() {
     assert_eq!(io.io_semaphore.available_permits(), 1);
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn cancelling_one_scan_drops_its_read_and_releases_the_slot() {
+    use asyncband::semaphore::Semaphore;
+    let flag = Arc::<AtomicBool>::default();
+    let budget = goose_vector::ScanByteBudget::tracked_with_cancellation(None, Some(flag.clone()));
+    let slot = Semaphore::new(1);
+    let held = slot.acquire(1).await;
+    let deadline = goose_vector::QueryDeadline::default();
+    let stage = budget.with_stage_limit(Some(1024));
+    let read = query_read(&stage, deadline, async move {
+        let _permit = held;
+        std::future::pending::<exn::Result<(), IoError>>().await
+    });
+    tokio::pin!(read);
+    tokio::select! {
+        result = &mut read => panic!("read finished before cancellation: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    assert_eq!(slot.available_permits(), 0);
+    flag.store(true, Ordering::Release);
+    let error = tokio::time::timeout(Duration::from_secs(1), read)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Cancelled);
+    assert_eq!(slot.available_permits(), 1);
+    assert!(query_read(&budget, deadline, async { Ok(()) })
+        .await
+        .is_err());
+    let independent = goose_vector::ScanByteBudget::tracked(None);
+    query_read(&independent, deadline, async {
+        let _permit = slot.acquire(1).await;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

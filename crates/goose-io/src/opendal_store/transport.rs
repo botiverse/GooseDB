@@ -15,7 +15,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Context;
@@ -165,9 +164,7 @@ fn interruption(
             let Some(flag) = cancel else {
                 return std::future::pending().await;
             };
-            while !flag.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            crate::object_store::wait_for_cancellation(&flag).await;
             opendal::Error::new(
                 opendal::ErrorKind::Unexpected,
                 "Object shuffle job cancelled",

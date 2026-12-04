@@ -17,6 +17,7 @@ use std::io::BufReader;
 use std::io::Read;
 use std::io::{self};
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -88,6 +89,28 @@ pub(crate) fn io_deadline() -> goose_vector::QueryDeadline {
     IO_DEADLINE
         .try_with(|deadline| *deadline)
         .unwrap_or_else(|_| goose_vector::QueryDeadline::current())
+}
+
+pub(crate) async fn wait_for_cancellation(flag: &AtomicBool) {
+    while !flag.load(Ordering::Acquire) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Cancel only reads. Write publication and cleanup use their own interruption rules.
+pub(crate) async fn query_read<T>(
+    budget: &goose_vector::ScanByteBudget,
+    deadline: goose_vector::QueryDeadline,
+    future: impl Future<Output = exn::Result<T, IoError>>,
+) -> exn::Result<T, IoError> {
+    let Some(flag) = budget.read_cancellation() else {
+        return before_deadline(deadline, future).await;
+    };
+    tokio::select! {
+        biased;
+        () = wait_for_cancellation(flag) => Err(IoError::new(goose_ir::ErrorCode::Cancelled, "Storage read cancelled").into()),
+        result = before_deadline(deadline, future) => result,
+    }
 }
 
 pub(crate) async fn before_deadline<T>(
