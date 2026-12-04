@@ -809,13 +809,15 @@ impl DriverShuffleWriter<'_> {
                 let Some(lock) = &s.codec_workspace else {
                     return Err(DistributedError::from_exec_value(&error));
                 };
+                // Sample pending deliveries before the last reservation attempt. An ACK
+                // can free its frame and clear the outgoing queue between these checks.
+                let mut outstanding = s.outbox.has_outstanding();
+                for stream in s.mux.iter().flatten() {
+                    outstanding |= stream.outstanding()?;
+                }
                 let exclusive = lock.write();
                 if let Err(err) = self.charge.try_grow(workspace) {
                     drop(exclusive);
-                    let mut outstanding = s.outbox.has_outstanding();
-                    for stream in s.mux.iter().flatten() {
-                        outstanding |= stream.outstanding()?;
-                    }
                     if workspace <= s.pool.limit_bytes() && outstanding {
                         wait_for_shuffle_credit(None)?;
                         continue;
