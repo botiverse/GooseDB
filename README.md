@@ -1,14 +1,18 @@
-# goose
+# GooseDB
 
-**Lighter. Faster. Stronger.** — an open-data SQL engine in one self-contained binary and zero-dependency Python package.
+GooseDB is an analytical SQL engine built from scratch in Rust. It runs inside an application process or as a cluster of coordinators and workers. Local and distributed queries use the same operators and SQL semantics.
 
-- **Lighter**: `0` external runtime dependencies (`goose` single binary and Python bindings with `dependencies = []`), `0` tuning knobs, 3 CLI subcommands (`sql`, `serve`, `worker`), and a declarative `Goosefile` over Parquet, JSONL, CSV, Iceberg, built-in `sample` datasets, and `.goose` files.
-- **Faster**: `~5 ms` CLI cold start, 64-byte aligned columnar vectors, three-stage RBO/CBO query optimizer, two-tier RAM/NVMe object cache, and zero-copy 11-symbol Apache Arrow C Streams.
-- **Stronger**: Catalog-vs-path scope isolation, `Goosefile`-scoped credentials (never reading ambient host env or `~/.aws`), per-query memory/scan/deadline budgets with LZ4 external spill, multi-tenant fair scheduling, and `0..N` stateless coordinator/worker scale-out.
+- The `goose` binary has three subcommands. Use `sql` to query files or connect to a coordinator, `serve` to start a coordinator, and `worker` to join one.
+- The Python package runs queries in process, declares `dependencies = []`, and exposes results through the Apache Arrow C Stream interface.
+- The engine reads Parquet, JSONL, CSV and Iceberg on local disk or object storage. Native tables can be stored in a `.goose` file.
+- Workers exchange partitions directly over TCP by default. Credits bound the number of bytes in flight. Jobs can also exchange partitions through object storage.
+- A query can have a memory limit, a scan-byte budget and a deadline. Operators can spill to a scratch directory under memory pressure. A `Goosefile` associates storage credentials with individual mounts.
 
-## Query Local Files & Built-In Samples
+GooseDB is pre-1.0. Its native format and wire protocol are at version 1 and may change before release.
 
-Run `goose` with no arguments for the interactive REPL, or create a scratch project:
+## Quick Start
+
+After [building the CLI](#build-from-source), run `goose` with no arguments for the interactive REPL. To query a few local files, start in a scratch directory.
 
 ```sh
 project_dir=$(mktemp -d) && cd "$project_dir"
@@ -21,38 +25,17 @@ goose "SELECT payload ->> 'service' AS svc, COUNT(*) FROM read_json('./logs/*.js
 goose "SELECT e.service, COUNT(*) AS rows FROM read_parquet('./events/*.parquet') e
        JOIN read_csv('./services.csv') s ON e.service = s.service GROUP BY 1"
 goose "DESCRIBE './events/*.parquet'"
-goose "SELECT COUNT(*) FROM 'events'"
 goose "CREATE ICEBERG TABLE service_counts LOCATION './ice' AS SELECT service FROM 'events'"
 goose "SELECT service FROM './ice'"
 goose "CALL tpch(6)"
 goose "SHOW CATALOGS"
-goose "SELECT table_schema, table_name FROM information_schema.tables WHERE table_catalog = 'sample' ORDER BY 1, 2"
 ```
 
-Unquoted names (`FROM events`) resolve catalog tables only; single-quoted paths (`'events'`) or `read_*()` scan files explicitly.
-
-## Persist Working Sets (`.goose`) & Workspaces (`Goosefile`)
-
-```sh
-goose app.goose -c "CREATE TABLE daily_events AS SELECT * FROM read_parquet('./events/*.parquet')"
-goose app.goose "SELECT COUNT(*) FROM daily_events"
-goose app.goose "OPTIMIZE DATABASE"
-```
-
-
-Save mounts, catalogs, and scoped credentials in `./Goosefile` (loaded automatically with file-relative paths):
-
-```hcl
-use work
-mount work goose "./app.goose"
-mount raw  directory "./events" { read_only = true }
-```
-
-Run `goose sql --init-workspace` to create a starter `Goosefile`, or pass `-w path/to/Goosefile`. [Quickstart](docs/guide/quickstart.md) · [CLI & REPL](docs/guide/cli-and-repl.md) · [Workspace DSL](docs/guide/workspace-dsl.md) · [DDL & DML](docs/sql/dml-and-ddl.md)
+Unquoted names (`FROM events`) resolve catalog tables only; single-quoted paths (`'events'`) or `read_*()` scan files explicitly. Built-in `sample` datasets are listed in `information_schema.tables` under the `sample` catalog.
 
 ## Python
 
-Build the engine and install the Python package from the repository root (Python 3.10+).
+With Python 3.10 or newer, build the engine and install the package from the repository root.
 
 ```sh
 cargo build --release --locked -p goose-dataframe
@@ -69,24 +52,59 @@ with goose.connect(workspace="Goosefile") as db:
     db.sql("SHOW TABLES").show()
 ```
 
-Inspect `result.columns` or iterate rows directly, pass zero-copy streams to `pyarrow.RecordBatchReader.from_stream(result)` or `polars.from_arrow(result)`, or connect remotely with `goose.connect("https://goose.example.com", token=...)`. [Python Package](python/README.md) · [Python Guide](docs/embed/python.md)
+For embedded queries, pass a result to `pyarrow.RecordBatchReader.from_stream(result)` or `polars.from_arrow(result)`. To run SQL on a cluster, open a remote session with `goose.connect("https://goose.example.com", token=...)` and call `db.sql(...)`. [Python Package](python/README.md) · [Python Guide](docs/embed/python.md)
 
-## Cluster, SDKs & Source Build
+## From Laptop to Cluster
 
 ```sh
-# Loopback cluster (cross-host clusters require auth and shared storage)
+# Run each command in a separate terminal. For cross-host deployments, configure authentication and shared storage.
 goose serve app.goose --http 127.0.0.1:8080
 goose worker --join http://127.0.0.1:8080
 goose --endpoint http://127.0.0.1:8080 "SHOW CATALOGS"
 
-# Or launch a 1-coordinator + 2-worker Docker Compose cluster with embedded Web Console
+# Or a 1-coordinator + 2-worker Docker Compose cluster with the embedded Web Console
 docker compose -f deploy/compose.yaml up --build
+```
 
-# Build from source & run benchmarks (Rust 1.98+)
+[Coordinator & Workers](docs/cluster/coordinator-and-workers.md) · [Security & Deployment](docs/cluster/security-and-deployment.md) · [Operations Runbook](docs/cluster/operations-runbook.md) · [Kubernetes](deploy/k8s/README.md)
+
+## Working Sets (`.goose`) & Workspaces (`Goosefile`)
+
+```sh
+goose app.goose -c "CREATE TABLE daily_events AS SELECT * FROM read_parquet('./events/*.parquet')"
+goose app.goose "SELECT COUNT(*) FROM daily_events"
+goose app.goose "OPTIMIZE DATABASE"
+```
+
+Save mounts, catalogs and scoped credentials in `./Goosefile` (loaded automatically, paths relative to the file):
+
+```hcl
+use work
+mount work goose "./app.goose"
+mount raw  directory "./events" { read_only = true }
+```
+
+Run `goose sql --init-workspace` for a starter `Goosefile`, or pass `-w path/to/Goosefile`. [Quickstart](docs/guide/quickstart.md) · [CLI & REPL](docs/guide/cli-and-repl.md) · [Workspace DSL](docs/guide/workspace-dsl.md) · [DDL & DML](docs/sql/dml-and-ddl.md)
+
+## Execution and Testing
+
+The Rust workspace contains the SQL binder, optimizer, vectorized execution engine, native file format, scheduler and exchange protocol.
+
+- Use `EXPLAIN` to see the plan and `EXPLAIN ANALYZE` to see what happened during execution.
+- Text fixtures check filter pushdown, join rewrites and properties of the generated plans. [Optimizer tests](tests/sqllogictest/rbo.slt)
+- The SQL test suite runs queries locally, in parallel, with forced spill and over TCP. Differential tests compare values against a reference evaluator. [SQL test harness](crates/goose-test-utils/tests/sql_logic.rs)
+
+For performance work, track bytes read, exchange traffic, intermediate row counts and elapsed time. [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
+
+## Build From Source
+
+```sh
+# Rust 1.98+
 cargo build --locked --release -p goose-cli
 export PATH="$PWD/target/release:$PATH"
 cargo x bench --quick
 ```
 
-- **Cluster & C11/Rust**: [Coordinator & Workers](docs/cluster/coordinator-and-workers.md) · [Security & Deployment](docs/cluster/security-and-deployment.md) · [Operations Runbook](docs/cluster/operations-runbook.md) · [Kubernetes](deploy/k8s/README.md) · [C Header](crates/goose-dataframe/include/goose.h) (`cargo build --locked --release -p goose-dataframe`) · [C ABI & Rust Guide](docs/embed/c-abi-and-rust.md)
-- **HTTP SDKs & Site**: [TypeScript SDK](sdks/typescript/README.md) · [Go SDK](sdks/go/README.md) · [HTTP SDK Guide](docs/embed/sdks.md) · [Documentation Site](docs/) (`npm --prefix docs ci && npm --prefix docs run dev`) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)
+- **C & Rust embedding**: [C Header](crates/goose-dataframe/include/goose.h) (`cargo build --locked --release -p goose-dataframe`) · [C ABI & Rust Guide](docs/embed/c-abi-and-rust.md)
+- **HTTP SDKs**: [TypeScript SDK](sdks/typescript/README.md) · [Go SDK](sdks/go/README.md) · [HTTP SDK Guide](docs/embed/sdks.md)
+- **Project**: [Documentation Site](docs/) (`npm --prefix docs ci && npm --prefix docs run dev`) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Apache-2.0](LICENSE)
