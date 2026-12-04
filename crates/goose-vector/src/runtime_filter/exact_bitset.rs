@@ -44,7 +44,10 @@ pub fn exact_bitset_allowed_with_budget(
 }
 
 fn competitive_exact_bytes(key_count: usize) -> usize {
-    SMALL_EXACT_BYTES.max(BloomFilter::estimated_bytes(key_count).saturating_mul(4))
+    SMALL_EXACT_BYTES.max(
+        BloomFilter::estimated_bytes(key_count)
+            .saturating_mul(super::EXACT_FILTER_BUDGET_MULTIPLIER),
+    )
 }
 
 #[inline]

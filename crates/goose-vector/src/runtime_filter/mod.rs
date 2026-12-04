@@ -38,6 +38,9 @@ use crate::MutableBuffer;
 use crate::SelectivityVector;
 use crate::Vector;
 
+// Exact keys improve pruning, but their total budget is bounded relative to a Bloom-only filter.
+const EXACT_FILTER_BUDGET_MULTIPLIER: usize = 4;
+
 #[inline]
 pub fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);

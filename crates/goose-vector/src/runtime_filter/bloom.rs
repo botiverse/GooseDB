@@ -18,12 +18,19 @@ use std::sync::Arc;
 
 use super::splitmix64;
 
+// Each block has 64 bits. Four expected keys per block targets 16 bits per key;
+// the 512-byte minimum also bounds the tiny exact list used for metadata pruning.
+const TARGET_KEYS_PER_BLOCK: usize = 4;
+const MIN_BLOCKS: usize = 64;
+const MAX_METADATA_KEY_BYTES: usize = 8 * 1024;
+// Reuse three disjoint six-bit slices from the hash to probe one register.
+const PROBE_SHIFTS: [u32; 3] = [12, 18, 24];
+
 #[inline]
-fn probe_mask(h: u64) -> u64 {
-    let b1 = (h >> 12) & 63;
-    let b2 = (h >> 18) & 63;
-    let b3 = (h >> 24) & 63;
-    (1u64 << b1) | (1u64 << b2) | (1u64 << b3)
+fn probe_mask(hash: u64) -> u64 {
+    let bit = |shift| 1u64 << ((hash >> shift) & u64::from(u64::BITS - 1));
+    let [first, second, third] = PROBE_SHIFTS;
+    bit(first) | bit(second) | bit(third)
 }
 
 /// Cache-friendly 64-bit register-blocked Bloom filter (3 probes per 64-bit word).
@@ -37,10 +44,16 @@ pub struct BloomFilter {
 }
 
 impl BloomFilter {
+    fn block_count(expected_keys: usize) -> usize {
+        (expected_keys / TARGET_KEYS_PER_BLOCK)
+            .max(MIN_BLOCKS)
+            .next_power_of_two()
+    }
+
     /// Returns the allocation size in bytes for a Bloom filter sized to `expected_keys`.
     #[inline]
     pub fn estimated_bytes(expected_keys: usize) -> usize {
-        let num_blocks = (expected_keys / 4).max(64).next_power_of_two();
+        let num_blocks = Self::block_count(expected_keys);
         num_blocks.saturating_mul(std::mem::size_of::<u64>())
     }
 
@@ -59,7 +72,10 @@ impl BloomFilter {
     pub fn metadata_key_bytes(rows: usize, distinct: usize) -> usize {
         let bytes = rows.saturating_mul(size_of::<i64>());
         let bloom = Self::estimated_bytes(distinct);
-        if bytes <= 8 * 1024 && bytes.saturating_add(bloom) <= bloom.saturating_mul(4) {
+        if bytes <= MAX_METADATA_KEY_BYTES
+            && bytes.saturating_add(bloom)
+                <= bloom.saturating_mul(super::EXACT_FILTER_BUDGET_MULTIPLIER)
+        {
             bytes
         } else {
             0
@@ -67,7 +83,7 @@ impl BloomFilter {
     }
 
     pub fn with_expected_keys(expected_keys: usize) -> Self {
-        let num_blocks = (expected_keys / 4).max(64).next_power_of_two();
+        let num_blocks = Self::block_count(expected_keys);
         Self {
             blocks: vec![0u64; num_blocks],
             shared_blocks: None,
