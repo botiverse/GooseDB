@@ -24,6 +24,7 @@ use brisk_ir::ErrorCode;
 use brisk_ir::Field;
 use brisk_ir::ScalarValue;
 use brisk_ir::Schema;
+use brisk_ir::StageExecutionMode;
 use brisk_test_utils::eval_oracle;
 use brisk_test_utils::fixtures::collect_formatted;
 use brisk_test_utils::fixtures::normalize_for_plan;
@@ -339,4 +340,64 @@ fn asof_with_unbounded_pool_keeps_sorted_inputs_in_memory() {
         .unwrap();
     assert_eq!(profile.aggregate_spilled_bytes(), 0);
     assert_eq!(profile.aggregate_spill_files(), 0);
+}
+
+#[test]
+fn distributed_asof_ties_preserve_build_order_across_shards() {
+    let config = ExecutionConfig::default()
+        .with_num_drivers(3)
+        .with_batch_size(1);
+    let workers = TestWorkerCluster::with_storage(2, &config, &brisk_io::io_storage_provider());
+    // With strided VALUES shards, each shard carries the later row for a
+    // different timestamp. Concatenating the shards in either order is wrong.
+    let history = "(VALUES (900,7,10), (800,7,20), (100,7,20), (200,7,10))";
+    let probe = "(VALUES (7,10),(7,20)) p(k,t)";
+    let expected = [["10", "900"], ["20", "800"]];
+    for mode in [
+        ExecutionMode::DistributedInProcess { num_workers: 2 },
+        ExecutionMode::DistributedTcp {
+            worker_addrs: workers.addresses(),
+        },
+    ] {
+        for (threshold, stage_mode) in [
+            (0, StageExecutionMode::Batch),
+            (0, StageExecutionMode::Interactive),
+            (1 << 20, StageExecutionMode::Auto),
+        ] {
+            let mut config = config.clone().with_execution_mode(mode.clone());
+            config.broadcast_threshold_bytes = threshold;
+            config.stage_execution_mode = stage_mode;
+            let ctx = SessionContext::with_config(config);
+            for condition in ["p.t >= h.t", "p.k = h.k AND p.t >= h.t"] {
+                let sql = format!(
+                    "SELECT p.t, h.id FROM {probe} LEFT ASOF JOIN
+                    {history} h(id,k,t) ON {condition} ORDER BY p.t"
+                );
+                assert_eq!(collect_formatted(&ctx, &sql), expected, "{mode:?} {sql}");
+            }
+            // Once the build groups by the equality keys plus time, distributed
+            // producers can run in parallel because there is only one choice.
+            let unique = format!(
+                "SELECT p.t, h.id FROM {probe} LEFT ASOF JOIN
+                (SELECT k,t,MIN(id) AS id FROM {history} r(id,k,t) GROUP BY k,t) h
+                ON p.k = h.k AND p.t >= h.t ORDER BY p.t"
+            );
+            let plan = ctx.fixture_query(&unique).unwrap().explain().unwrap();
+            assert!(!plan.contains("OrderedProducerExec"), "{plan}");
+            assert_eq!(
+                collect_formatted(&ctx, &unique),
+                [["10", "200"], ["20", "100"]]
+            );
+            let shared = format!(
+                "WITH h AS (SELECT * FROM {history} r(id,k,t))
+                SELECT p.t,h.id FROM (SELECT DISTINCT t FROM h) p LEFT ASOF JOIN h
+                ON p.t >= h.t ORDER BY p.t"
+            );
+            assert_eq!(
+                collect_formatted(&ctx, &shared),
+                expected,
+                "{mode:?} {shared}"
+            );
+        }
+    }
 }
