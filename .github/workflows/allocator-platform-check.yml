@@ -1,0 +1,26 @@
+name: Allocator platform measurements
+on:
+  push:
+    branches: [skyzh/allocator-platform-check]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - run: command -v uv || pipx install uv
+      - run: bash .github/allocator-check/check.sh
+      - if: always()
+        run: test ! -f allocator-results.jsonl || cat allocator-results.jsonl >> "$GITHUB_STEP_SUMMARY"
