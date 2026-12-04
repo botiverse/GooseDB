@@ -89,6 +89,14 @@ Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 
 Use conventional commits matching `.github/semantic.yml` (e.g. `fix(io): preserve null rows in dictionary scans`, `feat(sql): add iceberg_scan time-travel`). Include root-cause context, regression tests at the nearest layer, and `cargo x bench --compare-baseline` results for performance changes.
 
+### Optimizer plan snapshots
+
+Optimizer plan-shape tests compare the full indented plan, including scan projections,
+pushed predicates and join keys. Run `cargo test -p goose-optimizer`. On a mismatch,
+inspect the diff and the adjacent `.snap.new` file. To accept an intentional plan
+change, run the affected test with `INSTA_UPDATE=always`, review the resulting
+`.snap` diff, and commit it with the optimizer change.
+
 ### Cold reference comparison
 
 An external runner can check an independently measured cold reference. Supply the intended candidate revision, query names and number of paired process blocks. Each pair uses the same dataset revision, storage profile and execution resources. The runner checks the returned rows before it sets `answers_match`.
