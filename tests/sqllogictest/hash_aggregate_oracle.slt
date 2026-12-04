@@ -59,3 +59,32 @@ SELECT MAX(total) FROM (
 ) v
 ----
 180
+
+# Integer offsets count only present inputs, independent of other aggregate slots.
+query IIIIII
+WITH t(x,y) AS (VALUES (CAST(1 AS SMALLINT), CAST(NULL AS INT)),
+                       (CAST(NULL AS SMALLINT), CAST(2 AS INT)), (CAST(-3 AS SMALLINT), CAST(4 AS INT)))
+SELECT SUM(x + 7), SUM(11 + x), SUM(x - 4), SUM(y + 1), COUNT(x), SUM(x) FROM t
+----
+12 20 -10 8 2 -2
+
+query II
+SELECT SUM(v_i32 + 1), SUM(v_i32 - 3) FROM agg_t WHERE v_i32 IS NULL
+----
+NULL NULL
+
+query II
+SELECT SUM(v_i32 + 1), SUM(v_i32 - 3) FROM agg_t WHERE k_i64 > 1000
+----
+NULL NULL
+
+query_oracle
+SELECT SUM(v_i32 + 2), SUM(v_i32 - 3), SUM((v_i32 + 2) * v_i32),
+       SUM(DISTINCT v_i32 + 2), SUM(v_i32 + 2) FILTER (WHERE k_i64 = 1)
+FROM agg_t WHERE k_i64 > 2
+
+statement error Overflow Integer arithmetic overflow
+SELECT SUM(v_i32 + 9223372036854775807) FROM agg_t WHERE v_i32 > 0
+
+statement error Overflow Integer SUM
+SELECT SUM(v_i32 + 4611686018427387904) FROM agg_t WHERE v_i32 = 0
