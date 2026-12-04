@@ -62,7 +62,6 @@ goose-sql = { path = "crates/goose-sql", version = "0.1.0" }
 goose-test-utils = { path = "crates/goose-test-utils", version = "0.1.0" }
 goose-vector = { path = "crates/goose-vector", version = "0.1.0" }
 
-hashcrew = { version = "0.3", features = ["xxhash"] }
 apache-avro = "0.23"
 arrow-array = "60.2"
 arrow-buffer = "60.2"
@@ -88,6 +87,7 @@ exn = "0.4.0-rc.1"
 fastant = "0.1"
 fastrace = { version = "0.7", features = ["enable"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+hashcrew = { version = "0.3", features = ["xxhash"] }
 log = "0.4"
 logforth = { version = "0.30", features = ["starter-log"] }
 macroweave = "0.1.1"
