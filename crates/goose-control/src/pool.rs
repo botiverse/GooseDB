@@ -1071,7 +1071,10 @@ mod tests {
         impl goose_ir::StatisticsProvider for ScanStats {
             fn table_stats(&self, _: &str) -> Option<goose_ir::TableStatistics> {
                 Some(goose_ir::TableStatistics {
-                    num_rows: Some(8 << 20),
+                    num_rows: Some(goose_ir::stats::Estimate::Exact {
+                        value: 8 << 20,
+                        source: goose_ir::stats::Provenance::Catalog,
+                    }),
                     total_byte_size: None,
                 })
             }
@@ -1124,7 +1127,10 @@ mod tests {
                     _ => return None,
                 };
                 Some(goose_ir::TableStatistics {
-                    num_rows: Some(n),
+                    num_rows: Some(goose_ir::stats::Estimate::Exact {
+                        value: n,
+                        source: goose_ir::stats::Provenance::Catalog,
+                    }),
                     total_byte_size: None,
                 })
             }

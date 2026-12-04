@@ -22,10 +22,34 @@ pub enum Provenance {
     Catalog,
     ColumnRange,
     ParquetFooter,
-    IcebergMetadata,
+    IcebergSummary,
+    IcebergManifestList,
+    IcebergDataFiles,
+    MemoryBatches,
+    GeneratedRows,
+    SourceMatching,
+    DefaultBase,
+    Unfiltered,
+    Distribution,
+    LiteralOverNdv,
+    PredicateDefault,
+    Mixed,
+    MixedDefault,
+    Limit,
+    Logical,
+    DefaultFloor,
     NativeCatalog,
     LiteralDomain,
     IcebergTheta { snapshot: i64 },
+}
+
+impl Provenance {
+    pub fn uses_default(self) -> bool {
+        matches!(
+            self,
+            Self::DefaultBase | Self::DefaultFloor | Self::PredicateDefault | Self::MixedDefault
+        )
+    }
 }
 
 impl fmt::Display for Provenance {
@@ -34,7 +58,22 @@ impl fmt::Display for Provenance {
             Self::Unspecified => f.write_str("unspecified"),
             Self::Catalog => f.write_str("catalog"),
             Self::ColumnRange => f.write_str("column-range"),
-            Self::IcebergMetadata => f.write_str("iceberg-metadata"),
+            Self::IcebergSummary => f.write_str("iceberg-snapshot-summary"),
+            Self::IcebergManifestList => f.write_str("iceberg-manifest-list"),
+            Self::IcebergDataFiles => f.write_str("iceberg-data-files"),
+            Self::MemoryBatches => f.write_str("memory-batches"),
+            Self::GeneratedRows => f.write_str("generated-rows"),
+            Self::SourceMatching => f.write_str("source:matching-rows"),
+            Self::DefaultBase => f.write_str("default:base-rows"),
+            Self::Unfiltered => f.write_str("unfiltered"),
+            Self::Distribution => f.write_str("stats:column-distribution"),
+            Self::LiteralOverNdv => f.write_str("derived:literal-domain-over-ndv"),
+            Self::PredicateDefault => f.write_str("default:predicate-selectivity"),
+            Self::MixedDefault => f.write_str("mixed:statistics-and-default"),
+            Self::Mixed => f.write_str("derived:mixed-predicates"),
+            Self::Limit => f.write_str("derived:limit"),
+            Self::Logical => f.write_str("derived:logical-cardinality"),
+            Self::DefaultFloor => f.write_str("default:one-row-floor"),
             Self::NativeCatalog => f.write_str("native-catalog"),
             Self::ParquetFooter => f.write_str("parquet-footer"),
             Self::LiteralDomain => f.write_str("literal-domain"),
@@ -72,6 +111,16 @@ pub enum Estimate<T> {
 }
 
 impl<T: Copy> Estimate<T> {
+    pub fn source(self) -> Provenance {
+        match self {
+            Self::Exact { source, .. }
+            | Self::Point { source, .. }
+            | Self::Upper { source, .. }
+            | Self::Sketch { source, .. } => source,
+            Self::Capped { point_source, .. } => point_source,
+        }
+    }
+
     /// Legacy scalar used by existing cost formulas. An upper bound on NDV in
     /// the denominator of a join formula can underestimate the output rows.
     pub fn costing_value(self) -> T {

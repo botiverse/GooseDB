@@ -139,7 +139,12 @@ fn builtin_priority_and_custom_extension_and_magic() {
             &registry,
         )
         .unwrap();
-        assert_eq!(opened.estimated_row_count(), Some(10));
+        assert_eq!(
+            opened
+                .estimated_row_count()
+                .map(goose_ir::stats::Estimate::costing_value),
+            Some(10)
+        );
         assert!(opened.as_any().downcast_ref::<BcolSource>().is_some());
     }
     let builtin = dir.join("builtin.parquet");
@@ -364,7 +369,12 @@ async fn direct_http_custom_extension_and_magic_do_not_list() {
         let uri = format!("http://{addr}{path}");
         let source =
             open_any_location_with_registry("bcol", &uri, Default::default(), &registry).unwrap();
-        assert_eq!(source.estimated_row_count(), Some(10));
+        assert_eq!(
+            source
+                .estimated_row_count()
+                .map(goose_ir::stats::Estimate::costing_value),
+            Some(10)
+        );
     }
     let requests = requests.lock().unwrap();
     assert!(requests
@@ -437,7 +447,12 @@ fn worker_provider_registry_precedes_global_registry_and_can_fall_back() {
     let opened = provider
         .decode_stage_source("table", &schema, &payload, Vec::new())
         .unwrap();
-    assert_eq!(opened.estimated_row_count(), Some(2));
+    assert_eq!(
+        opened
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(2)
+    );
     assert_eq!(local.decodes.load(Ordering::Relaxed), 1);
     assert_eq!(global.decodes.load(Ordering::Relaxed), 0);
 
@@ -445,7 +460,12 @@ fn worker_provider_registry_precedes_global_registry_and_can_fall_back() {
     let opened = provider
         .decode_stage_source("table", &schema, &payload, Vec::new())
         .unwrap();
-    assert_eq!(opened.estimated_row_count(), Some(2));
+    assert_eq!(
+        opened
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(2)
+    );
     assert_eq!(global.decodes.load(Ordering::Relaxed), 1);
 }
 
@@ -553,11 +573,26 @@ fn local_parquet_snapshots_follow_files_and_authority() {
     assert!(!Arc::ptr_eq(&single, &load(&first)));
     assert!(!Arc::ptr_eq(&original, &load(&dir)));
     write(&second, 7);
-    assert_eq!(load(&dir).estimated_row_count(), Some(12));
+    assert_eq!(
+        load(&dir)
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(12)
+    );
     write(&first, 3);
-    assert_eq!(load(&dir).estimated_row_count(), Some(10));
+    assert_eq!(
+        load(&dir)
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(10)
+    );
     std::fs::remove_file(&second).unwrap();
-    assert_eq!(load(&dir).estimated_row_count(), Some(3));
+    assert_eq!(
+        load(&dir)
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(3)
+    );
     std::fs::write(&first, []).unwrap();
     assert!(open(&first, credentials.clone()).is_err());
     std::fs::remove_file(first).unwrap();

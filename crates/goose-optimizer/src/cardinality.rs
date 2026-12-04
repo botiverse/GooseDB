@@ -14,7 +14,6 @@
 
 pub use goose_ir::stats::cardinality::estimate_cardinality;
 pub(crate) use goose_ir::stats::cardinality::estimate_cardinality_with_ctes;
-pub(crate) use goose_ir::stats::cardinality::foreign_key_estimate_with_ctes;
 pub(crate) use goose_ir::stats::cardinality::key_ndv_expr_with_ctes;
 pub use goose_ir::stats::estimate_predicate_selectivity;
 pub(crate) use goose_ir::stats::extra_key_selectivity;
@@ -40,7 +39,14 @@ mod tests {
         uniform: f64,
         stats: &dyn StatisticsProvider,
     ) -> Option<f64> {
-        foreign_key_estimate_with_ctes(fact, dimension, uniform, stats, &HashMap::new())
+        let scopes = HashMap::new();
+        goose_ir::stats::cardinality::foreign_key_overlap(
+            fact.2,
+            dimension.2,
+            key_ndv_expr_with_ctes(fact.0, fact.1, stats, &scopes)?,
+            key_ndv_expr_with_ctes(dimension.0, dimension.1, stats, &scopes)?,
+            uniform,
+        )
     }
 
     use crate::test_utils::MockStats;

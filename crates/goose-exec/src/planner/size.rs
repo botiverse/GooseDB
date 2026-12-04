@@ -654,7 +654,10 @@ impl<'a> PlanSizer<'a> {
                         let i = source.schema().index_of(&name)?;
                         Some(
                             sum + source.estimated_decoded_column_bytes(i)? as f64
-                                / source.estimated_row_count()?.max(1) as f64,
+                                / source
+                                    .estimated_row_count()
+                                    .map(goose_ir::stats::Estimate::costing_value)?
+                                    .max(1) as f64,
                         )
                     });
                     if let Some(width) = width {
@@ -766,7 +769,10 @@ mod tests {
     impl goose_ir::StatisticsProvider for Bounds {
         fn table_stats(&self, _: &str) -> Option<TableStatistics> {
             Some(TableStatistics {
-                num_rows: Some(1000),
+                num_rows: Some(goose_ir::stats::Estimate::Exact {
+                    value: 1000,
+                    source: goose_ir::stats::Provenance::Catalog,
+                }),
                 total_byte_size: None,
             })
         }

@@ -471,6 +471,13 @@ mod tests {
             ("ddate", 2_557),
             ("part", 200_000),
             ("supplier", 2_000),
+        ])
+        .with_ndvs([
+            // Only the filtered supplier qualifies for the FK overlap adjustment.
+            ("lineorder", "lo_suppkey", 1_800),
+            ("supplier", "s_suppkey", 2_000),
+            ("lineorder", "lo_orderdate", 2_557),
+            ("ddate", "d_datekey", 2_557),
         ]);
 
         let lo_s = Schema::new(vec![

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use goose_ir::stats::cardinality::profile_cardinalities;
-use goose_ir::stats::CardinalityEstimate;
+use goose_ir::stats::cardinality::LogicalCardinalities;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
 
@@ -54,17 +54,13 @@ impl CardinalityProfile {
     pub fn new(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> Self {
         let mut result = Self::default();
         let rows = profile_cardinalities(plan, stats);
-        result.result_rows = rows[&std::ptr::from_ref(plan)].est_rows;
+        result.result_rows = rows.get(plan).expect("root was visited").est_rows;
         result.collect(plan, &rows);
         result
     }
 
     #[stacksafe::stacksafe]
-    fn collect(
-        &mut self,
-        p: &LogicalPlan,
-        rows: &HashMap<*const LogicalPlan, CardinalityEstimate>,
-    ) -> usize {
+    fn collect(&mut self, p: &LogicalPlan, rows: &LogicalCardinalities<'_>) -> usize {
         use LogicalPlan as L;
         use ProfileOperatorKind as K;
         let mut sources: Vec<_> = p
@@ -114,7 +110,7 @@ impl CardinalityProfile {
                 if matches!(p, L::TableScan(spec) if spec.limit.is_some()) {
                     None
                 } else {
-                    Some(rows[&std::ptr::from_ref(p)].est_rows)
+                    rows.get(p).map(|e| e.est_rows)
                 }
             });
         domain
@@ -136,8 +132,10 @@ impl CardinalityProfile {
         let mut out = String::from("Cardinality estimates (optimizer rows vs observed rows)\n");
         let mut maximum: Option<f64> = None;
         let mut matched = 0;
+        let mut zero_actual = 0;
         for (key, node) in &records {
             let actual = node.metrics.rows_out;
+            zero_actual += usize::from(actual == 0);
             let estimated = self
                 .estimates
                 .get(key)
@@ -166,7 +164,7 @@ impl CardinalityProfile {
         }
         writeln!(
             out,
-            "max_q_error={} matched={matched} operators={}",
+            "max_q_error={} matched={matched} operators={} zero_actual={zero_actual}",
             maximum.map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
             records.len()
         )
@@ -219,11 +217,8 @@ fn observed<'a>(
 }
 
 fn q_error(estimate: f64, actual: f64) -> f64 {
-    if estimate == actual {
-        1.
-    } else {
-        estimate.max(actual) / estimate.min(actual)
-    }
+    let (estimate, actual) = (estimate.max(1.), actual.max(1.));
+    estimate.max(actual) / estimate.min(actual)
 }
 
 #[cfg(test)]
@@ -267,8 +262,8 @@ mod tests {
     #[test]
     fn zero_and_symmetric_errors() {
         assert_eq!(q_error(0., 0.), 1.);
-        assert_eq!(q_error(0., 3.), f64::INFINITY);
-        assert_eq!(q_error(3., 0.), f64::INFINITY);
+        assert_eq!(q_error(0., 3.), 3.);
+        assert_eq!(q_error(3., 0.), 3.);
         assert_eq!(q_error(10., 20.), q_error(20., 10.));
     }
 }

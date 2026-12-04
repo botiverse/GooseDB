@@ -921,9 +921,11 @@ impl ControlPlane {
                 opt_plan,
                 cardinality,
                 if let Some(trace) = admission_trace {
-                    let mut capture = trace.into_inner().text;
-                    capture.push_str(&opt_res.join_trace);
-                    capture
+                    format!(
+                        "Admission join search\n{}Final join search\n{}",
+                        trace.into_inner().text,
+                        opt_res.join_trace
+                    )
                 } else {
                     opt_res.join_trace
                 },

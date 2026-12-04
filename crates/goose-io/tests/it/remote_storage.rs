@@ -873,7 +873,12 @@ async fn builtin_s3_prefix_precedes_custom_magic_and_opaque_object_can_probe() {
         )
         .unwrap();
         assert!(source.as_any().is::<BcolSource>());
-        assert_eq!(source.estimated_row_count(), Some(18));
+        assert_eq!(
+            source
+                .estimated_row_count()
+                .map(goose_ir::stats::Estimate::costing_value),
+            Some(18)
+        );
         assert_eq!(driver.opens.load(std::sync::atomic::Ordering::Relaxed), 1);
     })
     .await

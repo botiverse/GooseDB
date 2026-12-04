@@ -68,7 +68,7 @@ pub(super) fn scan(
         |name| source?.column_stats(name),
         |name| source?.estimated_distinct_count(name),
     )
-    .map(|estimate| estimate.rows)
+    .map(|estimate| estimate.cardinality())
 }
 pub(crate) fn plan_has_filter_or_reduction(plan: &PhysicalPlan) -> bool {
     match plan {
@@ -280,7 +280,10 @@ pub(super) fn fact_rows(plan: &PhysicalPlan, catalog: &Catalog) -> Option<u64> {
 // probe. Stage scheduling also prices the underlying scans of blocking nodes.
 fn base_rows(plan: &PhysicalPlan, catalog: &Catalog, fact: bool) -> Option<u64> {
     match plan {
-        PhysicalPlan::Scan { spec } => catalog.get(&spec.table_name)?.estimated_row_count(),
+        PhysicalPlan::Scan { spec } => catalog
+            .get(&spec.table_name)?
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
         PhysicalPlan::Values { rows, .. } => Some(rows.len() as u64),
         PhysicalPlan::Filter { input, .. }
         | PhysicalPlan::Project { input, .. }

@@ -152,6 +152,7 @@ impl SessionContext {
             locs.push(goose_ir::ScalarValue::Utf8(loc));
             rows_col.push(
                 src.estimated_row_count()
+                    .map(goose_ir::stats::Estimate::costing_value)
                     .map(|v| goose_ir::ScalarValue::Int64(v as i64))
                     .unwrap_or(goose_ir::ScalarValue::Null(goose_ir::DataType::Int64)),
             );

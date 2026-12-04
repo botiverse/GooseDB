@@ -18,6 +18,8 @@ use std::collections::HashSet;
 use super::estimate_filter_selectivity;
 use super::estimate_predicate_selectivity;
 use super::scan_bounds;
+use super::Estimate;
+use super::Provenance;
 use crate::Expr;
 use crate::StatisticsProvider;
 use crate::TableScanSpec;
@@ -83,9 +85,9 @@ fn filter_domains(
     scan: Option<(&TableScanSpec, f64)>,
     column: impl Fn(&str) -> Option<crate::ColumnStatistics>,
     ndv: impl Fn(&str) -> Option<u64>,
-) -> (f64, RowSource) {
+) -> (f64, Provenance) {
     if filters.is_empty() {
-        return (1.0, RowSource::Unfiltered);
+        return (1.0, Provenance::Unfiltered);
     }
     let terms: Vec<_> = filters
         .iter()
@@ -104,10 +106,11 @@ fn filter_domains(
     let used_default = std::cell::Cell::new(false);
     let used_ndv = std::cell::Cell::new(false);
     let label = |range| match (range, used_default.get(), used_ndv.get()) {
-        (true, false, false) => RowSource::Distribution,
-        (false, false, true) => RowSource::LiteralOverNdv,
-        (false, _, false) => RowSource::PredicateDefault,
-        _ => RowSource::Mixed,
+        (true, false, false) => Provenance::Distribution,
+        (false, false, true) => Provenance::LiteralOverNdv,
+        (false, _, false) => Provenance::PredicateDefault,
+        (_, true, _) => Provenance::MixedDefault,
+        _ => Provenance::Mixed,
     };
     let fallback = |e: &Expr| {
         let mut columns = HashSet::new();
@@ -177,57 +180,34 @@ pub fn scan_selectivity(
 /// Live source estimates. A measured frequency describes the full predicate list.
 #[derive(Default)]
 pub struct ScanRows {
-    pub total: Option<u64>,
+    pub total: Option<Estimate<u64>>,
     pub matching: Option<f64>,
 }
 
-/// Evidence produced by the operation that computed a row estimate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RowSource {
-    Metadata(super::Provenance),
-    SourceRows,
-    MatchingRows,
-    DefaultBase,
-    Unfiltered,
-    Distribution,
-    LiteralOverNdv,
-    PredicateDefault,
-    Mixed,
-    Limit,
-    Logical,
-}
-
-impl std::fmt::Display for RowSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Metadata(source) => return std::fmt::Display::fmt(source, f),
-            Self::SourceRows => "source:row-count",
-            Self::MatchingRows => "source:matching-rows",
-            Self::DefaultBase => "default:base-rows",
-            Self::Unfiltered => "unfiltered",
-            Self::Distribution => "stats:column-distribution",
-            Self::LiteralOverNdv => "derived:literal-domain-over-ndv",
-            Self::PredicateDefault => "default:predicate-selectivity",
-            Self::Mixed => "derived:mixed-predicates",
-            Self::Limit => "derived:limit",
-            Self::Logical => "derived:logical-cardinality",
-        })
-    }
-}
-
+/// Base rows and rows after filtering, with independent evidence.
 #[derive(Debug, Clone, Copy)]
 pub struct RowEstimate {
-    pub rows: super::CardinalityEstimate,
-    pub base_source: RowSource,
-    pub rows_source: RowSource,
+    pub base: Estimate<f64>,
+    pub output: Estimate<f64>,
 }
 
-impl From<super::CardinalityEstimate> for RowEstimate {
-    fn from(rows: super::CardinalityEstimate) -> Self {
+impl RowEstimate {
+    pub fn cardinality(self) -> super::CardinalityEstimate {
+        super::CardinalityEstimate {
+            base_rows: self.base.costing_value(),
+            est_rows: self.output.costing_value(),
+        }
+    }
+    pub(super) fn modeled(rows: super::CardinalityEstimate, source: Provenance) -> Self {
         Self {
-            rows,
-            base_source: RowSource::Logical,
-            rows_source: RowSource::Logical,
+            base: Estimate::Point {
+                value: rows.base_rows,
+                source: Provenance::Logical,
+            },
+            output: Estimate::Point {
+                value: rows.est_rows,
+                source,
+            },
         }
     }
 }
@@ -245,16 +225,27 @@ pub fn scan_cardinality(
     ndv: impl Fn(&str) -> Option<u64>,
 ) -> Option<RowEstimate> {
     let table = &spec.table_name;
-    let (base_rows, base_source) = source
+    let base = source
         .total
-        .map(|n| (n as f64, RowSource::SourceRows))
-        .or_else(|| {
-            stats?
-                .table_row_count(table)
-                .map(|(n, source)| (n as f64, RowSource::Metadata(source)))
+        .or_else(|| stats?.table_stats(table)?.num_rows)
+        .map(|n| Estimate::Point {
+            value: n.costing_value() as f64,
+            source: n.source(),
         })
-        .or_else(|| fallback.map(|n| (n, RowSource::DefaultBase)))
-        .or_else(|| source.matching.map(|n| (n, RowSource::MatchingRows)))?;
+        .or_else(|| {
+            fallback.map(|value| Estimate::Point {
+                value,
+                source: Provenance::DefaultBase,
+            })
+        })
+        .or_else(|| {
+            source.matching.map(|value| Estimate::Point {
+                value,
+                source: Provenance::SourceMatching,
+            })
+        })?;
+    let base_rows = base.costing_value();
+    let base_source = base.source();
     let (mut rows, mut rows_source) = source.matching.map_or_else(
         || {
             let (fraction, origin) = filter_domains(
@@ -269,25 +260,24 @@ pub fn scan_cardinality(
             );
             (
                 base_rows * fraction,
-                if origin == RowSource::Unfiltered {
+                if origin == Provenance::Unfiltered {
                     base_source
                 } else {
                     origin
                 },
             )
         },
-        |n| (n, RowSource::MatchingRows),
+        |n| (n, Provenance::SourceMatching),
     );
     if let Some(limit) = spec.limit.filter(|&n| (n as f64) < rows) {
         rows = limit as f64;
-        rows_source = RowSource::Limit;
+        rows_source = Provenance::Limit;
     }
     Some(RowEstimate {
-        rows: super::CardinalityEstimate {
-            est_rows: rows,
-            base_rows,
+        base,
+        output: Estimate::Point {
+            value: rows,
+            source: rows_source,
         },
-        base_source,
-        rows_source,
     })
 }

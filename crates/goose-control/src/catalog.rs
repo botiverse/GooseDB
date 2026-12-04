@@ -231,7 +231,9 @@ impl TableRecord {
     }
 
     pub(crate) fn with_source_stats(mut self, src: &dyn TableSource) -> Self {
-        self.estimated_rows = src.estimated_row_count();
+        self.estimated_rows = src
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value);
         self.estimated_bytes = src.estimated_size_bytes();
         self
     }
@@ -363,7 +365,9 @@ impl TableRecord {
             delegated_table: None,
             snapshot_id,
             format_version,
-            estimated_rows: source.estimated_row_count(),
+            estimated_rows: source
+                .estimated_row_count()
+                .map(goose_ir::stats::Estimate::costing_value),
             estimated_bytes: source.estimated_size_bytes(),
             schema_fields: schema_to_field_dtos(source.schema()),
         }

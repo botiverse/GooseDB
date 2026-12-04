@@ -19,8 +19,9 @@ use crate::split_conjunction;
 use crate::stats::estimate_filter_selectivity;
 use crate::stats::estimate_predicate_selectivity;
 use crate::stats::CardinalityEstimate;
+use crate::stats::Estimate;
+use crate::stats::Provenance;
 use crate::stats::RowEstimate;
-use crate::stats::RowSource;
 use crate::ColumnId;
 use crate::Expr;
 use crate::JoinType;
@@ -308,20 +309,18 @@ fn join_column_origin<'a>(
 // If a filtered unique dimension spans a much larger domain than the foreign
 // key, its row selectivity understates a filter concentrated on active keys.
 // Interpolate between uniform and full overlap; bound by surviving fact rows.
-pub fn foreign_key_estimate_with_ctes(
-    fact: (&LogicalPlan, &Expr, CardinalityEstimate),
-    dimension: (&LogicalPlan, &Expr, CardinalityEstimate),
+pub fn foreign_key_overlap(
+    fe: CardinalityEstimate,
+    de: CardinalityEstimate,
+    child_ndv: u64,
+    parent_ndv: u64,
     uniform: f64,
-    stats: &dyn StatisticsProvider,
-    ctes: &HashMap<u64, &LogicalPlan>,
 ) -> Option<f64> {
-    let (f, fk, fe) = fact;
-    let (d, pk, de) = dimension;
     if de.est_rows >= de.base_rows || fe.base_rows <= de.base_rows {
         return None;
     }
-    let parent = key_ndv_expr_with_ctes(d, pk, stats, ctes)? as f64;
-    let child = key_ndv_expr_with_ctes(f, fk, stats, ctes)?.max(1) as f64;
+    let parent = parent_ndv as f64;
+    let child = child_ndv.max(1) as f64;
     if parent < de.base_rows * 0.95 || child >= parent {
         return None;
     }
@@ -333,7 +332,7 @@ pub fn estimate_cardinality(
     plan: &LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
 ) -> CardinalityEstimate {
-    estimate_with_ctes(plan, stats, &HashMap::new()).rows
+    estimate_with_ctes(plan, stats, &HashMap::new()).cardinality()
 }
 
 pub fn estimate_cardinality_with_ctes<'a>(
@@ -342,7 +341,7 @@ pub fn estimate_cardinality_with_ctes<'a>(
     ctes: &HashMap<u64, CardinalityEstimate>,
     cte_plan: impl Fn(u64) -> Option<&'a LogicalPlan>,
 ) -> CardinalityEstimate {
-    estimate_with_evidence(plan, stats, ctes, cte_plan).rows
+    estimate_with_evidence(plan, stats, ctes, cte_plan).cardinality()
 }
 
 pub fn estimate_with_evidence<'a>(
@@ -373,8 +372,14 @@ fn estimate_scan(
         |_| None,
     )
     .expect("optimizer provides a default scan cardinality");
-    estimate.rows.est_rows = estimate.rows.est_rows.max(1.0);
-    estimate.rows.base_rows = estimate.rows.base_rows.max(1.0);
+    for value in [&mut estimate.base, &mut estimate.output] {
+        if value.costing_value() < 1. {
+            *value = Estimate::Point {
+                value: 1.,
+                source: Provenance::DefaultFloor,
+            };
+        }
+    }
     estimate
 }
 
@@ -534,10 +539,23 @@ fn estimate_with_ctes<'a>(
 
 /// Estimate every logical boundary once, retaining the scope of materialized CTEs.
 /// Keys refer to nodes in the supplied tree and are used only during profile setup.
-pub fn profile_cardinalities(
-    plan: &LogicalPlan,
+pub struct LogicalCardinalities<'a> {
+    rows: HashMap<*const LogicalPlan, RowEstimate>,
+    tree: std::marker::PhantomData<&'a LogicalPlan>,
+}
+
+impl LogicalCardinalities<'_> {
+    pub fn get(&self, node: &LogicalPlan) -> Option<CardinalityEstimate> {
+        self.rows
+            .get(&std::ptr::from_ref(node))
+            .map(|e| e.cardinality())
+    }
+}
+
+pub fn profile_cardinalities<'a>(
+    plan: &'a LogicalPlan,
     stats: &dyn StatisticsProvider,
-) -> HashMap<*const LogicalPlan, CardinalityEstimate> {
+) -> LogicalCardinalities<'a> {
     #[stacksafe::stacksafe]
     fn visit<'a>(
         plan: &'a LogicalPlan,
@@ -563,9 +581,10 @@ pub fn profile_cardinalities(
     }
     let mut rows = HashMap::new();
     visit(plan, stats, &HashMap::new(), &mut rows);
-    rows.into_iter()
-        .map(|(plan, estimate)| (plan, estimate.rows))
-        .collect()
+    LogicalCardinalities {
+        rows,
+        tree: std::marker::PhantomData,
+    }
 }
 
 fn estimate_node<'a>(
@@ -574,8 +593,8 @@ fn estimate_node<'a>(
     ctes: &CteEstimates<'a>,
     assess: &mut impl FnMut(&'a LogicalPlan, &CteEstimates<'a>) -> RowEstimate,
 ) -> RowEstimate {
-    let mut child_estimate = |p: &'a LogicalPlan, scope: &CteEstimates<'a>| assess(p, scope).rows;
-    let mut evidence = RowSource::Logical;
+    let mut child_estimate =
+        |p: &'a LogicalPlan, scope: &CteEstimates<'a>| assess(p, scope).cardinality();
     let rows = match plan {
         LogicalPlan::WithCtes { ctes: defs, body } => {
             let mut scoped = ctes.clone();
@@ -604,6 +623,7 @@ fn estimate_node<'a>(
                     return estimate_scan(spec, &filters, Some(stats));
                 } else {
                     let definitions = cte_definitions(ctes);
+                    let used_default = std::cell::Cell::new(false);
                     if let Some(sel) = estimate_filter_selectivity(
                         &filters,
                         &cur.schema(),
@@ -623,25 +643,38 @@ fn estimate_node<'a>(
                             let rows = stats
                                 .table_stats(origin.table)
                                 .and_then(|t| t.num_rows)
-                                .map_or(DEFAULT_BASE_ROWS, |n| n as f64);
+                                .map_or_else(
+                                    || {
+                                        used_default.set(true);
+                                        DEFAULT_BASE_ROWS
+                                    },
+                                    |n| n.costing_value() as f64,
+                                );
                             Some((column, rows))
                         },
-                        estimate_predicate_selectivity,
+                        |e| {
+                            used_default.set(true);
+                            estimate_predicate_selectivity(e)
+                        },
                     ) {
-                        let child = child_estimate(cur, ctes);
+                        let child = assess(cur, ctes);
                         return RowEstimate {
-                            base_source: RowSource::Logical,
-                            rows_source: RowSource::Mixed,
-                            rows: CardinalityEstimate {
-                                est_rows: (child.est_rows * sel).max(1.0),
-                                base_rows: child.base_rows,
+                            base: child.base,
+                            output: Estimate::Point {
+                                value: (child.output.costing_value() * sel).max(1.0),
+                                source: if used_default.get()
+                                    || child.output.source().uses_default()
+                                {
+                                    Provenance::MixedDefault
+                                } else {
+                                    Provenance::Distribution
+                                },
                             },
                         };
                     }
                 }
             }
-            let child = child_estimate(input, ctes);
-            evidence = RowSource::PredicateDefault;
+            let child = assess(input, ctes);
             let sel = match input.as_ref() {
                 LogicalPlan::TableScan(spec) => split_conjunction(predicate.clone())
                     .iter()
@@ -651,10 +684,13 @@ fn estimate_node<'a>(
                 _ => estimate_predicate_selectivity(predicate),
             }
             .clamp(1e-5, 1.0);
-            CardinalityEstimate {
-                est_rows: (child.est_rows * sel).max(1.0),
-                base_rows: child.base_rows,
-            }
+            return RowEstimate {
+                base: child.base,
+                output: Estimate::Point {
+                    value: (child.output.costing_value() * sel).max(1.0),
+                    source: Provenance::PredicateDefault,
+                },
+            };
         }
         LogicalPlan::Project { input, .. }
         | LogicalPlan::Window { input, .. }
@@ -709,9 +745,5 @@ fn estimate_node<'a>(
             })
         }
     };
-    RowEstimate {
-        rows,
-        base_source: RowSource::Logical,
-        rows_source: evidence,
-    }
+    RowEstimate::modeled(rows, Provenance::Logical)
 }

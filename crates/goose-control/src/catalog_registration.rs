@@ -587,7 +587,10 @@ impl ControlCatalog {
         let (rows, bytes) = {
             let ts = state.session.catalog().get(&name_s);
             (
-                ts.and_then(|t| t.estimated_row_count()),
+                ts.and_then(|t| {
+                    t.estimated_row_count()
+                        .map(goose_ir::stats::Estimate::costing_value)
+                }),
                 ts.and_then(|t| t.estimated_size_bytes()),
             )
         };

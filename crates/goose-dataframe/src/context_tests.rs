@@ -35,6 +35,19 @@ fn explain_analyze_reports_matched_cardinality_and_maximum() {
     };
     assert!(text.contains("estimated=3 actual=3 q_error=1"), "{text}");
     assert!(text.contains("max_q_error=1 matched="), "{text}");
+    let SqlOutput::Explain(empty) = ctx
+        .fixture_output("EXPLAIN ANALYZE SELECT i FROM (VALUES (1), (2), (3)) t(i) WHERE i < 0")
+        .unwrap()
+    else {
+        panic!("expected profile")
+    };
+    assert!(empty.contains("actual=0 q_error="), "{empty}");
+    assert!(!empty.contains("q_error=inf"), "{empty}");
+    let zeros = empty
+        .lines()
+        .find_map(|line| line.split_once("zero_actual="))
+        .and_then(|(_, count)| count.parse::<usize>().ok());
+    assert!(zeros.is_some_and(|count| count > 0), "{empty}");
 }
 
 #[test]

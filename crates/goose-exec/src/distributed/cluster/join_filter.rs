@@ -100,7 +100,12 @@ fn filtered_scan_rows(
     if set.max.abs_diff(set.base) >= bits {
         fraction = fraction.max(occupied as f64 / bits.max(1) as f64);
     }
-    Some(source.estimated_row_count()? as f64 * fraction.min(1.))
+    Some(
+        source
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value)? as f64
+            * fraction.min(1.),
+    )
 }
 
 /// A completed exchange can prune a grouped peer before its partial aggregate.
@@ -132,7 +137,11 @@ pub(super) fn grouped_target(
         }
         let Some(domain) = source
             .estimated_distinct_count(&target.schema.field(column).name)
-            .or_else(|| source.estimated_row_count())
+            .or_else(|| {
+                source
+                    .estimated_row_count()
+                    .map(goose_ir::stats::Estimate::costing_value)
+            })
         else {
             continue;
         };
@@ -277,7 +286,10 @@ pub(super) fn retain_selective_targets(
             .get(&spec.table_name)
             .and_then(|s| {
                 s.estimated_distinct_count(&spec.schema.field(*slot).name)
-                    .or_else(|| s.estimated_row_count())
+                    .or_else(|| {
+                        s.estimated_row_count()
+                            .map(goose_ir::stats::Estimate::costing_value)
+                    })
             })
             .is_some_and(|domain| crate::planner::build_side::selective(build_rows, domain as f64))
     });

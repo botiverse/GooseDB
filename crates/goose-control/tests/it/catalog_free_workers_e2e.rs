@@ -1392,7 +1392,12 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
         Some("plain")
     );
     assert_eq!(copied.write_options().compression.as_deref(), Some("none"));
-    assert_eq!(copied.estimated_row_count(), Some(8));
+    assert_eq!(
+        copied
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(8)
+    );
     std::fs::remove_dir_all(work).unwrap();
 }
 

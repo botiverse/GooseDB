@@ -1240,10 +1240,6 @@ impl IcebergTableSource {
 }
 
 impl TableSource for IcebergTableSource {
-    fn row_count_source(&self) -> goose_ir::stats::Provenance {
-        goose_ir::stats::Provenance::IcebergMetadata
-    }
-
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.store.is_some() {
             crate::parquet_reader::arm_parquet_prefetch(morsels);
@@ -1443,13 +1439,16 @@ impl TableSource for IcebergTableSource {
         }))
     }
 
-    fn estimated_row_count(&self) -> Option<u64> {
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
         if let Some(rc) = self
             .active_snapshot_summary
             .get("total-records")
             .and_then(|s| s.parse::<u64>().ok())
         {
-            return Some(rc);
+            return Some(goose_ir::stats::Estimate::Upper {
+                limit: rc,
+                source: goose_ir::stats::Provenance::IcebergSummary,
+            });
         }
         let from_list: u64 = self
             .data_manifest_indices
@@ -1460,18 +1459,27 @@ impl TableSource for IcebergTableSource {
             })
             .fold(0, u64::saturating_add);
         if from_list > 0 || self.data_manifest_indices.is_empty() {
-            return Some(from_list);
+            return Some(goose_ir::stats::Estimate::Point {
+                value: from_list,
+                source: goose_ir::stats::Provenance::IcebergManifestList,
+            });
         }
         let guard = self
             .all_data_files
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|files| {
-            files
-                .iter()
-                .map(|f| f.record_count.max(0) as u64)
-                .fold(0, u64::saturating_add)
-        })
+        guard
+            .as_ref()
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|f| f.record_count.max(0) as u64)
+                    .fold(0, u64::saturating_add)
+            })
+            .map(|limit| goose_ir::stats::Estimate::Upper {
+                limit,
+                source: goose_ir::stats::Provenance::IcebergDataFiles,
+            })
     }
 
     fn supports_exact_filter(&self, expr: &Expr) -> bool {

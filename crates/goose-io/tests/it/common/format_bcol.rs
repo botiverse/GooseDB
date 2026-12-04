@@ -555,8 +555,11 @@ impl TableSource for BcolSource {
     fn estimated_size_bytes(&self) -> Option<u64> {
         Some(self.data_end)
     }
-    fn estimated_row_count(&self) -> Option<u64> {
-        Some(self.groups.iter().map(|group| group.rows as u64).sum())
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+        Some(goose_ir::stats::Estimate::Exact {
+            value: self.groups.iter().map(|group| group.rows as u64).sum(),
+            source: goose_ir::stats::Provenance::Unspecified,
+        })
     }
     fn storage_credentials_wire(&self) -> Vec<WireGrantEntry> {
         self.credentials.clone()
@@ -763,11 +766,18 @@ impl TableSource for BcolDirectory {
             .sum()
     }
 
-    fn estimated_row_count(&self) -> Option<u64> {
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
         self.files
             .iter()
-            .map(TableSource::estimated_row_count)
-            .sum()
+            .map(|f| {
+                f.estimated_row_count()
+                    .map(goose_ir::stats::Estimate::costing_value)
+            })
+            .sum::<Option<u64>>()
+            .map(|value| goose_ir::stats::Estimate::Exact {
+                value,
+                source: goose_ir::stats::Provenance::Unspecified,
+            })
     }
 
     fn plan_morsels(

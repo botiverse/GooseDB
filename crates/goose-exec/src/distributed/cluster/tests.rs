@@ -877,26 +877,31 @@ fn incompatible_worker_layouts_are_rejected_before_job_admission() {
         socket.write_all(bytes).unwrap();
     }
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let old_peer = std::thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
-        assert!(matches!(
-            read_frame(&mut socket).unwrap(),
-            WireMessage::Ping { .. }
-        ));
-        // Independent v1 Pong fixture from before the exchange hash contract.
-        let mut pong = vec![10];
-        pong.extend(1u32.to_le_bytes());
-        pong.extend(7u64.to_le_bytes());
-        pong.extend(1u32.to_le_bytes());
-        pong.extend(0u32.to_le_bytes());
-        pong.extend(1u32.to_le_bytes());
-        write_payload(&mut socket, &pong);
-    });
-    let error = probe_worker(&address).unwrap_err();
-    assert!(error.to_string().contains("worker layout"), "{error}");
-    old_peer.join().unwrap();
+    for layout in [None, Some(*b"X3P1")] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let old_peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert!(matches!(
+                read_frame(&mut socket).unwrap(),
+                WireMessage::Ping { .. }
+            ));
+            // Independent v1 Pong fixture from before the exchange hash contract.
+            let mut pong = vec![10];
+            pong.extend(1u32.to_le_bytes());
+            pong.extend(7u64.to_le_bytes());
+            pong.extend(1u32.to_le_bytes());
+            pong.extend(0u32.to_le_bytes());
+            pong.extend(1u32.to_le_bytes());
+            if let Some(layout) = layout {
+                pong.extend(layout);
+            }
+            write_payload(&mut socket, &pong);
+        });
+        let error = probe_worker(&address).unwrap_err();
+        assert!(error.to_string().contains("worker layout"), "{error}");
+        old_peer.join().unwrap();
+    }
 
     let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
     let job = 87u64;

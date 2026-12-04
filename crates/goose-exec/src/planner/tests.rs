@@ -34,8 +34,11 @@ impl TableSource for Stats {
     fn schema(&self) -> &Schema {
         &self.0
     }
-    fn estimated_row_count(&self) -> Option<u64> {
-        Some(1_000_000)
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+        Some(goose_ir::stats::Estimate::Exact {
+            value: 1_000_000,
+            source: goose_ir::stats::Provenance::Unspecified,
+        })
     }
     fn estimated_distinct_count(&self, col: &str) -> Option<u64> {
         (col == "k").then_some(100)
@@ -956,8 +959,11 @@ fn orients_local_builds_by_outer_cost_and_inner_memory_pressure() {
         fn schema(&self) -> &Schema {
             &self.schema
         }
-        fn estimated_row_count(&self) -> Option<u64> {
-            Some(self.rows)
+        fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+            Some(goose_ir::stats::Estimate::Exact {
+                value: self.rows,
+                source: goose_ir::stats::Provenance::Unspecified,
+            })
         }
         fn estimated_size_bytes(&self) -> Option<u64> {
             Some(self.bytes)

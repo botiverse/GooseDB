@@ -1153,10 +1153,6 @@ fn tail_morsel(split: &IoMorsel) -> Option<(&ParquetMorsel, Option<&PlannedParqu
 }
 
 impl TableSource for ParquetTableSource {
-    fn row_count_source(&self) -> goose_ir::stats::Provenance {
-        goose_ir::stats::Provenance::ParquetFooter
-    }
-
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.object_store.is_some() {
             crate::parquet_reader::arm_parquet_prefetch(morsels);
@@ -1436,8 +1432,12 @@ impl TableSource for ParquetTableSource {
         Some(bytes)
     }
 
-    fn estimated_row_count(&self) -> Option<u64> {
-        self.estimated_totals().map(|(rows, _)| rows)
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.estimated_totals()
+            .map(|(value, _)| goose_ir::stats::Estimate::Exact {
+                value,
+                source: goose_ir::stats::Provenance::ParquetFooter,
+            })
     }
 
     fn replayable_integer_bounds(&self, split: &IoMorsel, output: usize) -> Option<(i64, i64)> {
@@ -1464,7 +1464,8 @@ impl TableSource for ParquetTableSource {
         let field = self.physical_schema.fields.get(index)?;
         if !field.data_type.is_variable_width() {
             return self
-                .estimated_row_count()?
+                .estimated_row_count()
+                .map(goose_ir::stats::Estimate::costing_value)?
                 .checked_mul(field.data_type.nominal_byte_width() as u64);
         }
         if !matches!(field.data_type, DataType::Utf8 | DataType::Binary) {

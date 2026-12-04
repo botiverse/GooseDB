@@ -22,6 +22,10 @@ use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::map_plan_children;
 use goose_ir::split_conjunction;
+use goose_ir::stats::cardinality::foreign_key_overlap;
+use goose_ir::stats::cardinality::key_domain;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
 use goose_ir::ColumnKey;
 use goose_ir::Expr;
 use goose_ir::JoinType;
@@ -344,7 +348,7 @@ enum SubsetSource {
     Leaf,
     Uniform,
     Factors,
-    Model,
+    Mixed,
     Disconnected,
 }
 
@@ -352,9 +356,9 @@ impl SubsetSource {
     fn label(self) -> &'static str {
         match self {
             Self::Leaf => "leaf",
-            Self::Uniform => "default:uniform-join",
+            Self::Uniform => "default:max-base-selectivity",
             Self::Factors => "derived:join-factors",
-            Self::Model => "derived:subset-model",
+            Self::Mixed => "mixed:default-input-and-join-factors",
             Self::Disconnected => "unreachable:disconnected",
         }
     }
@@ -473,9 +477,9 @@ fn reorder_component(
                     cte_plans.get(&id).copied()
                 });
             if let Some(sources) = &mut sources {
-                sources.push((estimate.base_source, estimate.rows_source));
+                sources.push((estimate.base.source(), estimate.output.source()));
             }
-            estimate.rows
+            estimate.cardinality()
         })
         .collect();
     let path = match leaves.len() {
@@ -512,27 +516,10 @@ fn reorder_component(
             .unwrap();
         }
         for edge in &edges {
-            let domain = |i: usize, expr: &Expr| {
-                stats
-                    .and_then(|s| {
-                        goose_ir::stats::cardinality::key_domain(
-                            &leaves[i],
-                            expr,
-                            cte_plans,
-                            |t, c| s.distinct_estimate(t, c),
-                        )
-                    })
-                    .map_or_else(|| "unknown(default)".to_owned(), |n| n.to_string())
-            };
             writeln!(
                 out,
-                "edge left={} right={} keys={}={} ndv_left={} ndv_right={}",
-                edge.left_leaf,
-                edge.right_leaf,
-                edge.left_expr,
-                edge.right_expr,
-                domain(edge.left_leaf, &edge.left_expr),
-                domain(edge.right_leaf, &edge.right_expr)
+                "edge left={} right={} keys={}={}",
+                edge.left_leaf, edge.right_leaf, edge.left_expr, edge.right_expr
             )
             .unwrap();
         }
@@ -566,19 +553,31 @@ fn reorder_component(
                 .chain(alternatives)
                 .enumerate()
                 .map(|(i, basis)| {
-                    let discounts = composite_discounts(&leaves, &ests, &basis, stats, cte_plans);
+                    let discounts = composite_discounts(
+                        &leaves,
+                        &ests,
+                        &basis,
+                        stats,
+                        cte_plans,
+                        evidence.is_some(),
+                    );
                     report(&|out| {
                         for factor in &discounts {
-                            writeln!(
+                            write!(
                                 out,
-                                "factor basis={i} mask={} multiplier={} source=derived:key-domain",
-                                factor.pair, factor.factor
+                                "factor basis={i} mask={} multiplier={} model={}",
+                                factor.pair, factor.factor, factor.model
                             )
                             .unwrap();
+                            for (left, right, a, b) in &factor.inputs {
+                                write!(out, " keys={left}={right} ndv_left={a} ndv_right={b}")
+                                    .unwrap();
+                            }
+                            out.push('\n');
                         }
                     });
                     let (neighbors, rows, origin) =
-                        price_subsets(&ests, &basis, &discounts, evidence.is_some());
+                        price_subsets(&ests, &basis, &discounts, sources.as_deref());
                     if let Some(evidence) = &mut evidence {
                         evidence.push(origin);
                     }
@@ -623,17 +622,27 @@ fn reorder_component(
                         )
                         .unwrap();
                     } else {
-                        let display = if matches!(origin, SubsetSource::Disconnected) {
-                            0.0
+                        if matches!(origin, SubsetSource::Disconnected) {
+                            writeln!(out, "subset mask={mask} rows=n/a source={}", origin.label())
+                                .unwrap();
                         } else {
-                            estimate
-                        };
-                        writeln!(
-                            out,
-                            "subset mask={mask} rows={display} source={}",
-                            origin.label()
-                        )
-                        .unwrap();
+                            let rounded = estimate.round();
+                            // Remove floating point noise from products of selectivities near an
+                            // integer.
+                            let display = if (estimate - rounded).abs()
+                                <= f64::EPSILON * estimate.abs() * 2.0
+                            {
+                                rounded
+                            } else {
+                                estimate
+                            };
+                            writeln!(
+                                out,
+                                "subset mask={mask} rows={display} source={}",
+                                origin.label()
+                            )
+                            .unwrap();
+                        }
                     }
                 }
             });
@@ -778,7 +787,27 @@ impl JoinTree {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FactorModel {
+    ForeignKey,
+    ManyToMany,
+    Composite,
+}
+
+impl std::fmt::Display for FactorModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ForeignKey => "fk-overlap",
+            Self::ManyToMany => "many-to-many",
+            Self::Composite => "composite-domain",
+        })
+    }
+}
+
 struct PairFactor {
+    model: FactorModel,
+    // Retain only inputs to an accepted pricing adjustment when verbose output is requested.
+    inputs: Vec<(String, String, Estimate<u64>, Estimate<u64>)>,
     pair: usize,
     left_leaf: usize,
     right_leaf: usize,
@@ -842,95 +871,26 @@ fn uniform_join_estimate(ei: CardinalityEstimate, ej: CardinalityEstimate) -> f6
     (ei.base_rows.max(ej.base_rows) * uniform_sel).max(1.)
 }
 
-fn fk_or_mn_pair_factor(
-    (i, j): (usize, usize),
-    (left, right): (&LogicalPlan, &LogicalPlan),
-    (ei, ej): (CardinalityEstimate, CardinalityEstimate),
-    (l, r): (&Expr, &Expr),
-    single_key_cols: Option<(ColumnKey, ColumnKey)>,
-    stats: &dyn StatisticsProvider,
-    cte_refs: &HashMap<u64, &LogicalPlan>,
-) -> Option<PairFactor> {
+/// Select a single-key model from the same NDVs that will be reported with its factor.
+fn single_key_factor(
+    ei: CardinalityEstimate,
+    ej: CardinalityEstimate,
+    a: u64,
+    b: u64,
+) -> Option<(f64, FactorModel)> {
     let uniform = uniform_join_estimate(ei, ej);
-    if let Some(fk) = crate::cardinality::foreign_key_estimate_with_ctes(
-        (left, l, ei),
-        (right, r, ej),
-        uniform,
-        stats,
-        cte_refs,
-    )
-    .or_else(|| {
-        crate::cardinality::foreign_key_estimate_with_ctes(
-            (right, r, ej),
-            (left, l, ei),
-            uniform,
-            stats,
-            cte_refs,
-        )
-    }) {
+    if let Some(fk) = foreign_key_overlap(ei, ej, a, b, uniform)
+        .or_else(|| foreign_key_overlap(ej, ei, b, a, uniform))
+    {
         let factor = (fk / uniform).clamp(0.05, 20.0);
-        return ((factor - 1.0).abs() > 1e-3).then_some(PairFactor {
-            pair: (1usize << i) | (1usize << j),
-            left_leaf: i,
-            right_leaf: j,
-            factor,
-            fanout_key_cols: None,
-        });
+        return ((factor - 1.).abs() > 1e-3).then_some((factor, FactorModel::ForeignKey));
     }
-    // Model single-key M:N non-unique joins (e.g., fact-to-fact on item_sk or
-    // date_dim self-join on week_seq) so the DP does not treat an unconstrained
-    // M:N join as a 1:1 PK-FK join and delay a cycle-closing dimension key.
-    let a = crate::cardinality::key_ndv_expr_with_ctes(left, l, stats, cte_refs)? as f64;
-    let b = crate::cardinality::key_ndv_expr_with_ctes(right, r, stats, cte_refs)? as f64;
+    let (a, b) = (a as f64, b as f64);
     if a * 2.0 < ei.base_rows && b * 2.0 < ej.base_rows {
-        let mn = (ei.base_rows.min(ej.base_rows) / a.max(b).max(1.0)).clamp(1.0, 1000.0);
-        return (mn > 1.05).then_some(PairFactor {
-            pair: (1usize << i) | (1usize << j),
-            left_leaf: i,
-            right_leaf: j,
-            factor: mn,
-            fanout_key_cols: single_key_cols,
-        });
+        let factor = (ei.base_rows.min(ej.base_rows) / a.max(b).max(1.0)).clamp(1.0, 1000.0);
+        return (factor > 1.05).then_some((factor, FactorModel::ManyToMany));
     }
     None
-}
-
-fn multi_key_pair_factor(
-    (i, j): (usize, usize),
-    (left, right): (&LogicalPlan, &LogicalPlan),
-    (ei, ej): (CardinalityEstimate, CardinalityEstimate),
-    keys: &[(&Expr, &Expr)],
-    stats: &dyn StatisticsProvider,
-    cte_refs: &HashMap<u64, &LogicalPlan>,
-) -> Option<PairFactor> {
-    let mut domain = 1.;
-    let mut used_left = HashSet::new();
-    let mut used_right = HashSet::new();
-    for &(l, r) in keys {
-        let (Some(lk), Some(rk)) = (column_key(l), column_key(r)) else {
-            return None;
-        };
-        if !used_left.insert(lk) || !used_right.insert(rk) {
-            return None;
-        }
-        let a = crate::cardinality::key_ndv_expr_with_ctes(left, l, stats, cte_refs)? as f64;
-        let b = crate::cardinality::key_ndv_expr_with_ctes(right, r, stats, cte_refs)? as f64;
-        // Additional equalities against a near-key often check dependent
-        // attributes. The usual key/foreign-key model is safer there.
-        if a * 2. >= ei.base_rows || b * 2. >= ej.base_rows {
-            return None;
-        }
-        domain *= a.max(b).max(1.);
-    }
-    let ratio = ei.base_rows.min(ej.base_rows) / domain;
-    // Marginal estimates cannot prove independence.
-    (ratio < 1.).then(|| PairFactor {
-        pair: (1usize << i) | (1usize << j),
-        left_leaf: i,
-        right_leaf: j,
-        factor: ratio.max(0.05),
-        fanout_key_cols: None,
-    })
 }
 
 /// Estimate multi-column fact-to-fact discounts, single-key FK overlap adjustments, and M:N
@@ -941,6 +901,7 @@ fn composite_discounts(
     edges: &[EquiEdge],
     stats: Option<&dyn StatisticsProvider>,
     cte_plans: &HashMap<u64, &LogicalPlan>,
+    capture: bool,
 ) -> Vec<PairFactor> {
     let Some(stats) = stats else { return vec![] };
     let mut pairs = std::collections::BTreeMap::<(usize, usize), Vec<(&Expr, &Expr)>>::new();
@@ -955,30 +916,56 @@ fn composite_discounts(
     pairs
         .into_iter()
         .filter_map(|((i, j), keys)| {
-            let single_key_cols = if keys.len() == 1 {
-                bare_column_key(keys[0].0).zip(bare_column_key(keys[0].1))
-            } else {
-                None
+            let (ei, ej) = (estimates[i], estimates[j]);
+            let mut inputs = Vec::new();
+            let mut ndvs = |l: &Expr, r: &Expr| {
+                let lookup = |t: &str, c: &str| stats.distinct_estimate(t, c);
+                let a = key_domain(&leaves[i], l, cte_plans, lookup)?;
+                let b = key_domain(&leaves[j], r, cte_plans, lookup)?;
+                if capture {
+                    inputs.push((l.to_string(), r.to_string(), a, b));
+                }
+                Some((a.costing_value(), b.costing_value()))
             };
-            if keys.len() == 1 {
-                return fk_or_mn_pair_factor(
-                    (i, j),
-                    (&leaves[i], &leaves[j]),
-                    (estimates[i], estimates[j]),
-                    keys[0],
-                    single_key_cols,
-                    stats,
-                    cte_plans,
-                );
-            }
-            multi_key_pair_factor(
-                (i, j),
-                (&leaves[i], &leaves[j]),
-                (estimates[i], estimates[j]),
-                &keys,
-                stats,
-                cte_plans,
-            )
+            let (factor, model, fanout_key_cols) = if let [(l, r)] = keys.as_slice() {
+                let (a, b) = ndvs(l, r)?;
+                let (factor, model) = single_key_factor(ei, ej, a, b)?;
+                let cols = bare_column_key(l).zip(bare_column_key(r));
+                (factor, model, cols)
+            } else {
+                let mut domain = 1.;
+                let mut left_keys = HashSet::new();
+                let mut right_keys = HashSet::new();
+                for (l, r) in keys {
+                    if !left_keys.insert(column_key(l)?) || !right_keys.insert(column_key(r)?) {
+                        return None;
+                    }
+                    let (a, b) = ndvs(l, r)?;
+                    // A near-key often has dependent attributes. Avoid multiplying their domains.
+                    if a as f64 * 2. >= ei.base_rows || b as f64 * 2. >= ej.base_rows {
+                        return None;
+                    }
+                    domain *= a.max(b).max(1) as f64;
+                }
+                let ratio = ei.base_rows.min(ej.base_rows) / domain;
+                if ratio >= 1. {
+                    return None;
+                }
+                (ratio.max(0.05), FactorModel::Composite, None)
+            };
+            Some(PairFactor {
+                pair: (1 << i) | (1 << j),
+                left_leaf: i,
+                right_leaf: j,
+                factor,
+                model,
+                inputs,
+                fanout_key_cols: if model == FactorModel::ManyToMany {
+                    fanout_key_cols
+                } else {
+                    None
+                },
+            })
         })
         .collect()
 }
@@ -989,7 +976,7 @@ fn subset_estimates(
     edges: &[EquiEdge],
     discounts: &[PairFactor],
 ) -> (Vec<usize>, Vec<f64>) {
-    let (neighbors, rows, _) = price_subsets(ests, edges, discounts, false);
+    let (neighbors, rows, _) = price_subsets(ests, edges, discounts, None);
     (neighbors, rows)
 }
 
@@ -997,14 +984,26 @@ fn price_subsets(
     ests: &[CardinalityEstimate],
     edges: &[EquiEdge],
     discounts: &[PairFactor],
-    capture: bool,
+    sources: Option<&[(Provenance, Provenance)]>,
 ) -> (Vec<usize>, Vec<f64>, Vec<SubsetSource>) {
     let size = 1usize << ests.len();
-    let mut origins = if capture {
+    let mut origins = if sources.is_some() {
         vec![SubsetSource::Leaf; size]
     } else {
         Vec::new()
     };
+    let default_inputs =
+        sources
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (i, (base, rows))| {
+                if base.uses_default() || rows.uses_default() {
+                    mask | (1 << i)
+                } else {
+                    mask
+                }
+            });
     let mut adjacency = vec![0; ests.len()];
     for edge in edges {
         adjacency[edge.left_leaf] |= 1 << edge.right_leaf;
@@ -1031,20 +1030,24 @@ fn price_subsets(
             .filter(|e| set & (1 << e.left_leaf) != 0 && set & (1 << e.right_leaf) != 0)
             .count();
         let extra = internal.saturating_sub(set.count_ones() as usize - 1);
-        let mut used_factor = false;
+        let mut priced_keys = 0;
         for pf in discounts {
             if set & pf.pair == pf.pair {
                 if pf.factor > 1.0 && extra > 0 && has_independent_cycle(set, pf, edges) {
                     continue;
                 }
                 sel *= pf.factor;
-                used_factor = true;
+                if sources.is_some() {
+                    priced_keys += pf.inputs.len();
+                }
             }
         }
-        if capture {
-            origins[set] = if set.count_ones() > 2 {
-                SubsetSource::Model
-            } else if used_factor {
+        if sources.is_some() {
+            origins[set] = if priced_keys > 0
+                && (set & default_inputs != 0 || priced_keys < internal || extra > 0)
+            {
+                SubsetSource::Mixed
+            } else if priced_keys > 0 {
                 SubsetSource::Factors
             } else {
                 SubsetSource::Uniform
