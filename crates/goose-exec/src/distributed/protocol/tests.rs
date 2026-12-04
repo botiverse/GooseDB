@@ -682,19 +682,61 @@ mod profile_tests {
 
     #[test]
     fn profile_identity_survives_the_wire() {
-        for kind in [
-            ProfileOperatorKind::Scan {
-                table_name: "quoted / split".into(),
-            },
-            ProfileOperatorKind::Distinct { partial: true },
-            ProfileOperatorKind::HashAgg(ProfileHashAggMode::Final),
-            ProfileOperatorKind::AsofJoin,
-            ProfileOperatorKind::ExchangeSource {
-                exchange_id: 0x123456789,
-            },
-        ] {
+        use ProfileHashAggMode as A;
+        use ProfileOperatorKind as K;
+        // Independent v1 kind bytes. If this layout changes, update the handshake layout.
+        let cases: &[(K, &[u8])] = &[
+            (
+                K::Scan {
+                    table_name: "t".into(),
+                },
+                &[0, 1, 0, 0, 0, b't'],
+            ),
+            (K::Filter, &[1]),
+            (K::Project, &[2]),
+            (K::HashJoin, &[3]),
+            (K::HashAgg(A::Single), &[4]),
+            (K::HashAgg(A::Partial), &[5]),
+            (K::HashAgg(A::Final), &[6]),
+            (K::HashAgg(A::CascadingRollup), &[7]),
+            (K::Distinct { partial: false }, &[8]),
+            (K::Distinct { partial: true }, &[9]),
+            (K::Sort, &[10]),
+            (K::TopN, &[11]),
+            (K::Limit, &[12]),
+            (K::Window, &[13]),
+            (K::Expand, &[14]),
+            (K::Union, &[15]),
+            (K::Intersect, &[16]),
+            (K::Except, &[17]),
+            (
+                K::ExchangeSource {
+                    exchange_id: 0x123456789,
+                },
+                &[18, 0x89, 0x67, 0x45, 0x23, 1, 0, 0, 0],
+            ),
+            (K::ShuffleExchange, &[19]),
+            (K::RuntimeFilter, &[20]),
+            (
+                K::MaterializeCte { id: Some(7) },
+                &[21, 1, 7, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (K::MaterializeCte { id: None }, &[21, 0]),
+            (
+                K::CteScan { id: Some(u64::MAX) },
+                &[22, 1, 255, 255, 255, 255, 255, 255, 255, 255],
+            ),
+            (K::CteScan { id: None }, &[22, 0]),
+            (K::Sink, &[23]),
+            (K::Values, &[24]),
+            (K::EmptyRelation, &[25]),
+            (K::Other, &[26]),
+            (K::Unnest, &[27]),
+            (K::AsofJoin, &[28]),
+        ];
+        for (kind, expected) in cases {
             let node = ExecutionProfileNode {
-                kind,
+                kind: kind.clone(),
                 rf_meta: ProfileRuntimeFilterMeta {
                     join_id: 19,
                     elided_exact_rf: false,
@@ -706,6 +748,16 @@ mod profile_tests {
             };
             let mut w = BufWriter::new();
             encode_profile_node(&mut w, &node);
+            let mut fixture = Vec::from(17u32.to_le_bytes());
+            fixture.extend(b"presentation only");
+            fixture.extend(*expected);
+            fixture.extend(19u64.to_le_bytes());
+            fixture.push(0);
+            fixture.extend(2u32.to_le_bytes());
+            fixture.extend(3u64.to_le_bytes());
+            fixture.extend(8u64.to_le_bytes());
+            fixture.extend([0; 12 * 8 + 4]); // twelve metric counters and zero children
+            assert_eq!(w.buf, fixture, "{kind:?}");
             let mut measured = node.clone();
             measured.metrics.scan_timing.cpu_samples = 1;
             measured.metrics.scan_timing.sampled_cpu_ns = 15;

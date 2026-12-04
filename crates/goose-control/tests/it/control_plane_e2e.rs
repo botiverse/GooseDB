@@ -725,8 +725,22 @@ fn sql_optimizer_uses_parquet_row_counts_for_build_orientation() {
         .register_parquet("customers", vec![customers])
         .unwrap();
     let session = control.catalog.read_session();
-    assert_eq!(session.table_stats("orders").unwrap().num_rows, Some(600));
-    assert_eq!(session.table_stats("customers").unwrap().num_rows, Some(10));
+    assert_eq!(
+        session
+            .table_stats("orders")
+            .unwrap()
+            .num_rows
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(600)
+    );
+    assert_eq!(
+        session
+            .table_stats("customers")
+            .unwrap()
+            .num_rows
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(10)
+    );
     drop(session);
     let plan = control
         .execute_sql(

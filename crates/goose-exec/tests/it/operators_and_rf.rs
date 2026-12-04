@@ -579,8 +579,11 @@ fn custom_morsel_table_source_executes_without_goose_io() {
             Some((self.total_rows * 16) as u64)
         }
 
-        fn estimated_row_count(&self) -> Option<u64> {
-            Some(self.total_rows as u64)
+        fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+            Some(goose_ir::stats::Estimate::Exact {
+                value: self.total_rows as u64,
+                source: goose_ir::stats::Provenance::Unspecified,
+            })
         }
 
         fn plan_morsels(

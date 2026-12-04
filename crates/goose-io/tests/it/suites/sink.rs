@@ -118,7 +118,11 @@ fn test_sink_file_rolling_hive_partitions_append_and_error_cleanup() {
     let files = discover_parquet_files(&hive_target).unwrap();
     assert_eq!(files.len() as u64, summary.files_written);
     let src = ParquetTableSource::open("hive", files).unwrap();
-    assert_eq!(src.estimated_row_count(), Some(1_602));
+    assert_eq!(
+        src.estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(1_602)
+    );
     let (m93, stats93) = src
         .plan_morsels(None, &[col("d_year").eq(lit(1993_i32))], 1024)
         .unwrap();
@@ -147,7 +151,12 @@ fn test_sink_file_rolling_hive_partitions_append_and_error_cleanup() {
 
     let files_after = discover_parquet_files(&hive_target).unwrap();
     let src_after = ParquetTableSource::open("hive_after", files_after).unwrap();
-    assert_eq!(src_after.estimated_row_count(), Some(1_752));
+    assert_eq!(
+        src_after
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(1_752)
+    );
 
     // 3. ErrorIfExists must fail AND clean up its staging directory without touching target
     let run3 = new_run_id();
@@ -174,7 +183,12 @@ fn test_sink_file_rolling_hive_partitions_append_and_error_cleanup() {
     assert_eq!(single_sum.rows_written, 0);
     assert_eq!(single_sum.files_written, 1);
     let single_src = ParquetTableSource::open("single_empty", vec![single_path]).unwrap();
-    assert_eq!(single_src.estimated_row_count(), Some(0));
+    assert_eq!(
+        single_src
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(0)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

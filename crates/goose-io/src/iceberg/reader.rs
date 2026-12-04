@@ -294,8 +294,8 @@ impl IcebergTableSource {
                 added_files_count: data.len() as i32,
                 existing_files_count: 0,
                 deleted_files_count: 0,
-                added_rows_count: total_records,
-                existing_rows_count: 0,
+                added_rows_count: Some(total_records),
+                existing_rows_count: Some(0),
                 deleted_rows_count: 0,
                 partitions: None,
                 first_row_id: None,
@@ -322,8 +322,8 @@ impl IcebergTableSource {
                     added_files_count: (pos_deletes.len() + eq_deletes.len()) as i32,
                     existing_files_count: 0,
                     deleted_files_count: 0,
-                    added_rows_count: 0,
-                    existing_rows_count: 0,
+                    added_rows_count: Some(0),
+                    existing_rows_count: Some(0),
                     deleted_rows_count: 0,
                     partitions: None,
                     first_row_id: None,
@@ -1439,35 +1439,46 @@ impl TableSource for IcebergTableSource {
         }))
     }
 
-    fn estimated_row_count(&self) -> Option<u64> {
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
         if let Some(rc) = self
             .active_snapshot_summary
             .get("total-records")
             .and_then(|s| s.parse::<u64>().ok())
         {
-            return Some(rc);
+            return Some(goose_ir::stats::Estimate::Upper {
+                limit: rc,
+                source: goose_ir::stats::Provenance::IcebergSummary,
+            });
         }
-        let from_list: u64 = self
+        let from_list = self
             .data_manifest_indices
             .iter()
-            .map(|&idx| {
-                let m = &self.manifest_list[idx];
-                (m.added_rows_count.max(0) + m.existing_rows_count.max(0)) as u64
-            })
-            .fold(0, u64::saturating_add);
-        if from_list > 0 || self.data_manifest_indices.is_empty() {
-            return Some(from_list);
+            .try_fold(0_u64, |sum, &idx| {
+                let manifest = &self.manifest_list[idx];
+                sum.checked_add(u64::try_from(manifest.added_rows_count?).ok()?)?
+                    .checked_add(u64::try_from(manifest.existing_rows_count?).ok()?)
+            });
+        if let Some(limit) = from_list {
+            return Some(goose_ir::stats::Estimate::Upper {
+                limit,
+                source: goose_ir::stats::Provenance::IcebergManifestList,
+            });
         }
         let guard = self
             .all_data_files
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|files| {
-            files
-                .iter()
-                .map(|f| f.record_count.max(0) as u64)
-                .fold(0, u64::saturating_add)
-        })
+        guard
+            .as_ref()
+            .and_then(|files| {
+                files.iter().try_fold(0_u64, |n, f| {
+                    n.checked_add(u64::try_from(f.record_count).ok()?)
+                })
+            })
+            .map(|limit| goose_ir::stats::Estimate::Upper {
+                limit,
+                source: goose_ir::stats::Provenance::IcebergDataFiles,
+            })
     }
 
     fn supports_exact_filter(&self, expr: &Expr) -> bool {

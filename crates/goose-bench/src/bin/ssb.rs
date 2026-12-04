@@ -778,7 +778,10 @@ fn ensure_ssb_dataset(
             ] {
                 let source =
                     ParquetTableSource::open(name, paths.clone()).map_err(BenchError::from_io)?;
-                let actual = source.estimated_row_count().unwrap_or_default();
+                let actual = source
+                    .estimated_row_count()
+                    .map(goose_ir::stats::Estimate::costing_value)
+                    .unwrap_or_default();
                 if actual != expected as u64 {
                     return Err(BenchError::internal(format!("SSB table {name} has {actual} rows, expected {expected} for SF={sf}; use --regen to rebuild the dataset")).into());
                 }

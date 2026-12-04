@@ -754,7 +754,7 @@ impl TableSource for CountedRange {
         self.source.estimated_size_bytes()
     }
 
-    fn estimated_row_count(&self) -> Option<u64> {
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
         self.source.estimated_row_count()
     }
 

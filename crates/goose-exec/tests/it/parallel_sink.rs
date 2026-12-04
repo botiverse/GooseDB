@@ -344,7 +344,11 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
 
     let written_files = discover_parquet_files(&pq_dir).unwrap();
     let src = ParquetTableSource::open("joined_pq", written_files).unwrap();
-    assert_eq!(src.estimated_row_count(), Some(5000));
+    assert_eq!(
+        src.estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(5000)
+    );
     assert_eq!(src.schema().len(), 4);
 
     // 2. Single-file `.parquet` target with 4 parallel drivers -> exactly 1 file
@@ -400,7 +404,12 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
     assert!(hive_dir.join("l_flag=R").is_dir());
     let hive_src =
         ParquetTableSource::open("hive", discover_parquet_files(&hive_dir).unwrap()).unwrap();
-    assert_eq!(hive_src.estimated_row_count(), Some(10_000));
+    assert_eq!(
+        hive_src
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(10_000)
+    );
 
     // 4. Iceberg v3 default Overwrite + Append
     let ice_dir = dir.join("ice_v3");
@@ -446,7 +455,9 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
     let ice_src = IcebergTableSource::open("ice_v3", &ice_dir, None).unwrap();
     assert_eq!(ice_src.format_version(), 3);
     assert_eq!(
-        ice_src.estimated_row_count(),
+        ice_src
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
         Some(ice_s1.rows_written + ice_s2.rows_written)
     );
 
@@ -473,7 +484,12 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
     assert_eq!(empty_sum.rows_written, 0);
     assert_eq!(empty_sum.files_written, 1);
     let empty_src = ParquetTableSource::open("empty", vec![empty_path]).unwrap();
-    assert_eq!(empty_src.estimated_row_count(), Some(0));
+    assert_eq!(
+        empty_src
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(0)
+    );
 
     // 6. DistributedInProcess + DistributedTcp sharded sink
     let dist_inproc_dir = dir.join("dist_inproc");
@@ -545,7 +561,12 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
     assert_eq!(t_sum.format_version, Some(3));
     assert_eq!(t_sum.rows_written, 10_000);
     let t_ice = IcebergTableSource::open("dist_tcp_ice", &dist_tcp_dir, None).unwrap();
-    assert_eq!(t_ice.estimated_row_count(), Some(10_000));
+    assert_eq!(
+        t_ice
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(10_000)
+    );
     // The second worker has no storage provider configured for this sink stage. The first
     // worker can still finish and return staged output before the error is collected.
     let mut missing = WorkerNode::start(

@@ -235,7 +235,11 @@ fn test_runtime_filters_and_late_materialization() {
     write_parquet_file(&file_path, &schema, &[b1, b2], 500).unwrap();
 
     let src = ParquetTableSource::open("lm", vec![file_path]).unwrap();
-    assert_eq!(src.estimated_row_count(), Some(1000));
+    assert_eq!(
+        src.estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(1000)
+    );
 
     // Exact bitset runtime filter matching only a few IDs inside RG 1 (skipping chunks &
     // payload columns)
@@ -411,7 +415,11 @@ fn test_adaptive_encoder_decisions_and_roundtrip_all_profiles() {
 
         // Round-trip read via ParquetTableSource (full + filtered)
         let src = ParquetTableSource::open("rt", vec![path]).unwrap();
-        assert_eq!(src.estimated_row_count(), Some(n as u64));
+        assert_eq!(
+            src.estimated_row_count()
+                .map(goose_ir::stats::Estimate::costing_value),
+            Some(n as u64)
+        );
         let (morsels, _) = src.plan_morsels(None, &[], 1024).unwrap();
         let mut read_rows = 0usize;
         for m in &morsels {
@@ -457,7 +465,12 @@ fn test_adaptive_encoder_decisions_and_roundtrip_all_profiles() {
     assert_eq!(empty_summary.rows_written, 0);
     let empty_src = ParquetTableSource::open("empty", vec![empty_path]).unwrap();
     assert_eq!(empty_src.schema().len(), schema.len());
-    assert_eq!(empty_src.estimated_row_count(), Some(0));
+    assert_eq!(
+        empty_src
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(0)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -708,9 +721,14 @@ fn parquet_stage_scan_preserves_nonzero_estimates_for_unloaded_hive_files() {
     )
     .unwrap();
     assert!(
-        decoded.estimated_row_count().is_some_and(|r| r > 0),
+        decoded
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value)
+            .is_some_and(|r| r > 0),
         "Unloaded surviving Hive file must preserve non-zero estimated_row_count(); got {:?}",
-        decoded.estimated_row_count()
+        decoded
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value)
     );
     assert!(
         decoded.estimated_size_bytes().is_some_and(|b| b > 0),
@@ -725,7 +743,10 @@ fn parquet_stage_scan_preserves_nonzero_estimates_for_unloaded_hive_files() {
     std::fs::copy(file_a, &plain_a).unwrap();
     std::fs::copy(&file_b, &plain_b).unwrap();
     let plain_src = ParquetTableSource::open("plain_tbl", vec![plain_a.clone(), plain_b]).unwrap();
-    let expected_rows = plain_src.estimated_row_count().unwrap();
+    let expected_rows = plain_src
+        .estimated_row_count()
+        .map(goose_ir::stats::Estimate::costing_value)
+        .unwrap();
     let expected_bytes = plain_src.estimated_size_bytes().unwrap();
     let plain_payload = plain_src
         .encode_stage_source(&[])
@@ -738,7 +759,12 @@ fn parquet_stage_scan_preserves_nonzero_estimates_for_unloaded_hive_files() {
         Vec::new(),
     )
     .unwrap();
-    assert_eq!(plain_decoded.estimated_row_count(), Some(expected_rows));
+    assert_eq!(
+        plain_decoded
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(expected_rows)
+    );
     assert_eq!(plain_decoded.estimated_size_bytes(), Some(expected_bytes));
     assert_eq!(plain_decoded.row_count_upper_bound(), Some(expected_rows));
     assert!(plain_decoded.column_stats("v").is_some());

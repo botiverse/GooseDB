@@ -14,7 +14,6 @@
 
 pub use goose_ir::stats::cardinality::estimate_cardinality;
 pub(crate) use goose_ir::stats::cardinality::estimate_cardinality_with_ctes;
-pub(crate) use goose_ir::stats::cardinality::foreign_key_estimate_with_ctes;
 pub(crate) use goose_ir::stats::cardinality::key_ndv_expr_with_ctes;
 pub use goose_ir::stats::estimate_predicate_selectivity;
 pub(crate) use goose_ir::stats::extra_key_selectivity;
@@ -40,7 +39,14 @@ mod tests {
         uniform: f64,
         stats: &dyn StatisticsProvider,
     ) -> Option<f64> {
-        foreign_key_estimate_with_ctes(fact, dimension, uniform, stats, &HashMap::new())
+        let scopes = HashMap::new();
+        goose_ir::stats::cardinality::foreign_key_overlap(
+            fact.2,
+            dimension.2,
+            key_ndv_expr_with_ctes(fact.0, fact.1, stats, &scopes)?,
+            key_ndv_expr_with_ctes(dimension.0, dimension.1, stats, &scopes)?,
+            uniform,
+        )
     }
 
     use crate::test_utils::MockStats;
@@ -81,6 +87,40 @@ mod tests {
             col_ref(&key).lt(lit(30_i64)),
         );
         assert_eq!(estimate_cardinality(&combined, Some(&stats)).est_rows, 10.0);
+        let partial = MockStats {
+            column: stats.column.clone(),
+            ..Default::default()
+        };
+        let evidence = |plan: &LogicalPlan| {
+            goose_ir::stats::cardinality::estimate_with_evidence(
+                plan,
+                Some(&partial),
+                &HashMap::new(),
+                |_| None,
+            )
+        };
+        use goose_ir::stats::Provenance;
+        assert_eq!(
+            evidence(&combined).output.source(),
+            Provenance::MixedDefault
+        );
+        let aggregate = LogicalPlan::Distinct {
+            input: Box::new(combined.clone()),
+        };
+        assert!(evidence(&aggregate).uses_default());
+        let missing = LogicalPlan::CteRef {
+            id: 99,
+            schema: schema.clone(),
+        };
+        assert_eq!(evidence(&missing).output.source(), Provenance::DefaultBase);
+        let cte = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 99,
+                plan: aggregate,
+            }],
+            body: Box::new(missing),
+        };
+        assert_eq!(evidence(&cte).output.source(), Provenance::MixedDefault);
         let impossible = filter(combined, col_ref(&key).gt(lit(100_i64)));
         assert_eq!(
             estimate_cardinality(&impossible, Some(&stats)).est_rows,

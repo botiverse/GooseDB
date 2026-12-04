@@ -18,6 +18,8 @@ use std::collections::HashSet;
 use super::estimate_filter_selectivity;
 use super::estimate_predicate_selectivity;
 use super::scan_bounds;
+use super::Estimate;
+use super::Provenance;
 use crate::Expr;
 use crate::StatisticsProvider;
 use crate::TableScanSpec;
@@ -75,6 +77,7 @@ pub fn filter_selectivity(
         |name| stats?.column_stats(&scan?.0.table_name, name),
         ndv,
     )
+    .0
 }
 
 fn filter_domains(
@@ -82,9 +85,9 @@ fn filter_domains(
     scan: Option<(&TableScanSpec, f64)>,
     column: impl Fn(&str) -> Option<crate::ColumnStatistics>,
     ndv: impl Fn(&str) -> Option<u64>,
-) -> f64 {
+) -> (f64, Provenance) {
     if filters.is_empty() {
-        return 1.0;
+        return (1.0, Provenance::Unfiltered);
     }
     let terms: Vec<_> = filters
         .iter()
@@ -99,16 +102,34 @@ fn filter_domains(
         .into_iter()
         .filter(|f| seen.insert(f.clone()))
         .collect();
+    // The same callbacks that price a predicate record the evidence they used.
+    let used_default = std::cell::Cell::new(false);
+    let used_ndv = std::cell::Cell::new(false);
+    let label = |range| match (range, used_default.get(), used_ndv.get()) {
+        (true, false, false) => Provenance::Distribution,
+        (false, false, true) => Provenance::LiteralOverNdv,
+        (false, _, false) => Provenance::PredicateDefault,
+        (_, true, _) => Provenance::MixedDefault,
+        _ => Provenance::Mixed,
+    };
     let fallback = |e: &Expr| {
         let mut columns = HashSet::new();
         e.referenced_columns(&mut columns);
-        let heuristic = || estimate_predicate_selectivity(e);
+        let heuristic = || {
+            used_default.set(true);
+            estimate_predicate_selectivity(e)
+        };
         if columns.len() != 1 {
             return (None, heuristic());
         }
         let name = columns.into_iter().next().unwrap();
         let fraction = literal_domain(e, &name)
-            .and_then(|n| ndv(&name).map(|d| (n as f64 / d.max(1) as f64).min(1.0)))
+            .and_then(|n| {
+                ndv(&name).map(|d| {
+                    used_ndv.set(true);
+                    (n as f64 / d.max(1) as f64).min(1.0)
+                })
+            })
             .unwrap_or_else(heuristic);
         (Some(name), fraction)
     };
@@ -119,9 +140,11 @@ fn filter_domains(
             |field| Some((column(&field.name)?, base)),
             |e| fallback(e).1,
         ) {
-            return sel;
+            return (sel, label(true));
         }
     }
+    used_default.set(false);
+    used_ndv.set(false);
     let mut rates = HashMap::<String, f64>::new();
     let mut other = 1.0;
     for term in &terms {
@@ -135,7 +158,10 @@ fn filter_domains(
             other *= rate;
         }
     }
-    (other * rates.values().product::<f64>()).clamp(1e-5, 1.0)
+    (
+        (other * rates.values().product::<f64>()).clamp(1e-5, 1.0),
+        label(false),
+    )
 }
 
 /// Estimates the scan fraction using static column statistics and predicate domains.
@@ -154,8 +180,40 @@ pub fn scan_selectivity(
 /// Live source estimates. A measured frequency describes the full predicate list.
 #[derive(Default)]
 pub struct ScanRows {
-    pub total: Option<u64>,
+    pub total: Option<Estimate<u64>>,
     pub matching: Option<f64>,
+}
+
+/// Base rows and rows after filtering, with independent evidence.
+#[derive(Debug, Clone, Copy)]
+pub struct RowEstimate {
+    pub base: Estimate<f64>,
+    pub output: Estimate<f64>,
+}
+
+impl RowEstimate {
+    pub fn uses_default(self) -> bool {
+        self.base.source().uses_default() || self.output.source().uses_default()
+    }
+
+    pub fn cardinality(self) -> super::CardinalityEstimate {
+        super::CardinalityEstimate {
+            base_rows: self.base.costing_value(),
+            est_rows: self.output.costing_value(),
+        }
+    }
+    pub(super) fn modeled(rows: super::CardinalityEstimate, source: Provenance) -> Self {
+        Self {
+            base: Estimate::Point {
+                value: rows.base_rows,
+                source,
+            },
+            output: Estimate::Point {
+                value: rows.est_rows,
+                source,
+            },
+        }
+    }
 }
 
 /// Row and distinct counts supplied by a source take precedence over single-table
@@ -169,29 +227,63 @@ pub fn scan_cardinality(
     fallback: Option<f64>,
     column: impl Fn(&str) -> Option<crate::ColumnStatistics>,
     ndv: impl Fn(&str) -> Option<u64>,
-) -> Option<super::CardinalityEstimate> {
+) -> Option<RowEstimate> {
     let table = &spec.table_name;
-    let base_rows = source
+    let base = source
         .total
         .or_else(|| stats?.table_stats(table)?.num_rows)
-        .map(|n| n as f64)
-        .or(fallback)
-        .or(source.matching)?;
-    let rows = source.matching.unwrap_or_else(|| {
-        base_rows
-            * filter_domains(
-                filters,
-                Some((spec, base_rows)),
-                |name| {
-                    stats
-                        .and_then(|s| s.column_stats(table, name))
-                        .or_else(|| column(name))
+        .map(Estimate::as_rows)
+        .or_else(|| {
+            fallback.map(|value| Estimate::Point {
+                value,
+                source: Provenance::DefaultBase,
+            })
+        })
+        .or_else(|| {
+            source.matching.map(|value| Estimate::Point {
+                value,
+                source: Provenance::SourceMatching,
+            })
+        })?;
+    let base_rows = base.costing_value();
+    let mut output = if let Some(value) = source.matching {
+        Estimate::Point {
+            value,
+            source: Provenance::SourceMatching,
+        }
+    } else {
+        let (fraction, origin) = filter_domains(
+            filters,
+            Some((spec, base_rows)),
+            |name| {
+                stats
+                    .and_then(|s| s.column_stats(table, name))
+                    .or_else(|| column(name))
+            },
+            |name| ndv(name).or_else(|| stats?.column_distinct_count(table, name)),
+        );
+        if origin == Provenance::Unfiltered {
+            base
+        } else {
+            Estimate::Point {
+                value: base_rows * fraction,
+                source: if (base.source().uses_default()
+                    || base.source() == Provenance::SourceMatching)
+                    && !origin.uses_default()
+                {
+                    Provenance::MixedDefault
+                } else {
+                    origin
                 },
-                |name| ndv(name).or_else(|| stats?.column_distinct_count(table, name)),
-            )
-    });
-    Some(super::CardinalityEstimate {
-        est_rows: rows.min(spec.limit.map_or(f64::INFINITY, |limit| limit as f64)),
-        base_rows,
-    })
+            }
+        }
+    };
+    if let Some(n) = spec.limit.filter(|&n| (n as f64) < output.costing_value()) {
+        output = Estimate::Upper {
+            limit: n as u64,
+            source: Provenance::Limit,
+        }
+        .as_rows();
+    }
+    Some(RowEstimate { base, output })
 }

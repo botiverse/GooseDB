@@ -665,8 +665,11 @@ macro_rules! sample_source {
                 )
             }
 
-            fn estimated_row_count(&self) -> Option<u64> {
-                Some(self.rows.len)
+            fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+                Some(goose_ir::stats::Estimate::Exact {
+                    value: self.rows.len,
+                    source: goose_ir::stats::Provenance::GeneratedRows,
+                })
             }
 
             fn supports_distributed_scan(&self) -> bool {
@@ -753,7 +756,12 @@ mod tests {
         for dataset in SampleDataset::ALL {
             for table in dataset.tables() {
                 let source = SampleTableSource::new(table, dataset, table, 0.0, 0).unwrap();
-                assert_eq!(source.estimated_row_count(), Some(0));
+                assert_eq!(
+                    source
+                        .estimated_row_count()
+                        .map(goose_ir::stats::Estimate::costing_value),
+                    Some(0)
+                );
                 assert!(source.plan_morsels(None, &[], 1).unwrap().0.is_empty());
             }
         }
@@ -777,7 +785,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(negative_source.estimated_row_count(), Some(0));
+        assert_eq!(
+            negative_source
+                .estimated_row_count()
+                .map(goose_ir::stats::Estimate::costing_value),
+            Some(0)
+        );
         assert_eq!(
             positive_source.encode_stage_source(&[]).unwrap(),
             negative_source.encode_stage_source(&[]).unwrap()
@@ -908,7 +921,12 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        assert_eq!(worker.estimated_row_count(), Some(30));
+        assert_eq!(
+            worker
+                .estimated_row_count()
+                .map(goose_ir::stats::Estimate::costing_value),
+            Some(30)
+        );
         let (morsels, _) = worker.plan_morsels(Some(&[1, 0]), &[], 100).unwrap();
         let rows = worker.read_morsel(&morsels[0], 100).unwrap();
         assert_eq!(rows[0].schema.field(0).name, "query_nr");

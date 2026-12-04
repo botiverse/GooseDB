@@ -183,7 +183,13 @@ fn iceberg_overwrite_keeps_historical_schema_and_resets_partition_spec() {
 
     let current = IcebergTableSource::open("new", &config.target_path, None).unwrap();
     assert_eq!(current.schema(), replacement.schema.as_ref());
-    assert_eq!(current.estimated_row_count(), Some(2));
+    assert_eq!(
+        current.estimated_row_count(),
+        Some(goose_ir::stats::Estimate::Upper {
+            limit: 2,
+            source: goose_ir::stats::Provenance::IcebergSummary
+        })
+    );
     assert_eq!(current.snapshots()[1].parent_snapshot_id, first.snapshot_id);
     assert_eq!(
         current.snapshots()[2].parent_snapshot_id,
@@ -211,7 +217,12 @@ fn failed_iceberg_metadata_publish_removes_unpublished_files() {
     assert!(commit_sink(&config, &data.schema, vec![staged]).is_err());
     let source = IcebergTableSource::open("retained", &config.target_path, None).unwrap();
     assert_eq!(source.current_snapshot_id(), initial.snapshot_id);
-    assert_eq!(source.estimated_row_count(), Some(1));
+    assert_eq!(
+        source
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(1)
+    );
     assert_eq!(
         discover_parquet_files(&config.target_path.join("data")).unwrap(),
         initial.output_files
@@ -254,7 +265,12 @@ fn empty_iceberg_snapshot_has_a_readable_manifest_list() {
     assert_eq!(result.rows_written, 0);
     assert_eq!(result.files_written, 0);
     let empty = IcebergTableSource::open("empty", &config.target_path, None).unwrap();
-    assert_eq!(empty.estimated_row_count(), Some(0));
+    assert_eq!(
+        empty
+            .estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(0)
+    );
     assert_eq!(empty.next_row_id(), Some(0));
 }
 

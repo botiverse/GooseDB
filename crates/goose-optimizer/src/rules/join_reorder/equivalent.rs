@@ -164,20 +164,28 @@ pub(super) fn prepare_bases(
     assignments.iter().skip(1).map(|(v, _)| build(v)).collect()
 }
 
-pub(super) fn common_rows(graphs: &[(Vec<EquiEdge>, Vec<usize>, Vec<f64>)]) -> Vec<f64> {
+pub(super) fn reachable(set: usize, neighbors: &[usize]) -> bool {
+    let mut reached = 1 << set.trailing_zeros();
+    loop {
+        let next = reached | (neighbors[reached] & set);
+        if next == reached {
+            break;
+        }
+        reached = next;
+    }
+    reached == set
+}
+
+pub(super) fn common_rows(
+    graphs: &[(Vec<EquiEdge>, Vec<usize>, Vec<f64>)],
+    mut chosen: impl FnMut(usize, usize),
+) -> Vec<f64> {
     let mut common = vec![0_f64; graphs[0].2.len()];
-    for (_, neighbors, rows) in graphs {
+    for (basis, (_, neighbors, rows)) in graphs.iter().enumerate() {
         for set in 1..rows.len() {
-            let mut reached = 1 << set.trailing_zeros();
-            loop {
-                let next = reached | (neighbors[reached] & set);
-                if next == reached {
-                    break;
-                }
-                reached = next;
-            }
-            if reached == set {
-                common[set] = common[set].max(rows[set]);
+            if rows[set] > common[set] && reachable(set, neighbors) {
+                common[set] = rows[set];
+                chosen(basis, set);
             }
         }
     }
@@ -234,7 +242,7 @@ mod tests {
         // {0,2} is disconnected in the chain. Its Cartesian estimate is irrelevant.
         cr[5] = 1_000_000.;
         sr[5] = 60.;
-        let joined = common_rows(&[(chain, cn, cr), (star, sn, sr)]);
+        let joined = common_rows(&[(chain, cn, cr), (star, sn, sr)], |_, _| {});
         assert_eq!((joined[5], joined[7]), (60., 8_000.));
     }
 

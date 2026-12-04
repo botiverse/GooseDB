@@ -1747,8 +1747,14 @@ pub fn encode_profile_node(w: &mut BufWriter, p: &ExecutionProfileNode) {
         }
         ProfileOperatorKind::ShuffleExchange => w.u8(19),
         ProfileOperatorKind::RuntimeFilter => w.u8(20),
-        ProfileOperatorKind::MaterializeCte => w.u8(21),
-        ProfileOperatorKind::CteScan => w.u8(22),
+        ProfileOperatorKind::MaterializeCte { id } => {
+            w.u8(21);
+            w.opt_u64(id);
+        }
+        ProfileOperatorKind::CteScan { id } => {
+            w.u8(22);
+            w.opt_u64(id);
+        }
         ProfileOperatorKind::Sink => w.u8(23),
         ProfileOperatorKind::Values => w.u8(24),
         ProfileOperatorKind::EmptyRelation => w.u8(25),
@@ -1811,8 +1817,12 @@ fn decode_profile_node_body(
         },
         19 => ProfileOperatorKind::ShuffleExchange,
         20 => ProfileOperatorKind::RuntimeFilter,
-        21 => ProfileOperatorKind::MaterializeCte,
-        22 => ProfileOperatorKind::CteScan,
+        21 => ProfileOperatorKind::MaterializeCte {
+            id: r.read_opt(BufReader::u64)?,
+        },
+        22 => ProfileOperatorKind::CteScan {
+            id: r.read_opt(BufReader::u64)?,
+        },
         23 => ProfileOperatorKind::Sink,
         24 => ProfileOperatorKind::Values,
         25 => ProfileOperatorKind::EmptyRelation,

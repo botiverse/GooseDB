@@ -282,10 +282,19 @@ impl PlannedQuery<'_> {
         self.ctx.execute_physical_stream(physical, schema, catalog)
     }
 
-    pub fn explain_analyze(&self) -> exn::Result<String, DataFrameError> {
+    pub(crate) fn explain_analyze_with_trace(
+        &self,
+        verbose: bool,
+    ) -> exn::Result<String, DataFrameError> {
         let _context = self.ctx.enter_context();
-        let logical = self.ctx.optimize_logical(&self.plan)?;
+        let (logical, trace) = if verbose {
+            let trace = self.optimization_trace()?;
+            (trace.plan, trace.join_trace)
+        } else {
+            (self.ctx.optimize_logical(&self.plan)?, String::new())
+        };
         let (phys, catalog) = self.ctx.plan_optimized(&logical, false)?;
+        let estimates = goose_exec::CardinalityProfile::new(&logical, self.ctx);
         let (batches, profile) = self.ctx.execute_physical_with_catalog(&phys, catalog)?;
         let plan_text = phys.display_tree();
         if matches!(&self.plan, LogicalPlan::Sink { .. }) {
@@ -293,9 +302,10 @@ impl PlannedQuery<'_> {
         }
         let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
         Ok(format!(
-            "== Physical Plan ==\n{}\n== {}Output rows: {total_rows}\n",
+            "== Physical Plan ==\n{}\n== {}{}{trace}Output rows: {total_rows}\n",
             plan_text,
-            profile.format_tree()
+            profile.format_tree(),
+            estimates.format(&profile)
         ))
     }
 }

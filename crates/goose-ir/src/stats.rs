@@ -22,6 +22,7 @@ pub use scan::filter_selectivity;
 pub use scan::literal_domain;
 pub use scan::scan_cardinality;
 pub use scan::scan_selectivity;
+pub use scan::RowEstimate;
 pub use scan::ScanRows;
 mod range_selectivity;
 pub use bounds::disjunction_arms;
@@ -37,7 +38,7 @@ use crate::ScalarValue;
 /// to storage or I/O implementations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableStatistics {
-    pub num_rows: Option<u64>,
+    pub num_rows: Option<Estimate<u64>>,
     pub total_byte_size: Option<u64>,
 }
 

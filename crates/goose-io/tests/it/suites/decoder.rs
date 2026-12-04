@@ -80,7 +80,11 @@ fn test_native_decoder_plain_dict_or_inset_and_streaming_writer() {
     writer.finish().unwrap();
 
     let src = ParquetTableSource::open("streamed", vec![stream_path]).unwrap();
-    assert_eq!(src.estimated_row_count(), Some(600));
+    assert_eq!(
+        src.estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value),
+        Some(600)
+    );
 
     // 2. Test OR-chain -> InSet dictionary filter + RuntimeFilter + sparse payload gather + sub-RG
     //    morsels

@@ -22,8 +22,40 @@ pub enum Provenance {
     Catalog,
     ColumnRange,
     ParquetFooter,
+    StageMetadata,
+    StageFallback,
+    IcebergSummary,
+    IcebergManifestList,
+    IcebergDataFiles,
+    MemoryBatches,
+    GeneratedRows,
+    SourceMatching,
+    DefaultBase,
+    Unfiltered,
+    Distribution,
+    LiteralOverNdv,
+    PredicateDefault,
+    Mixed,
+    MixedDefault,
+    Limit,
+    Logical,
+    DefaultFloor,
+    NativeCatalog,
     LiteralDomain,
     IcebergTheta { snapshot: i64 },
+}
+
+impl Provenance {
+    pub fn uses_default(self) -> bool {
+        matches!(
+            self,
+            Self::StageFallback
+                | Self::DefaultBase
+                | Self::DefaultFloor
+                | Self::PredicateDefault
+                | Self::MixedDefault
+        )
+    }
 }
 
 impl fmt::Display for Provenance {
@@ -32,6 +64,25 @@ impl fmt::Display for Provenance {
             Self::Unspecified => f.write_str("unspecified"),
             Self::Catalog => f.write_str("catalog"),
             Self::ColumnRange => f.write_str("column-range"),
+            Self::IcebergSummary => f.write_str("iceberg-snapshot-summary"),
+            Self::IcebergManifestList => f.write_str("iceberg-manifest-list"),
+            Self::IcebergDataFiles => f.write_str("iceberg-data-files"),
+            Self::MemoryBatches => f.write_str("memory-batches"),
+            Self::GeneratedRows => f.write_str("generated-rows"),
+            Self::SourceMatching => f.write_str("source:matching-rows"),
+            Self::DefaultBase => f.write_str("default:base-rows"),
+            Self::Unfiltered => f.write_str("unfiltered"),
+            Self::Distribution => f.write_str("stats:column-distribution"),
+            Self::LiteralOverNdv => f.write_str("derived:literal-domain-over-ndv"),
+            Self::PredicateDefault => f.write_str("default:predicate-selectivity"),
+            Self::MixedDefault => f.write_str("mixed:statistics-and-default"),
+            Self::Mixed => f.write_str("mixed:predicate-statistics"),
+            Self::Limit => f.write_str("derived:limit"),
+            Self::Logical => f.write_str("derived:logical-cardinality"),
+            Self::DefaultFloor => f.write_str("default:one-row-floor"),
+            Self::NativeCatalog => f.write_str("native-catalog"),
+            Self::StageMetadata => f.write_str("stage-file-counts"),
+            Self::StageFallback => f.write_str("default:stage-rows-per-file"),
             Self::ParquetFooter => f.write_str("parquet-footer"),
             Self::LiteralDomain => f.write_str("literal-domain"),
             Self::IcebergTheta { snapshot } => write!(f, "iceberg-theta,snapshot={snapshot}"),
@@ -67,7 +118,74 @@ pub enum Estimate<T> {
     },
 }
 
+impl Estimate<u64> {
+    /// Widen integer counts for costing. Preserve hard upper bounds by rounding
+    /// outward when the source integer cannot be represented exactly in f64.
+    pub fn as_rows(self) -> Estimate<f64> {
+        let upper = |n: u64| {
+            let x = n as f64;
+            if (x as u128) < u128::from(n) {
+                x.next_up()
+            } else {
+                x
+            }
+        };
+        match self {
+            Self::Exact { value, source } if (value as f64) as u128 != u128::from(value) => {
+                Estimate::Capped {
+                    point: value as f64,
+                    point_source: source,
+                    limit: upper(value),
+                    limit_source: source,
+                }
+            }
+            Self::Exact { value, source } => Estimate::Exact {
+                value: value as f64,
+                source,
+            },
+            Self::Point { value, source } => Estimate::Point {
+                value: value as f64,
+                source,
+            },
+            Self::Upper { limit, source } => Estimate::Upper {
+                limit: upper(limit),
+                source,
+            },
+            Self::Capped {
+                point,
+                point_source,
+                limit,
+                limit_source,
+            } => Estimate::Capped {
+                point: point as f64,
+                point_source,
+                limit: upper(limit),
+                limit_source,
+            },
+            Self::Sketch {
+                point,
+                interval,
+                source,
+            } => Estimate::Sketch {
+                point: point as f64,
+                interval: interval.map(|(lo, hi)| (lo as f64, upper(hi))),
+                source,
+            },
+        }
+    }
+}
+
 impl<T: Copy> Estimate<T> {
+    pub fn source(self) -> Provenance {
+        match self {
+            Self::Exact { source, .. }
+            | Self::Point { source, .. }
+            | Self::Upper { source, .. }
+            | Self::Sketch { source, .. } => source,
+            Self::Capped { point_source, .. } => point_source,
+        }
+    }
+
     /// Legacy scalar used by existing cost formulas. An upper bound on NDV in
     /// the denominator of a join formula can underestimate the output rows.
     pub fn costing_value(self) -> T {
@@ -164,6 +282,24 @@ impl<T: fmt::Display> fmt::Display for Estimate<T> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn costing_preserves_certificates_beyond_the_exact_float_range() {
+        let n = (1_u64 << 53) + 1;
+        let estimate = Estimate::Upper {
+            limit: n,
+            source: Provenance::IcebergSummary,
+        }
+        .as_rows();
+        assert!(matches!(estimate, Estimate::Upper { .. }));
+        assert_eq!(estimate.upper_bound().unwrap() as u64, n + 1);
+        let estimate = Estimate::Exact {
+            value: n,
+            source: Provenance::Catalog,
+        }
+        .as_rows();
+        assert_eq!(estimate.costing_value() as u64, n - 1);
+        assert_eq!(estimate.upper_bound().unwrap() as u64, n + 1);
+    }
     #[test]
     fn confidence_intervals_do_not_prove_cardinality_bounds() {
         let sketch = Estimate::Sketch {

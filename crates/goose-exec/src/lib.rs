@@ -50,6 +50,7 @@ pub use error::ExecError;
 pub use global::ExecGlobalContext;
 pub use memory_pool::MemoryPool;
 pub use memory_pool::MemoryReservation;
+pub use metrics::CardinalityProfile;
 pub use metrics::ExecutionProfile;
 pub use metrics::ExecutionProfileNode;
 pub use metrics::MetricsSnapshot;

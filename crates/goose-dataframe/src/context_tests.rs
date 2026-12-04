@@ -25,6 +25,52 @@ use super::*;
 use crate::sql_fixture::SqlFixture;
 
 #[test]
+fn explain_analyze_reports_matched_cardinality_and_maximum() {
+    let mut ctx = SessionContext::new();
+    let SqlOutput::Explain(text) = ctx
+        .fixture_output("EXPLAIN ANALYZE SELECT * FROM (VALUES (1), (2), (3)) t(i) ORDER BY i")
+        .unwrap()
+    else {
+        panic!("expected profile")
+    };
+    assert!(text.contains("estimated=3 actual=3 q_error=1"), "{text}");
+    assert!(text.contains("max_q_error=1 matched="), "{text}");
+    let SqlOutput::Explain(empty) = ctx
+        .fixture_output("EXPLAIN ANALYZE SELECT i FROM (VALUES (1), (2), (3)) t(i) WHERE i < 0")
+        .unwrap()
+    else {
+        panic!("expected profile")
+    };
+    assert!(empty.contains("actual=0 q_error="), "{empty}");
+    assert!(!empty.contains("q_error=inf"), "{empty}");
+    let zeros = empty
+        .lines()
+        .find_map(|line| line.split_once("zero_actual="))
+        .and_then(|(_, count)| count.parse::<usize>().ok());
+    assert!(zeros.is_some_and(|count| count > 0), "{empty}");
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    for (name, keys) in [("lhs", vec![1, 2, 3]), ("rhs", vec![2, 3, 4])] {
+        let values = keys.into_iter().map(ScalarValue::Int64).collect::<Vec<_>>();
+        let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+        let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+        ctx.register_memory(name, schema.clone(), vec![batch]);
+    }
+    let SqlOutput::Explain(join) = ctx
+        .fixture_output("EXPLAIN ANALYZE SELECT lhs.k FROM lhs JOIN rhs ON lhs.k = rhs.k")
+        .unwrap()
+    else {
+        panic!("expected profile")
+    };
+    assert!(
+        join.lines()
+            .any(|line| line.starts_with("operator=HashJoin")
+                && line.contains(" actual=2 q_error=")
+                && !line.contains("unknown")),
+        "{join}"
+    );
+}
+
+#[test]
 fn attached_goose_database_persists_catalog_and_data() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     let path = dir.join("app.goose");

@@ -224,8 +224,11 @@ impl TableSource for RangeTableSource {
     fn estimated_size_bytes(&self) -> Option<u64> {
         Some(self.total_rows.saturating_mul(8))
     }
-    fn estimated_row_count(&self) -> Option<u64> {
-        Some(self.total_rows)
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+        Some(goose_ir::stats::Estimate::Exact {
+            value: self.total_rows,
+            source: goose_ir::stats::Provenance::GeneratedRows,
+        })
     }
     fn supports_distributed_scan(&self) -> bool {
         true

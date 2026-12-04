@@ -437,8 +437,8 @@ impl IcebergTableWriter {
                 added_files_count: entries.len() as i32,
                 existing_files_count: 0,
                 deleted_files_count: 0,
-                added_rows_count: entries.iter().map(|e| e.data_file.record_count).sum(),
-                existing_rows_count: 0,
+                added_rows_count: Some(entries.iter().map(|e| e.data_file.record_count).sum()),
+                existing_rows_count: Some(0),
                 deleted_rows_count: 0,
                 partitions: part_summaries,
                 first_row_id: (is_v3 && content == 0).then_some(0),
@@ -1343,7 +1343,60 @@ fn read_prior_append_state(
         Some(&prev_meta.location),
         &cur_snap.manifest_list,
     );
-    let mlist = read_manifest_list_at(store, &ml_key)?;
+    let mut mlist = read_manifest_list_at(store, &ml_key)?;
+    // A v1 manifest list may omit row counts. An append must populate the
+    // required counters before carrying that manifest into a new v2/v3 list.
+    for manifest in &mut mlist {
+        if manifest.added_rows_count.is_some() && manifest.existing_rows_count.is_some() {
+            continue;
+        }
+        let key = resolve_iceberg_location(
+            table_dir,
+            Some(&prev_meta.location),
+            &manifest.manifest_path,
+        );
+        let mut added = 0_i64;
+        let mut existing = 0_i64;
+        for entry in super::manifest::read_manifest_file_at(store, &key)? {
+            let counter = match entry.status {
+                0 => &mut existing,
+                1 => &mut added,
+                2 => continue,
+                status => {
+                    return Err(IoError::data_corruption(format!(
+                        "Invalid manifest entry status {status}"
+                    ))
+                    .into())
+                }
+            };
+            let rows = entry.data_file.record_count;
+            if rows < 0 {
+                return Err(IoError::data_corruption("Negative data file record count").into());
+            }
+            *counter = counter
+                .checked_add(rows)
+                .ok_or_else(|| IoError::overflow("Iceberg manifest row count overflow"))?;
+        }
+        manifest.added_rows_count = Some(added);
+        manifest.existing_rows_count = Some(existing);
+    }
+    let records = if let Some(total) = cur_snap
+        .summary
+        .get("total-records")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&n| n >= 0)
+    {
+        total
+    } else {
+        mlist
+            .iter()
+            .filter(|m| m.content == 0)
+            .try_fold(0_i64, |n, m| {
+                n.checked_add(m.added_rows_count?)?
+                    .checked_add(m.existing_rows_count?)
+            })
+            .ok_or_else(|| IoError::overflow("Iceberg snapshot row count overflow"))?
+    };
     let parse_sum = |k: &str| {
         cur_snap
             .summary
@@ -1353,7 +1406,7 @@ fn read_prior_append_state(
     };
     let totals = SnapshotTotals {
         files: parse_sum("total-data-files"),
-        records: parse_sum("total-records"),
+        records,
         bytes: parse_sum("total-files-size"),
         delete_files: parse_sum("total-delete-files"),
         pos_deletes: parse_sum("total-position-deletes"),
@@ -1684,8 +1737,8 @@ fn build_snapshot_artifacts(
             added_files_count: manifest_entries.len() as i32,
             existing_files_count: 0,
             deleted_files_count: 0,
-            added_rows_count: total_added_rows,
-            existing_rows_count: 0,
+            added_rows_count: Some(total_added_rows),
+            existing_rows_count: Some(0),
             deleted_rows_count: 0,
             partitions: part_summaries,
             first_row_id: snapshot_first_row_id,

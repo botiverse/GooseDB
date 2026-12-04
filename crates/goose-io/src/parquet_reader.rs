@@ -28,6 +28,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
@@ -372,7 +374,7 @@ pub struct ParquetTableSource {
     hive: HivePartitionSpec,
     files: Vec<CachedParquetFile>,
     lazy_files: Vec<LazyParquetFile>,
-    total_rows: u64,
+    total_rows: Estimate<u64>,
     total_bytes: u64,
     column_estimates: Vec<ColumnEstimates>,
     object_store: Option<Arc<dyn ObjectStore>>,
@@ -536,7 +538,10 @@ impl ParquetTableSource {
             hive: HivePartitionSpec::default(),
             files,
             lazy_files: Vec::new(),
-            total_rows,
+            total_rows: Estimate::Exact {
+                value: total_rows,
+                source: Provenance::ParquetFooter,
+            },
             total_bytes,
             object_store: None,
             object_store_opts: ObjectStoreScanOptions::default(),
@@ -648,7 +653,10 @@ impl ParquetTableSource {
             schema,
             visible_schema: None,
             hive,
-            total_rows: files.iter().map(|f| f.total_rows).sum(),
+            total_rows: Estimate::Exact {
+                value: files.iter().map(|f| f.total_rows).sum(),
+                source: Provenance::ParquetFooter,
+            },
             total_bytes: files.iter().map(|f| f.file_size).sum(),
             files,
             lazy_files: Vec::new(),
@@ -713,7 +721,10 @@ impl ParquetTableSource {
             hive: HivePartitionSpec::default(),
             files,
             lazy_files: Vec::new(),
-            total_rows,
+            total_rows: Estimate::Exact {
+                value: total_rows,
+                source: Provenance::ParquetFooter,
+            },
             total_bytes,
             object_store: Some(store),
             object_store_opts: opts,
@@ -786,7 +797,7 @@ impl ParquetTableSource {
             .collect()
     }
 
-    fn estimated_totals(&self) -> Option<(u64, u64)> {
+    fn estimated_totals(&self) -> Option<(Estimate<u64>, u64)> {
         if self.total_bytes != 0 || self.lazy_files.is_empty() {
             return Some((self.total_rows, self.total_bytes));
         }
@@ -798,6 +809,15 @@ impl ParquetTableSource {
                     rows.saturating_add(loaded.total_rows),
                     bytes.saturating_add(loaded.file_size),
                 ))
+            })
+            .map(|(rows, bytes)| {
+                (
+                    Estimate::Exact {
+                        value: rows,
+                        source: Provenance::ParquetFooter,
+                    },
+                    bytes,
+                )
             })
     }
 
@@ -852,6 +872,7 @@ impl ParquetTableSource {
         let mut per_file_values = Vec::with_capacity(scan.files.len());
         let mut lazy_files = Vec::with_capacity(scan.files.len());
         let mut total_rows = 0u64;
+        let mut row_source = Provenance::ParquetFooter;
         let mut total_bytes = 0u64;
 
         let local_snapshot = object_store.is_none()
@@ -908,6 +929,11 @@ impl ParquetTableSource {
                 }
             }
             if !decoded_from_blob {
+                if f.file_rows.is_none() {
+                    row_source = Provenance::StageFallback;
+                } else if row_source == Provenance::ParquetFooter {
+                    row_source = Provenance::StageMetadata;
+                }
                 total_rows =
                     total_rows.saturating_add(f.file_rows.unwrap_or(scan.fallback_rows_per_file));
                 total_bytes =
@@ -978,7 +1004,16 @@ impl ParquetTableSource {
             hive,
             files,
             lazy_files,
-            total_rows,
+            total_rows: match row_source {
+                Provenance::ParquetFooter => Estimate::Exact {
+                    value: total_rows,
+                    source: row_source,
+                },
+                _ => Estimate::Point {
+                    value: total_rows,
+                    source: row_source,
+                },
+            },
             total_bytes,
             object_store,
             object_store_opts: ObjectStoreScanOptions::default(),
@@ -1091,7 +1126,7 @@ impl ParquetTableSource {
         Some(
             estimate
                 .saturating_add(u64::from(has_null))
-                .min(self.total_rows),
+                .min(self.total_rows.costing_value()),
         )
     }
 
@@ -1320,8 +1355,8 @@ impl TableSource for ParquetTableSource {
             });
         }
         let denom = (num_files.max(1)) as u64;
-        let fallback_rows_per_file = if self.total_rows > 0 {
-            (self.total_rows / denom).max(1)
+        let fallback_rows_per_file = if self.total_rows.costing_value() > 0 {
+            (self.total_rows.costing_value() / denom).max(1)
         } else {
             0
         };
@@ -1432,7 +1467,7 @@ impl TableSource for ParquetTableSource {
         Some(bytes)
     }
 
-    fn estimated_row_count(&self) -> Option<u64> {
+    fn estimated_row_count(&self) -> Option<Estimate<u64>> {
         self.estimated_totals().map(|(rows, _)| rows)
     }
 
@@ -1449,7 +1484,7 @@ impl TableSource for ParquetTableSource {
 
     fn row_count_upper_bound(&self) -> Option<u64> {
         if self.lazy_files.is_empty() {
-            return Some(self.total_rows);
+            return self.total_rows.upper_bound();
         }
         self.lazy_files.iter().try_fold(0u64, |rows, file| {
             rows.checked_add(file.loaded.get()?.total_rows)
@@ -1460,7 +1495,8 @@ impl TableSource for ParquetTableSource {
         let field = self.physical_schema.fields.get(index)?;
         if !field.data_type.is_variable_width() {
             return self
-                .estimated_row_count()?
+                .estimated_row_count()
+                .map(goose_ir::stats::Estimate::costing_value)?
                 .checked_mul(field.data_type.nominal_byte_width() as u64);
         }
         if !matches!(field.data_type, DataType::Utf8 | DataType::Binary) {

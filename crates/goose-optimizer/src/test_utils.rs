@@ -39,7 +39,10 @@ impl StatisticsProvider for MockStats {
     fn table_stats(&self, table: &str) -> Option<TableStatistics> {
         let (_, rows) = self.rows.iter().find(|(name, _)| *name == table)?;
         Some(TableStatistics {
-            num_rows: Some(*rows),
+            num_rows: Some(goose_ir::stats::Estimate::Exact {
+                value: *rows,
+                source: goose_ir::stats::Provenance::Catalog,
+            }),
             ..TableStatistics::default()
         })
     }

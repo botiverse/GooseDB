@@ -152,6 +152,41 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     }
     assert_eq!(us_ids, vec![1, 3]);
 
+    // Omit optional writer statistics to exercise readers of older snapshots.
+    // Asking for a costing value must never populate the manifest cache.
+    use goose_ir::stats::Estimate;
+    use goose_ir::stats::Provenance;
+    let mut older = IcebergTableSource::open("parted", &dir, None).unwrap();
+    assert_eq!(
+        older.estimated_row_count(),
+        Some(Estimate::Upper {
+            limit: 6,
+            source: Provenance::IcebergSummary
+        })
+    );
+    older.active_snapshot_summary.remove("total-records");
+    assert_eq!(
+        older.estimated_row_count(),
+        Some(Estimate::Upper {
+            limit: 6,
+            source: Provenance::IcebergManifestList
+        })
+    );
+    assert!(older.data_manifest_indices.len() > 1);
+    // One missing count invalidates the total, even when the remaining
+    // manifests have known positive counts.
+    older.manifest_list[older.data_manifest_indices[0]].added_rows_count = None;
+    assert_eq!(older.estimated_row_count(), None);
+    assert_eq!(older.loaded_manifest_count(), 0);
+    older.try_data_files().unwrap();
+    assert_eq!(
+        older.estimated_row_count(),
+        Some(Estimate::Upper {
+            limit: 6,
+            source: Provenance::IcebergDataFiles
+        })
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -223,8 +258,8 @@ fn legacy_calendar_year_partition_bound_does_not_falsely_prune_manifest() {
         added_files_count: 1,
         existing_files_count: 0,
         deleted_files_count: 0,
-        added_rows_count: 1,
-        existing_rows_count: 0,
+        added_rows_count: Some(1),
+        existing_rows_count: Some(0),
         deleted_rows_count: 0,
         partitions: Some(vec![PartitionFieldSummary {
             contains_null: false,

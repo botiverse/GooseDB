@@ -743,11 +743,14 @@ fn execute_cte_ref(
     metrics.add_rows_out(batches.num_rows() as u64);
     metrics.add_batches_out(batches.num_batches() as u64);
     let (kind, operator) = if children.is_empty() {
-        (Kind::CteScan, format!("CteScan {id}"))
+        (Kind::CteScan { id: Some(id) }, format!("CteScan {id}"))
     } else {
         metrics.add_rows_in(batches.num_rows() as u64);
         metrics.add_batches_in(batches.num_batches() as u64);
-        (Kind::MaterializeCte, format!("MaterializeCte {id}"))
+        (
+            Kind::MaterializeCte { id: Some(id) },
+            format!("MaterializeCte {id}"),
+        )
     };
     Ok((
         batches,

@@ -1586,13 +1586,15 @@ impl TableSource for GooseTableSource {
         )
     }
 
-    fn estimated_row_count(&self) -> Option<u64> {
-        Some(
-            self.scan
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+        Some(goose_ir::stats::Estimate::Exact {
+            value: self
+                .scan
                 .stripes
                 .iter()
                 .fold(0u64, |total, stripe| total.saturating_add(stripe.num_rows)),
-        )
+            source: goose_ir::stats::Provenance::NativeCatalog,
+        })
     }
 
     fn supports_distributed_scan(&self) -> bool {

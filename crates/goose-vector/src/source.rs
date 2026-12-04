@@ -418,7 +418,7 @@ pub trait TableSource: Send + Sync {
         None
     }
 
-    fn estimated_row_count(&self) -> Option<u64> {
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
         None
     }
 
@@ -704,13 +704,17 @@ impl TableSource for MemoryTableSource {
         Some(total as u64)
     }
 
-    fn estimated_row_count(&self) -> Option<u64> {
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
         let total: usize = self.batches.iter().map(|b| b.num_rows).sum();
-        Some(total as u64)
+        Some(goose_ir::stats::Estimate::Exact {
+            value: total as u64,
+            source: goose_ir::stats::Provenance::MemoryBatches,
+        })
     }
 
     fn row_count_upper_bound(&self) -> Option<u64> {
         self.estimated_row_count()
+            .map(goose_ir::stats::Estimate::costing_value)
     }
 
     fn plan_morsels(
