@@ -68,7 +68,7 @@ impl BatchCursor {
     fn end(&self) -> usize {
         match &self.backing {
             BatchBacking::Resident(batches) => batches.len(),
-            BatchBacking::Disk(reader) => reader.num_batches(),
+            BatchBacking::Disk(input) => input.num_batches(),
         }
     }
 
@@ -83,11 +83,7 @@ impl BatchCursor {
         let batch = match &self.backing {
             BatchBacking::Resident(batches) => batches[index].batch.clone(),
             BatchBacking::Disk(reader) => {
-                if let Some(bytes) = self
-                    .replay_pool
-                    .as_ref()
-                    .and_then(|_| reader.read_working_bytes(index))
-                {
+                if let Some(bytes) = pool.as_ref().and_then(|_| reader.read_working_bytes(index)) {
                     decode.try_grow(bytes)?;
                 }
                 reader.read_batch(index).map_err(ExecError::from_io)?
@@ -456,7 +452,18 @@ impl BatchStream {
             segments.pop_front();
         };
         let (cursor, schema) = claimed;
-        let mut slot = cursor.read(cursor.next, pool, label)?;
+        // The shared cursor already points past this frame. Keep the claimed index until
+        // decoding succeeds, so reclaiming memory cannot duplicate or skip any rows.
+        let read = || cursor.read(cursor.next, pool.clone(), label);
+        let mut slot = match (
+            &cursor.backing,
+            pool.as_ref().or(cursor.replay_pool.as_ref()),
+        ) {
+            (BatchBacking::Disk(_), Some(owner)) => {
+                owner.spill_arbiter.retry(read, check_cancelled)?
+            }
+            _ => read()?,
+        };
         if let Some(schema) = schema {
             slot.batch.schema = schema;
         }
@@ -743,6 +750,8 @@ impl SpillableBatchBuffer {
             segments.push_back((
                 Segment::Indexed(BatchCursor {
                     backing: BatchBacking::Disk(Arc::from(reader)),
+                    // Single-pass consumers supply their own destination pool. Shared
+                    // CTE cursors also carry a pool for borrowing consumers.
                     replay_pool: None,
                     next: 0,
                 }),
@@ -764,8 +773,26 @@ mod tests {
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::ScalarValue;
+    use parking_lot::Mutex;
 
     use super::*;
+    use crate::spill_arbiter::SpillConsumer;
+
+    impl SpillConsumer for Mutex<MemoryReservation> {
+        fn reclaimable_bytes(&self) -> usize {
+            self.lock().releasable_charge()
+        }
+
+        fn spill(
+            &self,
+            _work: &mut crate::spill_arbiter::SpillWork,
+        ) -> exn::Result<usize, ExecError> {
+            let mut reservation = self.lock();
+            let freed = reservation.releasable_charge();
+            reservation.clear();
+            Ok(freed)
+        }
+    }
 
     fn batch(start: i64, rows: usize) -> RowVector {
         let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
@@ -865,6 +892,114 @@ mod tests {
         }
         assert_eq!(pool.reserved_bytes(), 0);
         assert_eq!(metrics.snapshot().spill_files, 1);
+    }
+
+    #[test]
+    fn disk_replay_spills_largest_consumer_and_delivers_each_claimed_frame_once() {
+        let pool = MemoryPool::new(16 * 1024);
+        let child = pool.child(12 * 1024);
+        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
+        let buffer = || {
+            SpillableBatchBuffer::new(
+                Some(pool.clone()),
+                Some(runtime.clone()),
+                OperatorMetrics::new_arc(),
+                "Cte",
+            )
+        };
+        let mut output = buffer().spill_output(true);
+        output.push(batch(17, 1)).unwrap();
+        output.push(batch(42, 1)).unwrap();
+        let stored = output
+            .finish()
+            .unwrap()
+            .into_replayable(buffer(), &|| Ok(()))
+            .unwrap();
+        let reader = stored.reader(batch(0, 1).schema);
+        assert!(reader.has_disk_segments());
+
+        let small = Arc::new(Mutex::new(MemoryReservation::new(
+            Some(pool.clone()),
+            "small",
+        )));
+        let large = Arc::new(Mutex::new(MemoryReservation::new(
+            Some(child.clone()),
+            "large",
+        )));
+        small.lock().try_grow(4 * 1024).unwrap();
+        large.lock().try_grow(12 * 1024).unwrap();
+        let small_registration = pool.spill_arbiter.register(&small);
+        let large_registration = child.spill_arbiter.register(&large);
+        for expected in [17, 42] {
+            let (row, _charge) = reader.next_charged_batch(None, "Replay").unwrap().unwrap();
+            assert_eq!(row.get_row(0), [ScalarValue::Int64(expected)]);
+        }
+        assert!(reader.next_batch().unwrap().is_none());
+        assert_eq!(large.lock().bytes(), 0);
+        assert_eq!(small.lock().bytes(), 4 * 1024);
+        assert_eq!(pool.reserved_bytes(), 4 * 1024);
+
+        // Two drivers claim different frames from the same stream under pressure.
+        large.lock().try_grow(12 * 1024).unwrap();
+        let reader = stored.reader(batch(0, 1).schema);
+        let start = std::sync::Barrier::new(2);
+        let mut values = std::thread::scope(|scope| {
+            let read_one = || {
+                start.wait();
+                let batch = reader.next_batch().unwrap().unwrap();
+                match batch.column(0).get_scalar(0) {
+                    ScalarValue::Int64(value) => value,
+                    value => panic!("unexpected replay value {value:?}"),
+                }
+            };
+            let first = scope.spawn(read_one);
+            let second = scope.spawn(read_one);
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        values.sort_unstable();
+        assert_eq!(values, [17, 42]);
+        assert!(reader.next_batch().unwrap().is_none());
+        assert_eq!(pool.reserved_bytes(), 4 * 1024);
+
+        drop((large_registration, small_registration));
+        large.lock().try_grow(12 * 1024).unwrap();
+        let reader = stored.reader(batch(0, 1).schema);
+        let error = reader.next_batch().unwrap_err();
+        assert_eq!(error.code, ErrorCode::MemoryLimitExceeded);
+        assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+    }
+
+    #[test]
+    fn disk_backed_operator_output_arbitrates_without_a_cte() {
+        let parent = MemoryPool::new(32 * 1024);
+        let first = MemoryPool::for_execution(Some(&parent), None);
+        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
+        let mut buffer = SpillableBatchBuffer::new(
+            Some(first.clone()),
+            Some(runtime),
+            OperatorMetrics::new_arc(),
+            "Rollup output",
+        )
+        .spill_output(true);
+        buffer.push(batch(42, 1)).unwrap();
+        let stream = buffer.finish().unwrap();
+        let victim = Arc::new(Mutex::new(MemoryReservation::new(
+            Some(first.clone()),
+            "victim",
+        )));
+        victim.lock().try_grow(parent.limit_bytes()).unwrap();
+        let _registration = first.spill_arbiter.register(&victim);
+        assert_eq!(
+            stream
+                .next_charged_batch(Some(first.clone()), "Rollup")
+                .unwrap()
+                .unwrap()
+                .0
+                .get_row(0),
+            [ScalarValue::Int64(42)]
+        );
+        assert_eq!(victim.lock().bytes(), 0);
+        assert_eq!(parent.reserved_bytes(), 0);
     }
 
     #[test]

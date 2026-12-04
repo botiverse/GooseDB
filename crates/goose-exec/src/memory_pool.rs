@@ -31,6 +31,7 @@ use parking_lot::Mutex;
 pub(crate) type SharedSlabs = TableMap<(usize, usize), usize>;
 
 use crate::error::ExecError;
+use crate::spill_arbiter::SpillArbiter;
 
 /// Leave space for the hash index and row metadata when rereading each spill partition.
 pub(crate) fn spill_partitions(volume: usize, pool: Option<&MemoryPool>) -> usize {
@@ -44,6 +45,7 @@ pub(crate) fn spill_partitions(volume: usize, pool: Option<&MemoryPool>) -> usiz
 /// Thread-safe per-query memory budget shared across all operators and driver threads.
 #[derive(Debug)]
 pub struct MemoryPool {
+    pub(crate) spill_arbiter: Arc<SpillArbiter>,
     limit_bytes: usize,
     container: Option<goose_vector::ContainerMemory>,
     parent: Option<Arc<MemoryPool>>,
@@ -55,11 +57,13 @@ pub struct MemoryPool {
 impl MemoryPool {
     pub fn new(limit_bytes: usize) -> Arc<Self> {
         let container = goose_vector::ContainerMemory::current();
+        let limit_bytes = container
+            .as_ref()
+            .map_or(limit_bytes, |budget| limit_bytes.min(budget.limit()));
         Arc::new(Self {
-            limit_bytes: container
-                .as_ref()
-                .map_or(limit_bytes, |budget| limit_bytes.min(budget.limit())),
+            limit_bytes,
             container,
+            spill_arbiter: Arc::new(SpillArbiter::new(limit_bytes)),
             parent: None,
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
@@ -67,12 +71,32 @@ impl MemoryPool {
         })
     }
 
+    pub(crate) fn for_execution(parent: Option<&Arc<Self>>, limit: Option<usize>) -> Arc<Self> {
+        let limit = limit.unwrap_or(usize::MAX);
+        match parent {
+            Some(parent) => {
+                let limit = limit.min(parent.limit_bytes);
+                parent.subpool(limit, Arc::new(SpillArbiter::new(limit)))
+            }
+            None => Self::new(limit),
+        }
+    }
+
     /// Limits a group's retained state while charging every reservation to the
     /// enclosing query. The parent remains available for transient source work.
     pub(crate) fn child(self: &Arc<Self>, limit_bytes: usize) -> Arc<Self> {
+        self.subpool(limit_bytes, self.spill_arbiter.clone())
+    }
+
+    fn subpool(
+        self: &Arc<Self>,
+        limit_bytes: usize,
+        spill_arbiter: Arc<SpillArbiter>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             limit_bytes: limit_bytes.min(self.limit_bytes),
             container: None,
+            spill_arbiter,
             parent: Some(self.clone()),
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
@@ -223,6 +247,24 @@ impl MemoryReservation {
 
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Rank only charged bytes whose physical owner can release them. A row collector
+    /// can hold externally borrowed vector buffers not represented by another pool lease.
+    pub(crate) fn releasable_batch_bytes(&self, batches: &[RowVector]) -> usize {
+        self.releasable_charge()
+            .min(batches.iter().map(RowVector::exclusive_bytes).sum())
+    }
+
+    /// Charge returned by dropping this reservation and any slabs it alone leases.
+    pub(crate) fn releasable_charge(&self) -> usize {
+        let Some(pool) = &self.pool else { return 0 };
+        let shared = pool.slabs.lock();
+        self.slabs
+            .keys()
+            .filter_map(|key| shared.get(key))
+            .filter(|(refs, _)| *refs == 1)
+            .fold(self.bytes, |total, (_, size)| total.saturating_add(*size))
     }
 
     pub(crate) fn pool(&self) -> Option<&Arc<MemoryPool>> {

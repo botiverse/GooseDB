@@ -442,11 +442,7 @@ pub(crate) fn execute_to_output(
     output: &RootOutput,
 ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), ExecError> {
     let started = Instant::now();
-    let pool = ctx
-        .memory_pool
-        .clone()
-        .or_else(|| ctx.config.memory_limit_bytes.map(MemoryPool::new))
-        .unwrap_or_else(MemoryPool::unbounded);
+    let pool = MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let cache = CteResults::default();
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
@@ -553,11 +549,8 @@ impl LocalStreamContext {
             config.scan_byte_budget = ScanByteBudget::current();
         }
         context.check_cancelled()?;
-        let pool = context
-            .memory_pool
-            .clone()
-            .or_else(|| config.memory_limit_bytes.map(MemoryPool::new))
-            .unwrap_or_else(MemoryPool::unbounded);
+        let pool =
+            MemoryPool::for_execution(context.memory_pool.as_ref(), config.memory_limit_bytes);
         Ok(Self {
             config,
             sink: context.sink_runtime.clone(),

@@ -26,6 +26,7 @@ use goose_vector::TableSource;
 use parking_lot::Mutex;
 
 use super::grouping::partial::DriverPartialAgg;
+use super::grouping::sink::AggregateSink;
 use super::pull::PhysicalPullSink;
 use super::ExchangeBatchStream;
 use super::ExecutionContext;
@@ -184,12 +185,7 @@ pub(super) enum DriverSink<'a> {
         Arc<OperatorMetrics>,
         Option<crate::operators::window::RankPrefix>,
     ),
-    HashAgg {
-        exec: Arc<HashAggExec>,
-        state: Box<DriverAggState>,
-        reservation: MemoryReservation,
-        spill: Option<Arc<crate::operators::hash_agg::spill::AggSpillCoordinator>>,
-    },
+    HashAgg(AggregateSink),
     HashAggStreamingPartial(Box<DriverPartialAgg<'a>>),
     GroupedTopK(super::grouped_topk::Candidates),
     TopN(LocalTopNState, Arc<OperatorMetrics>),
@@ -589,26 +585,7 @@ pub(super) fn feed_sink(
             }
             buffer.push_with_charge(batch, donor)?;
         }
-        DriverSink::HashAgg {
-            exec,
-            state,
-            reservation,
-            spill,
-        } => {
-            exec.ingest_batch(state, &batch)?;
-            let (private, slabs) = state.memory_breakdown();
-            if let Err(err) = reservation.resize_state(private, slabs) {
-                if err.code == goose_ir::ErrorCode::MemoryLimitExceeded && state.has_groups() {
-                    if let Some(coord) = spill.as_ref() {
-                        let old_state = std::mem::replace(state.as_mut(), exec.new_driver_state());
-                        coord.spill_driver_state(old_state, reservation)?;
-                        reservation.clear();
-                        return Ok(());
-                    }
-                }
-                return Err(err);
-            }
-        }
+        DriverSink::HashAgg(agg) => agg.ingest(&batch)?,
         DriverSink::HashAggStreamingPartial(agg) => agg.ingest(&batch, ctx)?,
         DriverSink::GroupedTopK(state) => state.ingest(&batch)?,
         DriverSink::TopN(st, topn_m) => {

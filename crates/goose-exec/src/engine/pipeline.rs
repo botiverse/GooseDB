@@ -46,6 +46,7 @@ use super::grouping::compute_step_needed_cols;
 use super::grouping::execute_grouping_filtered;
 use super::grouping::partial::DriverPartialAgg;
 use super::grouping::partial::PartialSink;
+use super::grouping::sink::AggregateSink;
 use super::grouping::GroupingRequest;
 use super::plan_base_rows;
 use super::plan_has_filter_or_reduction;
@@ -747,6 +748,48 @@ fn sibling_filters(
     filters
 }
 
+/// Follow the input a pinned hash table will probe. Blocking operators below it can
+/// materialize output before emitting their first row, including lazily initialized CTEs.
+/// A sibling build or an unused CTE definition has its own execution lifetime.
+#[stacksafe::stacksafe]
+fn probe_may_read_spill(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::WithCtes { body, .. } => probe_may_read_spill(body),
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::Expand { input, .. }
+        | PhysicalPlan::Unnest { input, .. }
+        | PhysicalPlan::OrderedProducer { input } => probe_may_read_spill(input),
+        PhysicalPlan::Union { inputs, .. } => inputs.iter().any(probe_may_read_spill),
+        PhysicalPlan::HashJoin {
+            build_side: crate::planner::BuildSide::Right,
+            join_type,
+            left,
+            ..
+        } if !join_type.appends_subquery_value() => probe_may_read_spill(left),
+        PhysicalPlan::Window { input, .. } if super::steps::streams_row_numbers(plan) => {
+            probe_may_read_spill(input)
+        }
+        PhysicalPlan::Scan { .. }
+        | PhysicalPlan::Values { .. }
+        | PhysicalPlan::EmptyRelation { .. } => false,
+        // An exchange without a streaming override can replay buffered input.
+        PhysicalPlan::ExchangeSource { .. }
+        | PhysicalPlan::CteRef { .. }
+        | PhysicalPlan::Sort { .. }
+        | PhysicalPlan::TopN { .. }
+        | PhysicalPlan::Window { .. }
+        | PhysicalPlan::HashAgg { .. }
+        | PhysicalPlan::Distinct { .. }
+        | PhysicalPlan::HashJoin { .. }
+        | PhysicalPlan::AsofJoin { .. }
+        | PhysicalPlan::SetOperation { .. }
+        | PhysicalPlan::Exchange { .. }
+        | PhysicalPlan::Sink { .. } => true,
+    }
+}
+
 fn build_one_join(
     node: &PhysicalPlan,
     spec: &filter_lineage::JoinFilterSpec,
@@ -807,7 +850,17 @@ fn build_one_join(
             .saturating_add(schema.nominal_row_bytes())
             .saturating_mul(ctx.config.batch_size)
             .saturating_mul(ctx.config.num_drivers);
-        pool.child(available.saturating_sub(probe_work.min(available / 4)))
+        // Published build tables stay pinned across the probe subtree, including any
+        // intermediate input it materializes before producing a row.
+        const MIN_DOWNSTREAM_HEADROOM_DIVISOR: usize = 10;
+        const MAX_PROBE_HEADROOM_DIVISOR: usize = 4;
+        let replay_floor = if probe_may_read_spill(left) {
+            available / MIN_DOWNSTREAM_HEADROOM_DIVISOR
+        } else {
+            0
+        };
+        let headroom = probe_work.clamp(replay_floor, available / MAX_PROBE_HEADROOM_DIVISOR);
+        pool.child(available.saturating_sub(headroom))
     });
 
     let spill_filter = grace_spill_rt.and_then(|_| {
@@ -903,12 +956,16 @@ fn build_one_join(
                 )
                 .with_spill_filter(spill_filter.clone()),
             );
+            let registration = build_pool
+                .as_ref()
+                .map(|pool| pool.spill_arbiter.register(&collector));
             let right_pipe = run_pipeline_with_filters(
                 right,
                 PipelineSinkKind::GraceBuild(Arc::clone(&collector)),
                 ctx,
                 build_filters,
             )?;
+            drop(registration);
             let outcome = Arc::try_unwrap(collector)
                 .map_err(|_| ExecError::internal("GraceBuildCollector still referenced"))?
                 .into_outcome()?;
@@ -2038,12 +2095,11 @@ fn build_driver_sink<'a>(
             Ok(DriverSink::GracePull(sink, None, source_metrics.clone()))
         }
         PipelineSinkKind::Witness(index) => Ok(DriverSink::Witness(index)),
-        PipelineSinkKind::HashAgg(exec, spill) => Ok(DriverSink::HashAgg {
-            exec: Arc::clone(exec),
-            state: Box::new(exec.new_driver_state()),
-            reservation: MemoryReservation::new(ctx.memory_pool.clone(), "HashAggExec"),
-            spill: spill.clone(),
-        }),
+        PipelineSinkKind::HashAgg(exec, spill) => Ok(DriverSink::HashAgg(AggregateSink::new(
+            exec.clone(),
+            spill.clone(),
+            ctx.memory_pool.clone(),
+        ))),
         PipelineSinkKind::HashAggStreamingPartial(exec, target) => {
             Ok(DriverSink::HashAggStreamingPartial(Box::new(
                 DriverPartialAgg::new(Arc::clone(exec), *target, effective_drivers, ctx),
@@ -2672,15 +2728,10 @@ fn collect_global_sink_result(
         PipelineSinkKind::HashAgg(_, _) => {
             let mut states = Vec::with_capacity(sinks.len());
             for s in sinks {
-                if let DriverSink::HashAgg {
-                    mut state,
-                    mut reservation,
-                    ..
-                } = s
-                {
-                    state.finish_ingest(&mut reservation)?;
-                    states.push((*state, reservation));
-                }
+                let DriverSink::HashAgg(agg) = s else {
+                    unreachable!("hash aggregate has a dedicated driver sink")
+                };
+                states.push(agg.finish()?);
             }
             Ok(GlobalSinkResult::AggStates(states))
         }
@@ -3181,6 +3232,107 @@ mod affinity_tests {
     use goose_ir::ScalarValue;
 
     use super::*;
+
+    #[test]
+    fn retained_join_build_reserves_for_its_probe_before_the_probe_opens() {
+        let schema = |name| Schema::new(vec![Field::new(name, DataType::Int64, false)]);
+        let values = |name| PhysicalPlan::Values {
+            schema: schema(name),
+            rows: vec![vec![ScalarValue::Int64(1)]],
+        };
+        let sorted = PhysicalPlan::Sort {
+            input: Box::new(values("p")),
+            exprs: vec![SortExpr::new(goose_ir::col("p"), true, false)],
+        };
+        let cte = PhysicalPlan::CteRef {
+            id: 1,
+            schema: schema("p"),
+            partitioning: None,
+        };
+        let definition = crate::planner::PhysicalCteDef {
+            id: 1,
+            plan: sorted.clone(),
+        };
+        let with_cte = |body| PhysicalPlan::WithCtes {
+            ctes: vec![definition.clone()],
+            body: Box::new(body),
+        };
+        let r_schema = Schema::new(vec![
+            Field::new("p", DataType::Int64, true),
+            Field::new("tag", DataType::Int64, false),
+            Field::new("n", DataType::Int64, false),
+        ]);
+        let lit = |n| Expr::Literal(ScalarValue::Int64(n));
+        let rollup = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Expand {
+                input: Box::new(values("p")),
+                projections: vec![
+                    vec![goose_ir::col("p"), lit(0), goose_ir::col("p")],
+                    vec![
+                        Expr::Literal(ScalarValue::Null(DataType::Int64)),
+                        lit(1),
+                        goose_ir::col("p"),
+                    ],
+                ],
+                schema: r_schema.clone(),
+            }),
+            group_exprs: vec![goose_ir::col("p"), goose_ir::col("tag")],
+            aggr_exprs: vec![goose_ir::count_star()],
+            mode: HashAggMode::Rollup,
+            default_groups: vec![],
+            default_key_positions: vec![],
+            schema: r_schema,
+        };
+        let config = ExecutionConfig {
+            num_drivers: 1,
+            batch_size: 128,
+            ..Default::default()
+        };
+        let catalog = Default::default();
+        let budget = 64 << 20;
+        for (probe, buffered) in [
+            (sorted, true),
+            (with_cte(cte), true),
+            (rollup, true),
+            (with_cte(values("p")), false),
+        ] {
+            let mut fields = probe.schema().fields;
+            fields.extend(schema("b").fields);
+            let joined = Schema::new(fields);
+            let nominal = (probe.schema().nominal_row_bytes() + joined.nominal_row_bytes())
+                * config.batch_size;
+            let join = PhysicalPlan::HashJoin {
+                left: Box::new(probe),
+                right: Box::new(values("b")),
+                build_side: Default::default(),
+                join_type: JoinType::Inner,
+                on: vec![(goose_ir::col("p"), goose_ir::col("b"))],
+                filter: None,
+                null_equals_null: vec![],
+                schema: joined,
+                output_projection: None,
+            };
+            let cache = crate::engine::CteResults::default();
+            let mut ctx = ExecutionContext::local(&config, &catalog)
+                .with_memory_pool(crate::MemoryPool::new(budget))
+                .with_spill_runtime(Arc::new(goose_io::DiskSpillRuntime::new(
+                    std::env::temp_dir(),
+                )));
+            ctx.cte_results = Some(&cache);
+            let BuiltJoin::Full { table, .. } =
+                build_one_join(&join, &Default::default(), None, None, vec![], &ctx).unwrap()
+            else {
+                panic!("small build should stay resident");
+            };
+            assert_eq!(
+                table.build_pool_limit(),
+                budget - if buffered { budget / 10 } else { nominal }
+            );
+            drop(table);
+            let (rows, _) = execute_node(&join, &ctx, &mut None).unwrap();
+            assert_eq!(rows.iter().map(RowVector::active_rows).sum::<usize>(), 1);
+        }
+    }
 
     #[test]
     fn grace_retry_sink_defers_first_output_until_partition_reservations_drop() {

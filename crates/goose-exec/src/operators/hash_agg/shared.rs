@@ -989,7 +989,7 @@ impl super::spill::AggSpillCoordinator {
         final_stage: bool,
     ) -> exn::Result<(), ExecError> {
         let mut hashes = Vec::new();
-        let mut emit = |batch| self.write_radix_partial(batch, &mut hashes);
+        let mut emit = |batch| self.write_radix_partial(batch, &mut hashes, None);
         for table in tables {
             table.emit_batches_with(
                 &self.partial_schema,

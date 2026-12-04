@@ -374,11 +374,8 @@ pub fn execute_physical_plan(
     let t0 = Instant::now();
     let mut sink_summary = None;
     let cache = CteResults::default();
-    let memory_pool = ctx
-        .memory_pool
-        .clone()
-        .or_else(|| ctx.config.memory_limit_bytes.map(MemoryPool::new))
-        .unwrap_or_else(MemoryPool::unbounded);
+    let memory_pool =
+        MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
         memory_pool: Some(Arc::clone(&memory_pool)),
@@ -438,11 +435,8 @@ fn execute_streaming_stage_inner(
         return with_ordered_producer(ctx, |ctx| execute_streaming_stage_inner(input, ctx, stream));
     }
     let cache = CteResults::default();
-    let memory_pool = ctx
-        .memory_pool
-        .clone()
-        .or_else(|| ctx.config.memory_limit_bytes.map(MemoryPool::new))
-        .unwrap_or_else(MemoryPool::unbounded);
+    let memory_pool =
+        MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
         memory_pool: Some(memory_pool),

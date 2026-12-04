@@ -1033,6 +1033,10 @@ pub trait SinkRuntime: Send + Sync {
 /// Streaming writer for one operator spill file (external sort run, radix agg partition, or
 /// Grace hash-join partition).
 pub trait SpillFileWriter: Send {
+    /// Bytes held between writes by the output buffer, encoder scratch and frame index.
+    /// Used on a forced spill to discount retained memory from the amount released.
+    fn retained_bytes(&self) -> usize;
+
     /// Encodes, compresses, and appends `batch` to this spill file, returning compressed on-disk
     /// bytes written for this batch.
     fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError>;

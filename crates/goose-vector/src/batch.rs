@@ -258,6 +258,19 @@ impl RowVector {
         }
     }
 
+    /// Lower bound on heap bytes released by removing this row batch from a buffer.
+    /// Only uniquely owned column handles and backing allocations count. Multiple
+    /// slices of one slab can conservatively understate what the buffer will free.
+    pub fn exclusive_bytes(&self) -> usize {
+        let mut bytes = size_of::<Self>() + self.columns.capacity() * size_of::<Arc<Vector>>();
+        for column in &self.columns {
+            if Arc::strong_count(column) == 1 {
+                column.visit_backing::<true>(&mut |_, size| bytes = bytes.saturating_add(size));
+            }
+        }
+        bytes
+    }
+
     /// Size of the emitted values in decoded form, excluding inaccessible rows and slab capacity.
     pub fn decoded_bytes(&self) -> usize {
         self.decoded_bytes_in_range(0..self.num_rows)

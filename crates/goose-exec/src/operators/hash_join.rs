@@ -147,6 +147,11 @@ pub struct HashJoinTable {
 }
 
 impl HashJoinTable {
+    #[cfg(test)]
+    pub(crate) fn build_pool_limit(&self) -> usize {
+        self._reservation.pool().unwrap().limit_bytes()
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         self._reservation
             .bytes()
