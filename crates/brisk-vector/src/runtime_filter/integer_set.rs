@@ -1,0 +1,203 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use super::BloomFilter;
+
+/// Exact offsets stored densely or with one rank entry per 4096 values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExactIntegerSet {
+    words: Arc<Vec<u64>>,
+    index: Option<WordIndex>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct WordIndex {
+    present: Vec<u64>,
+    ranks: Vec<u32>,
+    logical_words: usize,
+}
+
+impl From<Vec<u64>> for ExactIntegerSet {
+    fn from(words: Vec<u64>) -> Self {
+        Arc::new(words).into()
+    }
+}
+
+impl From<Arc<Vec<u64>>> for ExactIntegerSet {
+    fn from(words: Arc<Vec<u64>>) -> Self {
+        Self { words, index: None }
+    }
+}
+
+impl ExactIntegerSet {
+    pub fn cardinality(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        self.words.capacity() * size_of::<u64>()
+            + self.index.as_ref().map_or(0, |i| {
+                i.present.capacity() * size_of::<u64>() + i.ranks.capacity() * size_of::<u32>()
+            })
+    }
+
+    #[inline]
+    pub fn covers_offset(&self, offset: u64) -> bool {
+        let words = self
+            .index
+            .as_ref()
+            .map_or(self.words.len(), |i| i.logical_words);
+        offset >> 6 < words as u64
+    }
+
+    /// An incomplete precomputed dense bitmap only supplies a conservative hint.
+    #[inline]
+    pub fn might_contain_offset(&self, offset: u64) -> bool {
+        let word = offset >> 6;
+        if let Some(index) = &self.index {
+            if word >= index.logical_words as u64 {
+                return true;
+            }
+            let block = word as usize / 64;
+            let bit = 1u64 << (word % 64);
+            let present = index.present[block];
+            if present == 0 {
+                return false;
+            }
+            let rank = index.ranks[block] + (present & (bit - 1)).count_ones();
+            // A missing word ranks at the next occupied word or one past the end.
+            let value = self.words.get(rank as usize).copied().unwrap_or(0);
+            return (present & bit != 0) & (value & (1u64 << (offset % 64)) != 0);
+        }
+        usize::try_from(word)
+            .ok()
+            .and_then(|i| self.words.get(i))
+            .is_none_or(|value| value & (1u64 << (offset % 64)) != 0)
+    }
+}
+
+/// An allocation ceiling established before reading keys or reserving any output buffers.
+pub struct CompressedBitsetPlan {
+    logical_words: usize,
+    blocks: usize,
+    max_nonempty: usize,
+    bytes: usize,
+}
+
+impl CompressedBitsetPlan {
+    pub fn max_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn new(span: i128, rows: usize, distinct: usize, budget: usize) -> Option<Self> {
+        // Tiny key sets already retain their complete values for row-group range pruning.
+        if span < 0 || rows == 0 || BloomFilter::sparse_key_bytes(rows) != 0 {
+            return None;
+        }
+        let logical_words = usize::try_from(span / 64).ok()?.checked_add(1)?;
+        let blocks = logical_words.div_ceil(64);
+        let max_nonempty = rows.min(logical_words);
+        u32::try_from(max_nonempty).ok()?;
+        let bytes = blocks
+            .checked_mul(size_of::<u64>() + size_of::<u32>())?
+            .checked_add(max_nonempty.checked_mul(size_of::<u64>())?)?;
+        // Use the same memory premium as a dense exact filter, including the directory.
+        let ceiling = super::competitive_exact_bytes(distinct).min(budget);
+        (bytes <= ceiling && bytes < logical_words.saturating_mul(8)).then_some(Self {
+            logical_words,
+            blocks,
+            max_nonempty,
+            bytes,
+        })
+    }
+
+    pub fn build(self, offsets: impl Iterator<Item = u64> + Clone) -> Option<ExactIntegerSet> {
+        let mut present = vec![0u64; self.blocks];
+        for offset in offsets.clone() {
+            let word = usize::try_from(offset >> 6).ok()?;
+            if word >= self.logical_words {
+                return None;
+            }
+            present[word / 64] |= 1 << (word % 64);
+        }
+        let mut count = 0usize;
+        let mut ranks = Vec::with_capacity(self.blocks);
+        for &block in &present {
+            ranks.push(u32::try_from(count).ok()?);
+            count += block.count_ones() as usize;
+        }
+        if count > self.max_nonempty {
+            return None;
+        }
+        let mut words = vec![0u64; count];
+        for offset in offsets {
+            let word = usize::try_from(offset >> 6).ok()?;
+            let block = word / 64;
+            let bit = 1u64 << (word % 64);
+            let mask = *present.get(block)?;
+            if mask & bit == 0 {
+                return None;
+            }
+            let rank = ranks[block] + (mask & (bit - 1)).count_ones();
+            words[rank as usize] |= 1 << (offset % 64);
+        }
+        Some(ExactIntegerSet {
+            words: Arc::new(words),
+            index: Some(WordIndex {
+                present,
+                ranks,
+                logical_words: self.logical_words,
+            }),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_words_do_not_borrow_a_bit_from_the_next_occupied_word() {
+        let plan = CompressedBitsetPlan::new(499999, 1400, 1400, 65536).unwrap();
+        let keys = [64 + 3, 3 * 64 + 3, 4096 * 2 + 3];
+        let set = plan.build(keys.into_iter()).unwrap();
+        for offset in 0..=499999 {
+            assert_eq!(set.might_contain_offset(offset), keys.contains(&offset));
+        }
+        assert!(set.might_contain_offset(u64::MAX));
+    }
+
+    #[test]
+    fn budget_precedes_allocation_and_extreme_spans_decline() {
+        let plan = |span, budget| CompressedBitsetPlan::new(span, 1400, 1400, budget);
+        assert!(plan(-1, usize::MAX).is_none());
+        assert!(plan(i128::from(u64::MAX), usize::MAX).is_none());
+        assert!(plan(64, usize::MAX).is_none());
+        let bytes = plan(499999, usize::MAX).unwrap().max_bytes();
+        assert!(plan(499999, bytes - 1).is_none());
+        assert!(plan(499999, bytes)
+            .unwrap()
+            .build([u64::MAX].into_iter())
+            .is_none());
+        let partial = ExactIntegerSet::from(vec![1]);
+        assert!(!partial.covers_offset(64));
+        assert!(partial.might_contain_offset(64));
+        assert!(!partial.might_contain_offset(63));
+    }
+}

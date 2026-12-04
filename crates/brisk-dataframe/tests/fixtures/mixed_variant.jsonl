@@ -1,0 +1,4 @@
+{"id": 1, "payload": {"user": {"id": 10, "name": "alice"}, "tags": ["rust", "olap"], "extra": null}, "mixed": 42}
+{"id": 2, "payload": {"user": {"id": "20", "name": "bob"}, "tags": ["sql"], "extra": "ok"}, "mixed": "forty-two"}
+{"id": 3, "payload": {"user": {"id": "bad", "name": null}, "tags": []}, "mixed": true}
+{"id": 4, "payload": null, "mixed": null}

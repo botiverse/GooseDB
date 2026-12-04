@@ -1,0 +1,244 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+export type Row = Record<string, unknown>;
+export type Workspace = Record<string, unknown>;
+export type ConnectOptions = { endpoint: string; token?: string; workspace?: Workspace; headers?: HeadersInit };
+export type QueryOptions = { params?: Record<string, unknown>; signal?: AbortSignal; idempotencyKey?: string; stageExecutionMode?: "auto" | "interactive" | "batch" };
+type Field = { name: string; data_type: string };
+type JobRecord = { job_id: number | string; state: string; progress: Row; schema: Field[];
+  coordinator_id?: string; error?: string };
+
+const terminal = new Set(["SUCCEEDED", "CANCELLED", "FAILED"]);
+
+// Duplicate SQL column names use the same suffixes as the coordinator's NDJSON writer.
+function fieldTypes(schema: Field[]) {
+  const reserved = new Set(schema.map(f => f.name));
+  const result = new Map<string, string>();
+  const suffix = new Map<string, number>();
+  for (const field of schema) {
+    let key = field.name;
+    if (result.has(key)) {
+      let n = suffix.get(key) ?? 2;
+      do { key = field.name + "_" + n++; } while (reserved.has(key) || result.has(key));
+      suffix.set(field.name, n);
+    }
+    result.set(key, field.data_type);
+  }
+  return result;
+}
+
+class Numeric {
+  text: string;
+  constructor(text: string) { this.text = text; }
+}
+
+function ordinary(value: unknown): unknown {
+  if (value instanceof Numeric) {
+    const number = Number(value.text);
+    return !Number.isSafeInteger(number) && /^-?\d+$/.test(value.text) ? BigInt(value.text) : number;
+  }
+  if (Array.isArray(value)) return value.map(ordinary);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, ordinary(v)]));
+  }
+  return value;
+}
+
+function decodeRow(line: string, types: Map<string, string>): Row {
+  // The parse context supplies the original token, including digits outside Number's range.
+  const obj = JSON.parse(line, (_k: string, value: unknown, ctx?: {source?: string}) =>
+    typeof value === "number" ? new Numeric(ctx!.source!) : value);
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("Invalid NDJSON row");
+  return Object.fromEntries(Object.entries(obj).map(([k, v]) => {
+    const type = types.get(k);
+    if (v !== null && (type === "INT64" || type === "UINT64" || type?.startsWith("DECIMAL("))) {
+      const exact = v instanceof Numeric ? v.text : v;
+      if (typeof exact !== "string") throw new Error("Invalid numeric result");
+      return [k, type.startsWith("DECIMAL(") ? exact : BigInt(exact)];
+    }
+    return [k, ordinary(v)];
+  }));
+}
+
+async function httpError(response: Response): Promise<Error> {
+  const fallback = new Error("Brisk HTTP " + response.status);
+  const reader = response.body?.getReader();
+  if (!reader) return fallback;
+  try {
+    const decoder = new TextDecoder();
+    let text = "";
+    let size = 0;
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > 65536) return fallback;
+      text += decoder.decode(value, {stream: true});
+    }
+    const detail = JSON.parse(text + decoder.decode());
+    if (typeof detail?.error === "string") {
+      const code = typeof detail.error_code === "string" ? " [" + detail.error_code + "]" : "";
+      return new Error(fallback.message + code + ": " + detail.error);
+    }
+  } catch { /* Non-JSON error responses retain their HTTP status. */ }
+  finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  return fallback;
+}
+
+export class Client {
+  private base: string;
+  private headers: Headers;
+  private workspace?: Workspace;
+  private coordinator?: string;
+
+  constructor(options: ConnectOptions) {
+    const url = new URL(options.endpoint);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash)
+      throw new Error("Expected an HTTP(S) coordinator endpoint");
+    this.base = url.href.replace(/\/$/, "") + "/api/v1/jobs";
+    this.headers = new Headers(options.headers);
+    if (options.token) this.headers.set("Authorization", "Bearer " + options.token);
+    this.workspace = options.workspace;
+  }
+
+  async request(method: string, path: string, opts: {body?: string; signal?: AbortSignal;
+    coordinator?: string; accept?: string} = {}): Promise<Response> {
+    const headers = new Headers(this.headers);
+    headers.set("Accept", opts.accept ?? "application/json");
+    if (opts.body !== undefined) headers.set("Content-Type", "application/json");
+    const affinity = opts.coordinator ?? this.coordinator;
+    if (affinity) headers.set("X-Brisk-Coordinator-Id", affinity);
+    const res = await fetch(this.base + path, {method, headers, body: opts.body, signal: opts.signal, redirect: "error"});
+    const id = res.headers.get("X-Brisk-Coordinator-Id");
+    if (id && opts.coordinator && id !== opts.coordinator) {
+      await res.body?.cancel();
+      throw new Error("Job coordinator changed");
+    }
+    if (!res.ok) throw await httpError(res);
+    if (id) this.coordinator = id;
+    return res;
+  }
+
+  async submit(sql: string, opts: QueryOptions = {}): Promise<JobHandle> {
+    opts.signal?.throwIfAborted();
+    const body = JSON.stringify({sql, params: opts.params, workspace: this.workspace, wait_ms: 0, stage_execution_mode: opts.stageExecutionMode,
+      idempotency_key: opts.idempotencyKey ?? crypto.randomUUID()}, (_k, v) => {
+        if (typeof v === "number" && !Number.isFinite(v)) throw new RangeError("Non-finite numeric parameter");
+        return typeof v === "bigint" ? JSON.rawJSON(v.toString()) : v;
+      });
+    // Keep the short acknowledgement request alive to recover the job ID on an abort.
+    const response = await this.request("POST", "", {body, signal: AbortSignal.timeout(30000)});
+    const job = new JobHandle(this, await response.json(), opts.signal, response.headers.get("X-Brisk-Coordinator-Id"));
+    if (opts.signal?.aborted) {
+      await job.cancel();
+      opts.signal.throwIfAborted();
+    }
+    return job;
+  }
+
+  async *sql(sql: string, opts: QueryOptions = {}): AsyncGenerator<Row> {
+    const job = await this.submit(sql, opts);
+    yield* job.result();
+  }
+
+  async query(sql: string, opts: QueryOptions = {}): Promise<Row[]> {
+    const rows = [];
+    for await (const row of this.sql(sql, opts)) rows.push(row);
+    return rows;
+  }
+}
+
+export class JobHandle {
+  readonly jobId: string;
+  private client: Client;
+  private record: JobRecord;
+  private coordinator?: string;
+  private signal?: AbortSignal;
+  private cancellation?: Promise<void>;
+  private onAbort = () => { void this.cancel().catch(() => {}); };
+
+  constructor(client: Client, record: JobRecord, signal?: AbortSignal, affinity?: string | null) {
+    this.client = client;
+    this.record = record;
+    this.jobId = String(record.job_id);
+    if (!/^\d+$/.test(this.jobId)) throw new Error("Invalid job ID");
+    this.coordinator = record.coordinator_id || affinity || undefined;
+    this.signal = signal;
+    if (!terminal.has(this.state)) signal?.addEventListener("abort", this.onAbort, {once: true});
+  }
+
+  get state(): string { return this.record.state; }
+
+  private update(record: JobRecord) {
+    if (terminal.has(this.state)) return;
+    this.record = record;
+    if (terminal.has(record.state)) this.signal?.removeEventListener("abort", this.onAbort);
+  }
+
+  private async refresh(signal?: AbortSignal, query = ""): Promise<Row> {
+    const response = await this.client.request("GET", "/" + this.jobId + query, {coordinator: this.coordinator, signal});
+    this.update(await response.json());
+    return this.record.progress;
+  }
+
+  progress(signal?: AbortSignal): Promise<Row> { return this.refresh(signal); }
+
+  async wait(): Promise<this> {
+    while (!terminal.has(this.state)) {
+      this.signal?.throwIfAborted();
+      await this.refresh(this.signal, "?wait_ms=5000");
+    }
+    this.signal?.throwIfAborted();
+    return this;
+  }
+
+  async *result(): AsyncGenerator<Row> {
+    await this.wait();
+    if (this.state !== "SUCCEEDED") throw new Error(this.record.error ?? this.state);
+    const response = await this.client.request("GET", "/" + this.jobId + "/results", {
+      coordinator: this.coordinator, signal: this.signal, accept: "application/x-ndjson"});
+    if (!response.body || response.headers.get("content-type")?.split(";")[0] !== "application/x-ndjson") {
+      await response.body?.cancel();
+      throw new Error("Expected an NDJSON result stream");
+    }
+    const types = fieldTypes(this.record.schema);
+    const reader = response.body.pipeThrough(new TextDecoderStream("utf-8", {fatal: true})).getReader();
+    let pending = "";
+    try {
+      for (;;) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        const lines = (pending + value).split("\n");
+        pending = lines.pop()!;
+        for (const line of lines) if (line.trim()) yield decodeRow(line, types);
+        if (pending.length > 64 << 20) throw new Error("NDJSON row is too large");
+      }
+      if (pending.trim()) yield decodeRow(pending, types);
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+      if (this.signal?.aborted) await this.cancel().catch(() => {});
+    }
+  }
+
+  cancel(): Promise<void> {
+    this.cancellation ??= this.client.request("DELETE", "/" + this.jobId, {coordinator: this.coordinator,
+      signal: AbortSignal.timeout(5000)}).then(async response => this.update(await response.json()))
+      .catch(error => { this.cancellation = undefined; throw error; });
+    return this.cancellation;
+  }
+}
+
+export function connect(options: ConnectOptions): Client { return new Client(options); }

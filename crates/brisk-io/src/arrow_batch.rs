@@ -1,0 +1,294 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Shared typed Arrow output for IPC and Parquet.
+
+use std::sync::Arc;
+
+use arrow_array::ArrayRef;
+use arrow_array::BinaryArray;
+use arrow_array::BooleanArray;
+use arrow_array::Date32Array;
+use arrow_array::Decimal128Array;
+use arrow_array::Float32Array;
+use arrow_array::Float64Array;
+use arrow_array::Int16Array;
+use arrow_array::Int32Array;
+use arrow_array::Int64Array;
+use arrow_array::Int8Array;
+use arrow_array::RecordBatch;
+use arrow_array::StringArray;
+use arrow_array::TimestampMicrosecondArray;
+use arrow_array::UInt16Array;
+use arrow_array::UInt32Array;
+use arrow_array::UInt64Array;
+use arrow_array::UInt8Array;
+use arrow_buffer::ArrowNativeType;
+use arrow_buffer::BooleanBuffer;
+use arrow_buffer::Buffer;
+use arrow_buffer::NullBuffer;
+use arrow_buffer::OffsetBuffer;
+use arrow_buffer::ScalarBuffer;
+use arrow_buffer::ToByteSlice;
+use arrow_schema::DataType as ArrowDataType;
+use arrow_schema::Field as ArrowField;
+use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::TimeUnit;
+use brisk_ir::DataType;
+use brisk_vector::AlignedBuffer;
+use brisk_vector::Bitmap;
+use brisk_vector::FlatVector;
+use brisk_vector::RowVector;
+
+use crate::IoError;
+
+fn arrow_type(data_type: &DataType) -> ArrowDataType {
+    match *data_type {
+        DataType::Boolean => ArrowDataType::Boolean,
+        DataType::Int32 => ArrowDataType::Int32,
+        DataType::Int8 => ArrowDataType::Int8,
+        DataType::Int16 => ArrowDataType::Int16,
+        DataType::UInt8 => ArrowDataType::UInt8,
+        DataType::UInt16 => ArrowDataType::UInt16,
+        DataType::UInt32 => ArrowDataType::UInt32,
+        DataType::UInt64 => ArrowDataType::UInt64,
+        DataType::Binary => ArrowDataType::Binary,
+        DataType::Int64 => ArrowDataType::Int64,
+        DataType::Float32 => ArrowDataType::Float32,
+        DataType::Decimal(p, s) => ArrowDataType::Decimal128(p, s),
+        DataType::Float64 => ArrowDataType::Float64,
+        DataType::Utf8 | DataType::Variant => ArrowDataType::Utf8,
+        DataType::Date32 => ArrowDataType::Date32,
+        DataType::TimestampMicros => ArrowDataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Null => ArrowDataType::Null,
+    }
+}
+
+pub(crate) fn arrow_field(field: &brisk_ir::Field, variant_extension: &str) -> ArrowField {
+    let result = ArrowField::new(&field.name, arrow_type(&field.data_type), field.nullable);
+    if field.data_type == DataType::Variant {
+        result.with_metadata(std::collections::HashMap::from([(
+            crate::arrow_ffi::ARROW_EXTENSION_NAME_KEY.to_owned(),
+            variant_extension.to_owned(),
+        )]))
+    } else {
+        result
+    }
+}
+
+/// Own the vector allocation for the entire lifetime of the Arrow array, including slices.
+struct SharedValues<T: ArrowNativeType>(AlignedBuffer<T>);
+
+impl<T: ArrowNativeType> AsRef<[u8]> for SharedValues<T> {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice().to_byte_slice()
+    }
+}
+
+fn shared_buffer<T: ArrowNativeType>(values: AlignedBuffer<T>) -> Buffer {
+    Buffer::from(bytes::Bytes::from_owner(SharedValues(values)))
+}
+
+fn shared_values<T: ArrowNativeType>(values: AlignedBuffer<T>) -> ScalarBuffer<T> {
+    ScalarBuffer::from(shared_buffer(values))
+}
+
+#[cfg(target_endian = "little")]
+fn bitmap_to_boolean_buffer(bm: &Bitmap) -> BooleanBuffer {
+    BooleanBuffer::new(shared_buffer(bm.to_aligned_words()), 0, bm.len())
+}
+
+#[cfg(target_endian = "big")]
+fn bitmap_to_boolean_buffer(bm: &Bitmap) -> BooleanBuffer {
+    let len = bm.len();
+    let num_words = bm.num_words();
+    let mut bytes = Vec::with_capacity(num_words * 8);
+    for w in 0..num_words {
+        bytes.extend_from_slice(&bm.get_word(w).to_le_bytes());
+    }
+    BooleanBuffer::new(Buffer::from_vec(bytes), 0, len)
+}
+
+fn nulls_to_arrow(nulls: Option<&Bitmap>) -> Option<NullBuffer> {
+    nulls.map(|bm| NullBuffer::new(bitmap_to_boolean_buffer(bm)))
+}
+
+fn byte_buffers<'a>(
+    rows: usize,
+    valid: Option<&Bitmap>,
+    bytes: impl Fn(usize) -> &'a [u8],
+    overflow: &'static str,
+) -> exn::Result<(OffsetBuffer<i32>, Buffer), IoError> {
+    let mut offsets = Vec::with_capacity(rows + 1);
+    let mut length = 0usize;
+    offsets.push(0);
+    for row in 0..rows {
+        if valid.is_none_or(|bm| bm.is_set(row)) {
+            length += bytes(row).len();
+        }
+        offsets.push(i32::try_from(length).map_err(|_| IoError::overflow(overflow))?);
+    }
+    let mut data = Vec::with_capacity(length);
+    for (row, ends) in offsets.windows(2).enumerate() {
+        if ends[0] != ends[1] {
+            data.extend_from_slice(bytes(row));
+        }
+    }
+    Ok((
+        OffsetBuffer::new(ScalarBuffer::from(offsets)),
+        Buffer::from_vec(data),
+    ))
+}
+
+macro_rules! primitive_array {
+    ($ty:ty, $values:expr, $nulls:expr) => {
+        Arc::new(<$ty>::new(
+            shared_values($values),
+            nulls_to_arrow($nulls.as_ref()),
+        ))
+    };
+}
+
+pub(crate) fn to_record_batch(
+    arrow_schema: &Arc<ArrowSchema>,
+    batch: &RowVector,
+) -> exn::Result<RecordBatch, IoError> {
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(batch.columns.len());
+    for col in &batch.columns {
+        if col.data_type() == DataType::Null {
+            arrays.push(Arc::new(arrow_array::NullArray::new(col.len())));
+            continue;
+        }
+        let flat = col.to_flat();
+        let arr: ArrayRef = match flat {
+            FlatVector::Boolean { values, nulls, .. } => Arc::new(BooleanArray::new(
+                bitmap_to_boolean_buffer(&values),
+                nulls_to_arrow(nulls.as_ref()),
+            )),
+            FlatVector::Int32 { values, nulls } => primitive_array!(Int32Array, values, nulls),
+            FlatVector::Int8 { values, nulls } => primitive_array!(Int8Array, values, nulls),
+            FlatVector::Int16 { values, nulls } => primitive_array!(Int16Array, values, nulls),
+            FlatVector::UInt8 { values, nulls } => primitive_array!(UInt8Array, values, nulls),
+            FlatVector::UInt16 { values, nulls } => primitive_array!(UInt16Array, values, nulls),
+            FlatVector::UInt32 { values, nulls } => primitive_array!(UInt32Array, values, nulls),
+            FlatVector::UInt64 { values, nulls } => primitive_array!(UInt64Array, values, nulls),
+            FlatVector::Int64 { values, nulls } => primitive_array!(Int64Array, values, nulls),
+            FlatVector::Decimal128 {
+                values,
+                precision,
+                scale,
+                nulls,
+            } => {
+                let arr =
+                    Decimal128Array::new(shared_values(values), nulls_to_arrow(nulls.as_ref()))
+                        .with_precision_and_scale(precision, scale)
+                        .map_err(|e| IoError::internal(e.to_string()))?;
+                Arc::new(arr)
+            }
+            FlatVector::Float32 { values, nulls } => primitive_array!(Float32Array, values, nulls),
+            FlatVector::Float64 { values, nulls } => primitive_array!(Float64Array, values, nulls),
+            FlatVector::Date32 { values, nulls } => primitive_array!(Date32Array, values, nulls),
+            FlatVector::TimestampMicros { values, nulls } => {
+                primitive_array!(TimestampMicrosecondArray, values, nulls)
+            }
+            FlatVector::Utf8 {
+                views,
+                buffers,
+                nulls,
+            } => {
+                let (offsets, data) = byte_buffers(
+                    views.len(),
+                    nulls.as_ref(),
+                    |row| views[row].as_bytes(&buffers),
+                    "UTF-8 column exceeds Arrow StringArray 2 GiB offset limit",
+                )?;
+                Arc::new(
+                    StringArray::try_new(offsets, data, nulls_to_arrow(nulls.as_ref()))
+                        .map_err(|e| IoError::internal(format!("StringArray build error: {e}")))?,
+                )
+            }
+            FlatVector::Binary {
+                views,
+                buffers,
+                nulls,
+            } => {
+                let (offsets, data) = byte_buffers(
+                    views.len(),
+                    nulls.as_ref(),
+                    |row| views[row].0.as_bytes(&buffers),
+                    "Binary column exceeds Arrow offset limit",
+                )?;
+                Arc::new(
+                    BinaryArray::try_new(offsets, data, nulls_to_arrow(nulls.as_ref()))
+                        .map_err(|e| IoError::internal(e.to_string()))?,
+                )
+            }
+            FlatVector::Variant {
+                slices,
+                arena,
+                nulls,
+            } => {
+                let slice = slices.as_slice();
+                let arena_s = arena.as_slice();
+                let mut offsets: Vec<i32> = Vec::with_capacity(slice.len() + 1);
+                let mut data: Vec<u8> = Vec::with_capacity(arena_s.len());
+                let mut scratch = String::new();
+                offsets.push(0);
+                for (i, s) in slice.iter().enumerate() {
+                    if nulls.as_ref().is_none_or(|bm| bm.is_set(i)) {
+                        scratch.clear();
+                        brisk_ir::variant::write_variant_json(s.as_variant(arena_s), &mut scratch);
+                        data.extend_from_slice(scratch.as_bytes());
+                        if data.len() > i32::MAX as usize {
+                            exn::bail!(IoError::overflow(
+                                "Variant JSON column exceeds Arrow StringArray 2 GiB offset limit"
+                            ));
+                        }
+                    }
+                    offsets.push(data.len() as i32);
+                }
+                let arr = StringArray::try_new(
+                    OffsetBuffer::new(ScalarBuffer::from(offsets)),
+                    Buffer::from_vec(data),
+                    nulls_to_arrow(nulls.as_ref()),
+                )
+                .map_err(|e| IoError::internal(format!("StringArray build error: {e}")))?;
+                Arc::new(arr)
+            }
+        };
+        arrays.push(arr);
+    }
+    RecordBatch::try_new_with_options(
+        Arc::clone(arrow_schema),
+        arrays,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows)),
+    )
+    .map_err(|e| exn::Exn::new(IoError::internal(format!("RecordBatch build error: {e}"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_owns_the_same_sliced_primitive_storage() {
+        let source = AlignedBuffer::from_slice(&[5i64, 7, 11, 13]);
+        let slice = source.slice(1, 2);
+        let ptr = slice.as_ptr();
+        let arrow = shared_values(slice);
+        drop(source);
+        assert_eq!(arrow.as_ptr(), ptr);
+        assert_eq!(arrow.as_ref(), &[7, 11]);
+    }
+}

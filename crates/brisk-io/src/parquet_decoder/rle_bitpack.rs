@@ -1,0 +1,1690 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+
+#[inline(always)]
+pub(super) fn read_varint_u64(data: &[u8], pos: &mut usize) -> exn::Result<u64, IoError> {
+    if *pos >= data.len() {
+        return Err(exn::Exn::new(IoError::data_corruption(
+            "Unexpected EOF reading Parquet RLE header",
+        )));
+    }
+    let b0 = data[*pos];
+    *pos += 1;
+    if (b0 & 0x80) == 0 {
+        return Ok(b0 as u64);
+    }
+    let mut header = (b0 & 0x7F) as u64;
+    let mut shift = 7u32;
+    loop {
+        if *pos >= data.len() {
+            return Err(exn::Exn::new(IoError::data_corruption(
+                "Unexpected EOF reading Parquet RLE header",
+            )));
+        }
+        let b = data[*pos];
+        *pos += 1;
+        if shift == 63 && b > 1 {
+            return Err(exn::Exn::new(IoError::data_corruption(
+                "Overflow reading Parquet RLE header",
+            )));
+        }
+        header |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(header);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err(exn::Exn::new(IoError::data_corruption(
+                "Overflow reading Parquet RLE header",
+            )));
+        }
+    }
+}
+
+pub(super) fn bitpacked_run_bounds(
+    groups: usize,
+    bit_width: usize,
+    pos: usize,
+) -> exn::Result<(usize, usize), IoError> {
+    let rows = groups
+        .checked_mul(8)
+        .ok_or_else(|| IoError::data_corruption("RLE packed row count overflow"))?;
+    let end = groups
+        .checked_mul(bit_width)
+        .and_then(|bytes| pos.checked_add(bytes))
+        .ok_or_else(|| IoError::data_corruption("RLE packed byte range overflow"))?;
+    Ok((rows, end))
+}
+
+#[inline(always)]
+const fn extract_128_64<const BW: usize, const I: usize>(lo: u128, hi: u64) -> u32 {
+    let mask = ((1u64 << BW) - 1) as u32;
+    let bit = I * BW;
+    if bit + BW <= 128 {
+        ((lo >> bit) as u32) & mask
+    } else if bit >= 128 {
+        ((hi >> (bit - 128)) as u32) & mask
+    } else {
+        (((lo >> bit) as u32) | ((hi << (128 - bit)) as u32)) & mask
+    }
+}
+
+#[inline(always)]
+const fn extract_128_128<const BW: usize, const I: usize>(lo: u128, hi: u128) -> u32 {
+    let mask = ((1u64 << BW) - 1) as u32;
+    let bit = I * BW;
+    if bit + BW <= 128 {
+        ((lo >> bit) as u32) & mask
+    } else if bit >= 128 {
+        ((hi >> (bit - 128)) as u32) & mask
+    } else {
+        (((lo >> bit) as u32) | ((hi << (128 - bit)) as u32)) & mask
+    }
+}
+
+#[inline(always)]
+fn load_word(src: &[u8]) -> u64 {
+    let bytes = src.first_chunk::<8>().copied().unwrap_or_else(|| {
+        let mut tail = [0; 8];
+        tail[..src.len()].copy_from_slice(src);
+        tail
+    });
+    u64::from_le_bytes(bytes)
+}
+
+/// Unpacks 8 `BW`-bit values from `src` (which MUST have `src.len() >= BW`).
+/// Uses wide register loads (`u64`/`u128`) and compile-time constant shifts.
+#[inline(always)]
+pub(super) fn unpack8_const<const BW: usize>(src: &[u8]) -> [u32; 8] {
+    let mask = u32::MAX >> (32 - BW);
+    if matches!(BW, 8 | 16 | 32) {
+        let bytes = src.first_chunk::<BW>().unwrap();
+        std::array::from_fn(|i| {
+            let mut word = [0; 4];
+            word[..BW / 8].copy_from_slice(&bytes[i * (BW / 8)..(i + 1) * (BW / 8)]);
+            u32::from_le_bytes(word)
+        })
+    } else if BW < 8 {
+        let word = load_word(src);
+        std::array::from_fn(|i| (word >> (i * BW)) as u32 & mask)
+    } else if BW < 16 {
+        // Four consecutive codes fit one machine word. For an odd width the
+        // second four start in the high nibble of the shared middle byte.
+        let lo = load_word(src);
+        let hi = load_word(&src[BW / 2..]) >> (4 * BW % 8);
+        std::array::from_fn(|i| {
+            let word = if i < 4 { lo } else { hi };
+            (word >> ((i % 4) * BW)) as u32 & mask
+        })
+    } else if BW <= 24 {
+        let lo = u128::from_le_bytes(src[0..16].try_into().unwrap());
+        let hi = if src.len() >= 24 {
+            u64::from_le_bytes(src[16..24].try_into().unwrap())
+        } else {
+            let mut tmp = [0u8; 8];
+            tmp[..(BW - 16)].copy_from_slice(&src[16..BW]);
+            u64::from_le_bytes(tmp)
+        };
+        [
+            extract_128_64::<BW, 0>(lo, hi),
+            extract_128_64::<BW, 1>(lo, hi),
+            extract_128_64::<BW, 2>(lo, hi),
+            extract_128_64::<BW, 3>(lo, hi),
+            extract_128_64::<BW, 4>(lo, hi),
+            extract_128_64::<BW, 5>(lo, hi),
+            extract_128_64::<BW, 6>(lo, hi),
+            extract_128_64::<BW, 7>(lo, hi),
+        ]
+    } else {
+        let lo = u128::from_le_bytes(src[0..16].try_into().unwrap());
+        let hi = if src.len() >= 32 {
+            u128::from_le_bytes(src[16..32].try_into().unwrap())
+        } else {
+            let mut tmp = [0u8; 16];
+            tmp[..(BW - 16)].copy_from_slice(&src[16..BW]);
+            u128::from_le_bytes(tmp)
+        };
+        [
+            extract_128_128::<BW, 0>(lo, hi),
+            extract_128_128::<BW, 1>(lo, hi),
+            extract_128_128::<BW, 2>(lo, hi),
+            extract_128_128::<BW, 3>(lo, hi),
+            extract_128_128::<BW, 4>(lo, hi),
+            extract_128_128::<BW, 5>(lo, hi),
+            extract_128_128::<BW, 6>(lo, hi),
+            extract_128_128::<BW, 7>(lo, hi),
+        ]
+    }
+}
+
+macro_rules! dispatch_bw {
+    ($width:expr, |$bits:ident| $body:expr) => {
+        dispatch_bw!($width, $bits, $body;
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32)
+    };
+    ($width:expr, $bits:ident, $body:expr; $($n:literal),+) => {
+        match $width {
+            $($n => { const $bits: usize = $n; $body },)+
+            _ => unreachable!(),
+        }
+    };
+}
+
+pub(super) fn unpack_bitpacked_into<const BW: usize>(src: &[u8], take: usize, out: &mut Vec<u32>) {
+    out.reserve(take);
+    let start_len = out.len();
+    let spare = &mut out.spare_capacity_mut()[..take];
+    let full_groups = take / 8;
+    let rem = take % 8;
+
+    for g in 0..full_groups {
+        let vals = unpack8_const::<BW>(&src[g * BW..]);
+        let base = g * 8;
+        spare[base].write(vals[0]);
+        spare[base + 1].write(vals[1]);
+        spare[base + 2].write(vals[2]);
+        spare[base + 3].write(vals[3]);
+        spare[base + 4].write(vals[4]);
+        spare[base + 5].write(vals[5]);
+        spare[base + 6].write(vals[6]);
+        spare[base + 7].write(vals[7]);
+    }
+    if rem != 0 {
+        let vals = unpack8_const::<BW>(&src[full_groups * BW..]);
+        let base = full_groups * 8;
+        for k in 0..rem {
+            spare[base + k].write(vals[k]);
+        }
+    }
+    // SAFETY: Every element in `spare[0..take]` was written above.
+    unsafe {
+        out.set_len(start_len + take);
+    }
+}
+
+/// Decodes Parquet RLE / Bit-Packing Hybrid values into `out` (`count` elements).
+pub fn decode_rle_hybrid_u32(
+    data: &[u8],
+    bit_width: u8,
+    count: usize,
+    out: &mut Vec<u32>,
+) -> exn::Result<(), IoError> {
+    if count > super::MAX_NATIVE_PAGE_BYTES / std::mem::size_of::<u32>() {
+        exn::bail!(IoError::data_corruption(
+            "Parquet RLE output exceeds the decoded size limit"
+        ));
+    }
+    out.clear();
+    if count == 0 {
+        return Ok(());
+    }
+    if bit_width == 0 {
+        out.resize(count, 0);
+        return Ok(());
+    }
+    let bw = bit_width as usize;
+    if bw > 32 {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Invalid RLE bit_width {bit_width}"
+        ))));
+    }
+    if out.capacity() < count {
+        out.reserve(count - out.len());
+    }
+
+    let mask: u64 = if bw == 32 {
+        u32::MAX as u64
+    } else {
+        (1u64 << bw) - 1
+    };
+    let byte_width = bw.div_ceil(8);
+    let mut pos = 0usize;
+
+    while out.len() < count {
+        let header = read_varint_u64(data, &mut pos)?;
+
+        if (header & 1) == 0 {
+            let run_len = usize::try_from(header >> 1)
+                .map_err(|_| IoError::data_corruption("RLE run length overflow"))?
+                .min(count - out.len());
+            if pos + byte_width > data.len() {
+                return Err(exn::Exn::new(IoError::data_corruption(
+                    "Unexpected EOF reading Parquet RLE repeated value",
+                )));
+            }
+            let mut val_u32 = 0u32;
+            for i in 0..byte_width {
+                val_u32 |= (data[pos + i] as u32) << (8 * i);
+            }
+            val_u32 &= mask as u32;
+            pos += byte_width;
+            out.resize(out.len() + run_len, val_u32);
+        } else {
+            let num_groups = usize::try_from(header >> 1)
+                .map_err(|_| IoError::data_corruption("RLE group count overflow"))?;
+            if num_groups == 0 {
+                continue;
+            }
+            let (total_in_run, packed_end) = bitpacked_run_bounds(num_groups, bw, pos)?;
+            let take = total_in_run.min(count - out.len());
+            let groups_needed = take.div_ceil(8);
+            let bytes_needed = groups_needed * bw;
+
+            if bytes_needed <= data.len() - pos {
+                let run_end = packed_end.min(data.len());
+                let src = &data[pos..run_end];
+                dispatch_bw!(bw, |CBW| {
+                    unpack_bitpacked_into::<CBW>(src, take, out);
+                });
+                pos = packed_end;
+            } else {
+                // Safe byte-by-byte fallback for truncated trailing padding
+                let mut acc: u64 = 0;
+                let mut acc_bits: usize = 0;
+                let mut bpos = pos;
+                for _ in 0..take {
+                    while acc_bits < bw {
+                        if bpos >= data.len() {
+                            return Err(exn::Exn::new(IoError::data_corruption(
+                                "Unexpected EOF reading Parquet bit-packed run",
+                            )));
+                        }
+                        acc |= (data[bpos] as u64) << acc_bits;
+                        bpos += 1;
+                        acc_bits += 8;
+                    }
+                    out.push((acc & mask) as u32);
+                    acc >>= bw;
+                    acc_bits -= bw;
+                }
+                pos = packed_end;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn err_dict_id_oob(id: u32, dict_len: usize) -> exn::Exn<IoError> {
+    exn::Exn::new(IoError::data_corruption(format!(
+        "Parquet dictionary ID {id} exceeds dictionary size {dict_len}"
+    )))
+}
+
+#[inline(always)]
+pub(super) fn check_dict_id(id: u32, dict_len: usize) -> exn::Result<usize, IoError> {
+    let index = id as usize;
+    if index < dict_len {
+        Ok(index)
+    } else {
+        Err(err_dict_id_oob(id, dict_len))
+    }
+}
+
+#[inline(always)]
+pub(super) fn check_dict_ids_8(vals: &[u32; 8], dict_len: usize) -> exn::Result<(), IoError> {
+    let m = vals[0]
+        .max(vals[1])
+        .max(vals[2])
+        .max(vals[3])
+        .max(vals[4])
+        .max(vals[5])
+        .max(vals[6])
+        .max(vals[7]);
+    if (m as usize) < dict_len {
+        Ok(())
+    } else {
+        Err(err_dict_id_oob(m, dict_len))
+    }
+}
+
+pub(super) fn decode_dict_ids(
+    data: &[u8],
+    bit_width: u8,
+    count: usize,
+    dict_len: usize,
+    out: &mut Vec<u32>,
+) -> exn::Result<(), IoError> {
+    decode_rle_hybrid_u32(data, bit_width, count, out)?;
+    // The decoder masks every code to bit_width, including repeated runs.
+    if out.is_empty() || (1u64 << bit_width) <= dict_len as u64 {
+        return Ok(());
+    }
+    if let Some(&largest) = out.iter().max() {
+        check_dict_id(largest, dict_len)?;
+    }
+    Ok(())
+}
+
+/// Visits ONLY the sorted active morsel rows `act_slice` in an RLE / Bit-Packing Hybrid stream
+/// (`valid_bm.is_none()`) in `O(|act_slice| + num_runs)` time via direct bit-offset random access
+/// inside bit-packed runs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The decoder passes page bounds and output buffers without allocating a context"
+)]
+pub(super) fn visit_rle_sparse(
+    data: &[u8],
+    bit_width: u8,
+    total_rows: usize,
+    morsel_start: usize,
+    page_row_base: usize,
+    act_slice: &[u32],
+    dict_len: usize,
+    mut on_id: impl FnMut(u32, u32),
+) -> exn::Result<(), IoError> {
+    let mut emit = |row, id| {
+        check_dict_id(id, dict_len)?;
+        on_id(row, id);
+        Ok::<(), exn::Exn<IoError>>(())
+    };
+    if act_slice.is_empty() {
+        return Ok(());
+    }
+    if bit_width == 0 {
+        for &m_row in act_slice {
+            emit(m_row, 0)?;
+        }
+        return Ok(());
+    }
+    let bw = bit_width as usize;
+    if bw > 32 {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Invalid RLE bit_width {bit_width}"
+        ))));
+    }
+
+    let mask: u64 = if bw == 32 {
+        u32::MAX as u64
+    } else {
+        (1u64 << bw) - 1
+    };
+    let byte_width = bw.div_ceil(8);
+    let mut pos = 0usize;
+    let mut run_row = 0usize;
+    let mut ai = 0usize;
+
+    while ai < act_slice.len() && run_row < total_rows {
+        let header = read_varint_u64(data, &mut pos)?;
+        if (header & 1) == 0 {
+            let run_len = usize::try_from(header >> 1)
+                .map_err(|_| IoError::data_corruption("RLE run length overflow"))?
+                .min(total_rows - run_row);
+            if pos + byte_width > data.len() {
+                return Err(exn::Exn::new(IoError::data_corruption(
+                    "Unexpected EOF reading Parquet RLE repeated value",
+                )));
+            }
+            let mut val_u32 = 0u32;
+            for i in 0..byte_width {
+                val_u32 |= (data[pos + i] as u32) << (8 * i);
+            }
+            val_u32 &= mask as u32;
+            pos += byte_width;
+
+            let run_end = run_row + run_len;
+            while ai < act_slice.len() {
+                let m_row = act_slice[ai];
+                let p_row = (morsel_start + m_row as usize) - page_row_base;
+                if p_row >= run_end {
+                    break;
+                }
+                emit(m_row, val_u32)?;
+                ai += 1;
+            }
+            run_row = run_end;
+        } else {
+            let num_groups = usize::try_from(header >> 1)
+                .map_err(|_| IoError::data_corruption("RLE group count overflow"))?;
+            if num_groups == 0 {
+                continue;
+            }
+            let (run_rows, packed_end) = bitpacked_run_bounds(num_groups, bw, pos)?;
+            let run_len = run_rows.min(total_rows - run_row);
+            let run_end = run_row + run_len;
+
+            // Check if any remaining active rows fall inside this run before touching its bytes
+            let first_p = (morsel_start + act_slice[ai] as usize) - page_row_base;
+            if first_p >= run_end {
+                pos = packed_end;
+                run_row = run_end;
+                continue;
+            }
+
+            if pos > data.len() {
+                return Err(exn::Exn::new(IoError::data_corruption(
+                    "Unexpected EOF reading Parquet bit-packed run",
+                )));
+            }
+            let run_slice = &data[pos..packed_end.min(data.len())];
+            let slice_len = run_slice.len();
+            // Compute the maximum `rel` for which `(rel * bw) >> 3 + 8 <= slice_len`, so the hot
+            // loop needs zero per-element bounds branches!
+            let safe_rel_end = if slice_len >= 8 {
+                let max_bit_off = (slice_len - 8).saturating_mul(8).saturating_add(7);
+                (max_bit_off / bw).saturating_add(1)
+            } else {
+                0
+            };
+            let safe_p_end = run_row.saturating_add(safe_rel_end).min(run_end);
+
+            while ai < act_slice.len() {
+                let m_row = act_slice[ai];
+                let p_row = (morsel_start + m_row as usize) - page_row_base;
+                if p_row >= safe_p_end {
+                    break;
+                }
+                let rel = p_row - run_row;
+                let bit_off = rel * bw;
+                let byte_off = bit_off >> 3;
+                let bit_shift = bit_off & 7;
+                let w = u64::from_le_bytes(run_slice[byte_off..byte_off + 8].try_into().unwrap());
+                let val_u32 = ((w >> bit_shift) & mask) as u32;
+                emit(m_row, val_u32)?;
+                ai += 1;
+            }
+            while ai < act_slice.len() {
+                let m_row = act_slice[ai];
+                let p_row = (morsel_start + m_row as usize) - page_row_base;
+                if p_row >= run_end {
+                    break;
+                }
+                let rel = p_row - run_row;
+                let val_u32 = extract_bitpacked_single(run_slice, rel, bw, mask)?;
+                emit(m_row, val_u32)?;
+                ai += 1;
+            }
+            pos = packed_end;
+            run_row = run_end;
+        }
+    }
+
+    if ai != act_slice.len() {
+        return Err(exn::Exn::new(IoError::data_corruption(
+            "Unexpected EOF reading Parquet RLE stream",
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+pub(super) fn extract_bitpacked_single(
+    run_slice: &[u8],
+    rel: usize,
+    bw: usize,
+    mask: u64,
+) -> exn::Result<u32, IoError> {
+    let bit_off = rel
+        .checked_mul(bw)
+        .ok_or_else(|| IoError::data_corruption("RLE bit offset overflow"))?;
+    let bit_end = bit_off
+        .checked_add(bw)
+        .ok_or_else(|| IoError::data_corruption("RLE bit range overflow"))?;
+    if bit_end.div_ceil(8) > run_slice.len() {
+        return Err(exn::Exn::new(IoError::data_corruption(
+            "Unexpected EOF reading Parquet bit-packed run",
+        )));
+    }
+    let byte_off = bit_off >> 3;
+    let bit_shift = bit_off & 7;
+    if byte_off + 8 <= run_slice.len() {
+        let w = u64::from_le_bytes(run_slice[byte_off..byte_off + 8].try_into().unwrap());
+        Ok(((w >> bit_shift) & mask) as u32)
+    } else {
+        let mut w = 0u64;
+        let rem = run_slice.len() - byte_off;
+        for k in 0..rem {
+            w |= (run_slice[byte_off + k] as u64) << (k * 8);
+        }
+        Ok(((w >> bit_shift) & mask) as u32)
+    }
+}
+
+/// Fast Parquet 1-bit definition level decoder (`max_def == 1`).
+pub(super) fn decode_def_levels_1(
+    data: &[u8],
+    count: usize,
+    scratch: &mut Vec<u32>,
+) -> exn::Result<(usize, Option<Bitmap>), IoError> {
+    if count == 0 {
+        return Ok((0, None));
+    }
+    // Fast single all-valid RLE run check: common case avoids full decode
+    if !data.is_empty() {
+        let mut pos = 0usize;
+        if let Ok(header) = read_varint_u64(data, &mut pos) {
+            if (header & 1) == 0
+                && (header >> 1) >= count as u64
+                && pos < data.len()
+                && data[pos] == 1
+            {
+                return Ok((count, None));
+            }
+        }
+    }
+
+    decode_rle_hybrid_u32(data, 1, count, scratch)?;
+    let mut non_null = 0usize;
+    for &v in scratch.iter() {
+        non_null += usize::from(v != 0);
+    }
+    if non_null == count {
+        return Ok((count, None));
+    }
+    let nw = count.div_ceil(64);
+    let mut words = MutableBuffer::<u64>::with_capacity(nw);
+    let full_chunks = count / 64;
+    for w_idx in 0..full_chunks {
+        let base = w_idx * 64;
+        let mut w = 0u64;
+        for bit in 0..64 {
+            w |= u64::from(scratch[base + bit] != 0) << bit;
+        }
+        words.push(w);
+    }
+    let rem = count % 64;
+    if rem != 0 {
+        let base = full_chunks * 64;
+        let mut w = 0u64;
+        for bit in 0..rem {
+            w |= u64::from(scratch[base + bit] != 0) << bit;
+        }
+        words.push(w);
+    }
+    Ok((
+        non_null,
+        Some(Bitmap::from_raw_words(words.freeze(), count)),
+    ))
+}
+
+pub(super) fn decode_rle_bool_values(
+    buf: &[u8],
+    count: usize,
+    scratch: &mut Vec<u32>,
+) -> exn::Result<Vector, IoError> {
+    if count == 0 {
+        return Ok(Vector::Flat(FlatVector::Boolean {
+            values: Bitmap::new_all_unset(0),
+            nulls: None,
+            len: 0,
+        }));
+    }
+    if buf.len() < 4 {
+        return Err(exn::Exn::new(IoError::data_corruption(
+            "Truncated RLE Boolean length prefix",
+        )));
+    }
+    let byte_len = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+    let rle_end = 4usize
+        .checked_add(byte_len)
+        .ok_or_else(|| IoError::data_corruption("RLE Boolean payload length overflow"))?;
+    let rle_data = buf
+        .get(4..rle_end)
+        .ok_or_else(|| IoError::data_corruption("Truncated RLE Boolean payload"))?;
+    decode_rle_hybrid_u32(rle_data, 1, count, scratch)?;
+    let mut mb = MutableBitmap::with_capacity(count);
+    for &v in scratch.iter().take(count) {
+        mb.push(v != 0);
+    }
+    Ok(Vector::Flat(FlatVector::Boolean {
+        values: mb.freeze(),
+        nulls: None,
+        len: count,
+    }))
+}
+
+pub(super) fn decode_plain_values(
+    buf: &[u8],
+    count: usize,
+    dt: &DataType,
+    col_meta: &ColumnChunkMetaData,
+) -> exn::Result<Vector, IoError> {
+    if let Some(encoding) = crate::parquet_reader::scalar_encoding(col_meta.column_descr())? {
+        let width = encoding.width();
+        let len = count
+            .checked_mul(width)
+            .ok_or_else(|| IoError::data_corruption("Converted Parquet PLAIN size overflow"))?;
+        let bytes = buf
+            .get(..len)
+            .ok_or_else(|| IoError::data_corruption("Truncated converted Parquet PLAIN page"))?;
+        if matches!(encoding, crate::parquet_reader::ScalarEncoding::Uuid) {
+            let mut strings = StringViewBuilder::with_capacity(count);
+            for value in bytes.chunks_exact(width) {
+                let uuid = crate::parquet_reader::uuid_text(value)?;
+                let text = std::str::from_utf8(&uuid).expect("hex is ASCII");
+                strings
+                    .try_append_str(text)
+                    .map_err(crate::error::from_vector)?;
+            }
+            return Ok(Vector::Flat(strings.finish()));
+        }
+        let values = bytes
+            .chunks_exact(width)
+            .map(|v| encoding.decode(v))
+            .collect::<exn::Result<Vec<_>, IoError>>()?;
+        return Vector::from_scalars(dt, &values).map_err(crate::error::from_vector);
+    }
+    if let Some(storage) = parquet_integer_storage(dt) {
+        return decode_parquet_integer(decode_plain_values(buf, count, &storage, col_meta)?, dt);
+    }
+    match dt {
+        DataType::Boolean => {
+            let need = count.div_ceil(8);
+            if buf.len() < need {
+                return Err(exn::Exn::new(IoError::data_corruption(format!(
+                    "Truncated PLAIN Boolean buffer: {} < {need}",
+                    buf.len()
+                ))));
+            }
+            let num_words = count.div_ceil(64);
+            let mut words = MutableBuffer::<u64>::with_capacity(num_words);
+            let mut off = 0usize;
+            for _ in 0..num_words {
+                let mut w = 0u64;
+                let take = (need - off).min(8);
+                for b in 0..take {
+                    w |= u64::from(buf[off + b]) << (b * 8);
+                }
+                words.push(w);
+                off += take;
+            }
+            Ok(Vector::Flat(FlatVector::Boolean {
+                values: Bitmap::from_raw_words(words.freeze(), count),
+                nulls: None,
+                len: count,
+            }))
+        }
+        DataType::Decimal(p, s) => decimal::plain(buf, count, col_meta, *p, *s),
+        DataType::Int32 | DataType::Date32 => decode_plain_fixed::<i32>(buf, count, dt, "Int32"),
+        DataType::Int64 | DataType::TimestampMicros => {
+            decode_plain_fixed::<i64>(buf, count, dt, "Int64")
+        }
+        DataType::Float32 => decode_plain_fixed::<f32>(buf, count, dt, "Float32"),
+        DataType::Float64 => decode_plain_fixed::<f64>(buf, count, dt, "Float64"),
+        DataType::Binary => {
+            let mut out = BinaryViewBuilder::with_capacity(count.min(buf.len()));
+            if col_meta.column_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY {
+                let width = usize::try_from(col_meta.column_descr().type_length())
+                    .ok()
+                    .filter(|n| *n != 0)
+                    .ok_or_else(|| IoError::data_corruption("Invalid fixed-length binary size"))?;
+                let size = width
+                    .checked_mul(count)
+                    .ok_or_else(|| IoError::data_corruption("Fixed-length binary size overflow"))?;
+                let data = buf.get(..size).ok_or_else(|| {
+                    IoError::data_corruption("Truncated fixed-length binary page")
+                })?;
+                for value in data.chunks_exact(width) {
+                    out.try_append(value).map_err(crate::error::from_vector)?;
+                }
+            } else {
+                let mut remaining = buf;
+                for _ in 0..count {
+                    let (length, rest) = remaining
+                        .split_first_chunk::<4>()
+                        .ok_or_else(|| IoError::data_corruption("Truncated binary length"))?;
+                    let length = u32::from_le_bytes(*length) as usize;
+                    let (value, rest) = rest
+                        .split_at_checked(length)
+                        .ok_or_else(|| IoError::data_corruption("Truncated binary payload"))?;
+                    out.try_append(value).map_err(crate::error::from_vector)?;
+                    remaining = rest;
+                }
+            }
+            Ok(Vector::Flat(out.finish()))
+        }
+        DataType::Utf8 => gather_plain_utf8(buf, count, None, 0..count),
+        other => Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Unsupported PLAIN type {other:?}"
+        )))),
+    }
+}
+
+/// PLAIN text lengths and UTF-8 must be valid even for rejected rows, but only
+/// requested rows need StringViews and backing bytes. Targets are page-local.
+pub(super) fn gather_plain_utf8(
+    buf: &[u8],
+    rows: usize,
+    valid: Option<&Bitmap>,
+    targets: impl ExactSizeIterator<Item = usize>,
+) -> exn::Result<Vector, IoError> {
+    let mut out = StringViewBuilder::with_capacity(targets.len());
+    visit_plain_utf8(buf, rows, valid, targets, |value| {
+        if let Some((_, text)) = value {
+            out.try_append_str(text)
+                .map_err(crate::error::from_vector)?;
+        } else {
+            out.append_null();
+        }
+        Ok(())
+    })?;
+    Ok(Vector::Flat(out.finish()))
+}
+
+/// Validate every encoded value, including those omitted by the selection.
+fn visit_plain_utf8(
+    buf: &[u8],
+    rows: usize,
+    valid: Option<&Bitmap>,
+    targets: impl ExactSizeIterator<Item = usize>,
+    mut emit: impl FnMut(Option<(usize, &str)>) -> exn::Result<(), IoError>,
+) -> exn::Result<(), IoError> {
+    if valid.map_or(rows, Bitmap::count_ones) > buf.len() / 4 {
+        exn::bail!(IoError::data_corruption(
+            "Truncated PLAIN BYTE_ARRAY lengths"
+        ));
+    }
+    let mut targets = targets.peekable();
+    // Short ASCII lengths are valid UTF-8 too. One pass validates a whole page
+    // in this common case; check each value boundary before borrowing its str.
+    let text = std::str::from_utf8(buf).ok();
+    let mut pos = 0usize;
+    for row in 0..rows {
+        let keep = targets.next_if_eq(&row).is_some();
+        if valid.is_some_and(|mask| !mask.is_set(row)) {
+            if keep {
+                emit(None)?;
+            }
+            continue;
+        }
+        let len = buf
+            .get(pos..)
+            .and_then(|s| s.first_chunk::<4>())
+            .ok_or_else(|| IoError::data_corruption("Truncated PLAIN BYTE_ARRAY len"))?;
+        pos += 4;
+        let end = pos
+            .checked_add(u32::from_le_bytes(*len) as usize)
+            .filter(|&e| e <= buf.len())
+            .ok_or_else(|| IoError::data_corruption("Truncated PLAIN BYTE_ARRAY payload"))?;
+        let s = match text.and_then(|page| page.get(pos..end)) {
+            Some(s) => s,
+            None => std::str::from_utf8(&buf[pos..end]).map_err(|e| {
+                IoError::data_corruption(format!("Invalid UTF-8 in parquet PLAIN page: {e}"))
+            })?,
+        };
+        if keep {
+            emit(Some((pos, s)))?;
+        }
+        pos = end;
+    }
+    Ok(())
+}
+
+/// Build offsets into an owned decompression buffer. Only compressed dense pages
+/// whose strings occupy most of the buffer are retained in this representation.
+pub(super) fn plain_text_views(
+    buf: &[u8],
+    rows: usize,
+    valid: Option<&Bitmap>,
+    page_offset: usize,
+) -> exn::Result<(AlignedBuffer<brisk_vector::StringView>, usize), IoError> {
+    use brisk_vector::StringView;
+    let mut live_bytes = 0;
+    let mut views = MutableBuffer::with_capacity(rows);
+    visit_plain_utf8(buf, rows, valid, 0..rows, |value| {
+        let view = match value {
+            Some((_, text)) if text.len() <= StringView::INLINE_MAX => {
+                StringView::new_inline(text.as_bytes())
+            }
+            Some((pos, text)) => {
+                live_bytes += text.len();
+                let offset = u32::try_from(page_offset + pos).map_err(|_| {
+                    IoError::data_corruption("Parquet string offset exceeds 32 bits")
+                })?;
+                StringView::try_new_out_of_line(text.as_bytes(), 0, offset)
+                    .map_err(crate::error::from_vector)?
+            }
+            None => StringView::default(),
+        };
+        views.push(view);
+        Ok(())
+    })?;
+    Ok((views.freeze(), live_bytes))
+}
+
+/// Keep the decompression allocation only when at least half of its capacity
+/// backs out-of-line views. Both prefixes and unused scratch count toward cost.
+pub(super) fn dense_text_page(
+    page: &mut Vec<u8>,
+    values: std::ops::Range<usize>,
+    rows: usize,
+    nulls: Option<Bitmap>,
+) -> exn::Result<Vector, IoError> {
+    let payload = &page[values.clone()];
+    let (views, live_bytes) = plain_text_views(payload, rows, nulls.as_ref(), values.start)?;
+    let buffers = if live_bytes == 0 {
+        Vec::new()
+    } else if live_bytes < page.capacity().div_ceil(2) {
+        drop(views);
+        return gather_plain_utf8(payload, rows, nulls.as_ref(), 0..rows);
+    } else {
+        let mut backing = std::mem::take(page);
+        backing.truncate(values.end);
+        vec![backing.into()]
+    };
+    Ok(Vector::Flat(FlatVector::Utf8 {
+        views,
+        buffers: Arc::new(buffers),
+        nulls,
+    }))
+}
+
+fn decode_plain_fixed<T: FixedLe>(
+    buf: &[u8],
+    count: usize,
+    dt: &DataType,
+    label: &str,
+) -> exn::Result<Vector, IoError> {
+    let need = count
+        .checked_mul(T::SIZE)
+        .ok_or_else(|| IoError::data_corruption("Parquet PLAIN size overflow"))?;
+    if buf.len() < need {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Truncated PLAIN {label} buffer: {} < {need}",
+            buf.len()
+        ))));
+    }
+    let mut sink = BufferedSink::<T>::with_capacity(count);
+    sink.extend_from_raw_le(buf, count);
+    Ok(sink.finish(None, dt))
+}
+
+pub(super) struct ParsedDataPage<'a> {
+    pub(super) page_rows: usize,
+    pub(super) non_null_count: usize,
+    pub(super) valid_bm: Option<Bitmap>,
+    pub(super) encoding: Encoding,
+    pub(super) values_buf: &'a [u8],
+}
+
+pub(super) fn expand_plain_with_nulls(
+    dense_non_null: &Vector,
+    valid_bm: &Bitmap,
+    page_rows: usize,
+    dt: &DataType,
+) -> exn::Result<Vector, IoError> {
+    fn expand_prim<T: FixedLe>(
+        s: &[T],
+        valid_bm: &Bitmap,
+        page_rows: usize,
+        dt: &DataType,
+    ) -> Vector {
+        let mut sink = BufferedSink::<T>::with_capacity(page_rows);
+        let mut v_idx = 0usize;
+        for r in 0..page_rows {
+            if valid_bm.is_set(r) {
+                sink.push(s[v_idx]);
+                v_idx += 1;
+            } else {
+                sink.push(T::default());
+            }
+        }
+        sink.finish(Some(valid_bm.clone()), dt)
+    }
+
+    macro_rules! expand_integer {
+        ($values:expr, $kind:ident) => {{
+            let mut out = MutableBuffer::with_capacity(page_rows);
+            let mut values = $values.iter();
+            for row in 0..page_rows {
+                out.push(if valid_bm.is_set(row) {
+                    *values
+                        .next()
+                        .ok_or_else(|| IoError::data_corruption("Missing Parquet integer value"))?
+                } else {
+                    0
+                });
+            }
+            Ok(Vector::Flat(FlatVector::$kind {
+                values: out.freeze(),
+                nulls: Some(valid_bm.clone()),
+            }))
+        }};
+    }
+
+    match dense_non_null {
+        Vector::Flat(FlatVector::Decimal128 {
+            values,
+            precision,
+            scale,
+            ..
+        }) => {
+            let mut out = MutableBuffer::with_capacity(page_rows);
+            let mut dense = values.as_slice().iter();
+            for i in 0..page_rows {
+                out.push(if valid_bm.is_set(i) {
+                    *dense
+                        .next()
+                        .ok_or_else(|| IoError::data_corruption("Missing decimal value"))?
+                } else {
+                    0
+                });
+            }
+            Ok(Vector::Flat(FlatVector::Decimal128 {
+                values: out.freeze(),
+                precision: *precision,
+                scale: *scale,
+                nulls: Some(valid_bm.clone()),
+            }))
+        }
+        Vector::Flat(FlatVector::Int8 { values, .. }) => expand_integer!(values, Int8),
+        Vector::Flat(FlatVector::Int16 { values, .. }) => expand_integer!(values, Int16),
+        Vector::Flat(FlatVector::UInt8 { values, .. }) => expand_integer!(values, UInt8),
+        Vector::Flat(FlatVector::UInt16 { values, .. }) => expand_integer!(values, UInt16),
+        Vector::Flat(FlatVector::UInt32 { values, .. }) => expand_integer!(values, UInt32),
+        Vector::Flat(FlatVector::UInt64 { values, .. }) => expand_integer!(values, UInt64),
+        Vector::Flat(FlatVector::Int32 { values, .. })
+        | Vector::Flat(FlatVector::Date32 { values, .. }) => {
+            Ok(expand_prim(values.as_slice(), valid_bm, page_rows, dt))
+        }
+        Vector::Flat(FlatVector::Int64 { values, .. })
+        | Vector::Flat(FlatVector::TimestampMicros { values, .. }) => {
+            Ok(expand_prim(values.as_slice(), valid_bm, page_rows, dt))
+        }
+        Vector::Flat(FlatVector::Float32 { values, .. }) => {
+            Ok(expand_prim(values.as_slice(), valid_bm, page_rows, dt))
+        }
+        Vector::Flat(FlatVector::Float64 { values, .. }) => {
+            Ok(expand_prim(values.as_slice(), valid_bm, page_rows, dt))
+        }
+        Vector::Flat(FlatVector::Boolean { values, .. }) => {
+            let mut out = MutableBitmap::with_capacity(page_rows);
+            let mut v_idx = 0usize;
+            for r in 0..page_rows {
+                if valid_bm.is_set(r) {
+                    out.push(values.is_set(v_idx));
+                    v_idx += 1;
+                } else {
+                    out.push(false);
+                }
+            }
+            Ok(Vector::Flat(FlatVector::Boolean {
+                values: out.freeze(),
+                nulls: Some(valid_bm.clone()),
+                len: page_rows,
+            }))
+        }
+        Vector::Flat(FlatVector::Binary { views, buffers, .. }) => {
+            let mut out = MutableBuffer::with_capacity(page_rows);
+            let mut values = views.iter();
+            for row in 0..page_rows {
+                if valid_bm.is_set(row) {
+                    out.push(
+                        *values
+                            .next()
+                            .ok_or_else(|| IoError::data_corruption("Missing binary value"))?,
+                    );
+                } else {
+                    out.push(brisk_vector::BinaryView::default());
+                }
+            }
+            Ok(Vector::Flat(FlatVector::Binary {
+                views: out.freeze(),
+                buffers: Arc::clone(buffers),
+                nulls: Some(valid_bm.clone()),
+            }))
+        }
+        Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => {
+            let mut sb = StringViewBuilder::with_capacity(page_rows);
+            let vs = views.as_slice();
+            let mut v_idx = 0usize;
+            for r in 0..page_rows {
+                if valid_bm.is_set(r) {
+                    sb.try_append_str(vs[v_idx].as_str(buffers))
+                        .map_err(crate::error::from_vector)?;
+                    v_idx += 1;
+                } else {
+                    sb.append_null();
+                }
+            }
+            Ok(Vector::Flat(sb.finish()))
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn attach_nulls_if_any(vec: Vector, nulls: Option<Bitmap>) -> Vector {
+    let Some(nb) = nulls else {
+        return vec;
+    };
+    macro_rules! with_nulls {
+        ($variant:ident, $values:expr) => {
+            Vector::Flat(FlatVector::$variant {
+                values: $values,
+                nulls: Some(nb),
+            })
+        };
+    }
+    match vec {
+        Vector::Flat(
+            flat @ (FlatVector::Int8 { .. }
+            | FlatVector::Int16 { .. }
+            | FlatVector::UInt8 { .. }
+            | FlatVector::UInt16 { .. }
+            | FlatVector::UInt32 { .. }
+            | FlatVector::UInt64 { .. }),
+        ) => Vector::Flat(flat.with_validity(Some(nb))),
+
+        Vector::Flat(flat @ FlatVector::Binary { .. }) => {
+            Vector::Flat(flat.with_validity(Some(nb)))
+        }
+        Vector::Flat(FlatVector::Decimal128 {
+            values,
+            precision,
+            scale,
+            ..
+        }) => Vector::Flat(FlatVector::Decimal128 {
+            values,
+            precision,
+            scale,
+            nulls: Some(nb),
+        }),
+        Vector::Flat(FlatVector::Int32 { values, .. }) => with_nulls!(Int32, values),
+        Vector::Flat(FlatVector::Date32 { values, .. }) => with_nulls!(Date32, values),
+        Vector::Flat(FlatVector::Int64 { values, .. }) => with_nulls!(Int64, values),
+        Vector::Flat(FlatVector::TimestampMicros { values, .. }) => {
+            with_nulls!(TimestampMicros, values)
+        }
+        Vector::Flat(FlatVector::Float32 { values, .. }) => with_nulls!(Float32, values),
+        Vector::Flat(FlatVector::Float64 { values, .. }) => with_nulls!(Float64, values),
+        Vector::Flat(FlatVector::Boolean { values, len, .. }) => {
+            Vector::Flat(FlatVector::Boolean {
+                values,
+                nulls: Some(nb),
+                len,
+            })
+        }
+        Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) => Vector::Flat(FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls: Some(nb),
+        }),
+        other => other,
+    }
+}
+
+// ============================================================================
+// In-place PLAIN & Lazy-Dict typed filtering helpers
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn encode_varint(mut v: u64, dst: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            dst.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn encode_bitpacked_run(vals: &[u32], bw: u8, dst: &mut Vec<u8>) {
+        let num_groups = vals.len().div_ceil(8);
+        encode_varint(((num_groups as u64) << 1) | 1, dst);
+        let bw_u = bw as usize;
+        let total_bytes = (num_groups * 8 * bw_u) / 8;
+        let start = dst.len();
+        dst.resize(start + total_bytes, 0);
+        for (i, &val) in vals.iter().enumerate() {
+            let mut v = val as u64;
+            let bit_off = i * bw_u;
+            for b in 0..bw_u {
+                if (v & 1) != 0 {
+                    let pos = bit_off + b;
+                    dst[start + (pos >> 3)] |= 1u8 << (pos & 7);
+                }
+                v >>= 1;
+            }
+        }
+    }
+
+    fn encode_rle_run(val: u32, run_len: usize, bw: u8, dst: &mut Vec<u8>) {
+        encode_varint((run_len as u64) << 1, dst);
+        let byte_width = (bw as usize).div_ceil(8);
+        for i in 0..byte_width {
+            dst.push(((val >> (8 * i)) & 0xFF) as u8);
+        }
+    }
+
+    #[test]
+    fn selected_plain_utf8_preserves_nulls_and_validates_discarded_values() {
+        let buf = b"\x01\x00\x00\x00a\x03\x00\x00\x00xyz\x02\x00\x00\x00\xc3\xa9";
+        let mut valid = MutableBitmap::with_capacity(4);
+        for v in [true, false, true, true] {
+            valid.push(v);
+        }
+        let valid = valid.freeze();
+        let out = gather_plain_utf8(buf, 4, Some(&valid), [1, 3].into_iter()).unwrap();
+        assert!(out.is_null(0));
+        assert_eq!(out.get_scalar(1), ScalarValue::Utf8("é".into()));
+        let mut malformed = buf.to_vec();
+        malformed[4] = 0xff;
+        assert!(gather_plain_utf8(&malformed, 4, Some(&valid), [3].into_iter()).is_err());
+    }
+    #[test]
+    fn dense_text_keeps_only_live_out_of_line_storage() {
+        let long = "long UTF-8 text for one selected view 🪲";
+        for text in ["short", long] {
+            let mut page = Vec::with_capacity(8192);
+            page.resize(31, 0); // Encoded definition levels.
+            let start = page.len();
+            page.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            page.extend_from_slice(text.as_bytes());
+            page.extend_from_slice(&1u32.to_le_bytes());
+            page.push(b'z');
+            page.resize(4096, 0); // Unused bytes in the declared value area and spare capacity.
+            let mut valid = MutableBitmap::with_capacity(3);
+            for v in [true, false, true] {
+                valid.push(v);
+            }
+            let end = page.len();
+            let pointer = page.as_ptr();
+            let out = dense_text_page(&mut page, start..end, 3, Some(valid.freeze())).unwrap();
+            assert_eq!(page.as_ptr(), pointer);
+            assert_eq!(out.get_scalar(0), ScalarValue::Utf8(text.into()));
+            assert!(out.is_null(1));
+            assert_eq!(out.get_scalar(2), ScalarValue::Utf8("z".into()));
+            let Vector::Flat(FlatVector::Utf8 { buffers, .. }) = out else {
+                unreachable!()
+            };
+            if text == "short" {
+                assert!(buffers.is_empty());
+            } else {
+                assert_eq!(buffers.len(), 1);
+                assert_eq!(buffers[0].as_slice(), text.as_bytes());
+            }
+        }
+
+        let mut page = vec![0; 4 + long.len()];
+        page[..4].copy_from_slice(&(long.len() as u32).to_le_bytes());
+        page[4..].copy_from_slice(long.as_bytes());
+        let pointer = page.as_ptr();
+        let end = page.len();
+        let out = dense_text_page(&mut page, 0..end, 1, None).unwrap();
+        let Vector::Flat(FlatVector::Utf8 { buffers, .. }) = out else {
+            unreachable!()
+        };
+        assert_eq!(buffers[0].as_ptr(), pointer);
+        assert_eq!(page.capacity(), 0);
+    }
+
+    #[test]
+    fn materialized_hybrid_decoder_checks_widths_and_incomplete_groups() {
+        let mut decoded = Vec::new();
+        decode_rle_hybrid_u32(&[], 0, 8, &mut decoded).unwrap();
+        assert_eq!(decoded, [0; 8]);
+        assert!(decode_rle_hybrid_u32(&[], 33, 8, &mut decoded).is_err());
+        for width in 1..=32 {
+            let mut packed = Vec::new();
+            let expected = [0, 1, 1, 0, 1, 0, 0, 1];
+            encode_bitpacked_run(&expected, width, &mut packed);
+            decode_rle_hybrid_u32(&packed, width, expected.len(), &mut decoded).unwrap();
+            assert_eq!(decoded, expected);
+            for size in 0..packed.len() {
+                assert!(decode_rle_hybrid_u32(
+                    &packed[..size],
+                    width,
+                    expected.len(),
+                    &mut decoded
+                )
+                .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_sparse_dense_and_materialized_decoders_agree() {
+        for width in 0..=32u8 {
+            let mask = (1u64 << width).saturating_sub(1) as u32;
+            let expected: Vec<u32> = std::iter::repeat_n(1 & mask, 11)
+                .chain((0..19).map(|i| (i % 8) & mask))
+                .collect();
+            let mut data = Vec::new();
+            if width != 0 {
+                encode_rle_run(1, 11, width, &mut data);
+                let start = data.len();
+                encode_bitpacked_run(&expected[11..], width, &mut data);
+                // Keep only the meaningful bits in the final group.
+                data.truncate(start + 1 + (19 * width as usize).div_ceil(8));
+            }
+
+            let mut decoded = Vec::new();
+            decode_dict_ids(&data, width, 30, 8, &mut decoded).unwrap();
+            assert_eq!(decoded, expected, "width {width}");
+
+            let active = [0, 5, 8, 9, 17, 22, 27];
+            let mut sparse = Vec::new();
+            visit_rle_sparse(&data, width, 30, 2, 0, &active, 8, |row, id| {
+                sparse.push((row, id));
+            })
+            .unwrap();
+            assert_eq!(sparse, active.map(|r| (r, expected[r as usize + 2])));
+
+            let mut rows = Vec::new();
+            let mut ids = Vec::new();
+            filter_rle_dict_dense(
+                &data,
+                width,
+                30,
+                3,
+                30,
+                0,
+                &[0b1010_1011],
+                8,
+                &mut rows,
+                Some(&mut ids),
+            )
+            .unwrap();
+            let dense: Vec<_> = expected[3..]
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, id)| (0b1010_1011 & (1 << id)) != 0)
+                .map(|(row, id)| (row as u32, id))
+                .collect();
+            assert_eq!(rows.into_iter().zip(ids).collect::<Vec<_>>(), dense);
+
+            let dictionary: Vec<u8> = (10..18i32).flat_map(i32::to_le_bytes).collect();
+            let mut sink = BufferedSink::<i32>::with_capacity(27);
+            gather_rle_raw_dict_dense(&data, width, 30, 3, 30, &dictionary, &mut sink).unwrap();
+            let values = sink.finish(None, &DataType::Int32);
+            assert_eq!(values.len(), 27);
+            for (row, &id) in expected[3..].iter().enumerate() {
+                assert_eq!(values.get_scalar(row), ScalarValue::Int32(10 + id as i32));
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_runtime_filters_match_materialized_extreme_ranges() {
+        const LIMIT: i64 = crate::runtime_filter::EXACT_BITSET_MAX_SPAN as i64;
+        for (min, max) in [
+            (i64::MIN, i64::MIN + LIMIT),
+            (i64::MAX - LIMIT - 1, i64::MAX),
+            (i32::MIN as i64, i32::MIN as i64 + LIMIT),
+            (i32::MAX as i64 - LIMIT - 1, i32::MAX as i64),
+        ] {
+            let dt = if i32::try_from(min).is_ok() {
+                DataType::Int32
+            } else {
+                DataType::Int64
+            };
+            let keys = [min, min + 63, min + 64, max];
+            // 1. Sparse keys across LIMIT span must fall back to Bloom (density guard)
+            let sparse_rf = if dt == DataType::Int32 {
+                RuntimeFilter::from_i32_keys("k", &keys.map(|v| v as i32))
+            } else {
+                RuntimeFilter::from_i64_keys("k", &keys)
+            };
+            assert!(!sparse_rf.is_exact());
+
+            // 2. Also test explicit exact bitset at extreme min/max boundaries when span == LIMIT
+            let mut rfs = vec![sparse_rf];
+            if max - min == LIMIT {
+                let num_bits = (LIMIT as usize) + 1;
+                let mut bs = vec![0u64; num_bits.div_ceil(64)];
+                for &k in &keys {
+                    let off = (k as i128 - min as i128) as usize;
+                    bs[off >> 6] |= 1u64 << (off & 63);
+                }
+                let exact_rf = if dt == DataType::Int32 {
+                    RuntimeFilter::from_exact_i32_bitset("k", min as i32, max as i32, bs, 0.01)
+                } else {
+                    RuntimeFilter::from_exact_i64_bitset("k", min, max, bs, 0.01)
+                };
+                assert!(exact_rf.is_exact());
+                rfs.push(exact_rf);
+            }
+
+            let inputs = [min, min + 1, min + 63, min + 64, max, max.saturating_add(1)];
+            let mut bytes = Vec::new();
+            let scalars: Vec<_> = inputs
+                .iter()
+                .map(|&v| match dt {
+                    DataType::Int32 => {
+                        let v = i32::try_from(v).unwrap_or(i32::MIN);
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                        ScalarValue::Int32(v)
+                    }
+                    _ => {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                        ScalarValue::Int64(v)
+                    }
+                })
+                .collect();
+            let materialized = Vector::from_scalars(&dt, &scalars).unwrap();
+            for rf in rfs {
+                let expected = rf.eval_on_vector(&materialized, None).to_indices();
+                for key_row in [0, 2, 3, 4] {
+                    assert!(expected.contains(&key_row));
+                }
+                let predicates = [EarlyPredicate::Runtime(rf)];
+                let compiled = CompiledPreds::compile(&dt, &predicates).unwrap();
+                let mut words = Vec::new();
+                eval_compiled_on_raw_dict(&compiled, &bytes, inputs.len(), &mut words);
+                let actual: Vec<_> = (0..inputs.len() as u32)
+                    .filter(|&id| dict_word_is_set(&words, inputs.len(), id))
+                    .collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_sparse_integer_set_preserves_gaps_and_extreme_bounds() {
+        use brisk_vector::runtime_filter::CompressedBitsetPlan;
+
+        for (min, dt) in [
+            (i64::MIN, DataType::Int64),
+            (i32::MAX as i64 - 500_000, DataType::Int32),
+        ] {
+            let offsets = [0u64, 1, 63, 64, 127, 128, 4095, 4096, 4097, 131071, 499999];
+            let plan = CompressedBitsetPlan::new(499999, 1400, 1400, 65536).unwrap();
+            let upper = plan.max_bytes();
+            let set = plan.build(offsets.into_iter()).unwrap();
+            assert_eq!(set.cardinality(), offsets.len());
+            assert!(set.allocated_bytes() <= upper);
+            let integer32 = dt == DataType::Int32;
+            let rf = if integer32 {
+                RuntimeFilter::from_exact_i32_bitset(
+                    "k",
+                    min as i32,
+                    (min + 499999) as i32,
+                    set,
+                    0.1,
+                )
+            } else {
+                RuntimeFilter::from_exact_i64_bitset("k", min, min + 499999, set, 0.1)
+            };
+            let predicates = [EarlyPredicate::Runtime(rf)];
+            let compiled = CompiledPreds::compile(&dt, &predicates).unwrap();
+            let mut bytes = Vec::new();
+            let probes = [
+                0u64, 2, 63, 64, 65, 127, 128, 129, 4094, 4095, 4096, 4097, 4100, 262144, 499998,
+                499999, 500000,
+            ];
+            for offset in probes {
+                let v = min + offset as i64;
+                if integer32 {
+                    bytes.extend_from_slice(&(v as i32).to_le_bytes());
+                } else {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let mut words = Vec::new();
+            eval_compiled_on_raw_dict(&compiled, &bytes, probes.len(), &mut words);
+            for (i, probe) in probes.iter().enumerate() {
+                assert_eq!(
+                    dict_word_is_set(&words, probes.len(), i as u32),
+                    offsets.contains(probe)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_membership_keeps_values_outside_a_partial_bitmap() {
+        let rf = RuntimeFilter::from_exact_i64_bitset("k", -4, 124, vec![1u64], 0.1);
+        assert!(!rf.is_exact());
+        let preds = [EarlyPredicate::Runtime(rf)];
+        let values = [-5i32, -4, -3, 59, 60, 124, 125];
+        for dt in [DataType::Int32, DataType::Int64] {
+            let compiled = CompiledPreds::compile(&dt, &preds).unwrap();
+            let mut bytes = Vec::new();
+            for v in values {
+                if dt == DataType::Int32 {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                } else {
+                    bytes.extend_from_slice(&i64::from(v).to_le_bytes());
+                }
+            }
+            let mut words = Vec::new();
+            eval_compiled_on_raw_dict(&compiled, &bytes, values.len(), &mut words);
+            let matches = (0..values.len())
+                .filter(|&i| dict_word_is_set(&words, values.len(), i as u32))
+                .map(|i| values[i])
+                .collect::<Vec<_>>();
+            assert_eq!(matches, [-4, 60, 124]);
+        }
+    }
+
+    #[test]
+    fn hybrid_dictionary_decoders_return_errors_for_invalid_runs_and_ids() {
+        let mut invalid_id = Vec::new();
+        encode_bitpacked_run(&[0, 0, 1], 1, &mut invalid_id);
+
+        let mut oversized_run = Vec::new();
+        encode_varint(u64::MAX, &mut oversized_run);
+
+        let mut invalid_header = [0x80; 10];
+        invalid_header[9] = 0x02;
+        for data in [&invalid_id[..], &oversized_run, &invalid_header, &[3], &[]] {
+            let mut output = Vec::new();
+            assert!(decode_dict_ids(data, 1, 3, 1, &mut output).is_err());
+            assert!(visit_rle_sparse(data, 1, 3, 0, 0, &[2], 1, |_, _| {}).is_err());
+            let mut rows = Vec::new();
+            assert!(filter_rle_dict_dense(data, 1, 3, 0, 3, 0, &[1], 1, &mut rows, None).is_err());
+            let mut sink = BufferedSink::<i32>::with_capacity(3);
+            assert!(gather_rle_raw_dict_dense(data, 1, 3, 0, 3, &[0; 4], &mut sink).is_err());
+        }
+
+        // A width-zero stream represents repeated ID zero, which still has to exist.
+        assert!(decode_dict_ids(&[], 0, 3, 0, &mut Vec::new()).is_err());
+    }
+
+    fn plain_v1_page(value: i32, crc: Option<u32>) -> Vec<u8> {
+        let mut page = vec![0x15, 0, 0x15, 8, 0x15, 8];
+        if let Some(crc) = crc {
+            page.push(0x15);
+            let crc = crc as i32;
+            encode_varint(((crc as u32) << 1 ^ (crc >> 31) as u32) as u64, &mut page);
+            page.push(0x1c);
+        } else {
+            page.push(0x2c);
+        }
+        page.extend_from_slice(&[0x15, 2, 0x15, 0, 0x15, 6, 0x15, 6, 0, 0]);
+        page.extend_from_slice(&value.to_le_bytes());
+        page
+    }
+
+    #[test]
+    fn fast_page_scanner_checks_header_and_preserves_checksum_fallback() {
+        use parquet::column::page::PageReader;
+        use parquet::file::serialized_reader::SerializedPageReader;
+        use parquet::schema::parser::parse_message_type;
+        use parquet::schema::types::SchemaDescriptor;
+
+        let plain = plain_v1_page(42, None);
+        let mut scanner = FastPageScanner::new(&plain);
+        let page = scanner.next_page().unwrap().unwrap();
+        assert!(matches!(
+            page.kind,
+            RawPageKind::DataV1 { num_values: 1, .. }
+        ));
+        assert_eq!(page.compressed, &42i32.to_le_bytes());
+        assert!(scanner.next_page().unwrap().is_none());
+        let mut scanner = FastPageScanner::new(&plain[..plain.len() - 1]);
+        assert!(matches!(
+            scanner.next_page(),
+            Err(FastPageError::Invalid(_))
+        ));
+
+        let descriptor = SchemaDescriptor::new(Arc::new(
+            parse_message_type("message r { REQUIRED INT32 datum; }").unwrap(),
+        ));
+        for (value, valid) in [(42, true), (43, false)] {
+            // CRC32 of the ordinary four-byte little-endian integer 42.
+            let bytes = plain_v1_page(value, Some(0xeecb_9046));
+            assert!(matches!(
+                FastPageScanner::new(&bytes).next_page(),
+                Err(FastPageError::Fallback)
+            ));
+            let meta = ColumnChunkMetaData::builder(descriptor.column(0))
+                .set_num_values(1)
+                .set_total_compressed_size(bytes.len() as i64)
+                .build()
+                .unwrap();
+            let mut reader =
+                SerializedPageReader::new(Arc::new(bytes::Bytes::from(bytes)), &meta, 1, None)
+                    .unwrap();
+            assert_eq!(reader.get_next_page().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn compact_values_check_widths_and_boolean_map_lengths() {
+        let mut i32_bytes = Vec::new();
+        encode_varint(u64::from(u32::MAX) + 1, &mut i32_bytes);
+        assert!(matches!(
+            read_thrift_i32(&i32_bytes, &mut 0),
+            Err(FastPageError::Invalid(_))
+        ));
+        let mut id_bytes = vec![5];
+        encode_varint(u64::from(u16::MAX) + 1, &mut id_bytes);
+        assert!(matches!(
+            read_thrift_field_header(&id_bytes, &mut 0, 0),
+            Err(FastPageError::Invalid(_))
+        ));
+
+        let bool_map = [2, 0x11, 1, 2, 2, 1];
+        let mut pos = 0;
+        skip_thrift_value(&bool_map, &mut pos, 11, 0).unwrap();
+        assert_eq!(pos, bool_map.len());
+        assert!(skip_thrift_value(&bool_map[..5], &mut 0, 11, 0).is_err());
+    }
+
+    #[test]
+    fn snappy_checks_declared_size_before_growing_scratch() {
+        assert!(read_snappy_len(&[0x80, 0x80, 0x80, 0x80, 0x10]).is_err());
+        assert!(read_snappy_len(&[0xff, 0xff, 0xff, 0xff, 0x0f]).is_ok());
+        let mut scratch = Vec::new();
+        let page = [0x80, 0x80, 0x04]; // 65,536 declared bytes with no tokens.
+        assert!(
+            decompress_raw_page(Compression::SNAPPY, &page, 65_536, true, 0, &mut scratch).is_err()
+        );
+        assert_eq!(scratch.capacity(), 0);
+        assert!(
+            decompress_raw_page(Compression::SNAPPY, &[0, 0], 0, true, 0, &mut scratch).is_err()
+        );
+        assert!(decompress_raw_page(Compression::SNAPPY, &[0], 0, true, 0, &mut scratch).is_ok());
+    }
+
+    #[test]
+    fn snappy_decompressor_handles_literals_rle_overlaps_and_errors() {
+        // Hand-craft a raw Snappy stream exercising:
+        // 1. short literal (<= 16B)
+        // 2. medium literal (17..=60B)
+        // 3. copy-1 with offset=1 (RLE fill)
+        // 4. copy-1 with overlapping offset=3 < len=11
+        // 5. copy-1 with offset=8, len=11 (overlapping 8-byte fast path)
+        // 6. copy-2 with offset >= 16, len=25 (multi-16B fast path)
+        // 7. copy-4 with offset >= 16, len=4
+        // 8. long literal (> 60B, 1-byte extra length)
+        let mut expected = Vec::new();
+        let mut stream = Vec::new();
+
+        // Reserve space for length varint later; encode tokens into `tokens`
+        let mut tokens = Vec::new();
+
+        // 1. short literal: 5 bytes "ABCDE"
+        let lit1 = b"ABCDE";
+        tokens.push(((lit1.len() - 1) as u8) << 2);
+        tokens.extend_from_slice(lit1);
+        expected.extend_from_slice(lit1);
+
+        // 2. medium literal: 37 bytes
+        let lit2: Vec<u8> = (0..37u8).map(|i| b'a' + (i % 26)).collect();
+        tokens.push(((lit2.len() - 1) as u8) << 2);
+        tokens.extend_from_slice(&lit2);
+        expected.extend_from_slice(&lit2);
+
+        // 3. copy-1 offset=1, len=10 (RLE repeat of last byte)
+        tokens.push(1 | (((10 - 4) as u8) << 2));
+        tokens.push(1);
+        let last_b = *expected.last().unwrap();
+        expected.extend(std::iter::repeat_n(last_b, 10));
+
+        // 4. copy-1 offset=3, len=11 (overlapping 3-byte pattern)
+        tokens.push(1 | (((11 - 4) as u8) << 2));
+        tokens.push(3);
+        for _ in 0..11 {
+            let b = expected[expected.len() - 3];
+            expected.push(b);
+        }
+
+        // 5. copy-1 offset=8, len=11 (8-byte overlapping fast path)
+        tokens.push(1 | (((11 - 4) as u8) << 2));
+        tokens.push(8);
+        for _ in 0..11 {
+            let b = expected[expected.len() - 8];
+            expected.push(b);
+        }
+
+        // 6. copy-2 offset=32, len=25 (offset >= 16, len > 16)
+        tokens.push(2 | (((25 - 1) as u8) << 2));
+        tokens.extend_from_slice(&32u16.to_le_bytes());
+        for _ in 0..25 {
+            let b = expected[expected.len() - 32];
+            expected.push(b);
+        }
+
+        // 7. copy-4 offset=48, len=9
+        tokens.push(3 | (((9 - 1) as u8) << 2));
+        tokens.extend_from_slice(&48u32.to_le_bytes());
+        for _ in 0..9 {
+            let b = expected[expected.len() - 48];
+            expected.push(b);
+        }
+
+        // 8. long literal: 120 bytes (len_code = 60 -> 1 extra byte)
+        let lit3: Vec<u8> = (0..120u8).map(|i| i.wrapping_mul(37)).collect();
+        tokens.push(60u8 << 2);
+        tokens.push((lit3.len() - 1) as u8);
+        tokens.extend_from_slice(&lit3);
+        expected.extend_from_slice(&lit3);
+
+        // Final short tail copy-1 (exercises tail loop!)
+        tokens.push(1 | (((5 - 4) as u8) << 2));
+        tokens.push(16);
+        for _ in 0..5 {
+            let b = expected[expected.len() - 16];
+            expected.push(b);
+        }
+
+        encode_varint(expected.len() as u64, &mut stream);
+        stream.extend_from_slice(&tokens);
+
+        let mut dst = vec![0xAAu8; expected.len()];
+        snappy_decompress_into(&stream, &mut dst, expected.len()).unwrap();
+        assert_eq!(&dst[..expected.len()], expected.as_slice());
+
+        // Verify error handling for mismatched length, OOB offset, and truncated input
+        assert!(snappy_decompress_into(&stream, &mut dst, expected.len() - 1).is_err());
+        assert!(snappy_decompress_into(&[], &mut dst, 0).is_err());
+        let bad_offset = [4u8, 0, b'x', 1, 5]; // offset 5 > out_pos 1
+        let mut small = vec![0u8; 4];
+        assert!(snappy_decompress_into(&bad_offset, &mut small, 4).is_err());
+    }
+}

@@ -1,0 +1,719 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::str::FromStr;
+
+use clap::CommandFactory;
+use clap::Parser;
+
+use crate::cli::Cli;
+use crate::cli::Command;
+use crate::cli::OutputFormat;
+use crate::cli::ProvisionerKind;
+use crate::config::ByteSize;
+use crate::config::ServerConfigFile;
+
+#[test]
+fn container_memory_envelope_reserves_process_headroom() {
+    use crate::platform::derive_memory_envelope;
+    let limit = 4_294_967_296usize;
+    let (query, inbox) = derive_memory_envelope(limit);
+    assert_eq!(query, limit / 2);
+    assert_eq!(inbox, 644_245_094);
+    assert!(limit - query - inbox >= inbox);
+}
+#[test]
+fn automatic_query_limits_share_memory_across_server_slots() {
+    let host = brisk_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(512 << 20))
+        .build();
+    let _host = host.enter();
+    let resolve = crate::platform::resolve_memory_limit_bytes;
+    assert_eq!(resolve(None, None, 1).unwrap(), Some(256 << 20));
+    assert_eq!(resolve(None, None, 4).unwrap(), Some(64 << 20));
+    assert_eq!(
+        resolve(Some("96MiB".parse().unwrap()), None, 4).unwrap(),
+        Some(96 << 20)
+    );
+}
+
+#[test]
+fn clap_command_tree_is_valid_and_strictly_three_subcommands() {
+    assert!(super::cli::parse_cli_from(["brisk", "mcp"]).is_err());
+    for kind in ["ecs", "k8s"] {
+        assert!(super::cli::parse_cli_from(["brisk", "serve", "--provisioner", kind]).is_err());
+    }
+    let cmd = Cli::command();
+    cmd.clone().debug_assert();
+    let names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
+    assert_eq!(names, vec!["sql", "serve", "worker"]);
+}
+
+#[test]
+fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
+    for (subcommand, advanced) in [
+        (
+            "sql",
+            vec![
+                "--cache-dir",
+                "scratch",
+                "--cache-disk",
+                "1GiB",
+                "--cache-memory",
+                "1MiB",
+            ],
+        ),
+        (
+            "serve",
+            vec![
+                "--auto-compact",
+                "--scale-out-threshold",
+                "1MiB",
+                "--shuffle-mode",
+                "auto",
+                "--shuffle-uri",
+                "s3://example/tmp",
+                "--drain-timeout-secs",
+                "3",
+                "--idle-exit-secs",
+                "5",
+            ],
+        ),
+        (
+            "worker",
+            vec!["--drain-timeout-secs", "2", "--idle-exit-secs", "3"],
+        ),
+    ] {
+        let help = super::cli::parse_cli_from(["brisk", subcommand, "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(help.contains("Network & Auth") && help.contains("Execution & Output"));
+        for flag in advanced.iter().filter(|s| s.starts_with("--")) {
+            assert_eq!(
+                help.contains(flag),
+                *flag != "--auto-compact",
+                "{subcommand} {flag}"
+            );
+        }
+        super::cli::parse_cli_from(["brisk", subcommand].into_iter().chain(advanced)).unwrap();
+    }
+}
+
+#[test]
+fn all_subcommands_accept_both_version_flags() {
+    assert_eq!(
+        super::cli::parse_cli_from(["brisk", "help"])
+            .unwrap_err()
+            .exit_code(),
+        0
+    );
+    for command in Cli::command().get_subcommands() {
+        for flag in ["-V", "--version"] {
+            let error = match super::cli::parse_cli_from(["brisk", command.get_name(), flag]) {
+                Err(error) => error,
+                Ok(_) => panic!("{flag} should display the version and exit"),
+            };
+            assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(error.exit_code(), 0);
+            assert!(error.to_string().contains(env!("CARGO_PKG_VERSION")));
+        }
+    }
+}
+
+#[test]
+fn empty_tables_hint_is_interactive_and_scoped_to_the_default_session() {
+    let control = brisk_control::ControlPlane::new(Default::default());
+    let mut result =
+        crate::output::QueryOutput::from(control.execute_sql("SHOW TABLES", None).unwrap());
+    assert_eq!(result.total_rows, 0);
+    for (terminal, pattern, expected) in [
+        (true, Some(""), true),
+        (false, Some(""), false),
+        (true, Some("missing"), false),
+        (true, None, false),
+    ] {
+        let mut mode = crate::output::RenderOptions::new(OutputFormat::Table);
+        mode.terminal = terminal;
+        mode.table_pattern = pattern.map(str::to_owned);
+        let mut err = Vec::new();
+        crate::output::render_sql_output(&result, &mode, false, false, &mut Vec::new(), &mut err)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(err).unwrap().contains("Hint: no tables"),
+            expected
+        );
+    }
+    result = crate::output::QueryOutput::from(
+        control
+            .execute_sql("SHOW TABLES FROM sample.tpch", None)
+            .unwrap(),
+    );
+    let mut mode = crate::output::RenderOptions::new(OutputFormat::Table);
+    mode.terminal = true;
+    mode.table_pattern = Some(String::new());
+    let mut err = Vec::new();
+    crate::output::render_sql_output(&result, &mode, false, false, &mut Vec::new(), &mut err)
+        .unwrap();
+    assert!(err.is_empty());
+}
+
+#[test]
+fn sql_output_keeps_csv_data_separate_from_diagnostics() {
+    let dir = std::env::temp_dir().join(brisk_io::new_run_id());
+    std::fs::create_dir(&dir).unwrap();
+    let control = brisk_control::ControlPlane::new(brisk_control::ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    let path = dir.join("rows.csv");
+    let copy = control
+        .execute_sql(
+            &format!("COPY (SELECT 1 AS n) TO '{}' (FORMAT CSV)", path.display()),
+            None,
+        )
+        .unwrap();
+    let copy = crate::output::QueryOutput::from(copy);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    for (format, diagnostic) in [
+        (OutputFormat::Box, false),
+        (OutputFormat::Table, false),
+        (OutputFormat::Markdown, false),
+        (OutputFormat::Jsonl, false),
+        (OutputFormat::Csv, true),
+        (OutputFormat::Tsv, true),
+        (OutputFormat::Json, true),
+        (OutputFormat::Line, true),
+    ] {
+        for profile in [false, true] {
+            out.clear();
+            err.clear();
+            crate::output::render_sql_output(
+                &copy,
+                &crate::output::RenderOptions::new(format),
+                false,
+                profile,
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+            assert!(!out.is_empty() && !String::from_utf8_lossy(&out).contains("ETL Sink Commit"));
+            assert_eq!(
+                String::from_utf8_lossy(&err)
+                    .matches("ETL Sink Commit")
+                    .count(),
+                usize::from(diagnostic || profile),
+                "{format:?} profile={profile}"
+            );
+            if format == OutputFormat::Json {
+                assert!(
+                    serde_json::from_slice::<serde_json::Value>(&out).unwrap()["sink_summary"]
+                        .is_object()
+                );
+            }
+        }
+    }
+    assert!(path.is_file());
+
+    let query = control.execute_sql("SELECT 1 AS n", None).unwrap();
+    let query = crate::output::QueryOutput::from(query);
+    out.clear();
+    err.clear();
+    crate::output::render_sql_output(
+        &query,
+        &crate::output::RenderOptions::new(OutputFormat::Csv),
+        true,
+        true,
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(out, b"n\n1\n");
+    let diagnostics = String::from_utf8(err).unwrap();
+    assert!(diagnostics.contains("Logical Plan"));
+    assert!(diagnostics.contains("White-Box Profile"));
+
+    let explain = control.execute_sql("EXPLAIN SELECT 1 AS n", None).unwrap();
+    let explain = crate::output::QueryOutput::from(explain);
+    out.clear();
+    err = Vec::new();
+    crate::output::render_sql_output(
+        &explain,
+        &crate::output::RenderOptions::new(OutputFormat::Csv),
+        false,
+        false,
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap().trim_end(),
+        explain.explain_text.unwrap().trim_end()
+    );
+    assert!(err.is_empty());
+
+    use std::io::Write as _;
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct SharedOut(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedOut {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut buffered_out = std::io::BufWriter::with_capacity(64 * 1024, SharedOut(log.clone()));
+    let mut shared_err = SharedOut(log.clone());
+    crate::output::render_sql_output(
+        &query,
+        &crate::output::RenderOptions::new(OutputFormat::Csv),
+        false,
+        true,
+        &mut buffered_out,
+        &mut shared_err,
+    )
+    .unwrap();
+    buffered_out.flush().unwrap();
+    let combined = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    let data_pos = combined.find("n\n1\n").unwrap();
+    let profile_pos = combined.find("White-Box Profile").unwrap();
+    assert!(data_pos < profile_pos, "{combined}");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rejects_removed_subcommands_and_legacy_flags() {
+    let invalid_invocations: &[&[&str]] = &[
+        // Removed top-level subcommands
+        &["brisk", "up"],
+        &["brisk", "login", "http://127.0.0.1:8080"],
+        &["brisk", "catalog", "ls"],
+        &["brisk", "submit", "-c", "SELECT 1"],
+        // Removed legacy flags
+        &["brisk", "serve", "--scale-out-mb", "64"],
+        &["brisk", "serve", "--scale-out-threshold-bytes", "65536"],
+        &["brisk", "serve", "--cold-scale-out-threshold-mb", "1024"],
+        &["brisk", "serve", "--auth-token", "secret"],
+        &["brisk", "serve", "--auth-token-env", "TOK"],
+        &["brisk", "serve", "--server-config", "srv.toml"],
+        &["brisk", "serve", "--memory-limit-mb", "256"],
+        &["brisk", "serve", "--cache-disk-bytes", "1024"],
+        &["brisk", "serve", "--result-cache-bytes", "1024"],
+        &["brisk", "serve", "--max-inline-result-bytes", "8192"],
+        &["brisk", "serve", "--default-max-scan-bytes", "8192"],
+        &[
+            "brisk",
+            "worker",
+            "--reverse",
+            "--join",
+            "http://127.0.0.1:8080",
+        ],
+        &["brisk", "worker", "--bind", "127.0.0.1:0"],
+        &["brisk", "worker", "--token-env", "TOK"],
+        &["brisk", "worker", "--worker-memory-limit-mb", "512"],
+        &["brisk", "worker", "--memory-limit-mb", "512"],
+        &["brisk", "worker", "--server-config", "w.toml"],
+        &["brisk", "worker", "--result-cache", "1MiB"],
+        &["brisk", "compact", "--coordinator", "http://127.0.0.1:8080"],
+        &["brisk", "compact", "--token-env", "TOK"],
+        &["brisk", "compact", "--format", "csv", "/tmp/tbl"],
+        &["brisk", "context", "remove", "work"],
+        &[
+            "brisk",
+            "jobs",
+            "submit",
+            "-c",
+            "SELECT 1",
+            "--max-scan-bytes",
+            "1024",
+        ],
+        &["brisk", "jobs", "inspect", "1", "--format", "json"],
+        &["brisk", "jobs", "ls", "--cursor", "0"],
+        &["brisk", "sql", "--memory-limit-mb", "256", "-c", "SELECT 1"],
+        &["brisk", "sql", "--bogus-flag"],
+    ];
+    for argv in invalid_invocations {
+        assert!(
+            Cli::try_parse_from(*argv).is_err(),
+            "expected clap to reject {argv:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_conflicting_flags() {
+    assert!(
+        Cli::try_parse_from(["brisk", "serve", "--token", "a", "--token-file", "/tmp/tok",])
+            .is_err()
+    );
+    assert!(Cli::try_parse_from([
+        "brisk",
+        "worker",
+        "--connect",
+        "127.0.0.1:9001",
+        "--direct-bind",
+        "127.0.0.1:0",
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from(["brisk", "jobs", "submit", "q.sql", "-c", "SELECT 1",]).is_err());
+    assert!(Cli::try_parse_from([
+        "brisk",
+        "context",
+        "login",
+        "http://127.0.0.1:8080",
+        "--token",
+        "a",
+        "--token-file",
+        "/tmp/tok",
+    ])
+    .is_err());
+}
+
+#[test]
+fn byte_size_parses_si_iec_raw_and_rejects_invalid() {
+    assert_eq!(ByteSize::from_str("0").unwrap(), ByteSize(0));
+    assert_eq!(ByteSize::from_str("1024").unwrap(), ByteSize(1024));
+    assert_eq!(ByteSize::from_str("1024B").unwrap(), ByteSize(1024));
+    assert_eq!(ByteSize::from_str("512K").unwrap(), ByteSize(512_000));
+    assert_eq!(ByteSize::from_str("512KB").unwrap(), ByteSize(512_000));
+    assert_eq!(ByteSize::from_str("512KiB").unwrap(), ByteSize(512 << 10));
+    assert_eq!(ByteSize::from_str("64MB").unwrap(), ByteSize(64_000_000));
+    assert_eq!(ByteSize::from_str("64MiB").unwrap(), ByteSize(64 << 20));
+    assert_eq!(ByteSize::from_str("2gib").unwrap(), ByteSize(2 << 30));
+    assert_eq!(ByteSize::from_str("1GB").unwrap(), ByteSize(1_000_000_000));
+    assert_eq!(ByteSize::from_str("1TiB").unwrap(), ByteSize(1 << 40));
+    assert_eq!(
+        ByteSize::from_str(" 256 MiB ").unwrap(),
+        ByteSize(256 << 20)
+    );
+    assert_eq!(ByteSize(256 << 20).to_string(), "256MiB");
+    assert_eq!(ByteSize(0).to_string(), "0B");
+
+    for bad in [
+        "",
+        "-1",
+        "-64MiB",
+        "MiB",
+        "12XB",
+        "99999999999999TiB",
+        "1.5GiB",
+    ] {
+        assert!(
+            ByteSize::from_str(bad).is_err(),
+            "expected ByteSize to reject '{bad}'"
+        );
+    }
+}
+
+#[test]
+fn allows_sql_comments_starting_with_double_hyphen_in_command_flag() {
+    let sql_cli = Cli::try_parse_from(["brisk", "sql", "-c", "-- hi\nSELECT 1"]).unwrap();
+    assert!(matches!(
+        sql_cli.command,
+        Command::Sql(s) if s.command.as_deref() == Some("-- hi\nSELECT 1")
+    ));
+}
+
+#[test]
+fn server_toml_denies_unknown_fields_and_respects_cli_env_toml_precedence() {
+    let dir = std::env::temp_dir().join(format!(
+        "brisk_cli_strict_toml_test_{}",
+        brisk_io::new_run_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Unknown key must fail startup immediately.
+    let bad_toml = dir.join("bad.toml");
+    std::fs::write(&bad_toml, "[server]\nunknown_key = 123\n").unwrap();
+    let err = ServerConfigFile::load_from_path(&bad_toml).unwrap_err();
+    assert!(
+        err.message.contains("unknown field"),
+        "expected deny_unknown_fields error, got: {}",
+        err.message
+    );
+
+    // Valid strict server TOML with human-readable ByteSize strings & raw integers.
+    let good_toml = dir.join("server.toml");
+    std::fs::write(
+        &good_toml,
+        r#"
+[server]
+http = "0.0.0.0:9080"
+default_max_scan = "2GiB"
+idle_exit_secs = 90
+
+[auth]
+token = "toml-secret"
+
+[execution]
+threads = 4
+memory_limit = "384MiB"
+
+[cache]
+cache_disk = "4GiB"
+cache_memory = 134217728
+
+
+[pool]
+provisioner = "manual"
+min_workers = 1
+max_workers = 8
+scale_out_threshold = "32MiB"
+"#,
+    )
+    .unwrap();
+
+    let file = ServerConfigFile::load_from_path(&good_toml).unwrap();
+    assert_eq!(file.execution.memory_limit, Some(ByteSize(384 << 20)));
+    assert_eq!(file.cache.cache_memory, Some(ByteSize(128 << 20)));
+    assert_eq!(file.pool.scale_out_threshold, Some(ByteSize(32 << 20)));
+
+    // Verify strict precedence: CLI > Env > TOML > Default.
+    let host = brisk_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(1_000_000_000))
+        .env("BRISK_SHUFFLE_INBOX_LIMIT", "1GiB")
+        .env("BRISK_HTTP_ADDR", "127.0.0.1:9090")
+        .env("BRISK_MEMORY_LIMIT", "512MiB")
+        .env("BRISK_IDLE_EXIT_SECS", "45")
+        .build();
+    let _context = host.enter();
+    let serve_cli = Cli::try_parse_from([
+        "brisk",
+        "serve",
+        "--http",
+        "127.0.0.1:9999",
+        "--scale-out-threshold",
+        "128MiB",
+    ])
+    .unwrap();
+    let Command::Serve(serve_args) = serve_cli.command else {
+        panic!("expected serve");
+    };
+    let resolved_serve = crate::serve::resolve_serve_config(&serve_args, &file).unwrap();
+    // CLI beats Env & TOML
+    assert_eq!(resolved_serve.http_addr, "127.0.0.1:9999");
+    assert_eq!(resolved_serve.pool.scale_out_threshold_bytes, 128 << 20);
+    // Env beats TOML
+    assert_eq!(resolved_serve.memory_limit_bytes, Some(512 << 20));
+    assert_eq!(resolved_serve.idle_exit_secs, Some(45));
+    // TOML beats Default
+    assert_eq!(resolved_serve.bearer.as_deref(), Some("toml-secret"));
+    assert_eq!(resolved_serve.common_threads, Some(4));
+    let cache =
+        crate::platform::resolve_cache_settings(&serve_args.cache, &file.cache, None).unwrap();
+    assert_eq!(cache.cache_memory_bytes, 128 << 20);
+    assert_eq!(cache.cache_l1_bytes, 16 << 20);
+    assert_eq!(resolved_serve.provisioner, ProvisionerKind::Manual);
+
+    let worker_cli =
+        Cli::try_parse_from(["brisk", "worker", "--join", "http://127.0.0.1:8080"]).unwrap();
+    let Command::Worker(worker_args) = worker_cli.command else {
+        panic!("expected worker");
+    };
+    let resolved_worker = crate::worker::resolve_worker_config(&worker_args, &file).unwrap();
+    assert_eq!(
+        resolved_worker.idle_exit,
+        Some(std::time::Duration::from_secs(45))
+    );
+    assert_eq!(resolved_worker.memory_limit_bytes, Some(512 << 20));
+    assert_eq!(resolved_worker.shuffle_inbox_limit_bytes, Some(150_000_000));
+    assert_eq!(resolved_worker.threads, 4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_sql_statements_respects_quotes_and_comments() {
+    let script = r#"
+        -- comment with ; semicolon
+        SELECT 'a;b''c;d' AS s;
+        /* block ; /* nested ; */ comment */
+        SELECT "col;name" FROM t;
+        SELECT 1
+    "#;
+    let parts = brisk_control::split_sql_statements(script);
+    assert_eq!(parts.len(), 3);
+    assert!(parts[0].contains("SELECT 'a;b''c;d' AS s"));
+    assert!(parts[1].contains(r#"SELECT "col;name" FROM t"#));
+    assert_eq!(parts[2], "SELECT 1");
+}
+
+#[test]
+fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
+    let mut file = ServerConfigFile::default();
+    file.auth.token_file = Some(std::path::PathBuf::from("/nonexistent/stale/brisk-token"));
+
+    // Baseline without higher-priority credentials still fails cleanly on the missing token file.
+    let host_empty = brisk_ir::GlobalContext::isolated().build();
+    let _g = host_empty.enter();
+    let Command::Serve(serve_bare) = Cli::try_parse_from(["brisk", "serve"]).unwrap().command
+    else {
+        panic!("expected serve");
+    };
+    assert!(crate::serve::resolve_serve_config(&serve_bare, &file).is_err());
+
+    let Command::Worker(worker_bare) =
+        Cli::try_parse_from(["brisk", "worker", "--join", "http://127.0.0.1:8080"])
+            .unwrap()
+            .command
+    else {
+        panic!("expected worker");
+    };
+    assert!(crate::worker::resolve_worker_token(&worker_bare, &file).is_err());
+    drop(_g);
+
+    // Explicit --token beats stale config token_file for both serve and worker.
+    let Command::Serve(serve_cli) =
+        Cli::try_parse_from(["brisk", "serve", "--token", "cli-secret"])
+            .unwrap()
+            .command
+    else {
+        panic!("expected serve");
+    };
+    let resolved = crate::serve::resolve_serve_config(&serve_cli, &file).unwrap();
+    assert_eq!(resolved.bearer.as_deref(), Some("cli-secret"));
+
+    let Command::Worker(worker_cli) = Cli::try_parse_from([
+        "brisk",
+        "worker",
+        "--join",
+        "http://127.0.0.1:8080",
+        "--token",
+        "cli-secret",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected worker");
+    };
+    assert_eq!(
+        crate::worker::resolve_worker_token(&worker_cli, &file)
+            .unwrap()
+            .as_deref(),
+        Some("cli-secret")
+    );
+
+    // BRISK_TOKEN env beats stale config token_file for both serve and worker.
+    let host_env = brisk_ir::GlobalContext::isolated()
+        .env("BRISK_TOKEN", "env-secret")
+        .build();
+    let _g_env = host_env.enter();
+    let resolved_env = crate::serve::resolve_serve_config(&serve_bare, &file).unwrap();
+    assert_eq!(resolved_env.bearer.as_deref(), Some("env-secret"));
+    assert_eq!(
+        crate::worker::resolve_worker_token(&worker_bare, &file)
+            .unwrap()
+            .as_deref(),
+        Some("env-secret")
+    );
+}
+
+#[test]
+fn retired_server_worker_and_cache_options_are_rejected() {
+    assert!(super::cli::parse_cli_from(["brisk", "--cache-l1", "1", "SELECT 1"]).is_err());
+    for (scope, section, key) in [
+        ("serve", "server", "pg"),
+        ("serve", "server", "reverse_worker_bind"),
+        ("serve", "cache", "result_cache"),
+        ("serve", "server", "auto_compact_interval_secs"),
+        ("serve", "cache", "cache_l1"),
+        ("serve", "cache", "cache_block"),
+        ("serve", "server", "max_inline_result"),
+        ("serve", "pool", "cold_scale_out_threshold"),
+        ("serve", "pool", "target_bytes_per_worker"),
+        ("serve", "pool", "slots_per_worker"),
+        ("serve", "pool", "provision_timeout_secs"),
+        ("serve", "pool", "provision_grace_secs"),
+        ("serve", "pool", "local_fallback_on_timeout"),
+        ("serve", "pool", "oom_retry_enabled"),
+        ("worker", "execution", "shuffle_inbox_limit"),
+    ] {
+        let flag = format!("--{}", key.replace('_', "-"));
+        let commands: &[&str] = if section == "cache" {
+            &["serve", "worker", "sql"]
+        } else {
+            std::slice::from_ref(&scope)
+        };
+        for cmd in commands {
+            let error = Cli::try_parse_from(["brisk", cmd, &flag, "1"]).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{cmd} {flag}"
+            );
+        }
+        let config = format!("[{section}]\n{key} = 1");
+        let error = toml::from_str::<ServerConfigFile>(&config).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field"),
+            "{section}.{key}: {error}"
+        );
+    }
+}
+
+#[test]
+fn token_flags_accept_leading_hyphen_values() {
+    let Command::Sql(sql_bare) = super::cli::parse_cli_from([
+        "brisk",
+        "--endpoint",
+        "http://127.0.0.1:8080",
+        "--token",
+        "-I_secret",
+        "SELECT 1",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected sql");
+    };
+    assert_eq!(sql_bare.token.as_deref(), Some("-I_secret"));
+    assert_eq!(sql_bare.sql.as_deref(), Some("SELECT 1"));
+
+    let Command::Sql(sql_cmd) =
+        super::cli::parse_cli_from(["brisk", "sql", "--token", "-I_secret", "SELECT 1"])
+            .unwrap()
+            .command
+    else {
+        panic!("expected sql");
+    };
+    assert_eq!(sql_cmd.token.as_deref(), Some("-I_secret"));
+    assert_eq!(sql_cmd.sql.as_deref(), Some("SELECT 1"));
+
+    let Command::Serve(serve_cmd) =
+        super::cli::parse_cli_from(["brisk", "serve", "--token", "-I_secret"])
+            .unwrap()
+            .command
+    else {
+        panic!("expected serve");
+    };
+    assert_eq!(serve_cmd.token.as_deref(), Some("-I_secret"));
+
+    let Command::Worker(worker_cmd) = super::cli::parse_cli_from([
+        "brisk",
+        "worker",
+        "--join",
+        "http://127.0.0.1:8080",
+        "--token",
+        "-I_secret",
+    ])
+    .unwrap()
+    .command
+    else {
+        panic!("expected worker");
+    };
+    assert_eq!(worker_cmd.token.as_deref(), Some("-I_secret"));
+}

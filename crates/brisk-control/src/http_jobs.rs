@@ -1,0 +1,369 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::io::Write;
+use std::time::Duration;
+
+use serde_json::json;
+use serde_json::Value;
+
+use super::HttpOut;
+use super::ParsedHttpRequest;
+use crate::jobs::format::Encoder;
+use crate::jobs::format::Format;
+use crate::jobs::PageError;
+use crate::ControlError;
+use crate::ControlPlane;
+use crate::JobRecord;
+use crate::JobRequest;
+use crate::JobState;
+
+fn error(code: u16, message: impl ToString) -> HttpOut {
+    let message = brisk_io::redact_uri_in_text(&message.to_string());
+    if code == 404 {
+        return HttpOut::json(404, &json!({"error": message}));
+    }
+    let error_code = match code {
+        400 => brisk_ir::ErrorCode::InvalidSql,
+        403 => brisk_ir::ErrorCode::AccessDenied,
+        409 => brisk_ir::ErrorCode::CasConflict,
+        410 => brisk_ir::ErrorCode::Expired,
+        _ => brisk_ir::ErrorCode::Internal,
+    };
+    HttpOut::json(
+        code,
+        &json!({"error":message, "error_code":error_code.as_str()}),
+    )
+}
+fn number(req: &ParsedHttpRequest, key: &str, default: usize) -> exn::Result<usize, ControlError> {
+    req.query
+        .get(key)
+        .map(|s| {
+            s.parse()
+                .map_err(|_| exn::Exn::new(ControlError::invalid_sql(format!("Invalid {key}"))))
+        })
+        .unwrap_or(Ok(default))
+}
+struct ChunkWriter(asyncband::mpsc::BoundedSender<crate::jobs::live::Packet>);
+impl Write for ChunkWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(64 * 1024);
+        if n > 0 {
+            tokio::runtime::Handle::current()
+                .block_on(
+                    self.0
+                        .send(Ok(crate::jobs::live::ResultChunk::Data(buf[..n].to_vec()))),
+                )
+                .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        }
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+struct Window {
+    offset: usize,
+    rows: usize,
+    index: usize,
+    count: usize,
+}
+fn stream_results(
+    data: crate::jobs::ResultData,
+    format: Format,
+    window: Window,
+    writer: ChunkWriter,
+) -> Result<(), PageError> {
+    let mut encoder = Encoder::new(
+        writer,
+        &data.schema,
+        format,
+        Some((window.index, window.count, window.rows)),
+    )?;
+    data.visit(window.offset, window.rows, |batch| encoder.push(&batch))?;
+    encoder.finish()
+}
+
+fn stream_error(job: &JobRecord) -> HttpOut {
+    let code = job
+        .error_code
+        .as_deref()
+        .and_then(brisk_ir::ErrorCode::from_str_name)
+        .unwrap_or(brisk_ir::ErrorCode::Internal);
+    HttpOut::error(&ControlError::new(
+        code,
+        job.error.as_deref().unwrap_or("Result stream failed"),
+    ))
+}
+
+async fn results(
+    req: &ParsedHttpRequest,
+    control: &ControlPlane,
+    mut record: JobRecord,
+) -> HttpOut {
+    if let Some(output) = control.jobs.live_output(record.job_id) {
+        let Some(format) =
+            Format::negotiate(req.headers.get("accept")).filter(|f| *f != Format::Json)
+        else {
+            return error(406, "Unsupported live result format");
+        };
+        if ["offset", "chunk", "limit"]
+            .iter()
+            .any(|k| req.query.contains_key(*k))
+        {
+            return error(400, "Live results require an unwindowed stream");
+        }
+        let wait = match number(req, "wait_ms", 1_000) {
+            Ok(n) => n.min(5_000),
+            Err(e) => return error(400, e),
+        };
+        output.wait(Duration::from_millis(wait as u64)).await;
+        use crate::jobs::live::Attachment;
+        match output.attach(format) {
+            Attachment::Attached(body, guard) => {
+                let mut response = HttpOut::empty(200);
+                response.stream = Some(body);
+                response.live = Some(guard);
+                response.content_type = format.media().into();
+                return response.with_header("Vary", "Accept");
+            }
+            Attachment::AlreadyAttached => return error(409, "Result stream already attached"),
+            Attachment::Pending | Attachment::Closed => {}
+        }
+    }
+    // The first record was used to authorize this request. The job may have
+    // failed or released its cursor between that read and our active lookup.
+    if record.result_uri.as_deref() == Some("stream://pending") && !record.state.terminal() {
+        let Some(current) = control.jobs.store.get(record.job_id) else {
+            return error(410, "Job expired");
+        };
+        if !current.state.terminal() {
+            return HttpOut::json(202, &control.jobs.live_record(current));
+        }
+        record = current;
+    }
+    if record.result_uri.as_deref() == Some("stream://pending") && record.state.terminal() {
+        return stream_error(&record);
+    }
+    if record.result_uri.as_deref() == Some("stream://consumed") {
+        return error(410, "Result stream already consumed");
+    }
+    if record.state != JobState::Succeeded {
+        return error(409, "Results are available after the job succeeds");
+    }
+    let Some(format) = Format::negotiate(req.headers.get("accept")) else {
+        return error(406, "Unsupported result format");
+    };
+    let chunk = match number(req, "chunk", 0) {
+        Ok(k) => k,
+        Err(e) => return error(400, e),
+    };
+    let count = record.total_rows.div_ceil(crate::jobs::CHUNK_ROWS);
+    if chunk >= count.max(1) {
+        return error(404, "Unknown result chunk");
+    }
+    if req.query.contains_key("chunk") && req.query.contains_key("offset") {
+        return error(400, "Specify either chunk or offset");
+    }
+    let offset = match number(req, "offset", chunk * crate::jobs::CHUNK_ROWS) {
+        Ok(offset) => offset.min(record.total_rows),
+        Err(e) => return error(400, e),
+    };
+    let max = if req.query.contains_key("chunk") {
+        crate::jobs::CHUNK_ROWS
+    } else {
+        record.total_rows
+    };
+    let limit = match number(req, "limit", max) {
+        Ok(n) => n.min(max),
+        Err(e) => return error(400, e),
+    };
+    let window = Window {
+        offset,
+        rows: limit.min(record.total_rows - offset),
+        index: offset / crate::jobs::CHUNK_ROWS,
+        count,
+    };
+    let manager = control.jobs.clone();
+    let source = match crate::spawn_blocking(move || manager.data(&record)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(PageError::Expired)) => return error(410, "Results expired"),
+        Ok(Err(e)) => return error(500, e),
+        Err(e) => return error(500, e),
+    };
+    let (send, recv) = asyncband::mpsc::bounded(2);
+    crate::spawn_blocking(move || {
+        if let Err(e) = stream_results(source, format, window, ChunkWriter(send.clone())) {
+            let _ = tokio::runtime::Handle::current()
+                .block_on(send.send(Err(std::io::Error::other(e))));
+        }
+    });
+    let mut response = HttpOut::empty(200);
+    response.content_type = format.media().into();
+    response.stream = Some(recv);
+    response.with_header("Vary", "Accept")
+}
+pub(super) async fn route(
+    req: &ParsedHttpRequest,
+    control: &ControlPlane,
+    tenant: brisk_ir::TenantTag,
+    explicit_tenant: Option<&str>,
+) -> HttpOut {
+    let path = req.path.strip_prefix("/api/v1/jobs").unwrap_or(&req.path);
+    if path == "/validate-workspace" && req.method == "POST" {
+        let Ok(dsl) = serde_json::from_slice::<String>(&req.body) else {
+            return error(400, "Expected workspace text");
+        };
+        return match crate::jobs::parse_remote_workspace(&dsl) {
+            Ok(spec) => HttpOut::json(
+                200,
+                &serde_json::json!({"declarations": spec.mounts.len() + spec.secrets.len()}),
+            ),
+            Err(e) => HttpOut::error(&e),
+        };
+    }
+    if path.is_empty() {
+        match req.method.as_str() {
+            "POST" => {
+                let mut q: JobRequest = match serde_json::from_slice(&req.body) {
+                    Ok(q) => q,
+                    Err(reason) => {
+                        let details = reason.to_string();
+                        if let Some(start) = details.find("Workspace line ") {
+                            return error(400, &details[start..]);
+                        }
+                        return error(400, "Invalid job request");
+                    }
+                };
+                q.timeout_ms = crate::http_server::request_timeout_ms(req, q.timeout_ms);
+                let wait = q
+                    .wait_ms
+                    .unwrap_or(if q.result_mode.as_deref() == Some("stream_arrow") {
+                        0
+                    } else {
+                        1_000
+                    })
+                    .min(5_000);
+                q.tenant = tenant.clone();
+                let ctrl = control.clone();
+                let mut j =
+                    match crate::spawn_blocking(move || ctrl.jobs.submit(ctrl.clone(), q)).await {
+                        Ok(Ok(j)) => j,
+                        Ok(Err(e)) if e.code == brisk_ir::ErrorCode::QuotaExceeded => {
+                            return HttpOut::error(&e).with_header("Retry-After", "1")
+                        }
+                        Ok(Err(e)) => return HttpOut::error(&e),
+                        Err(e) => return error(500, e),
+                    };
+                if wait > 0 {
+                    let Some(record) = control
+                        .jobs
+                        .wait(j.job_id, Duration::from_millis(wait))
+                        .await
+                    else {
+                        return error(410, "Job expired");
+                    };
+                    j = record;
+                }
+                HttpOut::json(
+                    if j.state.terminal() { 200 } else { 202 },
+                    &control.jobs.live_record(j),
+                )
+            }
+            "GET" => {
+                let state = match req
+                    .query
+                    .get("state")
+                    .map(|v| serde_json::from_value(Value::String(v.to_ascii_uppercase())))
+                    .transpose()
+                {
+                    Ok(s) => s,
+                    Err(_) => return error(400, "Invalid state"),
+                };
+                let limit = match number(req, "limit", 50) {
+                    Ok(n) => n.min(1000),
+                    Err(e) => return error(400, e),
+                };
+                let (jobs, total) = control.jobs.store.list_owner_page(
+                    state,
+                    limit,
+                    explicit_tenant,
+                    (!control.principal.scopes.contains("cluster:admin"))
+                        .then_some(control.principal.subject.as_str()),
+                );
+                let jobs: Vec<_> = jobs
+                    .into_iter()
+                    .map(|j| control.jobs.live_record(j))
+                    .collect();
+                HttpOut::json(
+                    200,
+                    &json!({"total_count":total,"returned_count":jobs.len(),"truncated":jobs.len()<total,"jobs":jobs}),
+                )
+            }
+            _ => error(405, "Unsupported method"),
+        }
+    } else {
+        let mut segments = path.trim_start_matches('/').split('/');
+        let Some(id) = segments.next().and_then(|s| s.parse::<u64>().ok()) else {
+            return error(404, "Unknown job");
+        };
+        let op = segments.next();
+        if segments.next().is_some() {
+            return error(404, "Unknown route");
+        }
+        let Some(j) = control.jobs.store.get(id).filter(|record| {
+            explicit_tenant.is_none_or(|tid| tid == record.tenant_id)
+                && (control.principal.scopes.contains("cluster:admin")
+                    || record.owner_subject == control.principal.subject)
+        }) else {
+            return error(404, "Unknown job");
+        };
+        match (req.method.as_str(), op) {
+            ("GET", None) => {
+                let wait = match number(req, "wait_ms", 0) {
+                    Ok(n) => n.min(5_000),
+                    Err(e) => return error(400, e),
+                };
+                if wait == 0 || j.state.terminal() {
+                    return HttpOut::json(200, &control.jobs.live_record(j));
+                }
+                match control
+                    .jobs
+                    .wait(id, Duration::from_millis(wait as u64))
+                    .await
+                {
+                    Some(record) => HttpOut::json(200, &control.jobs.live_record(record)),
+                    None => error(410, "Job expired"),
+                }
+            }
+            ("GET", Some("events")) => {
+                let live = control.jobs.live_record(j);
+                HttpOut::json(
+                    200,
+                    &json!({"job_id": live.job_id, "state": live.state, "progress": live.progress}),
+                )
+            }
+            ("DELETE", None) | ("POST", Some("cancel")) => {
+                let ctrl = control.clone();
+                match crate::spawn_blocking(move || ctrl.jobs.cancel_job(id)).await {
+                    Ok(Ok(j)) => HttpOut::json(200, &control.jobs.live_record(j)),
+                    Ok(Err(e)) => HttpOut::error(&e),
+                    Err(e) => error(500, format!("Cancel task failed: {e}")),
+                }
+            }
+            ("GET", Some("results")) => results(req, control, j).await,
+            _ => error(404, "Unknown job route"),
+        }
+    }
+}

@@ -1,0 +1,278 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use brisk_io::discover_parquet_files;
+
+use crate::catalog::Registration;
+use crate::catalog::TableRecord;
+use crate::ControlCatalog;
+use crate::ControlError;
+use crate::ControlPlane;
+
+impl ControlPlane {
+    pub(super) fn refresh_query_sources(&self, sql: &str) -> exn::Result<(), ControlError> {
+        let names = self.query_source_names(sql);
+        if names.is_empty() {
+            return Ok(());
+        }
+        // Stage new readers lock-free so concurrent read-only queries never serialize
+        // on an exclusive upgradable lock when no files or snapshots changed.
+        let staged =
+            ControlCatalog::from_session(self.catalog.read_session().registration_context());
+        let mut changed: Vec<(String, String, crate::catalog::TableRecord)> = Vec::new();
+        for n in names {
+            let Some(previous) = self.catalog.get_table(&n) else {
+                continue;
+            };
+            let fresh = staged.refresh_source(&previous)?;
+            let record = fresh.as_ref().unwrap_or(&previous);
+            let credentials = record.storage_credentials();
+            if !credentials.is_empty() {
+                credentials
+                    .lookup_location_now(&record.location)
+                    .map_err(ControlError::from_io)?;
+            }
+            if let Some(r) = fresh {
+                changed.push((
+                    previous.location.clone(),
+                    previous.fingerprint_revision(),
+                    r,
+                ));
+            }
+        }
+        if !changed.is_empty() {
+            let _write = self.catalog_update.write();
+            let mut to_import = Vec::new();
+            for (expected_loc, expected_rev, r) in changed {
+                let Some(current) = self.catalog.get_table(&r.name) else {
+                    continue;
+                };
+                if current.location == expected_loc
+                    && current.fingerprint_revision() == expected_rev
+                {
+                    to_import.push(r);
+                }
+            }
+            if !to_import.is_empty() {
+                self.catalog.install_refreshed_sources(&staged, &to_import);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) type FileStamp = (String, u64, u64);
+
+fn file_stamp(path: PathBuf) -> exn::Result<(String, u64, u64), ControlError> {
+    let (len, version) = brisk_io::caching::file_version(&path).map_err(ControlError::from_io)?;
+    Ok((path.to_string_lossy().into_owned(), len, version))
+}
+pub(crate) fn metadata_stamp(location: &Path) -> exn::Result<(String, u64, u64), ControlError> {
+    let path = if location.is_dir() {
+        brisk_io::iceberg::metadata::find_latest_metadata_file_with_version(
+            &location.join("metadata"),
+        )
+        .map_err(ControlError::from_io)?
+        .1
+    } else {
+        location.to_owned()
+    };
+    file_stamp(path)
+}
+pub(crate) fn metadata_stamp_location(
+    location: &str,
+    store: Option<&Arc<dyn brisk_io::ObjectStore>>,
+    credentials: &brisk_io::credentials::StorageCredentials,
+) -> exn::Result<Option<(String, u64, u64)>, ControlError> {
+    if brisk_io::is_remote_uri(location) {
+        let meta_key = if location.trim_end_matches('/').ends_with(".json") {
+            location.to_owned()
+        } else {
+            let od = brisk_io::OpenDalObjectStore::from_uri(location, credentials.clone())
+                .map_err(ControlError::from_io)?;
+            let Some((_, uri, _)) =
+                brisk_io::iceberg::metadata::find_latest_metadata_location_in_store(&od, location)
+                    .map_err(ControlError::from_io)?
+            else {
+                return Ok(None);
+            };
+            uri
+        };
+        let st = match store {
+            Some(s) => Arc::clone(s),
+            None => brisk_io::open_store_for_location(&meta_key, credentials.clone())
+                .map_err(ControlError::from_io)?,
+        };
+        let ver = brisk_io::block_on_io(st.version(&meta_key)).map_err(ControlError::from_io)?;
+        return Ok(ver.map(|(len, v)| (meta_key, len, v)));
+    }
+    let path = brisk_io::local_path_from_location(location).map_err(ControlError::from_io)?;
+    metadata_stamp(&path).map(Some)
+}
+pub(crate) fn parquet_paths(roots: &[PathBuf]) -> exn::Result<Vec<PathBuf>, ControlError> {
+    let mut files = Vec::new();
+    for path in roots {
+        if path.is_dir() {
+            files.extend(discover_parquet_files(path).map_err(ControlError::from_io)?)
+        } else {
+            files.push(path.clone())
+        }
+    }
+    Ok(files)
+}
+pub(crate) fn parquet_stamps(
+    paths: &[PathBuf],
+) -> exn::Result<Vec<(String, u64, u64)>, ControlError> {
+    let mut files = paths
+        .iter()
+        .cloned()
+        .map(file_stamp)
+        .collect::<Result<Vec<_>, _>>()?;
+    files.sort();
+    Ok(files)
+}
+pub(crate) fn parquet_location_stamps(
+    locations: &[String],
+    credentials: &brisk_io::credentials::StorageCredentials,
+) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
+    let mut out = Vec::with_capacity(locations.len());
+    let mut remote_store: Option<Arc<dyn brisk_io::ObjectStore>> = None;
+    for loc in locations {
+        if brisk_io::is_remote_uri(loc) {
+            let st = match &remote_store {
+                Some(s) => Arc::clone(s),
+                None => {
+                    let s = brisk_io::open_store_for_location(loc, credentials.clone())
+                        .map_err(ControlError::from_io)?;
+                    remote_store = Some(Arc::clone(&s));
+                    s
+                }
+            };
+            let Some((len, ver)) =
+                brisk_io::block_on_io(st.version(loc)).map_err(ControlError::from_io)?
+            else {
+                // Reopen unversioned objects on the next refresh.
+                return Ok(None);
+            };
+            out.push((loc.clone(), len, ver));
+        } else {
+            let path = brisk_io::local_path_from_location(loc).map_err(ControlError::from_io)?;
+            out.push(file_stamp(path)?);
+        }
+    }
+    out.sort();
+    Ok(Some(out))
+}
+
+impl ControlCatalog {
+    // Re-open a registered source when the backing files or catalog pointer move.
+    pub(crate) fn refresh_source(
+        &self,
+        r: &TableRecord,
+    ) -> exn::Result<Option<TableRecord>, ControlError> {
+        match &r.registration {
+            Registration::Other
+            | Registration::Brisk { .. }
+            | Registration::Text { .. }
+            | Registration::Custom { .. } => Ok(None),
+            Registration::Parquet {
+                roots,
+                files,
+                credentials,
+            } => {
+                if roots
+                    .iter()
+                    .any(|loc| brisk_io::is_remote_uri(loc) || brisk_io::contains_glob(loc))
+                {
+                    let expanded = brisk_io::expand_parquet_locations(roots, credentials)
+                        .map_err(ControlError::from_io)?;
+                    let current = parquet_location_stamps(&expanded, credentials)?;
+                    if current.is_some() && current == *files {
+                        return Ok(None);
+                    }
+                    return self
+                        .register_parquet_locations_with_options(
+                            r.name.clone(),
+                            roots.clone(),
+                            credentials.clone(),
+                            r.sink_options.clone(),
+                        )
+                        .map(Some);
+                }
+                let root_paths: Vec<PathBuf> = roots
+                    .iter()
+                    .map(|loc| brisk_io::local_path_from_location(loc))
+                    .collect::<exn::Result<Vec<_>, _>>()
+                    .map_err(ControlError::from_io)?;
+                let paths = parquet_paths(&root_paths)?;
+                let current = Some(parquet_stamps(&paths)?);
+                if current == *files {
+                    return Ok(None);
+                }
+                self.open_parquet(
+                    r.name.clone(),
+                    brisk_io::local_path_from_location(&r.location)
+                        .map_err(ControlError::from_io)?,
+                    paths,
+                    r.partition_by.clone(),
+                    root_paths,
+                    r.sink_options.clone(),
+                )
+                .map(Some)
+            }
+            Registration::Iceberg {
+                pinned,
+                metadata,
+                credentials,
+            } => {
+                let probe_store = if brisk_io::is_remote_uri(&r.location) {
+                    Some(
+                        brisk_io::open_store_for_location(&r.location, credentials.clone())
+                            .map_err(ControlError::from_io)?,
+                    )
+                } else {
+                    None
+                };
+                let current_stamp =
+                    metadata_stamp_location(&r.location, probe_store.as_ref(), credentials)?;
+                if current_stamp.is_some() && current_stamp == *metadata {
+                    return Ok(None);
+                }
+                if brisk_io::is_remote_uri(&r.location) {
+                    self.register_iceberg_location(
+                        &r.name,
+                        &r.location,
+                        *pinned,
+                        credentials.clone(),
+                    )
+                    .map(Some)
+                } else {
+                    let path = brisk_io::local_path_from_location(&r.location)
+                        .map_err(ControlError::from_io)?;
+                    self.register_iceberg_with_partitions(
+                        &r.name,
+                        &path,
+                        *pinned,
+                        r.partition_by.clone(),
+                    )
+                    .map(Some)
+                }
+            }
+        }
+    }
+}

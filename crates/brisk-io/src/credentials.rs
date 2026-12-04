@@ -1,0 +1,471 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use serde::Deserialize;
+
+use crate::error::IoError;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct StorageCredentials(Vec<(ScopedGrant, Option<i64>)>, crate::LocationPolicy);
+
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct CredentialProperties(HashMap<String, String>);
+impl fmt::Debug for CredentialProperties {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CredentialProperties([redacted])")
+    }
+}
+impl std::ops::Deref for CredentialProperties {
+    type Target = HashMap<String, String>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct ScopedGrant {
+    pub prefix: String,
+    pub config: CredentialProperties,
+}
+impl ScopedGrant {
+    pub(crate) fn endpoint_policy(&self) -> crate::HttpUrlPolicy {
+        if self.config.contains_key("brisk.block-loopback") {
+            crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback
+        } else {
+            crate::HttpUrlPolicy::default()
+        }
+    }
+}
+
+impl fmt::Debug for ScopedGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ScopedGrant([redacted])")
+    }
+}
+impl fmt::Debug for StorageCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageCredentials")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+fn expires(properties: &HashMap<String, String>) -> exn::Result<Option<i64>, IoError> {
+    properties
+        .get("expiration-time")
+        .or_else(|| properties.get("s3.session-token-expires-at-ms"))
+        .or_else(|| properties.get("gcs.oauth2.token-expires-at"))
+        .map(|s| {
+            s.parse::<i64>()
+                .ok()
+                .or_else(|| {
+                    chrono::DateTime::parse_from_rfc3339(s)
+                        .ok()
+                        .map(|d| d.timestamp_millis())
+                })
+                .ok_or_else(|| {
+                    exn::Exn::new(IoError::auth_required(
+                        "Invalid storage credential expiration",
+                    ))
+                })
+        })
+        .transpose()
+}
+
+fn is_retained_storage_key(key: &str) -> bool {
+    matches!(
+        key,
+        "s3.access-key-id"
+            | "s3.secret-access-key"
+            | "s3.session-token"
+            | "s3.region"
+            | "s3.endpoint"
+            | "s3.path-style-access"
+            | "s3.session-token-expires-at-ms"
+            | "client.region"
+            | "expiration-time"
+            | "brisk.block-loopback"
+    ) || key.starts_with("gcs.")
+        || key.starts_with("adls.")
+        || key.starts_with("azure.")
+}
+
+fn has_storage_config(config: &HashMap<String, String>) -> bool {
+    config.keys().any(|k| {
+        matches!(
+            k.as_str(),
+            "s3.access-key-id"
+                | "s3.secret-access-key"
+                | "s3.session-token"
+                | "s3.endpoint"
+                | "s3.region"
+                | "s3.path-style-access"
+                | "client.region"
+        ) || k.starts_with("gcs.")
+            || k.starts_with("adls.")
+            || k.starts_with("azure.")
+    })
+}
+
+fn normalize_scheme(location: &str) -> std::borrow::Cow<'_, str> {
+    for (scheme, aliases) in [
+        ("s3", &["s3://", "s3a://", "s3n://"][..]),
+        ("gs", &["gs://", "gcs://"][..]),
+        ("az", &["az://", "azblob://", "abfs://", "abfss://"][..]),
+    ] {
+        if let Some(rest) = aliases
+            .iter()
+            .find_map(|prefix| strip_prefix_ci(location, prefix))
+        {
+            return std::borrow::Cow::Owned(format!("{scheme}://{rest}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(location)
+}
+
+fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input
+        .get(..prefix.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Decodes a single `/`-separated path segment while rejecting percent-encoded path separators
+/// (`%2F`, `%5C`), NUL bytes (`%00`), invalid escapes, non-UTF-8 bytes, and traversal segments
+/// (`.` / `..`).
+pub(crate) fn decode_safe_uri_segment(seg: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(seg.len());
+    let mut bytes = seg.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hi = bytes.next().and_then(|c| (c as char).to_digit(16))?;
+            let lo = bytes.next().and_then(|c| (c as char).to_digit(16))?;
+            let decoded = (hi * 16 + lo) as u8;
+            if matches!(decoded, 0 | b'/' | b'\\') {
+                return None;
+            }
+            out.push(decoded);
+        } else {
+            out.push(b);
+        }
+    }
+    let s = String::from_utf8(out).ok()?;
+    if s == "." || s == ".." {
+        return None;
+    }
+    Some(s)
+}
+
+pub(crate) fn canonicalize_location_for_prefix(location: &str) -> Option<String> {
+    if location.contains(['?', '#', '\\', '\0']) {
+        return None;
+    }
+    let norm = normalize_scheme(location);
+    let (scheme_prefix, rest) = match norm.find("://") {
+        Some(idx) => (&norm[..idx + 3], &norm[idx + 3..]),
+        None => ("", norm.as_ref()),
+    };
+    let mut out = String::with_capacity(norm.len());
+    out.push_str(scheme_prefix);
+    let trimmed = rest.trim_end_matches('/');
+    for (i, seg) in trimmed.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        let decoded = decode_safe_uri_segment(seg)?;
+        out.push_str(&decoded);
+    }
+    Some(out)
+}
+
+pub(crate) fn grant_fingerprint(grant: &ScopedGrant) -> u64 {
+    let mut pairs: Vec<(&str, &str)> = grant
+        .config
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pairs.sort_unstable();
+    let mut h = blake3::Hasher::new();
+    h.update(grant.prefix.as_bytes());
+    for (k, v) in pairs {
+        h.update(&[0]);
+        h.update(k.as_bytes());
+        h.update(&[1]);
+        h.update(v.as_bytes());
+    }
+    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap())
+}
+
+pub(crate) fn current_epoch_ms() -> i64 {
+    brisk_ir::GlobalContext::current()
+        .now_system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Serde-free wire representation of a single scoped grant for coordinator-to-worker RPCs.
+pub use brisk_vector::WireGrantEntry;
+
+impl StorageCredentials {
+    pub fn from_catalog(
+        mut grants: Vec<ScopedGrant>,
+        prefix: String,
+        config: CredentialProperties,
+    ) -> exn::Result<Self, IoError> {
+        if has_storage_config(&config) {
+            grants.push(ScopedGrant { prefix, config });
+        }
+        let mut parsed = Vec::with_capacity(grants.len());
+        for mut grant in grants {
+            if grant.prefix.is_empty() {
+                return Err(exn::Exn::new(IoError::auth_required(
+                    "Missing storage credential scope",
+                )));
+            }
+            let exp = expires(&grant.config)?;
+            grant.config.0.retain(|k, _| is_retained_storage_key(k));
+            parsed.push((grant, exp));
+        }
+        parsed.sort_by_key(|(g, _)| std::cmp::Reverse(g.prefix.trim_end_matches('/').len()));
+        Ok(Self(parsed, Default::default()))
+    }
+
+    pub fn from_properties(
+        prefix: impl Into<String>,
+        properties: HashMap<String, String>,
+    ) -> exn::Result<Self, IoError> {
+        Self::from_catalog(Vec::new(), prefix.into(), CredentialProperties(properties))
+    }
+
+    /// Intersects catalog grants with the table root and the verified caller's lifetime.
+    pub(crate) fn for_delegated_table(
+        mut self,
+        root: &str,
+        expiry_ms: i64,
+    ) -> exn::Result<Self, IoError> {
+        let root = canonicalize_location_for_prefix(root)
+            .ok_or_else(|| IoError::auth_required("Invalid delegated table location"))?;
+        let within = |location: &str, prefix: &str| {
+            location == prefix
+                || location
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        };
+        self.0.retain_mut(|(grant, expires)| {
+            let Some(prefix) = canonicalize_location_for_prefix(&grant.prefix) else {
+                return false;
+            };
+            if within(&root, &prefix) {
+                grant.prefix.clone_from(&root);
+            } else if !within(&prefix, &root) {
+                return false;
+            }
+            let end = expires.unwrap_or(expiry_ms).min(expiry_ms);
+            *expires = Some(end);
+            grant
+                .config
+                .0
+                .insert("expiration-time".into(), end.to_string());
+            true
+        });
+        if self.is_empty() {
+            exn::bail!(IoError::auth_required(
+                "Catalog did not vend a credential for the requested table"
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Exports only the enclosing grant, narrowed to the requested shuffle namespace.
+    pub fn wire_entries_for_root(&self, root: &str) -> exn::Result<Vec<WireGrantEntry>, IoError> {
+        let Some((grant, expires)) = self.lookup_enclosing(root)? else {
+            return Ok(Vec::new());
+        };
+        let mut pairs: Vec<_> = grant
+            .config
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        pairs.sort();
+        Ok(vec![(
+            root.trim_end_matches('/').to_owned(),
+            pairs,
+            *expires,
+        )])
+    }
+
+    /// Exports grants in a deterministic serde-free form for the binary worker protocol.
+    pub fn to_wire_entries(&self) -> Vec<WireGrantEntry> {
+        self.0
+            .iter()
+            .map(|(grant, exp)| {
+                let mut pairs: Vec<(String, String)> = grant
+                    .config
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                pairs.sort();
+                (grant.prefix.clone(), pairs, *exp)
+            })
+            .collect()
+    }
+
+    /// Reconstructs scoped grants from binary worker wire entries, enforcing all key-retention
+    /// and scope validation invariants.
+    pub fn from_wire_entries(entries: Vec<WireGrantEntry>) -> exn::Result<Self, IoError> {
+        let mut parsed = Vec::with_capacity(entries.len());
+        for (prefix, pairs, exp) in entries {
+            if prefix.is_empty() {
+                return Err(exn::Exn::new(IoError::auth_required(
+                    "Missing storage credential scope",
+                )));
+            }
+            let mut config = HashMap::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                if is_retained_storage_key(&k) {
+                    config.insert(k, v);
+                }
+            }
+            let effective_exp = match exp {
+                Some(t) => Some(t),
+                None => expires(&config)?,
+            };
+            parsed.push((
+                ScopedGrant {
+                    prefix,
+                    config: CredentialProperties(config),
+                },
+                effective_exp,
+            ));
+        }
+        parsed.sort_by_key(|(g, _)| std::cmp::Reverse(g.prefix.trim_end_matches('/').len()));
+        Ok(Self(parsed, Default::default()))
+    }
+
+    pub fn with_location_policy(mut self, policy: crate::LocationPolicy) -> Self {
+        self.1 = policy;
+        self
+    }
+
+    /// Applies endpoint confinement to these grants, including on workers.
+    pub fn with_endpoint_policy(mut self, policy: crate::HttpUrlPolicy) -> Self {
+        self.1.http = policy;
+        if policy == crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback {
+            for (grant, _) in &mut self.0 {
+                grant
+                    .config
+                    .0
+                    .insert("brisk.block-loopback".into(), "true".into());
+            }
+        }
+        self
+    }
+
+    pub fn location_policy(&self) -> &crate::LocationPolicy {
+        &self.1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Resolves the most specific enclosing grant and its deterministic fingerprint in a single
+    /// timestamp check (`now_ms`).
+    pub fn resolve_location(&self, location: &str, now_ms: i64) -> Option<(&ScopedGrant, u64)> {
+        let norm_loc = canonicalize_location_for_prefix(location)?;
+        let (grant, exp) = self.0.iter().find(|(g, _)| {
+            let Some(prefix) = canonicalize_location_for_prefix(&g.prefix) else {
+                return false;
+            };
+            norm_loc == prefix
+                || norm_loc
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })?;
+        if exp.is_some_and(|t| t <= now_ms) {
+            return None;
+        }
+        Some((grant, grant_fingerprint(grant)))
+    }
+
+    /// Resolves the active grant for `location` using a single wall-clock timestamp check.
+    ///
+    /// - When `self.is_empty()` (no scoped credentials configured), returns `Ok(None)` for
+    ///   anonymous access.
+    /// - When `!self.is_empty()` (scoped/vended credentials configured), returns
+    ///   `Err(IoError::auth_required)` if `location` is outside every grant prefix or if the
+    ///   matching grant has expired, preventing confused-deputy fallback to host credentials.
+    pub fn lookup_location_now(
+        &self,
+        location: &str,
+    ) -> exn::Result<Option<(&ScopedGrant, u64)>, IoError> {
+        Ok(self
+            .lookup_enclosing(location)?
+            .map(|(grant, _)| (grant, grant_fingerprint(grant))))
+    }
+
+    pub(crate) fn lookup_enclosing(
+        &self,
+        location: &str,
+    ) -> exn::Result<Option<&(ScopedGrant, Option<i64>)>, IoError> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let now_ms = current_epoch_ms();
+        let Some(norm_loc) = canonicalize_location_for_prefix(location) else {
+            return Err(exn::Exn::new(IoError::auth_required(format!(
+                "Invalid or disallowed object location for scoped credentials: '{}'",
+                crate::redact_uri(location)
+            ))));
+        };
+        let Some(entry) = self.0.iter().find(|(g, _)| {
+            let Some(prefix) = canonicalize_location_for_prefix(&g.prefix) else {
+                return false;
+            };
+            norm_loc == prefix
+                || norm_loc
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) else {
+            return Err(exn::Exn::new(IoError::auth_required(format!(
+                "No scoped storage credential grant covers location '{}'",
+                crate::redact_uri(location)
+            ))));
+        };
+        if entry.1.is_some_and(|t| t <= now_ms) {
+            return Err(exn::Exn::new(IoError::auth_required(format!(
+                "Scoped storage credential grant for '{}' has expired",
+                crate::redact_uri(location)
+            ))));
+        }
+        Ok(Some(entry))
+    }
+
+    /// Choose the most specific enclosing grant and check its expiry at use time.
+    pub fn for_location(&self, location: &str, now_ms: i64) -> Option<&ScopedGrant> {
+        self.resolve_location(location, now_ms).map(|(g, _)| g)
+    }
+
+    /// Look up the active grant for `location` using the current wall clock.
+    pub fn for_location_now(&self, location: &str) -> Option<&ScopedGrant> {
+        self.for_location(location, current_epoch_ms())
+    }
+}

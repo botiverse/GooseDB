@@ -1,0 +1,247 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use brisk_ir::DataType;
+use brisk_ir::Expr;
+use brisk_ir::Field;
+use brisk_ir::ScalarValue;
+use brisk_ir::Schema;
+use brisk_ir::TableScanSpec;
+use brisk_vector::IoMorsel;
+use brisk_vector::MemoryTableSource;
+use brisk_vector::RowVector;
+use brisk_vector::ScanPlanStats;
+use brisk_vector::SinkRuntime;
+use brisk_vector::TableSource;
+use brisk_vector::Vector;
+use brisk_vector::WorkerStorageProvider;
+
+use super::worker::handle_worker_request;
+use super::Coordinator;
+use super::WorkerNode;
+use crate::config::ExecutionConfig;
+use crate::config::ExecutionMode;
+use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::start_listener;
+use crate::planner::PhysicalPlan;
+
+pub(super) struct PacedScan {
+    pub(super) expected_tenant: brisk_ir::TenantTag,
+    pub(super) source: MemoryTableSource,
+    pub(super) reads: AtomicUsize,
+    pub(super) started: mpsc::Sender<()>,
+}
+impl TableSource for PacedScan {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn encode_stage_source(
+        &self,
+        _filters: &[Expr],
+    ) -> exn::Result<Option<Vec<u8>>, brisk_vector::IoError> {
+        Ok(Some(Vec::new()))
+    }
+    fn name(&self) -> &str {
+        self.source.name()
+    }
+    fn schema(&self) -> &Schema {
+        self.source.schema()
+    }
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        self.source.estimated_size_bytes()
+    }
+    fn plan_morsels(
+        &self,
+        p: Option<&[usize]>,
+        f: &[Expr],
+        m: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), brisk_vector::IoError> {
+        self.source.plan_morsels(p, f, m)
+    }
+    fn read_morsel(
+        &self,
+        m: &IoMorsel,
+        b: usize,
+    ) -> exn::Result<Vec<RowVector>, brisk_vector::IoError> {
+        assert_eq!(brisk_ir::TenantTag::current(), self.expected_tenant);
+        if self.reads.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.started.send(()).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        self.source.read_morsel(m, b)
+    }
+}
+
+pub(super) struct PacedStorage(pub(super) Arc<PacedScan>);
+impl SinkRuntime for PacedStorage {
+    fn new_run_id(&self) -> String {
+        String::new()
+    }
+    fn staging_dir_for(&self, _target_path: &str, _run_id: &str) -> std::path::PathBuf {
+        std::path::PathBuf::new()
+    }
+    fn validate_run_id(&self, _run_id: &str) -> exn::Result<(), brisk_vector::IoError> {
+        Ok(())
+    }
+    fn cleanup_staging_dir(&self, _staging_dir: &std::path::Path) {}
+    fn open_driver_writer(
+        &self,
+        _spec: &brisk_ir::SinkSpec,
+        _input_schema: &Schema,
+        _staging_dir: &std::path::Path,
+        _worker_id: usize,
+        _driver_id: usize,
+    ) -> exn::Result<Box<dyn brisk_vector::SinkDriverWriter>, brisk_vector::IoError> {
+        exn::bail!(brisk_vector::IoError::internal("unsupported"))
+    }
+    fn commit_sink_local(
+        &self,
+        _spec: &brisk_ir::SinkSpec,
+        _input_schema: &Schema,
+        _staged_outcomes: &[Vec<u8>],
+    ) -> exn::Result<brisk_vector::SinkCommitInfo, brisk_vector::IoError> {
+        exn::bail!(brisk_vector::IoError::internal("unsupported"))
+    }
+    fn commit_sink_distributed(
+        &self,
+        _spec: &brisk_ir::SinkSpec,
+        _input_schema: &Schema,
+        _staging_dir: &std::path::Path,
+        _worker_outcomes: &[(usize, Vec<u8>)],
+    ) -> exn::Result<brisk_vector::SinkCommitInfo, brisk_vector::IoError> {
+        exn::bail!(brisk_vector::IoError::internal("unsupported"))
+    }
+    fn encode_worker_outcomes(
+        &self,
+        _staged_outcomes: &[Vec<u8>],
+    ) -> exn::Result<Vec<u8>, brisk_vector::IoError> {
+        exn::bail!(brisk_vector::IoError::internal("unsupported"))
+    }
+}
+impl WorkerStorageProvider for PacedStorage {
+    fn decode_stage_source(
+        &self,
+        _name: &str,
+        _schema: &Schema,
+        _payload: &[u8],
+        _credentials: Vec<brisk_vector::WireGrantEntry>,
+    ) -> exn::Result<Arc<dyn TableSource>, brisk_vector::IoError> {
+        Ok(Arc::clone(&self.0) as Arc<dyn TableSource>)
+    }
+    fn execute_compaction_task_json(
+        &self,
+        _task_json: &[u8],
+    ) -> exn::Result<Vec<u8>, brisk_vector::IoError> {
+        exn::bail!(brisk_vector::IoError::internal("unsupported"))
+    }
+}
+
+#[test]
+fn cancels_active_morsels_locally_and_broadcasts_to_each_tcp_worker() {
+    for mode in ["local", "in-process", "tcp"] {
+        let tcp = mode == "tcp";
+        let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(3)]).unwrap(),
+            )],
+        )
+        .unwrap();
+        let tenant = brisk_ir::TenantTag::new("stage-test", 375).unwrap();
+        let _tag = tenant.enter();
+        let (started, rx) = mpsc::channel();
+        let source = Arc::new(PacedScan {
+            expected_tenant: tenant,
+            source: MemoryTableSource::new("paced", schema.clone(), vec![batch; 256]),
+            reads: 0.into(),
+            started,
+        });
+        let catalog: HashMap<String, Arc<dyn TableSource>> =
+            HashMap::from([("paced".into(), source.clone() as Arc<dyn TableSource>)]);
+        let cfg = ExecutionConfig::default().with_num_drivers(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut wire = Vec::new();
+        let mut workers = Vec::new();
+        let mut addrs = Vec::new();
+        let mut counts = Vec::new();
+        if tcp {
+            for _ in 0..2 {
+                let worker = WorkerNode::start_with_storage(
+                    "127.0.0.1:0",
+                    cfg.clone(),
+                    Arc::new(PacedStorage(Arc::clone(&source))),
+                )
+                .unwrap();
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                addrs.push(listener.local_addr().unwrap().to_string());
+                let count = Arc::new(AtomicUsize::new(0));
+                counts.push(count.clone());
+                let state = worker.state.clone();
+                let shutdown = stop.clone();
+                wire.push(
+                    start_listener(listener, stop.clone(), false, move |msg| {
+                        if matches!(&msg, WireMessage::CancelJob { .. }) {
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
+                        handle_worker_request(msg, &state, &shutdown)
+                    })
+                    .unwrap(),
+                );
+                workers.push(worker);
+            }
+        }
+        let cfg = if tcp {
+            cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+                worker_addrs: addrs,
+            })
+        } else if mode == "in-process" {
+            cfg.with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 2 })
+        } else {
+            cfg
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel = flag.clone();
+        let signal = std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            cancel.store(true, Ordering::Release)
+        });
+        let result = Coordinator::default().execute_plan_cancellable(
+            &PhysicalPlan::Scan {
+                spec: TableScanSpec::new("paced", schema),
+            },
+            &cfg,
+            &catalog,
+            Some(flag),
+        );
+        signal.join().unwrap();
+        assert_eq!(result.unwrap_err().message, "Job cancelled");
+        assert!(source.reads.load(Ordering::Relaxed) < 256);
+        assert!(counts.iter().all(|c| c.load(Ordering::Acquire) > 0));
+        stop.store(true, Ordering::Release);
+        for h in wire {
+            h.thread().unpark();
+            h.join().unwrap();
+        }
+    }
+}

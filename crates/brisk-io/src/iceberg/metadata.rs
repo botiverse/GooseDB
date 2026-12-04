@@ -1,0 +1,1002 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::path::Component;
+use std::path::Path;
+use std::path::PathBuf;
+
+use brisk_ir::DataType;
+use brisk_ir::Field;
+use brisk_ir::ScalarValue;
+use brisk_ir::Schema;
+use brisk_ir::SinkOptions;
+use serde::Deserialize;
+use serde::Serialize;
+
+pub use crate::child_uri;
+use crate::error::IoError;
+use crate::opendal_store::percent_encode_uri_path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct IcebergField {
+    pub id: i32,
+    pub name: String,
+    pub required: bool,
+    #[serde(rename = "type")]
+    pub field_type: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_default: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_default: Option<serde_json::Value>,
+}
+
+impl IcebergField {
+    pub fn primitive_type(&self) -> Option<&str> {
+        self.field_type.as_str()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct IcebergSchema {
+    #[serde(rename = "type", default = "default_struct_type")]
+    pub schema_type: String,
+    pub schema_id: i32,
+    pub fields: Vec<IcebergField>,
+}
+
+fn default_struct_type() -> String {
+    "struct".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PartitionField {
+    pub source_id: i32,
+    pub field_id: i32,
+    pub name: String,
+    pub transform: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PartitionSpec {
+    pub spec_id: i32,
+    pub fields: Vec<PartitionField>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct IcebergSnapshot {
+    pub snapshot_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_snapshot_id: Option<i64>,
+    #[serde(default)]
+    pub sequence_number: i64,
+    pub timestamp_ms: i64,
+    pub manifest_list: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_id: Option<i32>,
+    #[serde(default)]
+    pub summary: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_row_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_rows: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct IcebergTableMetadata {
+    pub format_version: i32,
+    pub table_uuid: String,
+    pub location: String,
+    #[serde(default)]
+    pub last_sequence_number: i64,
+    pub last_updated_ms: i64,
+    pub last_column_id: i32,
+    pub current_schema_id: i32,
+    pub schemas: Vec<IcebergSchema>,
+    #[serde(default)]
+    pub default_spec_id: i32,
+    #[serde(default)]
+    pub partition_specs: Vec<PartitionSpec>,
+    #[serde(default)]
+    pub properties: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_snapshot_id: Option<i64>,
+    #[serde(default)]
+    pub snapshots: Vec<IcebergSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_row_id: Option<i64>,
+    /// Retain table-level metadata that this reader does not interpret.
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct MappedFieldEntry {
+    #[serde(default)]
+    fields: Vec<MappedFieldEntry>,
+    field_id: Option<i32>,
+    #[serde(default)]
+    names: Vec<String>,
+}
+
+pub(super) fn read_write_options(
+    properties: &HashMap<String, String>,
+) -> exn::Result<SinkOptions, IoError> {
+    fn number<T: std::str::FromStr>(value: &str, property: &str) -> exn::Result<T, IoError> {
+        value.parse().map_err(|_| {
+            IoError::data_corruption(format!("Invalid Iceberg property '{property}'")).into()
+        })
+    }
+    let mut options = SinkOptions::default();
+    for (property, value) in properties {
+        let Some(key) = property.strip_prefix("brisk.write.") else {
+            continue;
+        };
+        match key {
+            "profile" => {
+                options.profile = brisk_ir::ParquetEncoderProfile::from_str_name(value)
+                    .map_err(|e| IoError::data_corruption(e.to_string()))?
+            }
+            "compression" => options.compression = Some(value.clone()),
+            "target_row_group_bytes" => {
+                options.target_row_group_bytes = Some(number(value, property)?)
+            }
+            "target_column_chunk_bytes" => {
+                options.target_column_chunk_bytes = Some(number(value, property)?)
+            }
+            "max_file_size_bytes" => options.max_file_size_bytes = Some(number(value, property)?),
+            "row_group_rows" => options.row_group_rows = Some(number(value, property)?),
+            _ => {
+                if let Some(column) = key.strip_prefix("column.") {
+                    if let Some((name, kind @ ("encoding" | "compression"))) =
+                        column.rsplit_once('.')
+                    {
+                        if name.is_empty() {
+                            exn::bail!(IoError::data_corruption(format!(
+                                "Empty column name in Iceberg property '{property}'"
+                            )));
+                        }
+                        let column = options.column_options.entry(name.into()).or_default();
+                        if kind == "encoding" {
+                            column.encoding = Some(value.clone());
+                        } else {
+                            column.compression = Some(value.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(options)
+}
+
+impl IcebergTableMetadata {
+    pub(super) fn set_write_options(&mut self, options: &SinkOptions) {
+        self.properties
+            .retain(|key, _| !key.starts_with("brisk.write."));
+        let mut put = |key: &str, value: String| {
+            self.properties.insert(format!("brisk.write.{key}"), value);
+        };
+        put("profile", options.profile.as_str().into());
+        if let Some(value) = &options.compression {
+            put("compression", value.clone());
+        }
+        for (key, value) in [
+            ("target_row_group_bytes", options.target_row_group_bytes),
+            (
+                "target_column_chunk_bytes",
+                options.target_column_chunk_bytes,
+            ),
+            ("max_file_size_bytes", options.max_file_size_bytes),
+            ("row_group_rows", options.row_group_rows.map(|n| n as u64)),
+        ] {
+            if let Some(n) = value {
+                put(key, n.to_string());
+            }
+        }
+        for (column, option) in &options.column_options {
+            if let Some(v) = &option.encoding {
+                put(&format!("column.{column}.encoding"), v.clone());
+            }
+            if let Some(v) = &option.compression {
+                put(&format!("column.{column}.compression"), v.clone());
+            }
+        }
+    }
+
+    pub fn load_from_table_dir(table_dir: &Path) -> exn::Result<Self, IoError> {
+        let (_, meta_path) = find_latest_metadata_file_with_version(&table_dir.join("metadata"))?;
+        Self::load_from_file(&meta_path)
+    }
+
+    pub fn load_from_file(meta_path: &Path) -> exn::Result<Self, IoError> {
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut crate::caching::hot_reader(meta_path)?, &mut raw)
+            .map_err(|e| {
+                IoError::data_corruption(format!(
+                    "Failed to read metadata {}: {e}",
+                    meta_path.display()
+                ))
+            })?;
+        Self::parse_and_validate(&raw, &meta_path.to_string_lossy())
+    }
+
+    /// Loads and validates Iceberg TableMetadata JSON from an [`crate::ObjectStore`],
+    /// routing through `CacheHint::HotMetadata` for `cache2` L1 caching.
+    pub fn load_from_store(
+        store: &std::sync::Arc<dyn crate::ObjectStore>,
+        key: &str,
+    ) -> exn::Result<Self, IoError> {
+        let bytes = crate::caching::hot_bytes_from_store(store, key)?;
+        let raw = std::str::from_utf8(&bytes).map_err(|e| {
+            IoError::data_corruption(format!("Iceberg TableMetadata '{key}' is not UTF-8: {e}"))
+        })?;
+        Self::parse_and_validate(raw, key)
+    }
+
+    fn parse_and_validate(raw: &str, label: &str) -> exn::Result<Self, IoError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct V2SpecPresence {
+            default_spec_id: Option<i32>,
+            partition_specs: Option<serde::de::IgnoredAny>,
+        }
+
+        let metadata: Self = serde_json::from_str(raw).map_err(|e| {
+            IoError::data_corruption(format!(
+                "Failed to parse Iceberg TableMetadata {label}: {e}"
+            ))
+        })?;
+        if !(1..=3).contains(&metadata.format_version) {
+            return Err(exn::Exn::new(IoError::data_corruption(format!(
+                "Unsupported Iceberg format version {}",
+                metadata.format_version
+            ))));
+        }
+        if metadata.format_version >= 2 {
+            let presence: V2SpecPresence = serde_json::from_str(raw).map_err(|e| {
+                IoError::data_corruption(format!(
+                    "Failed to parse Iceberg TableMetadata {label}: {e}",
+                ))
+            })?;
+            if presence.default_spec_id.is_none() {
+                return Err(exn::Exn::new(IoError::data_corruption(format!(
+                    "Iceberg v{} TableMetadata is missing required field 'default-spec-id'",
+                    metadata.format_version
+                ))));
+            }
+            if presence.partition_specs.is_none() {
+                return Err(exn::Exn::new(IoError::data_corruption(format!(
+                    "Iceberg v{} TableMetadata is missing required field 'partition-specs'",
+                    metadata.format_version
+                ))));
+            }
+            let _ = metadata.active_partition_spec()?;
+        }
+        if metadata.next_row_id.is_some_and(|id| id < 0)
+            || (metadata.format_version == 3 && metadata.next_row_id.is_none())
+        {
+            return Err(exn::Exn::new(IoError::data_corruption(
+                "Invalid or missing Iceberg next-row-id",
+            )));
+        }
+        Ok(metadata)
+    }
+
+    pub fn current_schema(&self) -> exn::Result<&IcebergSchema, IoError> {
+        self.schemas
+            .iter()
+            .find(|s| s.schema_id == self.current_schema_id)
+            .ok_or_else(|| {
+                exn::Exn::new(IoError::data_corruption(format!(
+                    "Iceberg TableMetadata is missing current-schema-id {}",
+                    self.current_schema_id
+                )))
+            })
+    }
+
+    pub fn active_partition_spec(&self) -> exn::Result<Option<&PartitionSpec>, IoError> {
+        if self.format_version < 2 && self.partition_specs.is_empty() {
+            return Ok(None);
+        }
+        self.partition_specs
+            .iter()
+            .find(|s| s.spec_id == self.default_spec_id)
+            .map(Some)
+            .ok_or_else(|| {
+                exn::Exn::new(IoError::data_corruption(format!(
+                    "Iceberg TableMetadata is missing default-spec-id {}",
+                    self.default_spec_id
+                )))
+            })
+    }
+
+    pub fn resolve_snapshot(
+        &self,
+        snapshot_id: Option<i64>,
+    ) -> exn::Result<Option<&IcebergSnapshot>, IoError> {
+        let target_id = match snapshot_id.or(self.current_snapshot_id) {
+            Some(id) if id >= 0 => id,
+            _ => return Ok(None),
+        };
+        self.snapshots
+            .iter()
+            .find(|s| s.snapshot_id == target_id)
+            .map(Some)
+            .ok_or_else(|| {
+                exn::Exn::new(IoError::data_corruption(format!(
+                    "Snapshot id {target_id} not found in Iceberg metadata"
+                )))
+            })
+    }
+
+    /// Parses `schema.name-mapping.default` (used by external engines for Parquet files
+    /// written without embedded `PARQUET:field_id`) into `column_name -> field_id`.
+    pub fn name_mapping(&self) -> exn::Result<HashMap<String, i32>, IoError> {
+        let Some(raw) = self.properties.get("schema.name-mapping.default") else {
+            return Ok(HashMap::new());
+        };
+        let entries: Vec<MappedFieldEntry> = serde_json::from_str(raw).map_err(|e| {
+            IoError::data_corruption(format!("Invalid schema.name-mapping.default JSON: {e}"))
+        })?;
+        let mut map = HashMap::new();
+        let mut pending: Vec<_> = entries.into_iter().map(|entry| (None, entry)).collect();
+        while let Some((parent, entry)) = pending.pop() {
+            if let Some(fid) = entry.field_id {
+                for name in entry.names {
+                    let key =
+                        parent.map_or_else(|| name.clone(), |id| child_mapping_key(id, &name));
+                    if map.insert(key, fid).is_some_and(|existing| existing != fid) {
+                        return Err(exn::Exn::new(IoError::cas_conflict(format!(
+                            "Conflicting Iceberg name mapping for {name}"
+                        ))));
+                    }
+                }
+                pending.extend(entry.fields.into_iter().map(|field| (Some(fid), field)));
+            }
+        }
+        Ok(map)
+    }
+}
+
+/// Child names are scoped to a parent field ID. The separator distinguishes them from root names.
+pub(crate) fn child_mapping_key(parent: i32, name: &str) -> String {
+    format!("\0{parent}/{name}")
+}
+
+/// Returns `true` if `dir` looks like a local Apache Iceberg table directory
+/// (contains `metadata/version-hint.text` or any `metadata/*.metadata.json` file).
+pub fn is_iceberg_table_dir(dir: &Path) -> bool {
+    try_is_iceberg_table_dir(dir).unwrap_or(false)
+}
+
+pub fn try_is_iceberg_table_dir(dir: &Path) -> exn::Result<bool, IoError> {
+    let meta_dir = dir.join("metadata");
+    let entries = match crate::local_io::read_dir(&meta_dir) {
+        Ok(entries) => entries,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false)
+        }
+        Err(error) => return Err(crate::local_access_error(&meta_dir, error).into()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| crate::local_access_error(&meta_dir, error))?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name == "version-hint.text" || name.ends_with(".metadata.json"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Parses an Iceberg metadata filename into its numeric metadata version.
+/// Supports:
+/// - `v1.metadata.json`, `v42.metadata.json` (Hadoop catalog / Brisk)
+/// - `00001-<uuid>.metadata.json`
+/// - `1.metadata.json`
+pub fn parse_metadata_filename_version(name: &str) -> Option<u64> {
+    let stem = name.strip_suffix(".metadata.json")?;
+    if let Some(rest) = stem.strip_prefix('v') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return rest.parse::<u64>().ok();
+        }
+    }
+    if !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()) {
+        return stem.parse::<u64>().ok();
+    }
+    if let Some((prefix, _suffix)) = stem.split_once('-') {
+        if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) {
+            return prefix.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Select by numeric version first. A hint can identify a file within a version
+/// or supply a candidate if the listing is empty.
+fn select_metadata_file(
+    names: impl Iterator<Item = String>,
+    hint: Option<&str>,
+    exists: impl Fn(&str) -> exn::Result<bool, IoError>,
+    timestamp: impl Fn(&str) -> exn::Result<i64, IoError>,
+) -> exn::Result<Option<(u64, String)>, IoError> {
+    let mut hinted = Vec::new();
+    if let Some(hint) = hint.map(str::trim) {
+        if hint.contains(['/', '\\']) {
+            exn::bail!(IoError::data_corruption(
+                "Iceberg metadata hint must be a filename"
+            ));
+        }
+        if hint.ends_with(".metadata.json") {
+            hinted.push(hint.to_owned());
+        } else if let Ok(version) = hint.strip_prefix('v').unwrap_or(hint).parse::<u64>() {
+            hinted.push(format!("v{version}.metadata.json"));
+            hinted.push(format!("{version}.metadata.json"));
+        }
+    }
+    let mut candidates: Vec<_> = names
+        .filter_map(|name| {
+            let version = parse_metadata_filename_version(&name)
+                .or_else(|| hinted.contains(&name).then_some(0))?;
+            Some((version, name))
+        })
+        .collect();
+    if candidates.is_empty() {
+        for name in hinted {
+            if exists(&name)? {
+                return Ok(Some((
+                    parse_metadata_filename_version(&name).unwrap_or(0),
+                    name,
+                )));
+            }
+        }
+        return Ok(None);
+    }
+    let version = candidates.iter().map(|(v, _)| *v).max().unwrap();
+    candidates.retain(|(v, _)| *v == version);
+    for hint in hinted {
+        if candidates.iter().any(|(_, name)| *name == hint) {
+            return Ok(Some((version, hint)));
+        }
+    }
+    if candidates.len() == 1 {
+        return Ok(candidates.pop());
+    }
+
+    let mut latest = None;
+    for (_, name) in candidates {
+        let key = (timestamp(&name)?, name);
+        if latest.as_ref().is_none_or(|prev| prev < &key) {
+            latest = Some(key);
+        }
+    }
+    Ok(latest.map(|(_, name)| (version, name)))
+}
+
+pub(super) fn discover_local_metadata(
+    meta_dir: &Path,
+) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
+    discover_local_metadata_checked(meta_dir, &crate::LocalPathPolicy::Unrestricted)
+}
+
+pub(super) fn discover_local_metadata_checked(
+    meta_dir: &Path,
+    policy: &crate::LocalPathPolicy,
+) -> exn::Result<Option<(u64, PathBuf)>, IoError> {
+    policy.check_path(meta_dir)?;
+    let entries = match crate::local_io::read_dir(meta_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => exn::bail!(IoError::internal(format!(
+            "Failed to list {}: {e}",
+            meta_dir.display()
+        ))),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| IoError::internal(e.to_string()))?;
+        policy.check_path(&entry.path())?;
+        if entry.path().is_file() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    let hint_path = meta_dir.join("version-hint.text");
+    let hint = match crate::local_io::AdmittedFile::open(&hint_path).and_then(|mut file| {
+        let mut hint = String::new();
+        std::io::Read::read_to_string(&mut file, &mut hint)?;
+        Ok(hint)
+    }) {
+        Ok(hint) => Some(hint),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => exn::bail!(IoError::data_corruption(format!(
+            "Failed to read Iceberg version hint: {e}"
+        ))),
+    };
+    let selected = select_metadata_file(
+        names.into_iter(),
+        hint.as_deref(),
+        |name| Ok(meta_dir.join(name).is_file()),
+        |name| Ok(IcebergTableMetadata::load_from_file(&meta_dir.join(name))?.last_updated_ms),
+    )?;
+    if selected.is_none() && hint.is_some() {
+        exn::bail!(IoError::data_corruption(format!(
+            "Iceberg version hint has no matching metadata in {}",
+            meta_dir.display()
+        )));
+    }
+    Ok(selected.map(|(ver, name)| (ver, meta_dir.join(name))))
+}
+
+pub fn find_latest_metadata_file_with_version(
+    meta_dir: &Path,
+) -> exn::Result<(u64, PathBuf), IoError> {
+    discover_local_metadata(meta_dir)?.ok_or_else(|| {
+        exn::Exn::new(IoError::data_corruption(format!(
+            "No Iceberg *.metadata.json found in {}",
+            meta_dir.display()
+        )))
+    })
+}
+
+/// Reads an explicit metadata object exactly, or discovers the current metadata at a table root.
+pub fn find_latest_metadata_location_in_store(
+    store: &crate::OpenDalObjectStore,
+    table_location: &str,
+) -> exn::Result<Option<(u64, String, IcebergTableMetadata)>, IoError> {
+    let trimmed = table_location.trim_end_matches('/');
+    let read = |uri: &str| -> exn::Result<Option<_>, IoError> {
+        match crate::block_on_io(store.read_all(uri)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.code == brisk_ir::ErrorCode::TableNotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    };
+    let parse = |bytes: &[u8], uri: &str| {
+        let raw = std::str::from_utf8(bytes)
+            .map_err(|e| IoError::data_corruption(format!("Iceberg metadata is not UTF-8: {e}")))?;
+        IcebergTableMetadata::parse_and_validate(raw, uri)
+    };
+    if trimmed.ends_with(".json") {
+        let Some(bytes) = read(trimmed)? else {
+            return Ok(None);
+        };
+        let ver = trimmed
+            .rsplit('/')
+            .next()
+            .and_then(parse_metadata_filename_version)
+            .unwrap_or(1);
+        return Ok(Some((ver, trimmed.to_owned(), parse(&bytes, trimmed)?)));
+    }
+    let prefix = format!("{trimmed}/metadata/");
+    let entries = match crate::block_on_io(store.list_entries(&prefix, false)) {
+        Ok(entries) => entries,
+        Err(e) if e.code == brisk_ir::ErrorCode::TableNotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let names = entries
+        .into_iter()
+        .filter(|e| !e.is_dir)
+        .filter_map(|e| e.uri.rsplit('/').next().map(str::to_owned));
+    let hint = read(&format!("{prefix}version-hint.text"))?;
+    let hint = hint
+        .as_deref()
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(|e| IoError::data_corruption(format!("Invalid Iceberg version hint: {e}")))?;
+    let load = |uri: &str| parse(&crate::block_on_io(store.read_all(uri))?, uri);
+    let selected = select_metadata_file(
+        names,
+        hint,
+        |name| Ok(read(&format!("{prefix}{name}"))?.is_some()),
+        |name| Ok(load(&format!("{prefix}{name}"))?.last_updated_ms),
+    )?;
+    let Some((ver, name)) = selected else {
+        if hint.is_some() {
+            exn::bail!(IoError::data_corruption(
+                "Iceberg version hint has no matching metadata"
+            ));
+        }
+        return Ok(None);
+    };
+    let uri = format!("{prefix}{name}");
+    let meta = load(&uri)?;
+    Ok(Some((ver, uri, meta)))
+}
+
+pub fn iceberg_type_to_ir(t: &serde_json::Value) -> exn::Result<DataType, IoError> {
+    let Some(s) = t.as_str() else {
+        if matches!(
+            t.get("type").and_then(|v| v.as_str()),
+            Some("struct" | "list" | "map")
+        ) {
+            return Ok(DataType::Variant);
+        }
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Unsupported complex Iceberg type {t}"
+        ))));
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "boolean" => Ok(DataType::Boolean),
+        "int" => Ok(DataType::Int32),
+        "long" => Ok(DataType::Int64),
+        "float" => Ok(DataType::Float32),
+        "double" => Ok(DataType::Float64),
+        "string" => Ok(DataType::Utf8),
+        "binary" => Ok(DataType::Binary),
+        "variant" => Ok(DataType::Variant),
+        "date" => Ok(DataType::Date32),
+        "timestamp" | "timestamptz" => Ok(DataType::TimestampMicros),
+        d if d.starts_with("decimal(") && d.ends_with(')') => {
+            let (p, s) = d[8..d.len() - 1]
+                .split_once(',')
+                .ok_or_else(|| IoError::data_corruption("Invalid Iceberg decimal"))?;
+            brisk_ir::decimal::decimal_type(
+                p.trim()
+                    .parse()
+                    .map_err(|_| IoError::data_corruption("Invalid precision"))?,
+                s.trim()
+                    .parse()
+                    .map_err(|_| IoError::data_corruption("Invalid scale"))?,
+            )
+            .map_err(|e| exn::Exn::new(IoError::from(e)))
+        }
+        other => Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Unsupported Iceberg type '{other}'"
+        )))),
+    }
+}
+
+pub fn ir_type_to_iceberg(dt: &DataType) -> exn::Result<String, IoError> {
+    match dt {
+        DataType::Boolean => Ok("boolean".into()),
+        DataType::Int32 => Ok("int".into()),
+        DataType::Binary => Ok("binary".into()),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => exn::bail!(IoError::invalid_sql(format!(
+            "Iceberg schemas do not support {dt}"
+        ))),
+        DataType::Int64 => Ok("long".into()),
+        DataType::Float32 => Ok("float".into()),
+        DataType::Float64 => Ok("double".into()),
+        DataType::Utf8 => Ok("string".into()),
+        DataType::Variant => Ok("variant".into()),
+        DataType::Date32 => Ok("date".into()),
+        DataType::TimestampMicros => Ok("timestamp".into()),
+        DataType::Decimal(p, s) => Ok(format!("decimal({p},{s})")),
+        DataType::Null => Err(exn::Exn::new(IoError::data_corruption(
+            "Cannot represent Null type in Iceberg schema",
+        ))),
+    }
+}
+
+pub fn iceberg_schema_to_ir(
+    schema: &IcebergSchema,
+) -> exn::Result<(Schema, HashMap<i32, usize>), IoError> {
+    let mut fields = Vec::with_capacity(schema.fields.len());
+    let mut id_to_idx = HashMap::with_capacity(schema.fields.len());
+    for (idx, f) in schema.fields.iter().enumerate() {
+        let dt = iceberg_type_to_ir(&f.field_type)?;
+        fields.push(Field::new(f.name.clone(), dt, !f.required));
+        id_to_idx.insert(f.id, idx);
+    }
+    Ok((Schema::new(fields), id_to_idx))
+}
+
+/// Parses an Iceberg v3 JSON `initial-default` / `write-default` value into a `ScalarValue`.
+pub fn parse_iceberg_default_value(
+    val: &serde_json::Value,
+    dt: &DataType,
+) -> exn::Result<ScalarValue, IoError> {
+    if val.is_null() {
+        return Ok(ScalarValue::Null(dt.clone()));
+    }
+    match dt {
+        DataType::Boolean => val.as_bool().map(ScalarValue::Boolean).ok_or_else(|| {
+            exn::Exn::new(IoError::data_corruption(format!(
+                "Invalid Iceberg boolean default {val}"
+            )))
+        }),
+        DataType::Binary => {
+            let text = val.as_str().ok_or_else(|| {
+                IoError::data_corruption("Expected Iceberg binary default string")
+            })?;
+            Ok(ScalarValue::Binary(
+                brisk_ir::types::decode_hex(text).map_err(IoError::from)?,
+            ))
+        }
+        DataType::Int8
+        | DataType::Int16
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => exn::bail!(IoError::data_corruption(format!(
+            "Invalid Iceberg type {dt}"
+        ))),
+        DataType::Int32 => val
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .map(ScalarValue::Int32)
+            .ok_or_else(|| {
+                exn::Exn::new(IoError::data_corruption(format!(
+                    "Invalid Iceberg int default {val}"
+                )))
+            }),
+        DataType::Int64 => val.as_i64().map(ScalarValue::Int64).ok_or_else(|| {
+            exn::Exn::new(IoError::data_corruption(format!(
+                "Invalid Iceberg long default {val}"
+            )))
+        }),
+        DataType::Float32 => val
+            .as_f64()
+            .map(|v| ScalarValue::Float32(v as f32))
+            .ok_or_else(|| {
+                exn::Exn::new(IoError::data_corruption(format!(
+                    "Invalid Iceberg float default {val}"
+                )))
+            }),
+        DataType::Decimal(p, s) => brisk_ir::decimal::parse(
+            val.as_str()
+                .ok_or_else(|| IoError::data_corruption("Expected decimal string"))?,
+            *p,
+            *s,
+        )
+        .map_err(|e| exn::Exn::new(IoError::from(e))),
+        DataType::Float64 => val.as_f64().map(ScalarValue::Float64).ok_or_else(|| {
+            exn::Exn::new(IoError::data_corruption(format!(
+                "Invalid Iceberg double default {val}"
+            )))
+        }),
+        DataType::Utf8 => val
+            .as_str()
+            .map(|s| ScalarValue::Utf8(s.to_string()))
+            .ok_or_else(|| {
+                exn::Exn::new(IoError::data_corruption(format!(
+                    "Invalid Iceberg string default {val}"
+                )))
+            }),
+        DataType::Variant => Ok(ScalarValue::Variant(
+            crate::parquet_variant::serde_json_to_variant_value(val)?,
+        )),
+        DataType::Date32 => {
+            if let Some(s) = val.as_str() {
+                let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                    .map_err(|e| IoError::data_corruption(e.to_string()))?;
+                Ok(ScalarValue::Date32(
+                    date.signed_duration_since(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
+                        .num_days() as i32,
+                ))
+            } else if let Some(d) = val.as_i64().and_then(|v| i32::try_from(v).ok()) {
+                Ok(ScalarValue::Date32(d))
+            } else {
+                Err(exn::Exn::new(IoError::data_corruption(format!(
+                    "Invalid Iceberg date default {val}"
+                ))))
+            }
+        }
+        DataType::TimestampMicros => {
+            if let Some(us) = val.as_i64() {
+                Ok(ScalarValue::TimestampMicros(us))
+            } else if let Some(s) = val.as_str() {
+                parse_iso_timestamp_micros(s).map(ScalarValue::TimestampMicros)
+            } else {
+                Err(exn::Exn::new(IoError::data_corruption(format!(
+                    "Invalid Iceberg timestamp default {val}"
+                ))))
+            }
+        }
+        DataType::Null => Ok(ScalarValue::Null(DataType::Null)),
+    }
+}
+
+fn parse_iso_timestamp_micros(raw: &str) -> exn::Result<i64, IoError> {
+    let raw = raw.trim();
+    if let Ok(zoned) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Ok(zoned.timestamp_micros());
+    }
+    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, format) {
+            return Ok(naive.and_utc().timestamp_micros());
+        }
+    }
+    Err(exn::Exn::new(IoError::data_corruption(format!(
+        "Invalid ISO-8601 timestamp '{raw}'"
+    ))))
+}
+
+/// Converts a local filesystem path into a canonical `file:///...` URI suitable for
+/// cross-engine Apache Iceberg metadata, manifest lists, manifests, and Puffin files.
+pub fn path_to_file_uri(path: &Path) -> exn::Result<String, IoError> {
+    let abs = canonicalize_best_effort(path)?;
+    let path_str = abs
+        .to_str()
+        .ok_or_else(|| IoError::data_corruption("Iceberg table path is not valid UTF-8"))?;
+    let encoded = percent_encode_uri_path(path_str);
+    if encoded.starts_with('/') {
+        Ok(format!("file://{encoded}"))
+    } else {
+        Ok(format!("file:///{encoded}"))
+    }
+}
+
+fn canonicalize_best_effort(path: &Path) -> exn::Result<PathBuf, IoError> {
+    let abs = brisk_ir::GlobalContext::current()
+        .absolute_path(path)
+        .map_err(|e| crate::local_access_error(path, e))?;
+    if let Ok(canon) = abs.canonicalize() {
+        return Ok(canon);
+    }
+    let mut existing = abs.clone();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut out = existing.canonicalize().unwrap_or(existing);
+    for part in tail.into_iter().rev() {
+        out.push(part);
+    }
+    Ok(normalize_lexical_path(&out))
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                crate::location::hex_nibble(bytes[i + 1]),
+                crate::location::hex_nibble(bytes[i + 2]),
+            ) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Strips `file://localhost`, `file://`, or single-slash `file:` (Java `URI.toString()`)
+/// while preserving the leading `/` on Unix paths.
+pub(crate) fn strip_file_uri_scheme(raw: &str) -> &str {
+    if raw.starts_with("file://localhost/") {
+        return &raw["file://localhost".len()..];
+    }
+    if let Some(rest) = raw.strip_prefix("file://") {
+        return rest;
+    }
+    if raw.starts_with("file:/") {
+        return &raw["file:".len()..];
+    }
+    raw
+}
+
+pub(crate) fn local_iceberg_path(value: &str) -> PathBuf {
+    if value.starts_with("file:") {
+        PathBuf::from(percent_decode_uri_path(strip_file_uri_scheme(value)))
+    } else {
+        PathBuf::from(value)
+    }
+}
+
+pub fn resolve_iceberg_path(table_dir: &Path, raw: &str) -> PathBuf {
+    resolve_iceberg_path_with_location(table_dir, None, raw)
+}
+
+pub fn resolve_iceberg_path_with_location(
+    table_dir: &Path,
+    table_location: Option<&str>,
+    raw: &str,
+) -> PathBuf {
+    // A file URI is encoded exactly once. A plain filesystem path may contain literal percent
+    // signs.
+    let raw_path = local_iceberg_path(raw);
+    if !raw_path.is_absolute() {
+        return table_dir.join(raw_path);
+    }
+    if raw_path.exists() {
+        return raw_path;
+    }
+    if let Some(loc) = table_location {
+        if let Ok(suffix) = raw_path.strip_prefix(local_iceberg_path(loc)) {
+            let relocated = table_dir.join(suffix);
+            if relocated.exists() {
+                return relocated;
+            }
+        }
+    }
+    // Legacy metadata may have been copied with a table location that was already rewritten.
+    for ancestor in raw_path.ancestors() {
+        if matches!(
+            ancestor.file_name().and_then(|n| n.to_str()),
+            Some("data" | "metadata")
+        ) {
+            if let Some(parent) = ancestor.parent() {
+                if let Ok(suffix) = raw_path.strip_prefix(parent) {
+                    let relocated = table_dir.join(suffix);
+                    if relocated.exists() {
+                        return relocated;
+                    }
+                }
+            }
+        }
+    }
+    raw_path
+}
+
+/// Resolves an Iceberg metadata, manifest, delete, or data file location into a forward-slash
+/// object key / URI. Preserves remote URIs (`s3://`, `gs://`, `az://`, `http(s)://`) intact
+/// without touching OS filesystem APIs.
+pub fn resolve_iceberg_location(
+    table_dir: &Path,
+    table_location: Option<&str>,
+    raw: &str,
+) -> String {
+    if crate::is_remote_uri(raw) {
+        return raw.to_owned();
+    }
+    if let Some(loc) = table_location {
+        if crate::is_remote_uri(loc) && !raw.starts_with('/') && !raw.starts_with("file:") {
+            return format!(
+                "{}/{}",
+                loc.trim_end_matches('/'),
+                raw.trim_start_matches('/')
+            );
+        }
+    }
+    resolve_iceberg_path_with_location(table_dir, table_location, raw)
+        .to_string_lossy()
+        .into_owned()
+}

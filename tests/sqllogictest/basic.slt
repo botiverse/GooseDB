@@ -1,0 +1,347 @@
+# Basic expressions, filters, NULLs, CASE, IN, BETWEEN, strings, dates, CTEs, UNION
+
+statement ok
+CREATE TABLE items AS
+SELECT column1 AS id, column2 AS cat, column3 AS price, column4 AS qty, column5 AS shipdate
+FROM (VALUES
+  (1, 'books', 12.5, 2, DATE '1994-03-15'),
+  (2, 'music', 25.0, 1, DATE '1995-07-20'),
+  (3, 'books', NULL, 4, DATE '1994-11-01'),
+  (4, 'games', 60.0, 3, DATE '1993-01-10'),
+  (5, NULL, 15.0, 5, DATE '1996-05-05')
+)
+
+query ITRD nosort
+SELECT id, UPPER(COALESCE(cat, 'none')) AS ucat, price, shipdate
+FROM items
+WHERE id BETWEEN 2 AND 4
+ORDER BY id
+----
+2 MUSIC 25.0000 1995-07-20
+3 BOOKS NULL 1994-11-01
+4 GAMES 60.0000 1993-01-10
+
+query II nosort
+SELECT id, EXTRACT(YEAR FROM shipdate) AS yr
+FROM items
+WHERE cat IN ('books', 'games') AND price IS NOT NULL
+ORDER BY id
+----
+1 1994
+4 1993
+
+query IT nosort
+SELECT id,
+  CASE
+    WHEN price IS NULL THEN 'missing'
+    WHEN price >= 25.0 THEN 'high'
+    ELSE 'low'
+  END AS tier
+FROM items
+ORDER BY id
+----
+1 low
+2 high
+3 missing
+4 high
+5 low
+
+query II nosort
+WITH expensive AS (
+  SELECT id, qty FROM items WHERE price > 20.0
+)
+SELECT id, qty * 2 AS dqty FROM expensive ORDER BY id
+----
+2 2
+4 6
+
+query I nosort
+SELECT id FROM items WHERE cat = 'books'
+UNION ALL
+SELECT id FROM items WHERE qty = 5
+ORDER BY id
+----
+1
+3
+5
+
+query I rowsort
+SELECT DISTINCT COALESCE(cat, 'unknown') FROM items
+----
+books
+games
+music
+unknown
+
+statement error
+SELECT 1 HAVING FALSE
+
+statement error
+SELECT DISTINCT ON (column1) * FROM (VALUES (1),(2))
+
+query I nosort
+SELECT * EXCLUDE (column1) FROM (VALUES (1,2))
+----
+2
+
+statement error
+SELECT column1 FROM (VALUES (1),(2)) FETCH FIRST 1 ROW ONLY
+
+statement error
+SELECT 1 AS a, 2 AS b UNION ALL BY NAME SELECT 3 AS b, 4 AS a
+
+query TTTT nosort
+SELECT SUBSTRING('猫abc' FROM 2 FOR 2), SUBSTR('abcd',0,2), CONCAT('a', NULL, 'b'), 'a' || CAST(NULL AS VARCHAR)
+----
+ab a ab NULL
+
+query TTTT nosort
+SELECT 'a_b' LIKE 'a!_b' ESCAPE '!', 'abc' NOT LIKE '_b%', NULLIF(3,3), ROUND(CAST(-12.345 AS DECIMAL(6,3)),2)
+----
+true false NULL -12.35
+
+query TIT nosort
+SELECT DATEADD(month,1,CAST('2024-01-31' AS DATE)), EXTRACT(DAY FROM DATE '2024-02-29'), CAST(DATE '2024-02-29' + INTERVAL '1' YEAR AS DATE)
+----
+2024-02-29 29 2025-02-28
+
+query IIT nosort
+SELECT EXTRACT(MONTH FROM DATE '2000-12-01'), EXTRACT(YEAR FROM DATE '2000-12-01'), CAST(DATE '2024-03-01' - INTERVAL 1 DAY AS DATE)
+----
+12 2000 2024-02-29
+
+query TTT nosort
+SELECT (1,2) IN ((1,3),(1,2)), (1,2) NOT IN ((2,NULL)), (1,2) IN ((1,NULL))
+----
+true true NULL
+
+query II nosort
+WITH c(x,y) AS (SELECT * FROM (VALUES (3,1),(4,0),(2,1)) AS v(a,b))
+SELECT y,x FROM c ORDER BY 1,2 DESC
+----
+0 4
+1 3
+1 2
+
+query RT nosort
+SELECT STDDEV_SAMP(column1), STDDEV_SAMP(NULLIF(column1,2)) FROM (VALUES (1),(2),(2))
+----
+0.5774 NULL
+
+query II nosort
+SELECT MIN(a),k FROM (VALUES (1,2),(3,1),(2,1)) AS t(a,k) GROUP BY k ORDER BY SUM(a) DESC
+----
+2 1
+1 2
+
+query TTTT nosort
+SELECT SUM(x), AVG(DISTINCT x), MIN(x), MAX(x) FROM (VALUES (1.10),(1.10),(2.30),(NULL)) AS t(x)
+----
+4.50 1.7 1.10 2.30
+
+statement error
+SELECT CAST('100.00' AS DECIMAL(3,1))
+
+statement error InvalidSql
+SELECT 42 ORDER BY 2
+
+query II nosort
+SELECT 2, a FROM (VALUES (3),(1),(2)) AS t(a) ORDER BY 2
+----
+2 1
+2 2
+2 3
+
+query II nosort
+SELECT a AS x, b AS x FROM (VALUES (3,1),(2,2),(1,3)) AS t(a,b) ORDER BY 2
+----
+3 1
+2 2
+1 3
+
+query T nosort
+SELECT ROUND(x,n) FROM (VALUES (123.45, -1), (125.00,-1), (-145.00,-1)) t(x,n) ORDER BY x
+----
+-150.00
+120.00
+130.00
+
+query RRR nosort
+SELECT 1.0 / 0.0, x / 0.0, 0.0 / x FROM (VALUES (0.0)) t(x)
+----
+inf NaN NaN
+
+# IN and NOT IN use three-valued logic, including an empty correlated domain.
+query ITTTT nosort
+WITH l(x) AS (VALUES (1),(2),(3),(NULL)), r(y,k) AS (VALUES (1,1),(NULL,2))
+SELECT x, x IN (SELECT y FROM r), x NOT IN (SELECT y FROM r),
+       x IN (SELECT y FROM r WHERE k=x), x NOT IN (SELECT y FROM r WHERE k=x)
+FROM l ORDER BY x
+----
+1 true false true false
+2 NULL NULL NULL NULL
+3 NULL NULL false true
+NULL NULL NULL false true
+
+query ITT nosort
+WITH l(x) AS (VALUES (1),(2),(3)), r(k,y) AS (VALUES (1,2),(2,2))
+SELECT x, EXISTS(SELECT 1 FROM r WHERE r.k=l.x AND r.y<>l.x),
+       NOT EXISTS(SELECT 1 FROM r WHERE r.k=l.x)
+FROM l WHERE x=2 OR EXISTS(SELECT 1 FROM r WHERE r.k=l.x AND r.y<>l.x) ORDER BY x
+----
+1 true false
+2 false false
+
+query IIII nosort
+WITH l(x) AS (VALUES (1),(2),(NULL)), r(k,y) AS (VALUES (1,5),(1,NULL))
+SELECT x, (SELECT COUNT(*)+2 FROM r WHERE k=l.x), (SELECT COUNT(y) FROM r WHERE k=l.x),
+       (SELECT SUM(y) FROM r WHERE k=l.x)
+FROM l ORDER BY x
+----
+1 4 1 5
+2 2 0 NULL
+NULL 2 0 NULL
+
+query ITTT nosort
+WITH l(x) AS (VALUES (1),(2)), r(k) AS (VALUES (1),(1))
+SELECT x, (SELECT COUNT(*) FROM r WHERE k=x HAVING COUNT(*)=0),
+       EXISTS(SELECT COUNT(*) FROM r WHERE k=x HAVING COUNT(*)=0),
+       0 IN (SELECT COUNT(*) FROM r WHERE k=x HAVING COUNT(*)=0)
+FROM l ORDER BY x
+----
+1 NULL false false
+2 0 true true
+
+query ITT nosort
+SELECT (SELECT n FROM (VALUES (7)) s(n)), (SELECT n FROM (VALUES (7)) s(n) WHERE n=0),
+       EXISTS(SELECT 1 WHERE false)
+----
+7 NULL false
+
+query T nosort
+SELECT CASE WHEN EXISTS(SELECT 1 WHERE 2 IN (SELECT n FROM (VALUES (2),(3)) s(n))) THEN 'yes' ELSE 'no' END
+----
+yes
+
+query I nosort
+SELECT x FROM (VALUES (1),(2)) l(x) WHERE DATE '2000-01-01' IN (SELECT '2000-01-01') AND x IN (SELECT CAST(1 AS DOUBLE))
+----
+1
+
+statement error
+SELECT (SELECT n FROM (VALUES (1),(2)) s(n))
+
+statement error
+SELECT (SELECT 1, 2)
+
+statement error
+SELECT 1 IN (SELECT 1, 2)
+
+query III nosort
+SELECT x,(SELECT x+1),(SELECT COALESCE(y,x)+x FROM (VALUES (1,NULL)) AS s(k,y) WHERE s.k=t.x)
+FROM (VALUES (1),(2)) t(x) ORDER BY x
+----
+1 2 2
+2 3 NULL
+
+query I nosort
+SELECT CASE WHEN true THEN 3 ELSE (SELECT n FROM (VALUES(1),(2)) t(n)) END
+----
+3
+
+query II nosort
+WITH l(x) AS (VALUES (1),(3)), r(k) AS (VALUES (1),(1))
+SELECT x,(SELECT COUNT(*) FROM r WHERE k=x AND EXISTS(SELECT 1 WHERE 1 IN (SELECT 1)))
+FROM l ORDER BY x
+----
+1 2
+3 0
+
+query I nosort
+SELECT CASE WHEN false THEN CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)) * 2 ELSE 1 END
+----
+1
+
+statement error
+SELECT CASE WHEN true THEN CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)) * 2 ELSE 1 END
+
+query RRRR nosort
+SELECT ROUND(CAST(0.975 AS DOUBLE),2), ROUND(CAST(-2.675 AS DOUBLE),2),
+       ROUND(CAST(0.125 AS DOUBLE),2), ROUND(CAST(-125 AS DOUBLE),-1)
+----
+0.9700 -2.6700 0.1300 -130.0000
+
+query II nosort
+FROM (VALUES (1,2),(3,4)) t(a,b) WHERE b > 2
+----
+3 4
+
+query I nosort
+FROM (VALUES (9)) t(v)
+----
+9
+
+query II nosort
+SELECT * RENAME (a AS x, b AS y) FROM (VALUES (1,2)) t(a,b) ORDER BY y,
+----
+1 2
+
+query I nosort
+SELECT * ILIKE 'A_%' FROM (VALUES (1,2)) t(apple,b)
+----
+1
+
+query III nosort
+SELECT k, v, ROW_NUMBER() OVER w FROM (VALUES (1,5),(1,4),(2,9)) t(k,v)
+WINDOW p AS (PARTITION BY k), w AS (p ORDER BY v)
+ORDER BY k, v
+----
+1 4 1
+1 5 2
+2 9 1
+
+query II nosort
+SELECT a, COUNT(*) FROM (VALUES (1),(1)) t(a) GROUP BY a, ORDER BY a,
+----
+1 2
+
+query I rowsort
+WITH a AS MATERIALIZED (FROM (VALUES (1),(2)) t(v)), b AS NOT MATERIALIZED (FROM a WHERE v > 0)
+FROM b WHERE v = 2 UNION DISTINCT FROM a WHERE v = 1
+----
+1
+2
+
+query I
+SELECT 1 IS DISTINCT FROM 2
+----
+true
+
+query II rowsort
+SELECT t.* RENAME (a AS x), count(*) FROM (VALUES (1),(1),(2)) AS t(a) GROUP BY x
+----
+1 2
+2 1
+
+statement error
+SELECT * EXCLUDE (a) RENAME (a AS x) FROM (VALUES (1,2)) t(a,b)
+
+statement error AmbiguousColumn
+SELECT * RENAME (a AS x) FROM (VALUES (1)) l(a) CROSS JOIN (VALUES (2)) r(a)
+
+statement error
+SELECT * EXCLUDE (a) FROM (VALUES (1)) t(a)
+
+# Invariant: a hidden sort key bounds TopN by offset plus count, and the outer limit skips the right rows.
+plan_optimized
+SELECT o_orderkey FROM orders ORDER BY o_totalprice DESC LIMIT 10 OFFSET 3
+----
+Limit: skip=3, fetch=Some(10)
+TopN: fetch=13
+
+query I
+SELECT id FROM (VALUES (40,1),(10,4),(30,2),(20,3),(50,0)) t(id,score)
+ORDER BY score DESC LIMIT 2 OFFSET 1
+----
+20
+30

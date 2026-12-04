@@ -1,0 +1,281 @@
+# Identifier spelling and qualification survive binding and distributed execution.
+query III
+SELECT "T.Name"."A", "T.Name"."a", "T.Name"."a.b"
+FROM (SELECT 1 AS "A", 2 AS "a", 3 AS "a.b") AS "T.Name"
+----
+1 2 3
+
+statement error AmbiguousColumn Ambiguous column reference
+SELECT a FROM (SELECT 1 AS "A", 2 AS "a") AS t
+
+statement error InvalidSql not found
+SELECT "t.name".a FROM (SELECT 1 AS a) AS "T.Name"
+
+query II
+WITH "CTE.Name" AS (SELECT 1 AS "Col"), "cte.name" AS (SELECT 2 AS "Col")
+SELECT "CTE.Name"."Col", "cte.name"."Col"
+FROM "CTE.Name" CROSS JOIN "cte.name"
+----
+1 2
+
+query II
+SELECT * EXCLUDE (t."A")
+FROM (SELECT 1 AS "A", 2 AS "a", 3 AS "a.b") AS t
+----
+2 3
+
+query III
+SELECT * REPLACE (7 AS "a")
+FROM (SELECT 1 AS "A", 2 AS "a", 3 AS "a.b") AS t
+----
+1 7 3
+
+query III
+SELECT "a.b", left_col, right_col
+FROM (SELECT 17 AS "a.b", 2 AS left_col) l
+JOIN (SELECT 17 AS "a.b", 3 AS right_col) r USING ("a.b")
+----
+17 2 3
+
+query II
+SELECT "A", "a" FROM (SELECT 1 AS "A", 2 AS "a") l
+NATURAL JOIN (SELECT 1 AS "A", 2 AS "a") r
+----
+1 2
+
+query IIT
+SELECT CAST(date_parse(column1, '%Y/%m/%d') AS BIGINT),
+       CAST(from_unixtime(column2) AS BIGINT),
+       json_extract_scalar(column3, '$.answer')
+FROM (VALUES ('1970/01/01', 1, '{"answer":2}'))
+----
+0 1000000 2
+
+query II
+SELECT "ALL", COUNT(*) FROM (SELECT column1 AS "ALL" FROM (VALUES (2), (1), (2)))
+GROUP BY "ALL" ORDER BY "ALL"
+----
+1 1
+2 2
+
+query II
+SELECT 5 AS "Key", 2 AS "key" ORDER BY "Key"
+----
+5 2
+
+# Date/time functions retain microsecond precision and their own format directives.
+query III
+SELECT CAST(date_parse('2024-02-29 11:59:59.123456 PM', '%Y-%m-%d %h:%i:%S.%f %p') AS BIGINT),
+       CAST(from_unixtime(1709251199) AS BIGINT),
+       CAST(from_unixtime(-0.0000005) AS BIGINT)
+----
+1709251199123456 1709251199000000 -1
+
+query I
+SELECT CAST(date_parse('2/3', '%c/%e') AS BIGINT)
+----
+2851200000000
+
+query IIII
+SELECT CAST(date_parse('00:00:01', '%T') AS BIGINT),
+       CAST(date_parse('Jan|january Thu/THURSDAY 01 1970 12:00:02 AM', '%b|%M %a/%W %d %Y %r') AS BIGINT),
+       CAST(date_parse('2020-W53 Sun', '%x-W%v %a') AS BIGINT),
+       CAST(TRY(date_parse('2021-W53 Sun', '%x-W%v %a')) AS BIGINT)
+----
+1000000 2000000 1609632000000000 NULL
+
+statement error InvalidSql
+SELECT date_parse('2024-02-30', '%Y-%m-%d')
+
+statement error InvalidSql
+SELECT from_unixtime()
+
+statement error InvalidSql
+SELECT from_unixtime(0, 'UTC')
+
+statement error Overflow
+SELECT from_unixtime(9223372036855)
+
+query IIII
+SELECT CAST(from_unixtime(CAST('0.0000005' AS DECIMAL(8,7))) AS BIGINT),
+       CAST(from_unixtime(CAST('9223372036854.775807' AS DECIMAL(19,6))) AS BIGINT),
+       CAST(from_unixtime(CAST(9223372036854 AS UINT64)) AS BIGINT),
+       CAST(TRY(from_unixtime(CAST(18446744073709551615 AS UINT64))) AS BIGINT)
+----
+1 9223372036854775807 9223372036854000000 NULL
+
+query IIII
+SELECT CAST(TRY(from_unixtime(CAST('NaN' AS DOUBLE))) AS BIGINT),
+       CAST(TRY(from_unixtime(CAST('inf' AS DOUBLE))) AS BIGINT),
+       CAST(from_unixtime(CAST('-9223372036854.776' AS DOUBLE)) AS BIGINT),
+       CAST(TRY(from_unixtime(CAST('9223372036854.776' AS DOUBLE))) AS BIGINT)
+----
+NULL NULL -9223372036854775808 NULL
+
+# Invariant: narrow integers, floating-point ties and scaled decimals round to the correct signed microsecond.
+query IIII
+SELECT CAST(from_unixtime(CAST(-1 AS TINYINT)) AS BIGINT),
+       CAST(from_unixtime(CAST('-0.0000005' AS DOUBLE)) AS BIGINT),
+       CAST(from_unixtime(CAST('1.234567899' AS DECIMAL(10,9))) AS BIGINT),
+       CAST(from_unixtime(CAST('-0.0000005' AS DECIMAL(7,7))) AS BIGINT)
+----
+-1000000 -1 1234568 -1
+
+# Invariant: named calendar fields, fractional seconds and literal percent retain the DATE_PARSE dialect.
+query I
+SELECT CAST(date_parse(s, fmt) AS BIGINT) FROM (VALUES
+  (1, '00:00:00', '%T'),
+  (2, 'Thu Jan 1 70 12:00:00 AM%', '%a %b %e %y %r%%'),
+  (3, 'thursday January 1 1970 0:00:00.123456789', '%W %M %d %Y %k:%i:%S.%f'),
+  (4, '1970 1 Thu', '%x %v %a')
+) t(id,s,fmt) ORDER BY id
+----
+0
+0
+123456
+0
+
+# Invariant: invalid day, weekday, time or incomplete ISO week fields cannot produce a timestamp.
+query I
+SELECT COUNT(TRY(date_parse(s,fmt))) FROM (VALUES
+  ('2021 53','%x %v'), ('2023 366','%Y %j'), ('Fri 1970-01-01','%a %Y-%m-%d'),
+  ('12:66:00','%T'), ('2024-02-30','%Y-%m-%d'), ('01','%v')
+) t(s,fmt)
+----
+0
+
+# Scalar extraction never coerces an array, object or JSON null to text.
+query TTTT
+SELECT json_extract_scalar('{"a.b":[17]}', '$[''a.b''][0]'),
+       json_extract_scalar('{"a":["x"]}', '$.a'),
+       json_extract_scalar('{"a":null}', '$.a'),
+       json_extract_scalar('{"a":true}', '$.a')
+----
+17 NULL NULL true
+
+query TT
+SELECT json_extract_scalar(parse_json('{"a":"v"}'), '$.a'),
+       CASE WHEN column2 THEN json_extract_scalar(column1, '$.x') ELSE 'skip' END
+FROM (VALUES ('broken', false))
+----
+v skip
+
+query TTTT
+SELECT json_extract_scalar('{"a.b":17}', '$["a.b"]'),
+       json_extract_scalar('{"a\"b":23}', '$["a\"b"]'),
+       json_extract_scalar('{"a":1}', NULL),
+       TRY(json_extract_scalar('{"a":1}', '$["a"]junk'))
+----
+17 23 NULL NULL
+
+statement error InvalidSql
+SELECT json_extract_scalar('{"a":1}', 'a')
+
+statement error InvalidSql
+SELECT json_extract_scalar('{"a":1,}', '$.a')
+
+query III
+SELECT approx_distinct(column1), approx_distinct(column1, 0.26),
+       approx_distinct(column1, 0.0040625)
+FROM (VALUES (1), (1), (2), (3), (NULL))
+----
+3 3 3
+
+statement error InvalidSql Approximate distinct error
+SELECT approx_distinct(column1, 0.003) FROM (VALUES (1))
+
+statement error InvalidSql Approximate distinct error
+SELECT approx_distinct(column1, column2) FROM (VALUES (1, 0.1))
+
+statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+SET tenant = 'other'
+
+statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+SET tenant_id = 'other'
+
+statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+SET tenant_weight = 'other'
+
+statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+SET brisk.tenant = 'other'
+
+statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+SET "brisk"."tenant_id" = 'other'
+
+statement error InvalidSql Configure mounts, settings and the current catalog in a workspace
+SET brisk.tenant_weight = 'other'
+
+query IIIIT
+SELECT 'Hello' ~ '^He', 'Hello' ~* '^he', 'Hello' !~ '^he', 'Hello' !~* '^he', regexp_extract('AbCd', '(bc)', 1, 'i')
+----
+true true true false bC
+
+query TTTTT
+SELECT to_json(string_split('a,,b', ',')), to_json(str_split('🙂é', '')), typeof(cast(null as bigint)), typeof(string_to_array(null, ',')), typeof(count(*))
+----
+["a","","b"] ["🙂","é"] Int64 Variant Int64
+
+query TTTT
+SELECT to_json(generate_series(2,6,2)), to_json(generate_series(5,2,-2)), to_json(generate_series(1,0)), to_json(generate_series(NULL,3))
+----
+[2,4,6] [5,3] [] NULL
+
+statement error
+SELECT generate_series(0, 2, 0)
+
+statement error
+SELECT generate_series(-9223372036854775807, 9223372036854775807)
+
+query TTT
+SELECT strftime(date_bin(INTERVAL '15 minutes', TIMESTAMP '1969-12-31 23:58:03', TIMESTAMP '1970-01-01 00:02:00'), '%H:%M:%S'),
+       strftime(time_bucket(INTERVAL '2 hours', TIMESTAMP '2000-01-03 03:45:01'), '%H:%M:%S'),
+       strftime(INTERVAL '3 seconds' + TIMESTAMP '2000-01-03 03:45:01', '%H:%M:%S')
+----
+23:47:00 02:00:00 03:45:04
+
+query T
+SELECT time_bucket(INTERVAL '1 month', DATE '2024-02-15', DATE '2024-01-31')
+----
+2024-01-31
+
+statement error
+SELECT date_bin(INTERVAL '1 month', current_timestamp, current_timestamp)
+
+statement error
+SELECT time_bucket(INTERVAL '0 minutes', current_timestamp)
+
+query TTT
+SELECT strftime(TIMESTAMP '2000-01-01 00:00:00' + INTERVAL '1 hour 2 minutes 3.25 seconds', '%H:%M:%S.%f'),
+       strftime(TIMESTAMP '2000-01-01 00:00:00' - (-INTERVAL '2 HOURS'), '%H:%M'),
+       strftime(date_bin(INTERVAL '1 hour' + INTERVAL '30 minutes', TIMESTAMP '2000-01-01 02:45:00', TIMESTAMP '2000-01-01 00:00:00'), '%H:%M')
+----
+01:02:03.250000 02:00 01:30
+
+statement error
+SELECT time_bucket(INTERVAL '0.00000001 seconds', current_timestamp)
+
+query TTTT
+SELECT strftime(date_bin(INTERVAL '7 days', DATE '1970-01-07'), '%Y-%m-%d'),
+       strftime(time_bucket(INTERVAL '1 day', DATE '2024-03-01', TIMESTAMP '1970-01-01 12:30:00'), '%Y-%m-%d %H:%M'),
+       DATE '2024-01-31' + INTERVAL '1 month 2 days',
+       DATE '2024-03-31' - (INTERVAL '1 month' + INTERVAL '2 days')
+----
+1970-01-01 2024-02-29 12:30 2024-03-02 2024-02-27
+
+# Invariant: unselected malformed JSON is skipped; a missing path or object cannot become scalar text.
+query T
+SELECT CASE WHEN id < 6 THEN json_extract_scalar(doc,'$.x') END FROM (VALUES
+  (1,'{"x":"quoted text"}'),(2,'{"x":{"nested":1}}'),(3,'{"x":null}'),
+  (4,'{"x":false}'),(5,'{"missing":0}'),(6,'invalid json')) t(id,doc) ORDER BY id
+----
+quoted text
+NULL
+NULL
+false
+NULL
+NULL
+
+query T
+SELECT json_extract_scalar(parse_json('{"x":[1.25,true]}'),'$.x[0]')
+----
+1.25

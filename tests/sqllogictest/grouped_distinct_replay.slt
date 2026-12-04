@@ -1,0 +1,18 @@
+# Each value occurs twice in the same group on opposite sides of the batch boundary.
+query IIIRIII nosort
+SELECT build_k, COUNT(DISTINCT build_v), SUM(DISTINCT build_v), AVG(DISTINCT build_v),
+       MIN(DISTINCT build_v), MAX(DISTINCT build_v), COUNT(*) FROM build GROUP BY build_k
+----
+1 4096 8386560 2047.5 0 4095 8192
+
+# Both UTF-8 accumulators own their retained payload across batches and merges.
+query III rowsort
+WITH d(g,a,b) AS (VALUES
+  (1,'same-long-prefix/one',''),(1,'same-long-prefix/one','界'),
+  (1,'same-long-prefix/two',NULL),(2,'same-long-prefix/one','same-long-prefix/two'),
+  (2,NULL,'same-long-prefix/two'),(3,NULL,NULL))
+SELECT g,COUNT(DISTINCT a),COUNT(DISTINCT b) FROM d GROUP BY g
+----
+1 2 2
+2 1 1
+3 0 0

@@ -1,0 +1,686 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::io;
+use std::io::IsTerminal;
+use std::io::Write;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use brisk_control::split_sql_statements;
+use brisk_dataframe::Database;
+use brisk_dataframe::DatabaseOptions;
+use brisk_dataframe::Session;
+use brisk_io::workspace::WorkspacePosture;
+use brisk_io::workspace::WorkspaceSpec;
+
+use crate::cli::ExecutionArgs;
+use crate::cli::ObjectCacheArgs;
+use crate::cli::OutputFormat;
+use crate::cli::SqlArgs;
+use crate::client;
+use crate::config;
+use crate::error::CliError;
+use crate::output::render_sql_output;
+use crate::output::QueryOutput;
+use crate::platform::prepare_local_warehouse;
+use crate::platform::resolve_cache_settings;
+use crate::platform::resolve_memory_limit_bytes;
+use crate::platform::resolve_scratch_dir;
+use crate::platform::resolve_threads;
+use crate::repl;
+use crate::workspace;
+
+pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
+    if let Some(path) = args.init_workspace {
+        workspace::init(&path)?;
+        return crate::output::stderr_line(format_args!("Created {}", path.display()));
+    }
+    let sql_from_stdin = args
+        .file
+        .as_deref()
+        .is_some_and(|path| brisk_io::is_stdin_location(&path.to_string_lossy()));
+    let script = match args.file {
+        Some(ref path) => Some(repl::read_script_input(path, sql_from_stdin)?),
+        None => args.command.or(args.sql),
+    };
+    let format = args.format.unwrap_or_else(|| {
+        if script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
+            OutputFormat::Box
+        } else {
+            OutputFormat::Table
+        }
+    });
+    let warehouse = args
+        .warehouse
+        .or_else(|| config::non_empty_env("BRISK_WAREHOUSE"));
+    let is_remote = args.endpoint.is_some()
+        || (warehouse.is_none() && config::non_empty_env("BRISK_ENDPOINT").is_some());
+    let location = workspace::location(args.workspace, None, !is_remote && !args.no_workspace);
+    if is_remote {
+        if args.endpoint.is_none() {
+            crate::output::stderr_line(format_args!("Using the remote coordinator selected by BRISK_ENDPOINT. Unset BRISK_ENDPOINT to run locally."))?;
+        }
+        let target = config::resolve_default_remote(
+            args.endpoint.as_deref(),
+            args.token.as_deref(),
+            args.token_file.as_deref(),
+        )?;
+        return run_remote_sql(
+            &target,
+            workspace::load(location.as_deref(), WorkspacePosture::RemoteUntrusted).await?,
+            script,
+            format,
+            args.explain,
+            args.profile,
+        )
+        .await;
+    }
+
+    run_local_sql(LocalSqlConfig {
+        warehouse,
+        spec: workspace::load(location.as_deref(), WorkspacePosture::TrustedHost).await?,
+        script,
+        sql_from_stdin,
+        common: args.common,
+        cache: args.cache,
+        format,
+        explain: args.explain,
+        profile: args.profile,
+    })
+    .await
+}
+
+async fn run_remote_sql(
+    target: &config::CoordinatorTarget,
+    spec: WorkspaceSpec,
+    script: Option<String>,
+    format: OutputFormat,
+    explain: bool,
+    profile: bool,
+) -> exn::Result<(), CliError> {
+    let mut remote = client::Remote::from_target(target)?.with_workspace(spec)?;
+    if let Some(script) = script {
+        for sql in split_sql_statements(&script) {
+            remote.query(&sql, format, explain, profile).await?;
+        }
+        return Ok(());
+    }
+    let global = brisk_ir::GlobalContext::current();
+    tokio::task::spawn_blocking(move || {
+        let _context = global.enter();
+        run_interactive_repl(Connection::remote(remote), format, explain, profile)
+    })
+    .await
+    .map_err(|e| CliError::internal(format!("Remote REPL failed: {e}")))?
+}
+
+struct LocalSqlConfig {
+    warehouse: Option<String>,
+    spec: WorkspaceSpec,
+    script: Option<String>,
+    sql_from_stdin: bool,
+    common: ExecutionArgs,
+    cache: ObjectCacheArgs,
+    format: OutputFormat,
+    explain: bool,
+    profile: bool,
+}
+
+async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
+    let memory_limit_bytes = resolve_memory_limit_bytes(cfg.common.memory_limit, None, 1)?;
+    let scratch_dir = resolve_scratch_dir(cfg.common.scratch_dir.as_deref(), None);
+    let num_threads = resolve_threads(cfg.common.threads, None)?;
+    prepare_local_warehouse(cfg.warehouse.as_deref(), true)?;
+    let mut cache = resolve_cache_settings(
+        &cfg.cache,
+        &config::CacheSection::default(),
+        scratch_dir.as_deref(),
+    )?;
+    if cache
+        .cache_dir
+        .as_ref()
+        .is_some_and(|dir| dir.as_os_str().is_empty())
+    {
+        exn::bail!(CliError::invalid_arg("cache_dir must be a directory"));
+    }
+    cache.cache_dir = cache.cache_dir.map(|path| path.join("sql"));
+    let global = brisk_ir::GlobalContext::current();
+    tokio::task::spawn_blocking(move || {
+        let _context = global.enter();
+        let db = Database::open(
+            cfg.warehouse.as_deref().unwrap_or(":memory:"),
+            DatabaseOptions {
+                workspace: Some(cfg.spec),
+                scratch_dir,
+                cache_settings: Some(cache),
+                num_threads: Some(num_threads),
+                memory_limit_bytes,
+                ..Default::default()
+            },
+        )
+        .map_err(CliError::from_dataframe)?;
+        let local = LocalSql::new(&db)?;
+        local
+            .session
+            .set_stdin_available(cfg.script.is_some() && !cfg.sql_from_stdin);
+        if let Some(script) = cfg.script {
+            let stdout = io::stdout();
+            let options = crate::output::RenderOptions {
+                terminal: stdout.is_terminal(),
+                ..crate::output::RenderOptions::new(cfg.format)
+            };
+            let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+            let mut interrupt = repl::Interrupt::new()?;
+            for sql in split_sql_statements(&script) {
+                if local.edit_workspace(&sql, &mut out)? {
+                    continue;
+                }
+                let result = local.execute_interruptible(&sql, cfg.explain, &mut interrupt)?;
+                render_sql_output(
+                    &result,
+                    &options,
+                    cfg.explain,
+                    cfg.profile,
+                    &mut out,
+                    &mut io::stderr().lock(),
+                )
+                .map_err(repl::output_error)?;
+                out.flush().map_err(repl::output_error)?;
+            }
+            Ok(())
+        } else {
+            run_interactive_repl(
+                Connection::local(local, cfg.warehouse.as_deref()),
+                cfg.format,
+                cfg.explain,
+                cfg.profile,
+            )
+        }
+    })
+    .await
+    .map_err(|e| CliError::internal(format!("Query task failed: {e}")))?
+}
+
+struct LocalSql {
+    session: Session,
+    baseline: WorkspaceSpec,
+    catalog: Mutex<Option<(fastant::Instant, repl::CatalogSnapshot)>>,
+    next_query_id: AtomicU64,
+}
+
+impl LocalSql {
+    fn new(db: &Arc<Database>) -> exn::Result<Arc<Self>, CliError> {
+        let session = db
+            .session(Default::default())
+            .map_err(CliError::from_dataframe)?;
+        Ok(Arc::new(Self {
+            baseline: session.workspace(),
+            session,
+            catalog: Mutex::new(None),
+            next_query_id: AtomicU64::new(1),
+        }))
+    }
+    fn execute(
+        &self,
+        sql: &str,
+        explain: bool,
+        interrupted: &AtomicBool,
+    ) -> exn::Result<QueryOutput, CliError> {
+        let check_interrupt = || -> exn::Result<(), CliError> {
+            if interrupted.load(Ordering::Acquire) {
+                exn::bail!(CliError::interrupted());
+            }
+            Ok(())
+        };
+        check_interrupt()?;
+        let first_word = repl::first_sql_word(sql).unwrap_or_default();
+        let plans = if explain && !first_word.eq_ignore_ascii_case("explain") {
+            match self.session.query(&format!("EXPLAIN VERBOSE {sql}"), &[]) {
+                Ok(plan) => plan
+                    .explain_text()
+                    .unwrap_or("Direct SQL statement")
+                    .to_owned(),
+                Err(error) if error.code == brisk_ir::ErrorCode::Cancelled => {
+                    exn::bail!(CliError::interrupted());
+                }
+                Err(_) => "Direct SQL statement".to_owned(),
+            }
+        } else {
+            String::new()
+        };
+        check_interrupt()?;
+        let started = fastant::Instant::now();
+        let stream = self
+            .session
+            .query(sql, &[])
+            .map_err(CliError::from_dataframe)?;
+        let schema = stream.schema().clone();
+        let explain_text = stream.explain_text().map(str::to_owned);
+        let (batches, profile) = stream
+            .collect_with_profile()
+            .map_err(CliError::from_dataframe)?;
+        if !["select", "show", "describe", "explain"]
+            .iter()
+            .any(|word| first_word.eq_ignore_ascii_case(word))
+            || profile.sink_summary.is_some()
+        {
+            self.invalidate_catalog();
+        }
+        Ok(QueryOutput {
+            query_id: self.next_query_id.fetch_add(1, Ordering::Relaxed),
+            routing_mode: brisk_control::RoutingMode::LocalScaleUp,
+            wall_ms: started.elapsed().as_secs_f64() * 1000.0,
+            total_rows: batches
+                .iter()
+                .map(brisk_vector::RowVector::active_rows)
+                .sum(),
+            bytes_scanned: brisk_control::aggregate_bytes_scanned(&profile),
+            pruned_files: profile.aggregate_pruned_files(),
+            pruned_row_groups: profile.aggregate_pruned_row_groups(),
+            profile: profile
+                .root
+                .as_ref()
+                .map(brisk_control::profile_node_to_dto),
+            sink_summary: profile
+                .sink_summary
+                .as_ref()
+                .map(brisk_io::SinkCommitSummary::from_commit_info),
+            schema,
+            batches,
+            plans,
+            explain_text,
+        })
+    }
+    fn execute_interruptible(
+        self: &Arc<Self>,
+        sql: &str,
+        explain: bool,
+        interrupt: &mut repl::Interrupt,
+    ) -> exn::Result<QueryOutput, CliError> {
+        let local = self.clone();
+        let sql = sql.to_owned();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let signal = interrupted.clone();
+        let global = brisk_ir::GlobalContext::current();
+        let mut query = tokio::task::spawn_blocking(move || {
+            let _scope = global.enter();
+            local.execute(&sql, explain, &signal)
+        });
+        let mut progress = repl::ProgressLine::new();
+        tokio::runtime::Handle::current().block_on(async {
+            let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_millis(151), Duration::from_millis(105));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+            tokio::select! {
+                biased;
+                received = interrupt.recv() => {
+                    interrupted.store(true, Ordering::Release);
+                    loop {
+                        self.session.cancel();
+                        tokio::select! {
+                            _ = &mut query => break,
+                            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                        }
+                    }
+                    received?;
+                    exn::bail!(CliError::interrupted());
+                }
+                result = &mut query => return result.map_err(|err| CliError::internal(format!("Query task failed: {err}")))?,
+                    _ = tick.tick(), if progress.enabled() => progress.update(&self.session.progress()),
+                }
+            }
+        })
+    }
+
+    fn edit_workspace(&self, text: &str, out: &mut dyn Write) -> exn::Result<bool, CliError> {
+        workspace::edit(
+            text,
+            &self.session.workspace(),
+            &self.baseline,
+            WorkspacePosture::TrustedHost,
+            out,
+            |spec| {
+                self.session
+                    .apply_workspace(&spec)
+                    .map_err(CliError::from_dataframe)?;
+                self.invalidate_catalog();
+                Ok(())
+            },
+        )
+    }
+
+    fn invalidate_catalog(&self) {
+        self.catalog
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+    }
+
+    fn catalog_snapshot(&self) -> repl::CatalogSnapshot {
+        let mut cache = self.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, snapshot)) = cache
+            .as_ref()
+            .filter(|(time, _)| time.elapsed() < Duration::from_secs(30))
+        {
+            return snapshot.clone();
+        }
+        let snapshot = repl::CatalogSnapshot::local(&self.session);
+        *cache = Some((fastant::Instant::now(), snapshot.clone()));
+        snapshot
+    }
+}
+
+enum Connection {
+    Local { sql: Arc<LocalSql>, label: String },
+    Remote(Box<client::RemoteCatalogCache>),
+}
+
+impl Connection {
+    fn local(sql: Arc<LocalSql>, warehouse: Option<&str>) -> Self {
+        let redacted = warehouse
+            .filter(|v| !matches!(*v, "" | ":memory:"))
+            .map(brisk_io::redact_uri)
+            .unwrap_or_else(|| "memory".into());
+        let name = std::path::Path::new(&redacted)
+            .file_name()
+            .and_then(|p| p.to_str())
+            .unwrap_or(&redacted);
+        Self::Local {
+            sql,
+            label: format!("local:{name}"),
+        }
+    }
+
+    fn remote(sql: client::Remote) -> Self {
+        Self::Remote(Box::new(client::RemoteCatalogCache::new(
+            sql,
+            &tokio::runtime::Handle::current(),
+        )))
+    }
+
+    fn prompt(&self) -> String {
+        let (label, db) = match self {
+            Self::Local { sql, label } => (label.clone(), sql.session.workspace().database),
+            Self::Remote(cache) => (
+                format!("remote:{}", cache.remote.label()),
+                cache.remote.workspace().database.clone(),
+            ),
+        };
+        format!("brisk ({label}/{})> ", db.as_deref().unwrap_or("default"))
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect()
+    }
+
+    fn workspace_empty(&self) -> bool {
+        match self {
+            Self::Local { sql, .. } => sql.session.workspace() == WorkspaceSpec::default(),
+            Self::Remote(_) => false,
+        }
+    }
+
+    fn catalog(&self) -> repl::CatalogSnapshot {
+        match self {
+            Self::Local { sql, .. } => sql.catalog_snapshot(),
+            Self::Remote(cache) => cache.snapshot(),
+        }
+    }
+
+    fn open(args: &str, interrupt: &mut repl::Interrupt) -> exn::Result<Self, CliError> {
+        let words = connection_words(args)?;
+        let (target, flags) = words
+            .split_first()
+            .ok_or_else(|| CliError::invalid_arg(".connect requires a target"))?;
+        let token = match flags {
+            [] => None,
+            [flag, value] if flag == "--token" => Some(value.clone()),
+            [flag, value] if flag == "--token-file" => {
+                Some(config::read_token(&repl::expand_path(value))?)
+            }
+            _ => exn::bail!(CliError::invalid_arg(
+                "Expected .connect <target> [--token <token> | --token-file <path>]"
+            )),
+        };
+        if target.starts_with("http://") || target.starts_with("https://") {
+            let remote = client::Remote::from_endpoint_and_token(target, token)?;
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    result = remote.check_connection() => result,
+                    received = interrupt.recv() => { received?; Err(CliError::interrupted().into()) }
+                }
+            })?;
+            return Ok(Self::remote(remote));
+        }
+        if token.is_some()
+            || (target.contains("://") && !brisk_io::is_sample_uri(target))
+            || target.is_empty()
+        {
+            exn::bail!(CliError::invalid_arg(
+                "Expected a local path, :memory:, or HTTP(S) coordinator"
+            ));
+        }
+        let path = repl::expand_path(target);
+        let target = path
+            .to_str()
+            .ok_or_else(|| CliError::invalid_arg("Expected a UTF-8 database path"))?;
+        if target != ":memory:" {
+            prepare_local_warehouse(Some(target), true)?;
+        }
+        let db = Database::open(target, Default::default()).map_err(CliError::from_dataframe)?;
+        Ok(Self::local(LocalSql::new(&db)?, Some(target)))
+    }
+
+    fn execute(
+        &mut self,
+        text: &str,
+        mode: &repl::ReplSettings,
+        out: &mut dyn Write,
+        interrupt: &mut repl::Interrupt,
+    ) -> exn::Result<Option<f64>, CliError> {
+        if let Some((_, args)) = text
+            .trim()
+            .trim_end_matches(';')
+            .split_once(char::is_whitespace)
+            .filter(|(word, _)| word.eq_ignore_ascii_case(".connect"))
+        {
+            *self = Self::open(args, interrupt)?;
+            return Ok(None);
+        }
+        if text
+            .trim()
+            .trim_end_matches(';')
+            .eq_ignore_ascii_case(".connect")
+        {
+            exn::bail!(CliError::invalid_arg(".connect requires a target"));
+        }
+        match self {
+            Self::Local { sql, .. } => {
+                if sql.edit_workspace(text, out)? {
+                    return Ok(None);
+                }
+                let result = sql.execute_interruptible(text, mode.explain, interrupt)?;
+                render_sql_output(
+                    &result,
+                    &mode.render,
+                    mode.explain,
+                    mode.profile,
+                    out,
+                    &mut io::stderr().lock(),
+                )
+                .map_err(repl::output_error)?;
+                Ok(Some(result.wall_ms))
+            }
+            Self::Remote(catalog) => {
+                let sql = &mut catalog.remote;
+                let result = tokio::runtime::Handle::current().block_on(sql.query_timed(
+                    text,
+                    mode,
+                    out,
+                    Some(interrupt),
+                ))?;
+                if result.is_none()
+                    || repl::first_sql_word(text).is_some_and(|w| {
+                        ["CREATE", "DROP", "ALTER", "CALL"]
+                            .iter()
+                            .any(|verb| w.eq_ignore_ascii_case(verb))
+                    })
+                {
+                    catalog.reset();
+                }
+                Ok(result)
+            }
+        }
+    }
+}
+
+fn connection_words(input: &str) -> exn::Result<Vec<String>, CliError> {
+    let mut words = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let mut word = String::new();
+        if matches!(ch, '\'' | '"') {
+            loop {
+                match chars.next() {
+                    Some(c) if c == ch => break,
+                    Some(c) => word.push(c),
+                    None => exn::bail!(CliError::invalid_arg("Unclosed .connect argument")),
+                }
+            }
+            if chars.peek().is_some_and(|c| !c.is_whitespace()) {
+                exn::bail!(CliError::invalid_arg(
+                    "Expected whitespace after quoted argument"
+                ));
+            }
+        } else {
+            word.push(ch);
+            while let Some(c) = chars.next_if(|c| !c.is_whitespace()) {
+                word.push(c);
+            }
+        }
+        words.push(word);
+    }
+    Ok(words)
+}
+
+fn run_interactive_repl(
+    connection: Connection,
+    format: OutputFormat,
+    explain: bool,
+    profile: bool,
+) -> exn::Result<(), CliError> {
+    let stdin = io::stdin();
+    let tty = stdin.is_terminal() && io::stdout().is_terminal();
+    let settings = repl::ReplSettings::new(format, explain, profile, tty);
+    if tty && io::stderr().is_terminal() && connection.workspace_empty() {
+        crate::output::stderr_line(format_args!("Try the samples: CALL tpch(6); SELECT * FROM sample.market.trades LIMIT 5;\nQuery a file: SELECT COUNT(*) FROM './data/*.parquet';\nSave a workspace: .workspace init"))?;
+    }
+    let connection = std::cell::RefCell::new(connection);
+    if tty {
+        repl::run_tty(
+            settings,
+            || connection.borrow().catalog(),
+            || connection.borrow().prompt(),
+            |text, mode, out, interrupt| {
+                connection.borrow_mut().execute(text, mode, out, interrupt)
+            },
+        )
+    } else {
+        let mut interrupt = repl::Interrupt::new()?;
+        repl::run(stdin.lock(), io::stdout(), settings, |text, mode, out| {
+            connection
+                .borrow_mut()
+                .execute(text, mode, out, &mut interrupt)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local(warehouse: &str) -> LocalSql {
+        let db = Database::open(warehouse, DatabaseOptions::default()).unwrap();
+        let session = db.session(Default::default()).unwrap();
+        LocalSql {
+            baseline: session.workspace(),
+            session,
+            next_query_id: AtomicU64::new(1),
+            catalog: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn local_catalog_retains_component_names_and_invalidates_on_changes() {
+        let sql = local(":memory:");
+        sql.edit_workspace("use sample", &mut io::sink()).unwrap();
+        let before = sql.catalog_snapshot();
+        assert!(before.columns_by_table.contains_key("sample.tpch.nation"));
+        assert!(!before.tables.iter().any(|name| name == "nation"));
+        sql.edit_workspace(".workspace reset", &mut io::sink())
+            .unwrap();
+        let output = sql
+            .execute(
+                r#"CREATE TEMP TABLE "literal.dot" AS SELECT 42 AS n"#,
+                false,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(output.sink_summary.is_some());
+        assert!(sql.catalog.lock().unwrap().is_none());
+        let after = sql.catalog_snapshot();
+        assert_eq!(after.columns_by_table[r#""literal.dot""#], ["n"]);
+        assert_eq!(after.tables.len(), before.tables.len() + 1);
+        sql.execute("SELECT 1", false, &AtomicBool::new(false))
+            .unwrap();
+        assert!(sql.catalog.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn interrupted_submission_preserves_the_session_before_explain_or_execution() {
+        let sql = local(":memory:");
+        for explain in [true, false] {
+            let result = sql.execute(
+                "CREATE TEMP TABLE t AS SELECT 1",
+                explain,
+                &AtomicBool::new(true),
+            );
+            assert!(matches!(result, Err(error) if error.is_interrupted()));
+            assert_eq!(sql.session.progress().phase, "idle");
+        }
+    }
+
+    #[test]
+    fn embedded_warehouse_kind_and_explain_display() {
+        let catalog = local("https://catalog.example");
+        assert_eq!(catalog.baseline.mounts["main"].kind, "iceberg_rest");
+        let native = local("https://catalog.example/data.BRISK?version=1");
+        assert_eq!(native.baseline.mounts["main"].kind, "brisk");
+        let sql = local(":memory:");
+        for mode in ["EXPLAIN", "EXPLAIN VERBOSE", "EXPLAIN ANALYZE"] {
+            let query = format!("{mode} SELECT 'https://example.invalid/data?view=fixture' AS uri");
+            let result = sql.execute(&query, true, &AtomicBool::new(false)).unwrap();
+            assert!(result.plans.is_empty());
+            let text = result.explain_text.unwrap();
+            assert!(!text.contains("view=fixture"), "{text}");
+        }
+    }
+}

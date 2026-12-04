@@ -1,0 +1,112 @@
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: brisk-worker
+  labels:
+    app: brisk-worker
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: brisk-worker
+  template:
+    metadata:
+      labels:
+        app: brisk-worker
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: brisk-worker
+      volumes:
+        - name: scratch
+          emptyDir:
+            sizeLimit: 8Gi
+        - name: auth
+          secret:
+            secretName: brisk-auth
+            defaultMode: 0400
+            items:
+              - key: cluster-token
+                path: cluster-token
+      containers:
+        - name: worker
+          image: brisk:local
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: scratch
+              mountPath: /scratch
+            - name: auth
+              mountPath: /etc/brisk-auth
+              readOnly: true
+          # Worker thread count and memory budgets derive automatically from container
+          # cgroup limits; do not hardcode --threads unless overriding CPU quota.
+          args:
+            - "worker"
+            - "--direct-bind"
+            - "0.0.0.0:9001"
+            - "--cluster-token-file"
+            - "/etc/brisk-auth/cluster-token"
+            - "--scratch-dir"
+            - "/scratch"
+            - "--idle-exit-secs"
+            - "120"
+            - "--id"
+            - "$(POD_NAME)"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: BRISK_COORDINATOR_URL
+              value: "http://brisk-coordinator:8080"
+          ports:
+            - name: worker-rpc
+              containerPort: 9001
+              protocol: TCP
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+          resources:
+            requests:
+              cpu: "4"
+              memory: "4Gi"
+            limits:
+              cpu: "4"
+              memory: "4Gi"

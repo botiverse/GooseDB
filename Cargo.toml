@@ -1,0 +1,134 @@
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[workspace]
+members = [
+  "xtask",
+  "crates/brisk-ir",
+  "crates/brisk-vector",
+  "crates/brisk-function",
+  "crates/brisk-optimizer",
+  "crates/brisk-sql",
+  "crates/brisk-io",
+  "crates/brisk-exec",
+  "crates/brisk-dataframe",
+  "crates/brisk-control",
+  "crates/brisk-cli",
+  "crates/brisk-test-utils",
+  "crates/brisk-bench",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+homepage = "https://github.com/leiysky/brisk"
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/leiysky/brisk"
+rust-version = "1.98"
+version = "0.1.0"
+
+[workspace.lints.rust]
+unknown_lints = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+brisk-control = { path = "crates/brisk-control", version = "0.1.0" }
+brisk-dataframe = { path = "crates/brisk-dataframe", version = "0.1.0" }
+brisk-exec = { path = "crates/brisk-exec", version = "0.1.0" }
+brisk-function = { path = "crates/brisk-function", version = "0.1.0" }
+brisk-io = { path = "crates/brisk-io", version = "0.1.0" }
+brisk-ir = { path = "crates/brisk-ir", version = "0.1.0" }
+brisk-optimizer = { path = "crates/brisk-optimizer", version = "0.1.0" }
+brisk-sql = { path = "crates/brisk-sql", version = "0.1.0" }
+brisk-test-utils = { path = "crates/brisk-test-utils", version = "0.1.0" }
+brisk-vector = { path = "crates/brisk-vector", version = "0.1.0" }
+
+ahash = "0.8"
+apache-avro = "0.23"
+arrow-array = "60.2"
+arrow-buffer = "60.2"
+arrow-ipc = "60.2"
+arrow-schema = "60.2"
+asyncband = { version = "0.8", features = [
+  "mpsc",
+  "semaphore",
+  "event",
+  "shutdown",
+  "waitgroup",
+  "mutex",
+  "rwlock",
+] }
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive"] }
+crossbeam-deque = "0.8"
+datasketches = { version = "0.7.0", default-features = false, features = [
+  "hll",
+] }
+exn = "0.4.0-rc.1"
+fastant = "0.1"
+fastrace = { version = "0.7", features = ["enable"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+log = "0.4"
+logforth = { version = "0.30", features = ["starter-log"] }
+macroweave = "0.1.1"
+opendal = { version = "0.59.1", default-features = false }
+opendal-http-transport-reqwest = { version = "0.59.1", default-features = false, features = [
+  "rustls",
+] }
+parking_lot = "0.13"
+parquet = { version = "60.2", features = ["arrow", "crc"] }
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = [
+  "rustls",
+  "json",
+] }
+roaring = "0.11.5"
+rustyline = { version = "19.0", default-features = false, features = [
+  "with-file-history",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sqlparser = "0.64"
+stacksafe = { version = "1", default-features = false }
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "time",
+  "macros",
+  "fs",
+  "net",
+  "io-util",
+  "signal",
+] }
+unicode-width = "0.2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = "symbols"

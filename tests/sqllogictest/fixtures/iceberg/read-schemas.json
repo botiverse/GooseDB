@@ -1,0 +1,80 @@
+{
+  "evolved": {
+    "fields": [
+      {
+        "id": 2,
+        "name": "new_name",
+        "required": true,
+        "type": "long"
+      },
+      {
+        "id": 3,
+        "name": "items",
+        "required": false,
+        "type": {
+          "element": {
+            "fields": [
+              {
+                "id": 6,
+                "name": "qty",
+                "required": false,
+                "type": "int"
+              }
+            ],
+            "type": "struct"
+          },
+          "element-id": 4,
+          "type": "list"
+        }
+      },
+      {
+        "id": 7,
+        "name": "m",
+        "required": false,
+        "type": {
+          "key": "string",
+          "key-id": 8,
+          "type": "map",
+          "value": {
+            "fields": [
+              {
+                "id": 10,
+                "name": "count",
+                "required": false,
+                "type": "int"
+              }
+            ],
+            "type": "struct"
+          },
+          "value-id": 9
+        }
+      },
+      {
+        "id": 11,
+        "name": "note",
+        "required": false,
+        "type": "string"
+      },
+      {
+        "id": 12,
+        "initial-default": 3,
+        "name": "version",
+        "required": true,
+        "type": "int"
+      }
+    ],
+    "type": "struct"
+  },
+  "added": {
+    "fields": [
+      {
+        "id": 19,
+        "name": "added",
+        "required": false,
+        "type": "string"
+      }
+    ],
+    "type": "struct"
+  },
+  "native": "variant"
+}

@@ -1,0 +1,555 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Default [`SinkRuntime`] and [`WorkerStorageProvider`] implementation backed by `brisk-io`.
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use brisk_ir::Schema;
+use brisk_ir::SinkSpec;
+use brisk_vector::install_wire_chunk_compression;
+use brisk_vector::RowVector;
+use brisk_vector::SinkCommitInfo;
+use brisk_vector::SinkDriverWriter;
+use brisk_vector::SinkRuntime;
+use brisk_vector::SpillRuntime;
+use brisk_vector::TableSource;
+use brisk_vector::VectorError;
+use brisk_vector::WireChunkCompression;
+use brisk_vector::WireGrantEntry;
+use brisk_vector::WorkerStorageProvider;
+
+use crate::credentials::StorageCredentials;
+use crate::error::IoError;
+use crate::format_spi::FormatRegistry;
+use crate::iceberg::compact::execute_compaction_group_location;
+use crate::iceberg::decode_compaction_task_json;
+use crate::iceberg::encode_compaction_outcome_json;
+use crate::sink::cleanup_aborted_remote_sink;
+use crate::sink::cleanup_staging_dir;
+use crate::sink::commit_sink;
+use crate::sink::decode_driver_outcomes_json;
+use crate::sink::encode_driver_outcomes_json;
+use crate::sink::new_run_id;
+use crate::sink::prepare_remote_sink;
+use crate::sink::sink_spec_to_config;
+use crate::sink::staging_dir_for_location;
+use crate::sink::validate_sink_run_id;
+use crate::sink::DriverSinkOutcome;
+use crate::sink::DriverSinkWriter;
+use crate::sink::SinkConfig;
+
+impl SinkDriverWriter for DriverSinkWriter {
+    fn set_memory_reservations(&mut self, reservations: brisk_vector::SinkMemoryReservations) {
+        DriverSinkWriter::set_memory_reservations(self, reservations);
+    }
+
+    fn set_cancelled(&mut self, cancelled: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        DriverSinkWriter::set_cancelled(self, cancelled);
+    }
+
+    fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
+        DriverSinkWriter::write_batch(self, batch)
+    }
+
+    fn prepare_shared_batch(
+        &mut self,
+        batch: &RowVector,
+    ) -> exn::Result<Option<brisk_vector::SinkEncodeTask>, IoError> {
+        DriverSinkWriter::prepare_shared_batch(self, batch)
+    }
+
+    fn finish(self: Box<Self>) -> exn::Result<Vec<u8>, IoError> {
+        let outcome = DriverSinkWriter::finish(*self)?;
+        serde_json::to_vec(&outcome).map_err(|e| {
+            exn::Exn::new(IoError::internal(format!(
+                "Failed to encode sink outcome: {e}"
+            )))
+        })
+    }
+}
+
+/// Upper bound (`256 MiB`) on decompressed wire chunk size to reject corrupt or malicious headers.
+pub const MAX_DECOMPRESSED_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+
+/// `lz4_flex`-backed [`WireChunkCompression`] codec isolated inside `brisk-io`.
+#[derive(Debug, Default)]
+pub struct Lz4WireChunkCompression;
+
+impl WireChunkCompression for Lz4WireChunkCompression {
+    fn compress(&self, raw: &[u8]) -> Option<Vec<u8>> {
+        if raw.is_empty() || raw.len() > MAX_DECOMPRESSED_CHUNK_BYTES {
+            return None;
+        }
+        Some(lz4_flex::block::compress(raw))
+    }
+
+    fn decompress(&self, src: &[u8], uncompressed_len: usize) -> exn::Result<Vec<u8>, VectorError> {
+        if uncompressed_len > MAX_DECOMPRESSED_CHUNK_BYTES {
+            exn::bail!(VectorError::data_corruption(format!(
+                "Compressed wire chunk uncompressed length {uncompressed_len} exceeds {MAX_DECOMPRESSED_CHUNK_BYTES} bytes"
+            )));
+        }
+        let mut out = vec![0u8; uncompressed_len];
+        let written = lz4_flex::block::decompress_into(src, &mut out).map_err(|e| {
+            exn::Exn::new(VectorError::data_corruption(format!(
+                "LZ4 wire chunk decompression failed: {e}"
+            )))
+        })?;
+        if written != uncompressed_len {
+            exn::bail!(VectorError::data_corruption(format!(
+                "LZ4 wire chunk decompressed {written} bytes, expected {uncompressed_len}"
+            )));
+        }
+        Ok(out)
+    }
+}
+
+/// Installs the shared `lz4_flex` codec when no wire codec is configured.
+pub fn ensure_wire_chunk_compression() {
+    if brisk_vector::source::wire_chunk_compression().is_none() {
+        install_wire_chunk_compression(Arc::new(Lz4WireChunkCompression));
+    }
+}
+
+/// Publishes validated staged output on behalf of the coordinator.
+pub trait SinkCommitter: std::fmt::Debug + Send + Sync {
+    fn commit(
+        &self,
+        config: &SinkConfig,
+        schema: &Schema,
+        outcomes: Vec<DriverSinkOutcome>,
+    ) -> exn::Result<crate::sink::SinkCommitSummary, IoError>;
+}
+
+/// Concrete storage and sink runtime backed by `brisk-io` Parquet/Iceberg readers, writers,
+/// and compaction handlers.
+#[derive(Debug, Default, Clone)]
+pub struct IoStorageProvider {
+    credentials: StorageCredentials,
+    spill_dir: Option<PathBuf>,
+    format_registry: Option<Arc<FormatRegistry>>,
+    committer: Option<Arc<dyn SinkCommitter>>,
+}
+
+impl IoStorageProvider {
+    pub fn with_credentials(credentials: StorageCredentials) -> Self {
+        ensure_wire_chunk_compression();
+        Self {
+            credentials,
+            ..Self::default()
+        }
+    }
+
+    /// Resolves custom stage sources against this registry before checking the host registry.
+    pub fn with_format_registry(mut self, registry: Arc<FormatRegistry>) -> Self {
+        self.format_registry = Some(registry);
+        self
+    }
+
+    /// Couples atomic storage publication to an enclosing catalog transaction.
+    pub fn with_committer(mut self, committer: Arc<dyn SinkCommitter>) -> Self {
+        self.committer = Some(committer);
+        self
+    }
+
+    fn commit(
+        &self,
+        config: &SinkConfig,
+        schema: &Schema,
+        outcomes: Vec<DriverSinkOutcome>,
+    ) -> exn::Result<SinkCommitInfo, IoError> {
+        let summary = match &self.committer {
+            Some(committer) => committer.commit(config, schema, outcomes)?,
+            None => commit_sink(config, schema, outcomes)?,
+        };
+        Ok(summary.to_commit_info())
+    }
+
+    fn worker_credentials(
+        &self,
+        credentials: Vec<WireGrantEntry>,
+    ) -> exn::Result<StorageCredentials, IoError> {
+        Ok(if credentials.is_empty() {
+            self.credentials.clone()
+        } else {
+            StorageCredentials::from_wire_entries(credentials)?
+                .with_location_policy(self.credentials.location_policy().clone())
+        })
+    }
+
+    fn sink_config(&self, spec: &SinkSpec) -> SinkConfig {
+        let mut config = sink_spec_to_config(spec).with_credentials(self.credentials.clone());
+        config.format_registry.clone_from(&self.format_registry);
+        config
+    }
+
+    pub fn with_spill_dir(mut self, spill_dir: Option<PathBuf>) -> Self {
+        ensure_wire_chunk_compression();
+        self.spill_dir = spill_dir;
+        self
+    }
+}
+
+fn decode_driver_parts(
+    driver_outcomes: &[Vec<u8>],
+) -> exn::Result<Vec<DriverSinkOutcome>, IoError> {
+    let mut decoded = Vec::with_capacity(driver_outcomes.len());
+    for raw in driver_outcomes {
+        let outcome: DriverSinkOutcome = serde_json::from_slice(raw).map_err(|e| {
+            exn::Exn::new(IoError::data_corruption(format!(
+                "Failed to decode driver sink outcome: {e}"
+            )))
+        })?;
+        decoded.push(outcome);
+    }
+    Ok(decoded)
+}
+
+impl SinkRuntime for IoStorageProvider {
+    fn is_single_file_target(&self, spec: &SinkSpec) -> bool {
+        if spec.format.custom_driver().is_some() {
+            return self.sink_config(spec).is_single_file_target();
+        }
+        spec.is_single_file_target()
+    }
+
+    fn open_shuffle_store(
+        &self,
+        shuffle_uri: &str,
+        credentials: Vec<brisk_vector::WireGrantEntry>,
+    ) -> exn::Result<Option<Arc<dyn brisk_vector::ShuffleStore>>, IoError> {
+        self.open_query_shuffle_store(shuffle_uri, credentials, None)
+    }
+
+    fn open_query_shuffle_store(
+        &self,
+        shuffle_uri: &str,
+        credentials: Vec<brisk_vector::WireGrantEntry>,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> exn::Result<Option<Arc<dyn brisk_vector::ShuffleStore>>, IoError> {
+        let creds = self.worker_credentials(credentials)?;
+        let store = crate::shuffle_store::OpenDalShuffleStore::open(shuffle_uri, creds)?;
+        Ok(Some(Arc::new(store.with_cancellation(cancelled))))
+    }
+
+    fn open_spill_runtime(&self) -> exn::Result<Option<Arc<dyn SpillRuntime>>, IoError> {
+        Ok(self
+            .spill_dir
+            .as_ref()
+            .map(|dir| Arc::new(crate::spill::DiskSpillRuntime::new(dir)) as Arc<dyn SpillRuntime>))
+    }
+
+    fn new_run_id(&self) -> String {
+        new_run_id()
+    }
+
+    fn validate_run_id(&self, run_id: &str) -> exn::Result<(), IoError> {
+        validate_sink_run_id(run_id)
+    }
+
+    fn staging_dir_for(&self, target_location: &str, run_id: &str) -> PathBuf {
+        staging_dir_for_location(target_location, run_id)
+    }
+
+    fn cleanup_staging_dir(&self, staging_dir: &Path) {
+        cleanup_staging_dir(staging_dir);
+    }
+
+    fn sink_credentials_wire(&self, _spec: &SinkSpec) -> Vec<WireGrantEntry> {
+        self.credentials.to_wire_entries()
+    }
+
+    fn prepare_remote_sink(&self, spec: &SinkSpec, schema: &Schema) -> exn::Result<(), IoError> {
+        let cfg = self.sink_config(spec);
+        prepare_remote_sink(&cfg, schema)
+    }
+
+    fn cleanup_aborted_remote_sink(&self, spec: &SinkSpec, run_id: &str) {
+        let cfg = self.sink_config(spec);
+        cleanup_aborted_remote_sink(&cfg, run_id);
+    }
+
+    fn cleanup_worker_remote_staging(
+        &self,
+        _target_location: &str,
+        _staging_dir: &Path,
+        _worker_id: usize,
+    ) {
+        // Remote sinks encode 100% in memory; no worker-local staging files exist on disk.
+    }
+
+    fn open_driver_writer(
+        &self,
+        spec: &SinkSpec,
+        schema: &Schema,
+        staging_dir: &Path,
+        worker_id: usize,
+        driver_id: usize,
+    ) -> exn::Result<Box<dyn SinkDriverWriter>, IoError> {
+        let cfg = self.sink_config(spec);
+        let writer = DriverSinkWriter::new(cfg, schema.clone(), staging_dir, worker_id, driver_id)?;
+        Ok(Box::new(writer))
+    }
+
+    fn encode_worker_outcomes(&self, driver_outcomes: &[Vec<u8>]) -> exn::Result<Vec<u8>, IoError> {
+        let decoded = decode_driver_parts(driver_outcomes)?;
+        encode_driver_outcomes_json(&decoded)
+    }
+
+    fn commit_sink_local(
+        &self,
+        spec: &SinkSpec,
+        schema: &Schema,
+        driver_outcomes: &[Vec<u8>],
+    ) -> exn::Result<SinkCommitInfo, IoError> {
+        let cfg = self.sink_config(spec);
+        let decoded = decode_driver_parts(driver_outcomes)?;
+        self.commit(&cfg, schema, decoded)
+    }
+
+    fn commit_sink_distributed(
+        &self,
+        spec: &SinkSpec,
+        schema: &Schema,
+        expected_staging_dir: &Path,
+        worker_outcomes: &[(usize, Vec<u8>)],
+    ) -> exn::Result<SinkCommitInfo, IoError> {
+        let cfg = self.sink_config(spec);
+        let mut all_outcomes = Vec::new();
+        for (wid, payload) in worker_outcomes {
+            let outcomes = decode_driver_outcomes_json(payload)?;
+            if outcomes
+                .iter()
+                .any(|o| o.staging_dir != expected_staging_dir || o.worker_id != *wid)
+            {
+                exn::bail!(IoError::internal(
+                    "Worker returned an outcome for the wrong sink stage"
+                ));
+            }
+            all_outcomes.extend(outcomes);
+        }
+        self.commit(&cfg, schema, all_outcomes)
+    }
+}
+
+impl WorkerStorageProvider for IoStorageProvider {
+    fn decode_stage_source(
+        &self,
+        name: &str,
+        schema: &Schema,
+        payload: &[u8],
+        credentials: Vec<WireGrantEntry>,
+    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        crate::stage_scan::decode_stage_source_with_registry(
+            name,
+            schema,
+            payload,
+            credentials,
+            self.format_registry.as_deref(),
+            &self.credentials,
+        )
+    }
+
+    fn decode_stage_source_for_attempt(
+        &self,
+        replay_off_owner: bool,
+        name: &str,
+        schema: &Schema,
+        payload: &[u8],
+        credentials: Vec<WireGrantEntry>,
+    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        let decode = || self.decode_stage_source(name, schema, payload, credentials);
+        if replay_off_owner {
+            crate::caching::REPLAY_SOURCE.sync_scope((), decode)
+        } else {
+            decode()
+        }
+    }
+
+    fn sink_runtime_with_credentials(
+        &self,
+        credentials: Vec<WireGrantEntry>,
+    ) -> exn::Result<Option<Arc<dyn SinkRuntime>>, IoError> {
+        let creds = self.worker_credentials(credentials)?;
+        Ok(Some(Arc::new(Self {
+            credentials: creds,
+            ..self.clone()
+        })))
+    }
+
+    fn execute_compaction_task_json(&self, task_json: &[u8]) -> exn::Result<Vec<u8>, IoError> {
+        let task = decode_compaction_task_json(task_json)?;
+        let location = task.location();
+        let outcome = if crate::is_remote_uri(&location) {
+            execute_compaction_group_location(&task, &self.credentials)?
+        } else {
+            self.credentials
+                .location_policy()
+                .check_write_path(&location)?;
+            self.credentials
+                .location_policy()
+                .check_write_path(&task.staging_dir.to_string_lossy())?;
+            crate::iceberg::compact::execute_managed_compaction_group(&task)?
+        };
+        encode_compaction_outcome_json(&outcome)
+    }
+}
+
+fn shared_provider() -> Arc<IoStorageProvider> {
+    ensure_wire_chunk_compression();
+    crate::IoGlobalContext::current().shared_provider.clone()
+}
+
+/// Returns a process-wide [`WorkerStorageProvider`] backed by `brisk-io` (zero-disk spill
+/// disabled).
+pub fn io_storage_provider() -> Arc<dyn WorkerStorageProvider> {
+    shared_provider()
+}
+
+/// Returns a [`WorkerStorageProvider`] backed by `brisk-io`, optionally enabling local-disk
+/// operator spill under `spill_dir` (e.g., `<scratch_dir>/spill`).
+pub fn io_storage_provider_with_spill_dir(
+    spill_dir: Option<PathBuf>,
+) -> Arc<dyn WorkerStorageProvider> {
+    match spill_dir {
+        None => shared_provider(),
+        Some(dir) => Arc::new(IoStorageProvider::default().with_spill_dir(Some(dir))),
+    }
+}
+
+/// Returns a process-wide [`SinkRuntime`] backed by `brisk-io`.
+pub fn io_sink_runtime() -> Arc<dyn SinkRuntime> {
+    shared_provider()
+}
+
+/// Returns a [`SinkRuntime`] backed by `brisk-io` parameterized with scoped [`StorageCredentials`].
+pub fn io_sink_runtime_with_credentials(credentials: StorageCredentials) -> Arc<dyn SinkRuntime> {
+    if credentials.is_empty() && *credentials.location_policy() == crate::LocationPolicy::default()
+    {
+        shared_provider()
+    } else {
+        Arc::new(IoStorageProvider::with_credentials(credentials))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use brisk_ir::DataType;
+    use brisk_ir::ErrorCode;
+    use brisk_ir::Field;
+    use brisk_ir::ScalarValue;
+    use brisk_ir::Schema;
+    use brisk_vector::decode_row_vector_chunk;
+    use brisk_vector::encode_row_vector_chunk;
+    use brisk_vector::encode_row_vector_chunk_compressed;
+    use brisk_vector::RowVector;
+    use brisk_vector::Vector;
+    use brisk_vector::COMPRESSED_CHUNK_FLAG;
+
+    use super::*;
+
+    #[test]
+    fn wire_credentials_keep_worker_policy_for_shuffle_and_sink() {
+        let policy = crate::LocationPolicy::confined(Vec::new());
+        let provider = IoStorageProvider::with_credentials(
+            StorageCredentials::default().with_location_policy(policy),
+        );
+        let grants = vec![("s3://fixture-bucket".into(), Vec::new(), None)];
+        let target = std::env::temp_dir().join(crate::new_run_id());
+        let location = target.to_str().unwrap();
+        assert_eq!(
+            provider
+                .open_shuffle_store(location, grants.clone())
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::AccessDenied
+        );
+        let runtime = provider
+            .sink_runtime_with_credentials(grants)
+            .unwrap()
+            .unwrap();
+        let spec = SinkSpec::new(
+            location,
+            brisk_ir::SinkFormat::Parquet,
+            brisk_ir::SinkWriteMode::Overwrite,
+        );
+        let staging = runtime.staging_dir_for(location, "fixture-run");
+        assert_eq!(
+            runtime
+                .open_driver_writer(&spec, &Schema::new(Vec::new()), &staging, 1, 0)
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::AccessDenied
+        );
+        assert!(!target.exists());
+        assert!(!staging.exists());
+    }
+
+    #[test]
+    fn lz4_wire_chunk_compression_roundtrip_and_corruption_bounds() {
+        ensure_wire_chunk_compression();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, false),
+        ]));
+        let n = 512usize;
+        let ids: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64 % 8)).collect();
+        let tags: Vec<ScalarValue> = (0..n)
+            .map(|i| {
+                ScalarValue::Utf8(format!(
+                    "compressible_wire_exchange_payload_segment_{:02}",
+                    i % 4
+                ))
+            })
+            .collect();
+        let batch = RowVector::new(
+            schema,
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+                Arc::new(Vector::from_scalars(&DataType::Utf8, &tags).unwrap()),
+            ],
+        )
+        .unwrap();
+
+        let raw_wire = encode_row_vector_chunk(std::slice::from_ref(&batch));
+        let comp_wire = encode_row_vector_chunk_compressed(std::slice::from_ref(&batch));
+        let header = u32::from_le_bytes(comp_wire[0..4].try_into().unwrap());
+        assert_ne!(header & COMPRESSED_CHUNK_FLAG, 0);
+        assert!(
+            comp_wire.len() * 2 < raw_wire.len(),
+            "expected LZ4 wire chunk < 50% of raw size: comp={}, raw={}",
+            comp_wire.len(),
+            raw_wire.len()
+        );
+        let decoded = decode_row_vector_chunk(&comp_wire).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0], batch);
+
+        // Corrupt uncompressed_len above MAX_DECOMPRESSED_CHUNK_BYTES -> DataCorruption.
+        let mut zip_bomb = comp_wire.clone();
+        let over_cap = (MAX_DECOMPRESSED_CHUNK_BYTES as u32) + 1;
+        zip_bomb[4..8].copy_from_slice(&over_cap.to_le_bytes());
+        assert_eq!(
+            decode_row_vector_chunk(&zip_bomb).unwrap_err().code,
+            ErrorCode::DataCorruption
+        );
+    }
+}

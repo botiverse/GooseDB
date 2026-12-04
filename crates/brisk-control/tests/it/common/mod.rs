@@ -1,0 +1,163 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+pub mod counting_source;
+pub mod iceberg_v3;
+pub mod mock_rest;
+pub mod mock_s3;
+pub mod orders;
+pub mod sales;
+pub mod test_dir;
+pub mod worker_proxy;
+
+use brisk_control::ControlPlane;
+use brisk_control::ControlPlaneConfig;
+use brisk_exec::distributed::WorkerNode;
+use brisk_exec::ExecutionConfig;
+
+pub use crate::parquet_fixture::make_batch as row_batch;
+use crate::worker_fixture::local_worker;
+
+pub fn start_local_worker(threads: usize) -> WorkerNode {
+    local_worker(ExecutionConfig::default().with_num_drivers(threads))
+}
+
+pub fn registered_worker(control: &ControlPlane, name: &str, token: Option<&str>) -> WorkerNode {
+    let worker = WorkerNode::start_with_storage_and_token(
+        "127.0.0.1:0",
+        ExecutionConfig::default().with_num_drivers(2),
+        brisk_io::io_storage_provider(),
+        token.map(brisk_exec::distributed::transport::RpcAuthToken::new),
+    )
+    .unwrap();
+    control
+        .register_worker(name.into(), worker.addr(), None, worker.cpu_cores())
+        .unwrap();
+    worker
+}
+
+pub fn local_coordinator(threads: usize, scale_out_threshold_bytes: u64) -> ControlPlane {
+    ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        mode: "coordinator".into(),
+        scale_out_threshold_bytes,
+        num_threads: threads,
+        ..Default::default()
+    })
+}
+
+pub fn workspace(dsl: &str) -> brisk_io::workspace::WorkspaceSpec {
+    brisk_io::workspace::WorkspaceSpec::parse(
+        dsl,
+        brisk_io::workspace::WorkspaceParseMode::File,
+        brisk_io::workspace::WorkspacePosture::TrustedHost,
+    )
+    .unwrap()
+}
+
+pub fn edit_workspace(control: &ControlPlane, dsl: &str) {
+    let spec = control
+        .catalog
+        .read_session()
+        .workspace()
+        .overlay_dsl(
+            dsl,
+            brisk_io::workspace::WorkspaceParseMode::Interactive,
+            brisk_io::workspace::WorkspacePosture::TrustedHost,
+        )
+        .unwrap();
+    control
+        .apply_workspace(&spec, brisk_io::workspace::WorkspacePosture::TrustedHost)
+        .unwrap();
+}
+
+pub async fn job_rows(url: &str, id: u64, headers: &[(&str, &str)]) -> serde_json::Value {
+    let mut headers = headers.to_vec();
+    headers.push(("Accept", "application/json"));
+    let response =
+        brisk_control::http_request("GET", &format!("{url}/{id}/results"), None, &headers)
+            .await
+            .unwrap();
+    assert_eq!(
+        response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["rows"].take()
+}
+
+/// Fetch the job and its separate result stream for relational parity assertions.
+pub async fn run_job(
+    url: &str,
+    payload: &serde_json::Value,
+) -> exn::Result<brisk_control::HttpResponse, brisk_control::ControlError> {
+    let mut response = brisk_control::http_post_json(url, payload).await?;
+    if response.status == 202 {
+        let id = serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()["job_id"]
+            .as_u64()
+            .unwrap();
+        loop {
+            response =
+                brisk_control::http_request("GET", &format!("{url}/{id}?wait_ms=5000"), None, &[])
+                    .await?;
+            let state = serde_json::from_slice::<serde_json::Value>(&response.body).unwrap();
+            if matches!(
+                state["state"].as_str(),
+                Some("SUCCEEDED" | "CANCELLED" | "FAILED")
+            ) {
+                break;
+            }
+        }
+    }
+    if response.status == 200 {
+        let mut job: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(job.get("rows").is_none());
+        if job["state"] == "SUCCEEDED" {
+            job["rows"] = job_rows(url, job["job_id"].as_u64().unwrap(), &[]).await;
+            response.body = serde_json::to_vec(&job).unwrap();
+        }
+    }
+    Ok(response)
+}
+
+pub struct TestHttpServer {
+    pub addr: std::net::SocketAddr,
+    shutdown: asyncband::shutdown::Shutdown,
+    task: tokio::task::JoinHandle<exn::Result<(), brisk_control::ControlError>>,
+}
+impl TestHttpServer {
+    pub async fn start(control: ControlPlane) -> Self {
+        let server = brisk_control::HttpControlServer::bind("127.0.0.1:0", control)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let (shutdown, guard) = asyncband::shutdown::new();
+        let task = tokio::spawn(server.serve(guard.watch()));
+        Self {
+            addr,
+            shutdown,
+            task,
+        }
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub async fn stop(self) {
+        self.shutdown.request_shutdown();
+        self.task.await.unwrap().unwrap();
+    }
+}

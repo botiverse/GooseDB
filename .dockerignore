@@ -1,0 +1,17 @@
+target/
+.bench_data/
+.git/
+*.log
+**/__pycache__/
+**/*.pyc
+**/.brisk-lock-*
+**/.brisk-tmp-*
+**/.brisk-commit-*
+
+python/dist/
+python/build/
+python/src/*.egg-info/
+**/.venv/
+
+**/node_modules/
+docs/

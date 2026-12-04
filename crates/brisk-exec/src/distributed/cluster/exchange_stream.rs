@@ -1,0 +1,1006 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use brisk_ir::Partitioning;
+use brisk_vector::decode_row_vector_chunk;
+use brisk_vector::RowVector;
+use brisk_vector::TableSource;
+use brisk_vector::WorkerStorageProvider;
+use parking_lot::Mutex;
+
+use super::open_worker_shuffle_store;
+use super::SHARED_EXCHANGE;
+use crate::distributed::inbox::WorkerInbox;
+use crate::distributed::packed;
+use crate::distributed::protocol::BucketStat;
+use crate::distributed::protocol::ChunkPayload;
+use crate::distributed::protocol::ChunkRun;
+use crate::distributed::protocol::IncomingExchangeSpec;
+use crate::distributed::protocol::ObjectStoreShuffleSpec;
+use crate::distributed::protocol::OutgoingExchange;
+use crate::distributed::DistributedError;
+use crate::engine::ExchangeBatchStream;
+use crate::engine::ExchangeStreamOverride;
+use crate::error::ExecError;
+use crate::memory_pool::MemoryPool;
+use crate::memory_pool::MemoryReservation;
+use crate::metrics::ExecutionProfileNode;
+use crate::metrics::StageExecutionSummary;
+use crate::planner::PhysicalPlan;
+
+pub(super) type StageInboxes = Arc<Mutex<HashMap<(usize, u64), Vec<RowVector>>>>;
+
+struct CommittedCursor {
+    chunks: std::iter::Peekable<Box<dyn Iterator<Item = (ChunkRun, u64)> + Send>>,
+    encoded: std::collections::VecDeque<ChunkPayload>,
+    ready: std::collections::VecDeque<(RowVector, MemoryReservation)>,
+    in_flight: usize,
+}
+
+/// AQE stripes an entire logical bucket. Continue its ordinal across producer runs.
+fn committed_chunks(
+    spec: &IncomingExchangeSpec,
+) -> Box<dyn Iterator<Item = (ChunkRun, u64)> + Send> {
+    let mut offsets = HashMap::<u16, u64>::new();
+    let mut ranges = Vec::with_capacity(spec.committed.len());
+    for &run in &spec.committed {
+        let start = offsets.entry(run.bucket).or_default();
+        let (first, stride) =
+            if let Some(slice) = spec.skew_slices.iter().find(|s| s.bucket_id == run.bucket) {
+                let stride = u64::from(slice.chunk_stride);
+                (
+                    (u64::from(slice.chunk_offset) + stride - *start % stride) % stride,
+                    stride as usize,
+                )
+            } else {
+                (0, 1)
+            };
+        *start = start.saturating_add(run.count);
+        ranges.push((run, first, stride));
+    }
+    Box::new(ranges.into_iter().flat_map(|(run, first, stride)| {
+        (first..run.count)
+            .step_by(stride)
+            .map(move |seq| (run, seq))
+    }))
+}
+
+/// Union of remote committed-chunk fetch intervals on one worker, across all drivers.
+#[derive(Default)]
+pub(super) struct RemoteReads(Mutex<ReadState>);
+
+#[derive(Default)]
+struct ReadState {
+    payload: u64,
+    active_ns: u64,
+    readers: usize,
+    since: Option<fastant::Instant>,
+}
+
+struct RemoteRead<'a>(&'a RemoteReads);
+impl RemoteReads {
+    fn begin(&self) -> RemoteRead<'_> {
+        let mut s = self.0.lock();
+        if s.readers == 0 {
+            s.since = Some(fastant::Instant::now());
+        }
+        s.readers += 1;
+        RemoteRead(self)
+    }
+    pub(super) fn snapshot(&self) -> (u64, u64) {
+        let s = self.0.lock();
+        (
+            s.payload,
+            s.active_ns + s.since.map_or(0, |t| t.elapsed().as_nanos() as u64),
+        )
+    }
+}
+impl Drop for RemoteRead<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0 .0.lock();
+        s.readers -= 1;
+        if s.readers == 0 {
+            s.active_ns += s
+                .since
+                .take()
+                .expect("active remote read")
+                .elapsed()
+                .as_nanos() as u64;
+        }
+    }
+}
+enum ChunkSource {
+    Store {
+        segments: HashMap<(u64, u32), crate::distributed::packed::Segment>,
+    },
+    Worker {
+        reads: Arc<RemoteReads>,
+        addrs: Vec<String>,
+        retained: Arc<crate::distributed::retained::RetainedFrames>,
+        auth: Option<crate::distributed::transport::RpcAuthToken>,
+    },
+}
+
+impl ChunkSource {
+    fn read(
+        &self,
+        job: u64,
+        run: ChunkRun,
+        seq: u64,
+        pool: &Arc<MemoryPool>,
+    ) -> exn::Result<ChunkPayload, ExecError> {
+        use crate::distributed::protocol::WireMessage;
+        use crate::distributed::transport;
+        match self {
+            Self::Store { segments } => {
+                let segment = &segments[&(run.attempt, run.fragment)];
+                let extent = segment.extent(run, seq)?;
+                Ok(segment.read(&[extent], pool)?.pop().expect("one frame"))
+            }
+            Self::Worker {
+                reads,
+                addrs,
+                retained,
+                auth,
+            } => {
+                if let Some(bytes) = retained
+                    .read(job, (run.attempt, run.bucket, seq))
+                    .map_err(ExecError::from)?
+                {
+                    return Ok(bytes);
+                }
+                let addr = addrs
+                    .get(run.fragment as usize)
+                    .ok_or_else(|| ExecError::internal("Missing committed fragment location"))?;
+                let _auth = transport::RpcAuthScope::enter(auth.as_ref());
+                let msg = WireMessage::ReadCommittedChunk {
+                    job,
+                    attempt: run.attempt,
+                    bucket: run.bucket,
+                    seq,
+                };
+                let _read = reads.begin();
+                let response =
+                    transport::send_rpc_typed(addr, &msg).map_err(ExecError::from_distributed)?;
+                match response {
+                    WireMessage::CommittedChunk { bytes } => {
+                        reads.0.lock().payload += bytes.len() as u64;
+                        Ok(bytes)
+                    }
+                    _ => Err(ExecError::internal(format!(
+                        "Worker {addr}: unexpected committed shuffle response"
+                    ))
+                    .into()),
+                }
+            }
+        }
+    }
+}
+
+enum ReadRequest {
+    Buffered(ChunkPayload),
+    Single(ChunkRun, u64),
+    Packed(ChunkRun, Vec<std::ops::Range<u64>>, MemoryReservation),
+}
+
+impl ChunkSource {
+    fn claim(
+        &self,
+        cursor: &mut CommittedCursor,
+        pool: &Arc<MemoryPool>,
+    ) -> exn::Result<Option<ReadRequest>, ExecError> {
+        if let Some(chunk) = cursor.encoded.pop_front() {
+            return Ok(Some(ReadRequest::Buffered(chunk)));
+        }
+        let Some(&(run, seq)) = cursor.chunks.peek() else {
+            return Ok(None);
+        };
+        let Self::Store { segments, .. } = self else {
+            cursor.chunks.next();
+            return Ok(Some(ReadRequest::Single(run, seq)));
+        };
+        let segment = &segments[&(run.attempt, run.fragment)];
+        if !segment.inline() && cursor.in_flight > 0 {
+            return Ok(None);
+        }
+        let first = segment.extent(run, seq)?;
+        let start = first.start;
+        let mut end = first.end;
+        let mut fetched = end - start;
+        let mut ranges = vec![first];
+        let mut charge = MemoryReservation::new(Some(pool.clone()), "Shuffle segment read");
+        if let Err(error) = charge.try_grow(packed::read_workspace(fetched as usize)) {
+            if cursor.in_flight > 0 {
+                // The next driver retries the same ordinal after a read releases its window.
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        cursor.chunks.next();
+        let budget = crate::distributed::packed::WINDOW.min(pool.available_bytes() / 8) as u64;
+        while let Some(&(next, seq)) = cursor.chunks.peek() {
+            if (next.attempt, next.fragment) != (run.attempt, run.fragment)
+                || ranges.len() >= 256
+                || !segment.inline()
+            {
+                break;
+            }
+            let range = segment.extent(next, seq)?;
+            let useful = fetched + (range.end - range.start);
+            if range.start < end
+                || range.start - end > 64 << 10
+                || range.end - start > budget.min(useful + useful / 4)
+                || charge
+                    .try_resize(packed::read_workspace((range.end - start) as usize))
+                    .is_err()
+            {
+                break;
+            }
+            fetched = useful;
+            end = range.end;
+            ranges.push(range);
+            cursor.chunks.next();
+        }
+        Ok(Some(ReadRequest::Packed(run, ranges, charge)))
+    }
+}
+
+struct CommittedStream {
+    pool: Arc<MemoryPool>,
+    job: u64,
+    source: ChunkSource,
+    cancelled: Arc<AtomicBool>,
+    cursor: Mutex<CommittedCursor>,
+    cv: parking_lot::Condvar,
+}
+
+struct DecodeGuard<'a>(&'a CommittedStream);
+
+impl Drop for DecodeGuard<'_> {
+    fn drop(&mut self) {
+        let mut cur = self.0.cursor.lock();
+        cur.in_flight = cur.in_flight.saturating_sub(1);
+        self.0.cv.notify_all();
+    }
+}
+
+impl ExchangeBatchStream for CommittedStream {
+    fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
+        loop {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(exn::Exn::new(ExecError::cancelled("Worker job cancelled")));
+            }
+            let request = {
+                let mut cur = self.cursor.lock();
+                loop {
+                    if self.cancelled.load(Ordering::Acquire) {
+                        return Err(exn::Exn::new(ExecError::cancelled("Worker job cancelled")));
+                    }
+                    if let Some((b, _queued)) = cur.ready.pop_front() {
+                        return Ok(Some(b));
+                    }
+                    // A driver must drain ready frames before starting another decode.
+                    // Small query pools share one decode window across consumer drivers.
+                    let windows =
+                        crate::distributed::shuffle::decode_windows(self.pool.limit_bytes());
+                    if cur.in_flight < windows {
+                        if let Some(uri) = self.source.claim(&mut cur, &self.pool)? {
+                            cur.in_flight += 1;
+                            break uri;
+                        }
+                    }
+                    if cur.in_flight > 0 {
+                        self.cv
+                            .wait_for(&mut cur, std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    return Ok(None);
+                }
+            };
+            let decode_guard = DecodeGuard(self);
+            let chunk = match request {
+                ReadRequest::Buffered(chunk) => chunk,
+                ReadRequest::Single(run, seq) => {
+                    if let ChunkSource::Worker { retained, .. } = &self.source {
+                        if let Some(batch) =
+                            retained.local_batch(self.job, (run.attempt, run.bucket, seq))
+                        {
+                            return Ok(Some(batch));
+                        }
+                    }
+                    self.source.read(self.job, run, seq, &self.pool)?
+                }
+                ReadRequest::Packed(run, ranges, charge) => {
+                    let ChunkSource::Store { segments, .. } = &self.source else {
+                        unreachable!()
+                    };
+                    let mut chunks = segments[&(run.attempt, run.fragment)]
+                        .read_charged(&ranges, charge)?
+                        .into_iter();
+                    let first = chunks.next().expect("nonempty extent window");
+                    self.cursor.lock().encoded.extend(chunks);
+                    first
+                }
+            };
+            let mut charge = MemoryReservation::new(Some(self.pool.clone()), "ShuffleDecode");
+            charge.try_grow(
+                brisk_vector::row_vector_chunk_decode_reservation(&chunk)
+                    .map_err(ExecError::from_vector)?,
+            )?;
+            let mut decoded = decode_row_vector_chunk(&chunk).map_err(ExecError::from_vector)?;
+            drop(chunk);
+            decoded.retain(|b| b.num_rows > 0);
+            let mut iter = decoded.into_iter();
+            if let Some(first) = iter.next() {
+                if iter.len() > 0 {
+                    let mut pending = Vec::with_capacity(iter.len());
+                    for batch in iter {
+                        let mut retained =
+                            MemoryReservation::new(Some(self.pool.clone()), "ShuffleReady");
+                        retained.take_charge(&mut charge, batch.approx_memory_bytes())?;
+                        pending.push((batch, retained));
+                    }
+                    self.cursor.lock().ready.extend(pending);
+                }
+                // Release workspace before waking the next decoder on this cursor.
+                drop(charge);
+                drop(decode_guard);
+                return Ok(Some(first));
+            }
+        }
+    }
+}
+
+pub(super) struct StageStreamParams<'a> {
+    pub(super) pool: Arc<MemoryPool>,
+    pub(super) reads: Arc<RemoteReads>,
+    pub(super) storage: Option<&'a Arc<dyn WorkerStorageProvider>>,
+    pub(super) inbox: &'a Arc<WorkerInbox>,
+    pub(super) job_id: u64,
+    pub(super) retained: Arc<crate::distributed::retained::RetainedFrames>,
+    pub(super) auth: Option<crate::distributed::transport::RpcAuthToken>,
+    pub(super) needs_exchange: bool,
+    pub(super) cancelled: &'a Arc<AtomicBool>,
+    pub(super) incoming_shuffle: Option<&'a ObjectStoreShuffleSpec>,
+    pub(super) incoming_exchanges: &'a [IncomingExchangeSpec],
+}
+
+pub(super) fn build_stage_exchange_stream_override(
+    params: StageStreamParams<'_>,
+) -> Result<ExchangeStreamOverride, DistributedError> {
+    let StageStreamParams {
+        pool,
+        reads,
+        storage,
+        inbox,
+        job_id,
+        retained,
+        auth,
+        needs_exchange,
+        cancelled,
+        incoming_shuffle,
+        incoming_exchanges,
+    } = params;
+    let spec_map: HashMap<u64, IncomingExchangeSpec> = incoming_exchanges
+        .iter()
+        .cloned()
+        .map(|s| (s.exchange_id, s))
+        .collect();
+    let shuffle_store = incoming_shuffle
+        .filter(|_| needs_exchange)
+        .map(|spec| open_worker_shuffle_store(storage, spec, cancelled.clone()))
+        .transpose()?;
+    // All exchanges and consumers of this stage share one cap for resident indexes.
+    let directories = pool.child(packed::directory_budget(pool.limit_bytes()));
+    let inbox = Arc::clone(inbox);
+    let cancelled_arc = Arc::clone(cancelled);
+    let spec_map_arc = Arc::new(spec_map);
+    Ok(Arc::new(move |node| {
+        let PhysicalPlan::ExchangeSource { exchange_id, .. } = node else {
+            return Ok(None);
+        };
+        let shared = *exchange_id & SHARED_EXCHANGE != 0;
+        let bucket_filter = spec_map_arc
+            .get(exchange_id)
+            .map(|s| s.assigned_buckets.clone());
+        if let Some(spec) = spec_map_arc
+            .get(exchange_id)
+            .filter(|s| !s.producer_addrs.is_empty())
+        {
+            let source = match &shuffle_store {
+                Some(store) => {
+                    let mut segments = HashMap::new();
+                    for &run in &spec.committed {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            segments.entry((run.attempt, run.fragment))
+                        {
+                            e.insert(crate::distributed::packed::Segment::open(
+                                store,
+                                job_id,
+                                run,
+                                &directories,
+                            )?);
+                        }
+                    }
+                    ChunkSource::Store { segments }
+                }
+                None => ChunkSource::Worker {
+                    reads: reads.clone(),
+                    addrs: spec.producer_addrs.clone(),
+                    retained: retained.clone(),
+                    auth: auth.clone(),
+                },
+            };
+            return Ok(Some(Arc::new(CommittedStream {
+                pool: pool.clone(),
+                job: job_id,
+                source,
+                cancelled: cancelled_arc.clone(),
+                cursor: Mutex::new(CommittedCursor {
+                    chunks: committed_chunks(spec).peekable(),
+                    encoded: Default::default(),
+                    ready: Default::default(),
+                    in_flight: 0,
+                }),
+                cv: Default::default(),
+            })));
+        }
+        let stream = inbox
+            .open_stream(job_id, *exchange_id, bucket_filter, shared, pool.clone())
+            .map_err(|e| ExecError::new(e.code, e.message))?;
+        Ok(Some(stream))
+    }))
+}
+
+pub(super) fn virtual_bucket_assignment_for_stage(
+    incoming_exchanges: &[IncomingExchangeSpec],
+) -> Option<(usize, Arc<Vec<u16>>)> {
+    incoming_exchanges
+        .iter()
+        .find(|spec| !spec.is_broadcast && spec.total_buckets > 0)
+        .map(|spec| {
+            (
+                usize::from(spec.total_buckets),
+                Arc::new(spec.assigned_buckets.clone()),
+            )
+        })
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CompletedExchange {
+    pub(super) retain_next: bool,
+    pub(super) replayable: bool,
+    pub(super) committed: Vec<crate::distributed::protocol::ChunkRun>,
+    pub(super) is_single: bool,
+    pub(super) is_broadcast: bool,
+    pub(super) is_hash: bool,
+    pub(super) num_buckets: u16,
+    pub(super) total_rows: u64,
+    pub(super) total_bytes: u64,
+    pub(super) per_bucket_rows: Vec<u64>,
+    pub(super) per_bucket_bytes: Vec<u64>,
+    pub(super) bucket_owners: Vec<u16>,
+    pub(super) broadcast_buckets: Vec<u16>,
+}
+
+impl CompletedExchange {
+    /// Actual destination volume determines whether later producers can also
+    /// dispense with replay. The already completed inbox remains consumable.
+    pub(super) fn check_direct_volume(
+        &mut self,
+        estimate: (u64, u64),
+        workers: usize,
+        budget: u64,
+    ) {
+        let (rows, bytes) = estimate;
+        let count = workers.max(1);
+        let mut loads = vec![(0u64, 0u64); count];
+        for ((&r, &b), &owner) in self
+            .per_bucket_rows
+            .iter()
+            .zip(&self.per_bucket_bytes)
+            .zip(&self.bucket_owners)
+        {
+            let load = &mut loads[usize::from(owner)];
+            load.0 = load.0.saturating_add(r);
+            load.1 = load.1.saturating_add(b);
+        }
+        let rows = rows.max(1).saturating_mul(4);
+        let bytes = bytes.max(1).saturating_mul(4);
+        self.replayable = false;
+        self.retain_next = self.total_bytes > budget
+            || self.total_rows >= rows
+            || self.total_bytes >= bytes
+            || loads.iter().any(|&(r, b)| {
+                r >= rows.div_ceil(count as u64).max(65_536)
+                    || b >= bytes.div_ceil(count as u64).max(16 << 20)
+            });
+    }
+
+    pub(super) fn from_stage_result(
+        part: &Partitioning,
+        out: &OutgoingExchange,
+        stats: &[BucketStat],
+    ) -> Self {
+        let num_buckets = out.num_buckets.max(1);
+        let mut per_bucket_rows = vec![0u64; usize::from(num_buckets)];
+        let mut per_bucket_bytes = vec![0u64; usize::from(num_buckets)];
+        let mut total_rows = 0u64;
+        let mut total_bytes = 0u64;
+        for st in stats {
+            let idx = usize::from(st.bucket_id);
+            if idx < per_bucket_rows.len() {
+                per_bucket_rows[idx] = per_bucket_rows[idx].saturating_add(st.rows);
+                per_bucket_bytes[idx] = per_bucket_bytes[idx].saturating_add(st.bytes);
+            }
+            total_rows = total_rows.saturating_add(st.rows);
+            total_bytes = total_bytes.saturating_add(st.bytes);
+        }
+        let mut committed: Vec<_> = stats.iter().filter_map(|s| s.output).collect();
+        committed.sort_by_key(|run| (run.bucket, run.fragment));
+        let is_single = matches!(part, Partitioning::Single);
+        let is_broadcast = matches!(part, Partitioning::Broadcast);
+        let is_hash = matches!(part, Partitioning::Hash(_, _));
+        let broadcast_buckets = if is_broadcast { vec![0] } else { Vec::new() };
+        Self {
+            retain_next: false,
+            replayable: !out.stream_overlap && stats.iter().all(|st| st.output.is_some()),
+            committed,
+            is_single,
+            is_broadcast,
+            is_hash,
+            num_buckets,
+            total_rows,
+            total_bytes,
+            per_bucket_rows,
+            per_bucket_bytes,
+            bucket_owners: out.bucket_owners.clone(),
+            broadcast_buckets,
+        }
+    }
+}
+
+pub(super) struct StageExchanges<'a> {
+    pub(super) coordinator_pool: Arc<MemoryPool>,
+    pub(super) filter_state: Mutex<MemoryReservation>,
+    pub(super) static_progress: Mutex<HashMap<String, [u64; 5]>>,
+    pub(super) catalog: &'a HashMap<String, Arc<dyn TableSource>>,
+    pub(super) next_exchange: AtomicU64,
+    pub(super) next_stage: AtomicU64,
+    pub(super) single: Mutex<HashSet<u64>>,
+    pub(super) failure: Mutex<Option<DistributedError>>,
+    pub(super) cancelled: Arc<AtomicBool>,
+    pub(super) parent_cancelled: Option<&'a AtomicBool>,
+    pub(super) peak_memory_bytes: AtomicU64,
+    pub(super) stage_telemetry: Mutex<Vec<StageExecutionSummary>>,
+    pub(super) exchange_profiles: Mutex<HashMap<u64, ExecutionProfileNode>>,
+    pub(super) completed_exchanges: Mutex<HashMap<u64, CompletedExchange>>,
+}
+
+impl<'a> StageExchanges<'a> {
+    pub(super) fn new(
+        catalog: &'a HashMap<String, Arc<dyn TableSource>>,
+        limit: Option<usize>,
+    ) -> Self {
+        let coordinator_pool = MemoryPool::new(limit.unwrap_or(usize::MAX));
+        // Optional scan filters share a fraction of the coordinator budget. Replay
+        // plans keep the completed summaries until the job drains.
+        let filter_pool =
+            coordinator_pool.child((coordinator_pool.limit_bytes() / 8).min(32 << 20));
+        Self {
+            filter_state: Mutex::new(MemoryReservation::new(
+                Some(filter_pool),
+                "Exchange filters",
+            )),
+            coordinator_pool,
+            catalog,
+            static_progress: Mutex::default(),
+            next_exchange: 1.into(),
+            next_stage: 1.into(),
+            single: Mutex::default(),
+            failure: Mutex::default(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            parent_cancelled: None,
+            peak_memory_bytes: AtomicU64::new(0),
+            stage_telemetry: Mutex::default(),
+            exchange_profiles: Mutex::default(),
+            completed_exchanges: Mutex::default(),
+        }
+    }
+
+    pub(super) fn check_aborted(&self) -> Result<(), DistributedError> {
+        if self
+            .parent_cancelled
+            .is_some_and(|f| f.load(Ordering::Acquire))
+        {
+            return Err(DistributedError::cancelled("Job cancelled"));
+        }
+        if let Some(e) = self.failure.lock().as_ref() {
+            return Err(e.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_stage_peak(&self, stage_peak: u64) {
+        self.peak_memory_bytes
+            .fetch_max(stage_peak, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_stage_summary(&self, summary: StageExecutionSummary) {
+        self.stage_telemetry.lock().push(summary);
+    }
+
+    pub(super) fn record_exchange_profile(&self, exchange_id: u64, profile: ExecutionProfileNode) {
+        self.exchange_profiles.lock().insert(exchange_id, profile);
+    }
+
+    pub(super) fn retain_after_input(&self, plan: &PhysicalPlan, budget: u64) -> bool {
+        let completed = self.completed_exchanges.lock();
+        let mut retain = false;
+        plan.visit(&mut |node| {
+            if let PhysicalPlan::ExchangeSource {
+                exchange_id,
+                schema,
+                estimated_base_rows,
+                ..
+            } = node
+            {
+                let width = schema.nominal_row_bytes().max(1) as u64;
+                retain |= completed.get(exchange_id).is_some_and(|edge| {
+                    edge.retain_next
+                        || edge.total_bytes.max(edge.total_rows.saturating_mul(width)) > budget
+                        || estimated_base_rows.is_some_and(|rows| {
+                            let limit = rows.max(1).saturating_mul(4);
+                            edge.total_rows >= limit
+                                || edge.total_bytes >= limit.saturating_mul(width)
+                        })
+                });
+            }
+        });
+        retain
+    }
+
+    pub(super) fn record_completed_exchange(&self, exchange_id: u64, info: CompletedExchange) {
+        self.completed_exchanges.lock().insert(exchange_id, info);
+    }
+
+    pub(super) fn source(&self, id: u64, input: &PhysicalPlan) -> PhysicalPlan {
+        PhysicalPlan::ExchangeSource {
+            exchange_id: id,
+            schema: input.schema(),
+            has_filter_or_reduction: crate::engine::plan_has_filter_or_reduction(input),
+            estimated_base_rows: crate::engine::plan_base_rows(input, self.catalog),
+        }
+    }
+
+    pub(super) fn resolve(
+        &self,
+        plan: &mut PhysicalPlan,
+        workers: usize,
+        run: &(impl Fn(&PhysicalPlan, u64, Partitioning) -> Result<(), DistributedError> + Sync),
+    ) -> Result<(), DistributedError> {
+        super::stage_dag::StageDag::resolve(plan, workers, self, run)
+    }
+
+    pub(super) fn record_failure(&self, error: DistributedError) -> DistributedError {
+        let first = self.failure.lock().get_or_insert(error).clone();
+        self.cancelled.store(true, Ordering::Release);
+        first
+    }
+}
+
+pub(super) fn read_exchange<K: std::hash::Hash + Eq>(
+    inbox: &mut HashMap<K, Vec<RowVector>>,
+    key: K,
+    exchange_id: u64,
+) -> Vec<RowVector> {
+    if exchange_id & SHARED_EXCHANGE != 0 {
+        inbox.get(&key).cloned().unwrap_or_default()
+    } else {
+        inbox.remove(&key).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+    #[test]
+    fn skew_slices_continue_across_selected_attempts_and_reopen_identically() {
+        let mut spec = IncomingExchangeSpec {
+            exchange_id: 6,
+            total_buckets: 3,
+            is_broadcast: false,
+            assigned_buckets: vec![],
+            skew_slices: vec![crate::distributed::protocol::SkewChunkSlice {
+                bucket_id: 2,
+                chunk_offset: 1,
+                chunk_stride: 3,
+            }],
+            producer_addrs: vec![],
+            committed: vec![
+                ChunkRun {
+                    attempt: 20,
+                    fragment: 0,
+                    bucket: 2,
+                    count: 2,
+                },
+                ChunkRun {
+                    attempt: 27,
+                    fragment: 1,
+                    bucket: 2,
+                    count: 6,
+                },
+            ],
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                committed_chunks(&spec)
+                    .map(|(r, n)| (r.attempt, n))
+                    .collect::<Vec<_>>(),
+                vec![(20, 1), (27, 2), (27, 5)]
+            );
+        }
+        spec.committed.clear();
+        assert_eq!(committed_chunks(&spec).count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use brisk_ir::DataType;
+    use brisk_ir::Field;
+    use brisk_ir::ScalarValue;
+    use brisk_ir::Schema;
+    use brisk_vector::Vector;
+
+    use super::*;
+    use crate::distributed::retained::RetainedFrames;
+
+    #[test]
+    fn committed_object_replay_reads_near_frames_once() {
+        use brisk_vector::ShuffleStore;
+
+        use crate::distributed::packed::Publisher;
+        use crate::distributed::packed::Segment;
+
+        let host = brisk_ir::GlobalContext::builder_from_host().build();
+        let io = Arc::new(brisk_io::IoGlobalContext::default());
+        host.set_extension(io.clone());
+        let _host = host.enter();
+        let dir = std::env::temp_dir().join(brisk_io::new_run_id());
+        let store: Arc<dyn ShuffleStore> = Arc::new(
+            brisk_io::shuffle_store::OpenDalShuffleStore::open(
+                dir.to_str().unwrap(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let pool = MemoryPool::new(32 << 20);
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let frame = |rows| {
+            let batch = RowVector::new(
+                schema.clone(),
+                vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), rows))],
+            )
+            .unwrap();
+            brisk_vector::encode_row_vector_chunk(&[batch])
+        };
+        let run = ChunkRun {
+            attempt: 10,
+            fragment: 0,
+            bucket: 0,
+            count: 3,
+        };
+        let mut writer = Publisher::open(&store, 7, 10, 0, 2, &pool).unwrap();
+        for seq in 0..3 {
+            writer.append(0, seq, frame(1 + seq as usize)).unwrap();
+        }
+        writer.finish().unwrap().publish(vec![42]).unwrap();
+        let segment = Segment::open(&store, 7, run, &pool).unwrap();
+        let chunks = (0u64..3).map(move |seq| (run, seq));
+        let stream = CommittedStream {
+            pool: pool.clone(),
+            job: 7,
+            cancelled: Default::default(),
+            cv: Default::default(),
+            source: ChunkSource::Store {
+                segments: HashMap::from([((10, 0), segment)]),
+            },
+            cursor: Mutex::new(CommittedCursor {
+                chunks: (Box::new(chunks) as Box<dyn Iterator<Item = _> + Send>).peekable(),
+                encoded: Default::default(),
+                ready: Default::default(),
+                in_flight: 0,
+            }),
+        };
+        // An earlier read retains the remaining window. Failing to acquire the
+        // next frame's charge must leave that frame available for the retry.
+        let mut occupied = MemoryReservation::new(Some(pool.clone()), "Earlier read");
+        occupied.try_grow(pool.available_bytes()).unwrap();
+        {
+            let mut cursor = stream.cursor.lock();
+            cursor.in_flight = 1;
+            assert!(stream.source.claim(&mut cursor, &pool).unwrap().is_none());
+            assert_eq!(cursor.chunks.peek().unwrap().1, 0);
+            cursor.in_flight = 0;
+        }
+        drop(occupied);
+        let before = io.shuffle_metrics.snapshot();
+        for count in 1..=3 {
+            assert_eq!(stream.next_batch().unwrap().unwrap().num_rows, count);
+        }
+        assert!(stream.next_batch().unwrap().is_none());
+        let after = io.shuffle_metrics.snapshot();
+        assert_eq!(after.coalesced_ranges - before.coalesced_ranges, 2);
+        assert_eq!(after.get_requests - before.get_requests, 1);
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+        store.cleanup_job(7).unwrap();
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn paused_committed_cursors_leave_transfer_workers_free() {
+        use crate::distributed::protocol::WireMessage;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stopped = Arc::new(AtomicBool::default());
+        let resume = Arc::new(AtomicBool::default());
+        let count = Arc::new(std::sync::atomic::AtomicUsize::default());
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(17), 1))],
+        )
+        .unwrap();
+        let payload = ChunkPayload::from(brisk_vector::encode_row_vector_chunk(&[batch]));
+        let worker =
+            crate::distributed::transport::start_listener(listener, stopped.clone(), false, {
+                let count = count.clone();
+                let resume = resume.clone();
+                move |request| match request {
+                    WireMessage::ReadCommittedChunk { seq, .. }
+                        if seq == 0 || resume.load(Ordering::Acquire) =>
+                    {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        WireMessage::CommittedChunk {
+                            bytes: payload.clone(),
+                        }
+                    }
+                    _ => WireMessage::Error {
+                        code: brisk_ir::ErrorCode::Internal,
+                        message: "frame requested before cursor resumed".into(),
+                    },
+                }
+            })
+            .unwrap();
+        let stream = |attempt| CommittedStream {
+            pool: MemoryPool::new(1 << 20),
+            job: 1,
+            cancelled: Default::default(),
+            cv: Default::default(),
+            source: ChunkSource::Worker {
+                reads: Default::default(),
+                addrs: vec![addr.clone()],
+                retained: Arc::new(RetainedFrames::new(MemoryPool::unbounded())),
+                auth: None,
+            },
+            cursor: Mutex::new(CommittedCursor {
+                chunks: (Box::new((0u64..2).map(move |seq| {
+                    (
+                        ChunkRun {
+                            attempt,
+                            fragment: 0,
+                            bucket: 0,
+                            count: 2,
+                        },
+                        seq,
+                    )
+                })) as Box<dyn Iterator<Item = _> + Send>)
+                    .peekable(),
+                encoded: Default::default(),
+                ready: Default::default(),
+                in_flight: 0,
+            }),
+        };
+        // Park more cursors than the largest transfer pool. Another source must
+        // still finish its read; each pending sequence belongs to its next pull.
+        let readers = (0..24).map(stream).collect::<Vec<_>>();
+        for reader in &readers {
+            assert_eq!(reader.next_batch().unwrap().unwrap().num_rows, 1);
+        }
+        assert_eq!(stream(25).next_batch().unwrap().unwrap().num_rows, 1);
+        assert_eq!(count.load(Ordering::Relaxed), 25);
+        resume.store(true, Ordering::Release);
+        for reader in &readers {
+            assert_eq!(reader.next_batch().unwrap().unwrap().num_rows, 1);
+            assert!(reader.next_batch().unwrap().is_none());
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 49);
+        stopped.store(true, Ordering::Release);
+        worker.thread().unpark();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn committed_chunk_admission_covers_decode_and_queued_batches_until_release() {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), 3))],
+        )
+        .unwrap();
+        let payload = brisk_vector::encode_row_vector_chunk(&[batch.clone(), batch.clone(), batch]);
+        let retained = Arc::new(RetainedFrames::new(MemoryPool::unbounded()));
+        let key = (1, 0, 0);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        retained
+            .write(1, key, Arc::new(payload), None, &cancelled)
+            .unwrap();
+        let stream = |pool| CommittedStream {
+            pool,
+            job: 1,
+            cancelled: cancelled.clone(),
+            cv: Default::default(),
+            source: ChunkSource::Worker {
+                reads: Default::default(),
+                addrs: vec![],
+                retained: retained.clone(),
+                auth: None,
+            },
+            cursor: Mutex::new(CommittedCursor {
+                chunks: (Box::new(std::iter::once((
+                    ChunkRun {
+                        attempt: 1,
+                        fragment: 0,
+                        bucket: 0,
+                        count: 1,
+                    },
+                    0u64,
+                ))) as Box<dyn Iterator<Item = _> + Send>)
+                    .peekable(),
+                encoded: Default::default(),
+                ready: Default::default(),
+                in_flight: 0,
+            }),
+        };
+        let small = MemoryPool::new(32);
+        assert_eq!(
+            stream(small.clone()).next_batch().unwrap_err().code,
+            brisk_ir::ErrorCode::MemoryLimitExceeded
+        );
+        assert_eq!(small.reserved_bytes(), 0);
+        let regular = MemoryPool::new(1 << 20);
+        let reader = stream(regular.clone());
+        assert_eq!(reader.next_batch().unwrap().unwrap().num_rows, 3);
+        let waiting = regular.reserved_bytes();
+        assert!(waiting > 0);
+        assert_eq!(reader.next_batch().unwrap().unwrap().num_rows, 3);
+        assert!(regular.reserved_bytes() > 0 && regular.reserved_bytes() < waiting);
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            reader.next_batch().unwrap_err().code,
+            brisk_ir::ErrorCode::Cancelled
+        );
+        drop(reader);
+        assert_eq!(regular.reserved_bytes(), 0);
+    }
+}

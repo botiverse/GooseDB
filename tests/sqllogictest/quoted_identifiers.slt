@@ -1,0 +1,97 @@
+# Natural joins bind each visible name exactly after ordinary declarations have folded.
+
+query I
+SELECT COUNT(*)
+FROM (SELECT 1 AS "A", 10 AS "a") AS l
+NATURAL JOIN (SELECT 1 AS "A", 20 AS "a") AS r
+----
+0
+
+query II
+SELECT *
+FROM (SELECT 1 AS "A") AS l
+NATURAL JOIN (SELECT 2 AS "a") AS r
+----
+1 2
+
+query III
+SELECT *
+FROM (SELECT 1 AS ID, 2 AS lvalue) AS l
+NATURAL JOIN (SELECT 1 AS id, 3 AS rvalue) AS r
+----
+1 2 3
+
+# The nearest scope wins for unquoted lookup; an outer exact spelling remains accessible.
+
+query III
+WITH "Mixed" AS (SELECT 10 AS v)
+SELECT nested.inner_value, nested.outer_value, restored.v
+FROM (
+    WITH mixed AS (SELECT v + 1 AS v FROM mixed)
+    SELECT i.v AS inner_value, o.v AS outer_value
+    FROM MIXED AS i CROSS JOIN "Mixed" AS o
+) AS nested
+CROSS JOIN mixed AS restored
+----
+11 10 10
+
+query II
+WITH a AS (SELECT 1 AS v),
+     derived AS (
+        WITH a AS (SELECT 2 AS v) SELECT v FROM a
+     )
+SELECT a.v, derived.v FROM a CROSS JOIN derived
+----
+1 2
+
+statement error InvalidSql Ambiguous CTE name
+WITH "Name" AS (SELECT 1 AS v), "name" AS (SELECT 2 AS v)
+SELECT v FROM NAME
+
+statement error InvalidSql Duplicate CTE name
+WITH x AS (SELECT 1 AS v), X AS (SELECT 2 AS v)
+SELECT v FROM x
+
+# REPLACE requires a unique visible target in the expanded wildcard.
+
+statement error AmbiguousColumn Ambiguous wildcard replacement target
+SELECT * REPLACE (9 AS a) FROM (SELECT 1 AS "A", 2 AS "a") AS t
+
+statement error AmbiguousColumn Ambiguous wildcard replacement target
+SELECT * REPLACE (9 AS id)
+FROM (SELECT 1 AS id) AS l CROSS JOIN (SELECT 2 AS id) AS r
+
+query II
+SELECT * REPLACE (9 AS "A") FROM (SELECT 1 AS "A", 2 AS "a") AS t
+----
+9 2
+
+query I
+SELECT l.* REPLACE (9 AS id)
+FROM (SELECT 1 AS id) AS l CROSS JOIN (SELECT 2 AS id) AS r
+----
+9
+
+# Unaliased scans and CTEs expose their resolved names as qualifiers.
+query I
+SELECT "customer".c_custkey FROM CUSTOMER ORDER BY 1 LIMIT 1
+----
+1
+
+statement ok
+CREATE TABLE ns.t AS SELECT 7 AS n
+
+query II
+SELECT "ns"."t".n, "t".n FROM NS.T
+----
+7 7
+
+query I
+WITH CTE AS (SELECT 1 AS n) SELECT "cte".n FROM CTE
+----
+1
+
+query I
+WITH "Cte" AS (SELECT 1 AS n) SELECT "Cte".n FROM CTE
+----
+1

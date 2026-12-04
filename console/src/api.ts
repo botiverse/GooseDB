@@ -1,0 +1,196 @@
+import type {
+  CacheStatsResponse,
+  CatalogView,
+  ClusterResponse,
+  HealthResponse,
+  JobRecord,
+  JobsListResponse,
+  QueryRecord,
+  ResultChunkResponse,
+  StageExecutionMode,
+  TableMaintenanceReport,
+  WorkerEntry,
+  WorkerSlotsResponse,
+} from "./types";
+
+const BEARER_KEY = "brisk_console_bearer";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function getBearerToken(): string {
+  try {
+    return window.sessionStorage.getItem(BEARER_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setBearerToken(token: string): void {
+  try {
+    if (token) window.sessionStorage.setItem(BEARER_KEY, token);
+    else window.sessionStorage.removeItem(BEARER_KEY);
+  } catch {
+    // Ignore restricted sessionStorage contexts.
+  }
+}
+
+export function clearBearerToken(): void {
+  try {
+    window.sessionStorage.removeItem(BEARER_KEY);
+  } catch {
+    // Ignore.
+  }
+}
+
+export function isValidBearerAscii(token: string): boolean {
+  return /^[!-~]+$/.test(token);
+}
+
+let onUnauthorizedHandler: (() => void) | null = null;
+export function registerUnauthorizedHandler(fn: () => void): void {
+  onUnauthorizedHandler = fn;
+}
+
+function authHeaders(extra?: Record<string, string>, tokenOverride?: string): Record<string, string> {
+  const headers: Record<string, string> = { ...extra };
+  const tok = tokenOverride !== undefined ? tokenOverride : getBearerToken();
+  if (tok) headers["Authorization"] = `Bearer ${tok}`;
+  return headers;
+}
+
+async function requestJson<T>(
+  url: string,
+  init: RequestInit & { tokenOverride?: string; suppressAuthPrompt?: boolean } = {},
+): Promise<T> {
+  const { tokenOverride, suppressAuthPrompt, headers, ...rest } = init;
+  const merged = authHeaders(headers as Record<string, string> | undefined, tokenOverride);
+  const res = await fetch(url, { ...rest, headers: merged });
+  const text = await res.text();
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
+  } catch {
+    parsed = null;
+  }
+  if (res.status === 401 && !suppressAuthPrompt && !url.startsWith("/api/v1/internal/")) {
+    onUnauthorizedHandler?.();
+  }
+  if (!res.ok) {
+    const msg =
+      (parsed && typeof parsed.error === "string" && parsed.error) ||
+      text ||
+      `HTTP ${res.status}`;
+    const code = parsed && typeof parsed.error_code === "string" ? parsed.error_code : undefined;
+    throw new ApiError(res.status, msg, code);
+  }
+  return parsed as T;
+}
+
+export const api = {
+  healthz(signal?: AbortSignal): Promise<HealthResponse> {
+    return requestJson("/healthz", { signal, suppressAuthPrompt: true });
+  },
+  readyz(signal?: AbortSignal): Promise<HealthResponse> {
+    return requestJson("/readyz", { signal, suppressAuthPrompt: true });
+  },
+  verifyToken(token: string): Promise<JobsListResponse> {
+    return requestJson("/api/v1/jobs?limit=0", { tokenOverride: token, suppressAuthPrompt: true });
+  },
+  cluster(signal?: AbortSignal): Promise<ClusterResponse> {
+    return requestJson("/api/v1/cluster", { signal });
+  },
+  tables(signal?: AbortSignal): Promise<CatalogView> {
+    return requestJson("/api/v1/tables", { signal });
+  },
+  tableMaintenance(name: string, signal?: AbortSignal): Promise<TableMaintenanceReport> {
+    return requestJson(`/api/v1/tables/${encodeURIComponent(name)}/maintenance`, { signal });
+  },
+  queries(limit = 30, signal?: AbortSignal): Promise<{ queries: QueryRecord[] }> {
+    return requestJson(`/api/v1/queries?limit=${limit}`, { signal });
+  },
+  jobs(limit = 1000, signal?: AbortSignal): Promise<JobsListResponse> {
+    return requestJson(`/api/v1/jobs?limit=${limit}`, { signal });
+  },
+  submitJob(
+    body: {
+      sql: string;
+      workspace?: string;
+      wait_ms?: number;
+      params?: Record<string, unknown>;
+      stage_execution_mode?: StageExecutionMode;
+      timeout_ms?: number;
+      memory_limit?: number;
+      max_scan_bytes?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<JobRecord> {
+    return requestJson("/api/v1/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+  },
+  pollJob(jobId: number, waitMs = 1000, signal?: AbortSignal): Promise<JobRecord> {
+    return requestJson(`/api/v1/jobs/${jobId}?wait_ms=${waitMs}`, { signal });
+  },
+  cancelJob(jobId: number): Promise<JobRecord> {
+    return requestJson(`/api/v1/jobs/${jobId}`, { method: "DELETE" });
+  },
+  validateWorkspace(dsl: string, signal?: AbortSignal): Promise<{ declarations: number }> {
+    return requestJson("/api/v1/jobs/validate-workspace", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dsl),
+      signal,
+    });
+  },
+  jobResultChunk(
+    jobId: number,
+    chunk: number,
+    limit: number,
+    signal?: AbortSignal,
+  ): Promise<ResultChunkResponse> {
+    return requestJson(`/api/v1/jobs/${jobId}/results?chunk=${chunk}&limit=${limit}`, {
+      headers: { Accept: "application/json" },
+      signal,
+    });
+  },
+  async exportJobResults(jobId: number, format: "csv" | "tsv" | "jsonl" | "json"): Promise<Blob> {
+    const accept =
+      format === "csv"
+        ? "text/csv"
+        : format === "tsv"
+          ? "text/tab-separated-values"
+          : format === "json"
+            ? "application/json"
+            : "application/x-ndjson";
+    const res = await fetch(`/api/v1/jobs/${jobId}/results`, {
+      headers: authHeaders({ Accept: accept }),
+    });
+    if (res.status === 401) onUnauthorizedHandler?.();
+    if (!res.ok) throw new ApiError(res.status, await res.text());
+    return res.blob();
+  },
+  cacheStats(signal?: AbortSignal): Promise<CacheStatsResponse> {
+    return requestJson("/api/v1/cache/stats", { signal });
+  },
+  drainWorker(workerId: string): Promise<WorkerEntry> {
+    return requestJson(`/api/v1/admin/workers/${encodeURIComponent(workerId)}/drain`, {
+      method: "POST",
+    });
+  },
+  workerSlots(workerId: string, after?: number, signal?: AbortSignal): Promise<WorkerSlotsResponse> {
+    const qs = new URLSearchParams({ worker_id: workerId });
+    if (after !== undefined) qs.set("after", String(after));
+    return requestJson(`/api/v1/cluster/worker-slots?${qs.toString()}`, { signal });
+  },
+};

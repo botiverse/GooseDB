@@ -1,0 +1,411 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use brisk_ir::DataType;
+use brisk_ir::ScalarValue;
+use brisk_ir::Schema;
+use brisk_vector::AlignedBuffer;
+use brisk_vector::FlatVector;
+use brisk_vector::Vector;
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::RowGroupMetaData;
+use parquet::schema::types::ColumnDescriptor;
+
+use crate::error::IoError;
+use crate::iceberg::manifest::DataFileEntry;
+use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
+use crate::iceberg::manifest::ROW_ID;
+use crate::iceberg::metadata::parse_iceberg_default_value;
+use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::PartitionSpec;
+use crate::parquet_reader::extract_rg_col_stats_with_order;
+use crate::parquet_reader::map_parquet_type;
+use crate::stats::ColumnStats;
+
+#[derive(Debug, Clone)]
+pub(crate) enum FileColumnSource {
+    /// Column read directly from Parquet leaf column `file_col_idx` with matching type.
+    Direct {
+        file_col_idx: usize,
+    },
+    Nested {
+        root: usize,
+        leaves: Vec<usize>,
+    },
+    /// Column read from Parquet leaf column `file_col_idx` and promoted (`Int32->Int64` or
+    /// `Float32->Float64`).
+    Promoted {
+        file_col_idx: usize,
+        file_type: DataType,
+    },
+    /// Column absent from this Parquet file (synthesized from identity partition, v3
+    /// `initial-default`, or NULL).
+    Constant(ScalarValue),
+    Lineage {
+        file_col_idx: Option<usize>,
+        fallback: Option<i64>,
+        add_position: bool,
+    },
+}
+
+pub(super) fn find_parquet_col(
+    cols: &[Arc<ColumnDescriptor>],
+    field_id: i32,
+    name: &str,
+) -> Option<usize> {
+    cols.iter().position(|c| {
+        if c.path().parts().len() != 1 {
+            return false;
+        }
+        let info = c.self_type().get_basic_info();
+        if info.has_id() {
+            info.id() == field_id
+        } else {
+            c.name() == name
+        }
+    })
+}
+
+pub(super) fn match_parquet_column(
+    pq_cols: &[Arc<ColumnDescriptor>],
+    any_has_id: bool,
+    ice_field: &IcebergField,
+    name_mapping: &HashMap<String, i32>,
+) -> Option<usize> {
+    pq_cols.iter().position(|col| {
+        if col.path().parts().len() != 1 {
+            return false;
+        }
+        let info = col.self_type().get_basic_info();
+        if info.has_id() {
+            info.id() == ice_field.id
+        } else if !name_mapping.is_empty() {
+            name_mapping.get(col.name()) == Some(&ice_field.id)
+        } else {
+            !any_has_id && col.name() == ice_field.name
+        }
+    })
+}
+
+pub(super) fn validate_iceberg_type_compat(
+    file_dt: &DataType,
+    target_dt: &DataType,
+    col_name: &str,
+) -> exn::Result<(), IoError> {
+    if file_dt == target_dt {
+        return Ok(());
+    }
+    match (file_dt, target_dt) {
+        (DataType::Decimal(p, s), DataType::Decimal(q, t)) if s == t && p <= q => Ok(()),
+        (DataType::Int32, DataType::Int64)
+        | (DataType::Float32, DataType::Float64)
+        | (DataType::Utf8, DataType::Variant) => Ok(()),
+        _ => Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Incompatible Parquet type {file_dt:?} for Iceberg column '{col_name}' (expected {target_dt:?})"
+        )))),
+    }
+}
+
+pub(super) fn build_file_column_mapping(
+    meta: &ParquetMetaData,
+    table_schema: &Schema,
+    ice_fields: &[IcebergField],
+    name_mapping: &HashMap<String, i32>,
+    df: &DataFileEntry,
+    part_spec: Option<&PartitionSpec>,
+    lineage: (Option<i64>, i64),
+) -> exn::Result<(Vec<FileColumnSource>, bool), IoError> {
+    let pq_cols = meta.file_metadata().schema_descr().columns();
+    let roots = meta
+        .file_metadata()
+        .schema_descr()
+        .root_schema()
+        .get_fields();
+    let ranges = crate::parquet_variant::root_leaf_ranges(meta);
+    let any_has_id = roots.iter().any(|root| root.get_basic_info().has_id())
+        || pq_cols
+            .iter()
+            .any(|c| c.self_type().get_basic_info().has_id());
+
+    let mut mapping = Vec::with_capacity(table_schema.len());
+    let mut is_identity = pq_cols.len() == table_schema.len();
+
+    for (table_idx, (field, ice_field)) in table_schema
+        .fields
+        .iter()
+        .zip(ice_fields.iter())
+        .enumerate()
+    {
+        if matches!(ice_field.id, ROW_ID | LAST_UPDATED_SEQUENCE) {
+            let file_col_idx = pq_cols.iter().position(|col| {
+                let info = col.self_type().get_basic_info();
+                col.path().parts().len() == 1 && info.has_id() && info.id() == ice_field.id
+            });
+            if let Some(ci) = file_col_idx {
+                if map_parquet_type(&pq_cols[ci])? != DataType::Int64 {
+                    return Err(exn::Exn::new(IoError::invalid_sql(format!(
+                        "Invalid Iceberg lineage type for {}",
+                        field.name
+                    ))));
+                }
+            }
+            let add_position = ice_field.id == ROW_ID;
+            let fallback = if add_position {
+                lineage.0
+            } else {
+                Some(lineage.1)
+            };
+            mapping.push(FileColumnSource::Lineage {
+                file_col_idx,
+                fallback,
+                add_position,
+            });
+            is_identity = false;
+            continue;
+        }
+        if let Some((index, _)) = roots.iter().enumerate().find(|(_, root)| {
+            if !root.is_group() {
+                return false;
+            }
+            let info = root.get_basic_info();
+            if info.has_id() {
+                info.id() == ice_field.id
+            } else if !name_mapping.is_empty() {
+                name_mapping.get(root.name()) == Some(&ice_field.id)
+            } else {
+                !any_has_id && root.name() == ice_field.name
+            }
+        }) {
+            validate_iceberg_type_compat(&DataType::Variant, &field.data_type, &field.name)?;
+            mapping.push(FileColumnSource::Nested {
+                root: index,
+                leaves: ranges[index].clone().collect(),
+            });
+            is_identity = false;
+            continue;
+        }
+        if let Some(file_col_idx) =
+            match_parquet_column(pq_cols, any_has_id, ice_field, name_mapping)
+        {
+            let file_dt = map_parquet_type(&pq_cols[file_col_idx])?;
+            validate_iceberg_type_compat(&file_dt, &field.data_type, &field.name)?;
+            if file_dt == field.data_type {
+                if file_col_idx != table_idx {
+                    is_identity = false;
+                }
+                mapping.push(FileColumnSource::Direct { file_col_idx });
+            } else {
+                is_identity = false;
+                mapping.push(FileColumnSource::Promoted {
+                    file_col_idx,
+                    file_type: file_dt,
+                });
+            }
+        } else {
+            is_identity = false;
+            let part_const = part_spec
+                .and_then(|ps| {
+                    ps.fields
+                        .iter()
+                        .find(|pf| {
+                            pf.source_id == ice_field.id
+                                && pf.transform.eq_ignore_ascii_case("identity")
+                        })
+                        .and_then(|pf| df.partition.get(&pf.name))
+                })
+                .map(|val_opt| match val_opt {
+                    Some(sv) => sv.cast_to(&field.data_type).map_err(|e| {
+                        IoError::cas_conflict(format!(
+                            "Failed to cast Iceberg partition value for column '{}' in '{}': {e}",
+                            ice_field.name, df.file_path
+                        ))
+                    }),
+                    None => Ok(ScalarValue::Null(field.data_type.clone())),
+                })
+                .transpose()?;
+            if let Some(sv) = part_const {
+                mapping.push(FileColumnSource::Constant(sv));
+            } else if let Some(default_json) = &ice_field.initial_default {
+                let sv = parse_iceberg_default_value(default_json, &field.data_type)?;
+                mapping.push(FileColumnSource::Constant(sv));
+            } else if !ice_field.required {
+                mapping.push(FileColumnSource::Constant(ScalarValue::Null(
+                    field.data_type.clone(),
+                )));
+            } else {
+                return Err(exn::Exn::new(IoError::internal(format!(
+                    "Iceberg data file '{}' is missing required column '{}' (field_id={}) with no initial-default",
+                    df.file_path, ice_field.name, ice_field.id
+                ))));
+            }
+        }
+    }
+
+    Ok((mapping, is_identity))
+}
+
+pub(super) fn promote_vector(vec: &Vector, target_dt: &DataType) -> exn::Result<Vector, IoError> {
+    let flat = vec.to_flat();
+    match (flat, target_dt) {
+        (FlatVector::Int32 { values, nulls }, DataType::Int64) => {
+            let widened: Vec<i64> = values.as_slice().iter().map(|&v| i64::from(v)).collect();
+            Ok(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&widened),
+                nulls,
+            }))
+        }
+        (FlatVector::Float32 { values, nulls }, DataType::Float64) => {
+            let widened: Vec<f64> = values.as_slice().iter().map(|&v| f64::from(v)).collect();
+            Ok(Vector::Flat(FlatVector::Float64 {
+                values: AlignedBuffer::from_slice(&widened),
+                nulls,
+            }))
+        }
+        (
+            FlatVector::Decimal128 {
+                values,
+                nulls,
+                scale,
+                ..
+            },
+            DataType::Decimal(p, s),
+        ) if scale == *s => Ok(Vector::Flat(FlatVector::Decimal128 {
+            values,
+            nulls,
+            scale,
+            precision: *p,
+        })),
+        (
+            FlatVector::Utf8 {
+                views,
+                buffers,
+                nulls,
+            },
+            DataType::Variant,
+        ) => {
+            let mut out = brisk_vector::VariantVectorBuilder::with_capacity(views.len());
+            let mut vb = brisk_ir::VariantBuilder::new();
+            for (i, view) in views.as_slice().iter().enumerate() {
+                if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
+                    out.append_null();
+                } else {
+                    vb.clear();
+                    brisk_ir::variant::parse_json_into(view.as_str(&buffers), &mut vb).map_err(
+                        |e| IoError::data_corruption(format!("Invalid Iceberg variant JSON: {e}")),
+                    )?;
+                    out.try_append_builder(&mut vb)
+                        .map_err(crate::error::from_vector)?;
+                }
+            }
+            Ok(Vector::Flat(out.finish()))
+        }
+        (_, dt) => Err(exn::Exn::new(IoError::invalid_sql(format!(
+            "Unsupported Iceberg type promotion to {dt:?}"
+        )))),
+    }
+}
+
+pub(super) fn widen_scalar_stat(sv: ScalarValue, target_dt: &DataType) -> Option<ScalarValue> {
+    if sv.data_type() == *target_dt {
+        return Some(sv);
+    }
+    match (sv, target_dt) {
+        (v @ ScalarValue::Decimal128(..), dt @ DataType::Decimal(..)) => v.cast_to(dt).ok(),
+        (ScalarValue::Int32(v), DataType::Int64) => Some(ScalarValue::Int64(i64::from(v))),
+        (ScalarValue::Float32(v), DataType::Float64) => Some(ScalarValue::Float64(f64::from(v))),
+        _ => None,
+    }
+}
+
+pub(super) fn adapted_rg_stats(
+    column_sources: &[FileColumnSource],
+    schema: &Schema,
+    rg_meta: &RowGroupMetaData,
+    file_meta: &parquet::file::metadata::FileMetaData,
+    rg_rows: usize,
+) -> Vec<Option<ColumnStats>> {
+    column_sources
+        .iter()
+        .take(schema.len())
+        .enumerate()
+        .map(|(table_idx, src)| {
+            let target_dt = &schema.field(table_idx).data_type;
+            match src {
+                FileColumnSource::Direct { file_col_idx } => extract_rg_col_stats_with_order(
+                    rg_meta,
+                    *file_col_idx,
+                    target_dt,
+                    Some(file_meta.column_order(*file_col_idx)),
+                ),
+                FileColumnSource::Promoted {
+                    file_col_idx,
+                    file_type,
+                } => extract_rg_col_stats_with_order(
+                    rg_meta,
+                    *file_col_idx,
+                    file_type,
+                    Some(file_meta.column_order(*file_col_idx)),
+                )
+                .map(|cs| ColumnStats {
+                    min: cs.min.and_then(|v| widen_scalar_stat(v, target_dt)),
+                    max: cs.max.and_then(|v| widen_scalar_stat(v, target_dt)),
+                    null_count: cs.null_count,
+                }),
+                FileColumnSource::Lineage { .. } | FileColumnSource::Nested { .. } => None,
+                FileColumnSource::Constant(sv) => {
+                    if sv.is_null() {
+                        Some(ColumnStats {
+                            min: None,
+                            max: None,
+                            null_count: Some(rg_rows as u64),
+                        })
+                    } else {
+                        Some(ColumnStats::exact(sv.clone()))
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+pub(super) fn adapted_rg_compressed_bytes(
+    column_sources: &[FileColumnSource],
+    rg_meta: &RowGroupMetaData,
+    projection: Option<&[usize]>,
+) -> u64 {
+    match projection {
+        Some(idxs) => idxs
+            .iter()
+            .map(|&ti| match &column_sources[ti] {
+                FileColumnSource::Direct { file_col_idx }
+                | FileColumnSource::Promoted { file_col_idx, .. } => {
+                    rg_meta.column(*file_col_idx).compressed_size() as u64
+                }
+                FileColumnSource::Nested { leaves, .. } => leaves
+                    .iter()
+                    .map(|&i| rg_meta.column(i).compressed_size() as u64)
+                    .sum(),
+                FileColumnSource::Lineage {
+                    file_col_idx: Some(ci),
+                    ..
+                } => rg_meta.column(*ci).compressed_size() as u64,
+                FileColumnSource::Constant(_) | FileColumnSource::Lineage { .. } => 0,
+            })
+            .sum(),
+        None => rg_meta.total_byte_size() as u64,
+    }
+}

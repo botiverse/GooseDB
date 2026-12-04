@@ -1,0 +1,58 @@
+# Parquet & Iceberg v2 analytical equivalence + Iceberg positional deletes
+
+query IR nosort
+SELECT COUNT(*), SUM(val)
+FROM pq_events
+WHERE dt >= DATE '1994-01-01' AND dt < DATE '1995-01-01'
+----
+2 30.0000
+
+query IR nosort
+SELECT COUNT(*), SUM(val)
+FROM ice_events
+WHERE dt >= DATE '1994-01-01' AND dt < DATE '1995-01-01'
+----
+2 30.0000
+
+# Iceberg table with 1 positional delete (row 0 of 1994 deleted -> count=1, sum=20.0)
+query IR nosort
+SELECT COUNT(*), SUM(val)
+FROM ice_events_deleted
+WHERE dt >= DATE '1994-01-01' AND dt < DATE '1995-01-01'
+----
+1 20.0000
+
+query TIR nosort
+SELECT tag, COUNT(*), SUM(val)
+FROM ice_events
+GROUP BY tag
+ORDER BY tag
+----
+A 3 45.0000
+B 3 75.0000
+
+# Resolve nested fields by Iceberg ID after a rename, retaining list/map children
+# and defaults. The first physical row is position-deleted in each fixture.
+query T nosort
+SELECT TO_JSON(payload) FROM evolved
+----
+{"items":[{"qty":42}],"m":{"b":{"count":12}},"new_name":9,"note":null,"version":3}
+
+# Project two physical roots in reverse order. The UTF-8 JSON must be an object,
+# and selecting it must not disable the other root's schema evolution.
+query TT nosort
+SELECT TO_JSON(json_text), TO_JSON(payload) FROM evolved
+----
+{"n":2} {"items":[{"qty":42}],"m":{"b":{"count":12}},"new_name":9,"note":null,"version":3}
+
+# When no physical child survives, retain the parent and only its new nullable field.
+query T nosort
+SELECT TO_JSON(payload) FROM added
+----
+{"added":null}
+
+# The physical VARIANT stores its values out of key order.
+query T nosort
+SELECT TO_JSON(payload) FROM native
+----
+{"a":"x","b":9}

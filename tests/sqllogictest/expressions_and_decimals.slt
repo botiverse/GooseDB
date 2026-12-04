@@ -1,0 +1,314 @@
+# DECIMAL(38, s) arithmetic & rounding, checked INT64::MIN / div-by-zero errors,
+# CASE/COALESCE/NULLIF/BETWEEN/LIKE/ILIKE, DATE/TIMESTAMP predicates, and
+# ORDER BY NULLS FIRST/LAST + LIMIT/OFFSET.
+
+statement ok
+CREATE TABLE expr_t AS
+SELECT column1 AS id,
+       CAST(column2 AS DECIMAL(38, 4)) AS dec_val,
+       column3 AS label,
+       column4 AS dt
+FROM (VALUES
+  (1, '12345678901234567890.1250', 'Alpha_One', DATE '2024-01-15'),
+  (2, '0.8750', 'beta_two', DATE '2024-06-30'),
+  (3, '-12345678901234567890.0000', 'ALPHA_THREE', DATE '2024-12-01'),
+  (4, NULL, NULL, NULL)
+)
+
+# High-precision DECIMAL(38, 4) sum cancellation & ROUND
+query TT nosort
+SELECT SUM(dec_val) AS total_dec,
+       ROUND(SUM(dec_val), 2) AS rounded_dec
+FROM expr_t
+----
+1.0000 1.00
+
+# DECIMAL arithmetic & NULL propagation
+query ITT nosort
+SELECT id,
+       dec_val * CAST('2.00' AS DECIMAL(10, 2)) AS doubled,
+       ROUND(dec_val, 1) AS r1
+FROM expr_t
+WHERE id IN (2, 4)
+ORDER BY id
+----
+2 1.750000 0.9
+4 NULL NULL
+
+# Checked runtime error cases: division by zero, modulo by zero, INT64::MIN negation, bad CAST
+statement error DivisionByZero Division by zero
+SELECT 10 / 0
+
+statement error division_by_zero Modulo by zero
+SELECT 10 % 0
+
+statement error Overflow
+SELECT -(-9223372036854775807 - 1)
+
+statement error
+SELECT CAST('not_an_int' AS BIGINT)
+
+# Safe TRY_CAST returns NULL instead of failing
+query II nosort
+SELECT TRY_CAST('42' AS BIGINT), TRY_CAST('not_an_int' AS BIGINT)
+----
+42 NULL
+
+# CASE WHEN, COALESCE, NULLIF, BETWEEN, LIKE, ILIKE
+query ITTT nosort
+SELECT id,
+       COALESCE(NULLIF(label, 'beta_two'), 'FALLBACK') AS norm_label,
+       CASE WHEN id BETWEEN 2 AND 3 THEN 'mid' ELSE 'edge' END AS band,
+       label ILIKE 'alpha%' AS starts_alpha
+FROM expr_t
+ORDER BY id
+----
+1 Alpha_One edge true
+2 FALLBACK mid false
+3 ALPHA_THREE mid true
+4 FALLBACK edge NULL
+
+query I nosort
+SELECT id FROM expr_t WHERE label LIKE 'Alpha_%' ORDER BY id
+----
+1
+
+# DATE predicates, EXTRACT, DATEADD, INTERVAL
+query IIIT nosort
+SELECT id,
+       EXTRACT(YEAR FROM dt) AS yr,
+       EXTRACT(MONTH FROM dt) AS mo,
+       DATEADD(day, 5, dt) AS plus5
+FROM expr_t
+WHERE dt >= DATE '2024-01-01' AND dt < DATE '2024-07-01'
+ORDER BY id
+----
+1 2024 1 2024-01-20
+2 2024 6 2024-07-05
+
+# ORDER BY NULLS FIRST / NULLS LAST + LIMIT / OFFSET
+query IT nosort
+SELECT id, label
+FROM expr_t
+ORDER BY label ASC NULLS FIRST
+LIMIT 2 OFFSET 0
+----
+4 NULL
+3 ALPHA_THREE
+
+query IT nosort
+SELECT id, label
+FROM expr_t
+ORDER BY label DESC NULLS LAST
+LIMIT 2 OFFSET 1
+----
+1 Alpha_One
+3 ALPHA_THREE
+
+# UTC temporal scalars, calendar boundaries, and timestamp formatting.
+
+query III nosort
+SELECT NOW() = CURRENT_TIMESTAMP, NOW() = (SELECT CURRENT_TIMESTAMP()),
+       CAST(CURRENT_TIMESTAMP AS DATE) = CURRENT_DATE()
+----
+true true true
+
+query I nosort
+SELECT CURRENT_DATE FROM (SELECT 19 AS "current_date") t
+----
+19
+
+query TTT nosort
+SELECT DATE_TRUNC('week', DATE '2026-01-01'), DATEADD(quarter, 1, DATE '2024-01-31'),
+       STRFTIME(TIMESTAMP '2024-02-29 22:15:33.123456' + INTERVAL '2' HOUR, '%F %T.%f')
+----
+2025-12-29 2024-04-30 2024-03-01 00:15:33.123456
+
+query IIIII nosort
+SELECT DATEDIFF('year', '2025-12-31', '2026-01-01'),
+       DATE_DIFF('months', DATE '2026-01-01', TIMESTAMP '2025-11-30 23:59:59'),
+       EXTRACT(WEEK FROM DATE '2021-01-01'),
+       DATE_PART('dayofyear', DATE '2024-12-31'),
+       EXTRACT(ISODOW FROM DATE '2024-02-04')
+----
+1 -2 53 366 7
+
+query IIIIR nosort
+SELECT CAST(DATEADD('microseconds', 2, TIMESTAMP '1969-12-31 23:59:59.999999') AS BIGINT),
+       CAST(DATE_TRUNC('millisecond', TIMESTAMP '1969-12-31 23:59:59.999999') AS BIGINT),
+       EXTRACT(MILLISECOND FROM TIMESTAMP '1970-01-01 00:01:08.123456'),
+       EXTRACT(MICROSECOND FROM TIMESTAMP '1970-01-01 00:01:08.123456'),
+       DATE_PART('epoch', TIMESTAMP '1969-12-31 23:59:59.750000')
+----
+1 -1000 8123 8123456 -0.2500
+
+query TI nosort
+SELECT STRFTIME(STRPTIME('24 060 03:05:06 PM 4%', '%y %j %I:%M:%S %p %u%%'), '%F %R'),
+       TRY_STRPTIME('2023-366', '%Y-%j') IS NULL
+----
+2024-02-29 15:05 true
+
+query I nosort
+SELECT CAST(CASE WHEN ok THEN STRPTIME(s, '%F %T.%f') ELSE CAST(0 AS TIMESTAMP) END AS BIGINT)
+FROM (VALUES (1,true,'1970-01-01 00:00:00.000005'), (2,false,'bad')) t(id,ok,s)
+ORDER BY id
+----
+5
+0
+
+query I nosort
+SELECT CAST(CASE WHEN ok THEN DATE_TRUNC(unit, CAST(us AS TIMESTAMP)) ELSE CAST(0 AS TIMESTAMP) END AS BIGINT)
+FROM (VALUES (1,true,'second',1000123), (2,false,'invalid',123)) t(id,ok,unit,us)
+ORDER BY id
+----
+1000000
+0
+
+statement error
+SELECT STRPTIME('2023-02-29', '%F')
+
+statement error
+SELECT DATEADD('day', 9223372036854775807, DATE '2024-01-01')
+
+# String, numeric, conditional and regular-expression functions.
+
+query TITT nosort
+SELECT TRIM(BOTH '¥' FROM '¥abc¥¥'), LTRIM('   abc ') = 'abc ', RTRIM('여기xxx', 'x'), TRIM('æokæ','æ')
+----
+abc true 여기 ok
+
+query TTTT nosort
+SELECT REVERSE('Aé中'), LPAD('é', 4, '₽x'), RPAD('中', 4, 'ab'), REPLACE('cafécafé', 'fé', '!')
+----
+中éA ₽x₽é 中aba ca!ca!
+
+query IIII nosort
+SELECT STRPOS('é中ab','a'), POSITION('中' IN 'é中ab'), INSTR('é中ab','absent'), STRPOS('a','')
+----
+3 2 0 1
+
+query TTTT nosort
+SELECT SPLIT_PART('a|b|c','|',-2), SPLIT_PART('aaa','aa',-1),
+       CONCAT_WS('∼', 'a', NULL, 'b'), REPEAT('ü', 3)
+----
+b a a∼b üüü
+
+query III nosort
+SELECT STARTS_WITH('alpha','al'), ENDS_WITH('alpha','ha'), CONTAINS('alpha','ph')
+----
+true true true
+
+query IIIIIR nosort
+SELECT CAST(FLOOR(CAST(-1.2 AS DECIMAL(4,1))) AS BIGINT),
+       CAST(CEILING(CAST(1.2 AS DECIMAL(4,1))) AS BIGINT), SIGN(-8), MOD(13, 5),
+       GREATEST(NULL,6,2), LEAST(NULL,2.25,6e0)
+----
+-2 2 -1 3 6 2.2500
+
+query RRRRRR nosort
+SELECT SQRT(16), POWER(-2,3), EXP(0), LN(1), LOG10(100), LOG2(8)
+----
+4.0000 -8.0000 1.0000 0.0000 2.0000 3.0000
+
+query IR nosort
+SELECT id, IF(ok, SQRT(x), LN(1))
+FROM (VALUES (1, true, 9), (2, false, -1)) t(id, ok, x) ORDER BY id
+----
+1 3.0000
+2 0.0000
+
+query IT nosort
+SELECT id, IF(ok, REPEAT('é', n), 'skip')
+FROM (VALUES (1, true, 2), (2, false, 9223372036854775807)) t(id, ok, n)
+ORDER BY id
+----
+1 éé
+2 skip
+
+query IITTIT nosort
+SELECT REGEXP_LIKE('AbC1', '^[a-c]{3}\d$', 'i'),
+       REGEXP_MATCHES('pre_a9','(?:[a-z]+)\w{1,2}$'),
+       REGEXP_EXTRACT('abbbc','(b+?)',1),
+       REGEXP_EXTRACT('abbbc','(b+)',1),
+       REGEXP_REPLACE('17 17','(1)(7)','$2\1','g') = '71 71',
+       REGEXP_REPLACE('é中','',':','g')
+----
+true true b bbb true :é:中:
+
+query IT nosort
+SELECT id, IF(ok, REGEXP_EXTRACT(s, pattern), 'skip')
+FROM (VALUES (1,true,'aab','a+'),(2,false,'a','[')) t(id,ok,s,pattern)
+ORDER BY id
+----
+1 aa
+2 skip
+
+query I nosort
+SELECT COALESCE(s, REGEXP_EXTRACT('abc','[')) = 'safe'
+FROM (VALUES ('safe'),('safe')) t(s)
+----
+true
+true
+
+statement error
+SELECT REPEAT('ab', 9223372036854775807)
+
+statement error
+SELECT SQRT(-1)
+
+statement error
+SELECT LN(0)
+
+statement error
+SELECT REGEXP_MATCHES('a', '[')
+
+query I nosort
+SELECT REGEXP_REPLACE('red blue','(red) (blue)','$1fish $$ \2') = 'redfish $ blue'
+----
+true
+
+query IIT nosort
+SELECT REGEXP_MATCHES('AbC','(?i)ab(?-i)C'), REGEXP_MATCHES('ABC','(?i)ab(?-i)c'),
+       REGEXP_REPLACE('aaaa','a','b')
+----
+true false baaa
+
+query R nosort
+SELECT SQRT(x) FROM (VALUES (9),(-1)) t(x) WHERE x>=0
+----
+3.0000
+
+# Invariant: branches need a common type, and aggregate slots with distinct literal types keep their result types.
+statement error TypeMismatch Incompatible types in COALESCE
+SELECT COALESCE('a', 1)
+
+statement error TypeMismatch Incompatible types in CASE
+SELECT CASE WHEN true THEN 'a' ELSE 1 END
+
+query_schema
+SELECT SUM(1) AS a, SUM(1e0) AS b FROM customer
+----
+a:Int64
+b:Float64
+
+# Invariant: ROUND uses each row's precision and preserves floating signed zero and decimal/unsigned scale.
+query T
+SELECT ROUND(CAST(v AS DOUBLE),digits) FROM (VALUES
+  (1,'-0.25',0),(2,'2.675',2),(3,'1.5',0),(4,'NaN',NULL)) t(id,v,digits) ORDER BY id
+----
+-0
+2.67
+2
+NULL
+
+query TTU
+SELECT ROUND(CAST(-1.25 AS DECIMAL(8,2)),1), ROUND(CAST(1.25 AS DECIMAL(8,2)),1),
+       ROUND(CAST(125 AS USMALLINT),-1)
+----
+-1.3 1.3 130
+
+query_schema
+SELECT ROUND(CAST(1.25 AS DECIMAL(8,2)),1) AS tenths, ROUND(CAST(125 AS USMALLINT),-1) AS tens
+----
+tenths:Decimal(8,1)
+tens:UInt16

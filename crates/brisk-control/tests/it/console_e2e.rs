@@ -1,0 +1,534 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use brisk_control::http_post_json;
+use brisk_control::http_request;
+use brisk_control::BearerToken;
+use brisk_control::ControlPlane;
+use brisk_control::ControlPlaneConfig;
+use brisk_control::JobOptions;
+use brisk_control::MemoryJobStore;
+use brisk_io::caching::close_process_cache;
+use brisk_io::caching::install_process_cache;
+use brisk_io::caching::CachingObjectStore;
+use brisk_io::caching::LocalFileStore;
+use brisk_io::CacheSettings;
+use brisk_ir::GlobalContext;
+use serde_json::json;
+use serde_json::Value;
+
+use crate::common::orders::write_orders_and_customers;
+use crate::common::test_dir::TestDir;
+use crate::parquet_fixture::write_parquet_users;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_http_api_and_embedded_console_e2e() {
+    let dir = TestDir::new("http_console");
+    write_orders_and_customers(&dir);
+
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        mode: "serve".into(),
+        num_threads: 2,
+        ..Default::default()
+    });
+    let bare = control.catalog_view();
+    assert!(bare.tables.is_empty());
+    assert_eq!(bare.catalogs["sample"].len(), 14);
+    assert!(bare.catalogs["sample"]
+        .iter()
+        .any(|name| name == "sample.tpch.lineitem"));
+    // The files are exposed through the startup directory mount.
+    control
+        .reload_workspace(Some(&dir.to_string_lossy()), None)
+        .unwrap();
+    let http_server = crate::common::TestHttpServer::start(control).await;
+    let addr = http_server.addr;
+    let base = format!("http://{addr}");
+
+    // 1. Embedded console at GET /
+    let home = http_request("GET", &format!("{base}/"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(home.status, 200);
+    let html = String::from_utf8(home.body).unwrap();
+    assert!(html.contains("Brisk"));
+    assert!(html.contains("White-Box"));
+
+    // 2. Healthz
+    let health = http_request("GET", &format!("{base}/healthz"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(health.status, 200);
+    let h_json: Value = serde_json::from_slice(&health.body).unwrap();
+    assert_eq!(h_json, json!({"status":"ok", "draining":false}));
+
+    // 4. List tables
+    let tbls = http_request("GET", &format!("{base}/api/v1/tables"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(tbls.status, 200);
+    let tbls_json: Value = serde_json::from_slice(&tbls.body).unwrap();
+    assert_eq!(tbls_json["tables"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        tbls_json["catalogs"]["sample"],
+        json!(bare.catalogs["sample"])
+    );
+
+    // 5. Dry-run EXPLAIN
+    let sql = "SELECT c.c_tier, COUNT(*) AS cnt, SUM(o.o_amount) AS total_amt \
+               FROM orders o JOIN customers c ON o.o_cust = c.c_id \
+               WHERE o.o_region = 'US' \
+               GROUP BY c.c_tier ORDER BY c.c_tier";
+    let exp = crate::common::run_job(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql":format!("EXPLAIN VERBOSE {sql}") }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exp.status, 200);
+    let exp_json: Value = serde_json::from_slice(&exp.body).unwrap();
+    assert!(exp_json["logical_plan"].as_str().unwrap().contains("Join"));
+    assert!(exp_json["physical_plan"]
+        .as_str()
+        .unwrap()
+        .contains("HashJoinExec"));
+    assert!(!exp_json["rbo_trace"].as_array().unwrap().is_empty());
+    assert!(
+        exp_json["progress"]["estimated_scan_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(exp_json["routing_mode"], "LocalScaleUp");
+
+    // 6. Execute join + agg query as a job
+    let q_resp = crate::common::run_job(
+        &format!("{base}/api/v1/jobs"),
+        &json!({ "sql": sql, "max_rows": 100 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(q_resp.status, 200);
+    let q_json: Value = serde_json::from_slice(&q_resp.body).unwrap();
+    assert_eq!(q_json["routing_mode"], "LocalScaleUp");
+    assert_eq!(q_json["total_rows"], 2);
+    assert_eq!(q_json["result"]["total_rows"], 2);
+    let rows = q_json["rows"].as_array().unwrap();
+    assert_eq!(rows[0][0], "GOLD");
+    assert_eq!(rows[0][1], 100);
+    assert_eq!(rows[1][0], "SILVER");
+    assert_eq!(rows[1][1], 100);
+    assert!(q_json["profile"]["operator"].as_str().is_some());
+    assert!(q_json["rbo_trace"].as_array().unwrap().is_empty());
+    assert!(!q_json["logical_plan"].as_str().unwrap().is_empty());
+    assert!(!q_json["optimized_plan"].as_str().unwrap().is_empty());
+    assert!(!q_json["physical_plan"].as_str().unwrap().is_empty());
+
+    // 7. Query history & detail endpoints
+    let qid = q_json["job_id"].as_u64().unwrap();
+    let hist = http_request("GET", &format!("{base}/api/v1/queries"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(hist.status, 200);
+    let hist_json: Value = serde_json::from_slice(&hist.body).unwrap();
+    assert_eq!(hist_json["queries"].as_array().unwrap().len(), 2);
+
+    let detail = http_request("GET", &format!("{base}/api/v1/queries/{qid}"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(detail.status, 200);
+    let detail_json: Value = serde_json::from_slice(&detail.body).unwrap();
+    assert_eq!(detail_json["query_id"], qid);
+    assert_eq!(detail_json["status"], "Succeeded");
+
+    http_server.stop().await;
+}
+
+#[tokio::test]
+async fn console_html_includes_six_pages_without_external_assets() {
+    let dir = std::env::temp_dir().join(format!("brisk_console_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let pq_path = dir.join("users.parquet");
+    write_parquet_users(&pq_path);
+
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        ..Default::default()
+    });
+    control
+        .catalog
+        .register_parquet_locations(
+            "users",
+            vec![pq_path.to_string_lossy().into_owned()],
+            Default::default(),
+        )
+        .unwrap();
+    let _ = control.execute_sql("SELECT COUNT(*) FROM users", Some(10));
+
+    let http_server = crate::common::TestHttpServer::start(control).await;
+    let base = http_server.url();
+
+    let resp = http_request("GET", &format!("{base}/"), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    let html = String::from_utf8(resp.body).unwrap();
+
+    // Air-gapped guarantee: zero external URLs / font CDNs
+    assert!(
+        !html.contains("fonts.googleapis.com")
+            && !html.contains("fonts.gstatic.com")
+            && !html.contains("https://")
+            && !html.contains("http://"),
+        "console.html must be 100% air-gapped with zero external URLs"
+    );
+
+    for retired in [
+        "/api/v1/query",
+        "/api/v1/explain",
+        "/api/v1/pgo",
+        "/api/v1/telemetry/summary",
+        "result_cache",
+        "sys.worker_utilization",
+        "sys.tenant_utilization",
+        "SHOW PGO STATS",
+        "reverse://",
+        "sessionPrefix",
+        "sessionContext",
+        "CREATE SECRET",
+    ] {
+        assert!(!html.contains(retired), "Retired console API: {retired}");
+    }
+
+    // Theme tokens (case-insensitive check for CSS minifier normalization)
+    let html_lower = html.to_ascii_lowercase();
+    for css_token in [
+        r#"data-palette="paper""#,
+        "#f8f7f4",
+        "#26272b",
+        "#18181b",
+        "#dcfce7",
+        r#"[data-palette=slate]"#,
+        r#"[data-palette=dark]"#,
+    ] {
+        assert!(
+            html_lower.contains(css_token),
+            "console.html missing required palette token: {css_token}"
+        );
+    }
+
+    // Six pages, operator hooks, API routes, and security contracts
+    for needle in [
+        "page-overview",
+        "page-sql",
+        "page-jobs",
+        "page-sources",
+        "page-cluster",
+        "page-cache",
+        "White-Box",
+        "svg-node-bubbles",
+        "panel-jobs",
+        "toast-stack",
+        "cmdk-modal",
+        "cmdk-input",
+        "cmdk-list",
+        "workspace-drawer",
+        "auth-dialog",
+        "auth-form",
+        "auth-token",
+        "btn-clear-auth",
+        "sessionStorage.setItem",
+        "sessionStorage.removeItem",
+        "showModal()",
+        "/api/v1/jobs/validate-workspace",
+        "/api/v1/cluster/worker-slots",
+        "/api/v1/admin/workers/",
+        "/api/v1/cache/stats",
+        "btn-cancel-sql",
+        "export-jsonl",
+        "export-csv",
+        "EXPLAIN ANALYZE CALL tpch(6)",
+        "data-job-prev",
+        "data-job-next",
+        "brisk.connect(\"",
+        "Open workspace",
+        "OPTIMIZE TABLE",
+        "managed_memory_bytes",
+        "managed_memory_limit_bytes",
+        "l1_hits",
+        "l2_hits",
+        "l2_misses",
+        "read_brisk('/data/app.brisk', 'events')",
+        "information_schema.tables ORDER BY 1, 2, 3",
+        "data-template",
+        "fragment_attempts",
+        "scan_timing",
+    ] {
+        assert!(
+            html.contains(needle),
+            "console.html missing required hook/token: {needle}"
+        );
+    }
+    assert!(
+        !html.contains("openMountModal") && !html.contains("closeMountModal"),
+        "Quick Jump must not reference removed mount dialog handlers"
+    );
+    assert!(
+        !html.contains("sys.cluster_metrics"),
+        "console.html must not reference non-existent sys.cluster_metrics"
+    );
+    assert!(
+        !html.contains("/api/v1/workers/") && !html.contains("/api/v1/internal/worker/"),
+        "Console worker actions must use the client-admin API"
+    );
+
+    for retired_ep in ["/api/v1/pgo", "/api/v1/telemetry/summary"] {
+        let retired = http_request("GET", &format!("{base}{retired_ep}"), None, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            retired.status, 404,
+            "retired endpoint {retired_ep} returned {}",
+            retired.status
+        );
+    }
+    // Live console data endpoints.
+    for ep in [
+        "/healthz",
+        "/readyz",
+        "/api/v1/cluster",
+        "/api/v1/tables",
+        "/api/v1/queries?limit=10",
+        "/api/v1/jobs?limit=10",
+        "/api/v1/cache",
+        "/api/v1/cache/stats",
+    ] {
+        let r = http_request("GET", &format!("{base}{ep}"), None, &[])
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200, "endpoint {ep} returned {}", r.status);
+        if ep == "/api/v1/cluster" {
+            let cluster: Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(cluster["workers"], json!([]));
+            assert_eq!(
+                cluster["sandbox"],
+                json!({
+                    "local_path_confinement": false,
+                    "auth_required": false,
+                    "memory_limit_bytes": null,
+                    "default_max_scan_bytes": null,
+                    "default_timeout_ms": null,
+                    "scratch_enabled": false,
+                    "object_cache_enabled": false,
+                })
+            );
+        }
+    }
+
+    http_server.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn console_reports_the_coordinators_scoped_sandbox_settings() {
+    let dir = TestDir::new("console_sandbox");
+    let global = GlobalContext::builder_from_host().build();
+    global
+        .clone()
+        .scope(async {
+            let cache = CachingObjectStore::open(
+                &dir.join("cache"),
+                &CacheSettings {
+                    cache_disk_bytes: 32 << 20,
+                    cache_l1_bytes: 4 << 20,
+                    cache_memory_bytes: 96 << 20,
+                    ..Default::default()
+                },
+                Arc::new(LocalFileStore::default()),
+            )
+            .await
+            .unwrap();
+            install_process_cache(Arc::new(cache)).unwrap();
+        })
+        .await;
+    let control = ControlPlane::new(ControlPlaneConfig {
+        memory_limit_bytes: Some(64 << 20),
+        spill_dir: Some(dir.join("spill")),
+        ..Default::default()
+    })
+    .with_global_context(global.clone())
+    .with_job_store(
+        Arc::new(MemoryJobStore::new(64)),
+        JobOptions {
+            auth: Some(BearerToken::new("test-console-auth".into()).unwrap()),
+            default_timeout_ms: Some(1500),
+            default_max_scan_bytes: Some(1 << 20),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let http_server = crate::common::TestHttpServer::start(control).await;
+    let url = format!("http://{}/api/v1/cluster", http_server.addr);
+
+    assert_eq!(
+        http_request("GET", &url, None, &[]).await.unwrap().status,
+        401
+    );
+    let response = http_request(
+        "GET",
+        &url,
+        None,
+        &[("Authorization", "Bearer test-console-auth")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status, 200);
+    let cluster: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(
+        cluster["sandbox"],
+        json!({
+            "local_path_confinement": true,
+            "auth_required": true,
+            "memory_limit_bytes": 64 << 20,
+            "default_max_scan_bytes": 1 << 20,
+            "default_timeout_ms": 1500,
+            "scratch_enabled": true,
+            "object_cache_enabled": true,
+        })
+    );
+    http_server.stop().await;
+    global.scope(close_process_cache()).await.unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_request_origin_and_local_file_permissions() {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    let dir = TestDir::new("console-permissions");
+    let csv = dir.join("values.csv");
+    std::fs::write(&csv, "x\n17\n").unwrap();
+    let control = ControlPlane::new(ControlPlaneConfig {
+        allow_local_paths: true,
+        cors_allow_origins: vec!["https://ui.example".into()],
+        ..Default::default()
+    });
+    control
+        .reload_workspace(
+            None,
+            Some(&crate::common::workspace(
+                r#"secret shared bearer {token="fixture"}"#,
+            )),
+        )
+        .unwrap();
+    let http_server = crate::common::TestHttpServer::start(control).await;
+    let addr = http_server.addr;
+    let base = format!("http://{addr}");
+    let sql = json!({"sql":format!("SELECT x FROM read_csv('{}')",csv.display())}).to_string();
+    let url = format!("{base}/api/v1/jobs");
+    for (origin, media, expected) in [
+        (base.as_str(), "application/json; charset=utf-8", 200),
+        ("https://ui.example", "application/json", 200),
+        ("https://other.example", "text/plain", 403),
+        ("null", "application/json", 403),
+        (base.as_str(), "text/plain", 415),
+        (base.as_str(), "application/x-www-form-urlencoded", 415),
+    ] {
+        let reply = http_request(
+            "POST",
+            &url,
+            Some(sql.as_bytes()),
+            &[("Origin", origin), ("Content-Type", media)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reply.status,
+            expected,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        if expected == 200 {
+            assert_eq!(
+                crate::common::job_rows(
+                    &url,
+                    serde_json::from_slice::<Value>(&reply.body).unwrap()["job_id"]
+                        .as_u64()
+                        .unwrap(),
+                    &[]
+                )
+                .await,
+                json!([[17]])
+            );
+        }
+    }
+    for statement in [
+        "SELECT * FROM read_csv('http://127.0.0.1:0/test.csv')",
+        "ATTACH 'https://catalog.invalid' AS objects (TYPE iceberg_rest, SECRET shared)",
+        "CREATE SECRET creds (TYPE s3, PROVIDER credential_chain)",
+        "ATTACH 'http://10.0.0.1/catalog' AS remote (TYPE iceberg_rest)",
+    ] {
+        let reply = http_post_json(&url, &json!({"sql":statement}))
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.status,
+            if statement.starts_with("SELECT") {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&reply.body).unwrap()["error_code"],
+                    "access_denied"
+                );
+                200
+            } else {
+                400
+            },
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+    }
+    for (host_headers, expected) in [
+        ("Host: other.example\r\n", 403),
+        ("Host: localhost:0\r\n", 403),
+        ("Host: 0.0.0.0\r\n", 403),
+        ("Host: [::1]\r\n", 200),
+        ("Host: localhost\r\nOrigin: null\r\nOrigin: null\r\n", 400),
+        (
+            "Host: localhost\r\nContent-Type: text/plain\r\nContent-Type: text/plain\r\n",
+            400,
+        ),
+        ("Host: localhost\r\nHost: localhost\r\n", 400),
+        ("Host: invalid/path\r\n", 400),
+        ("", 400),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                format!("GET /healthz HTTP/1.1\r\n{host_headers}Connection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {expected} ")),
+            "{response}"
+        );
+    }
+    http_server.stop().await;
+}

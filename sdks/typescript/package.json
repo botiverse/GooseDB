@@ -1,0 +1,7 @@
+{
+  "name": "@brisk/client",
+  "private": true,
+  "type": "module",
+  "exports": "./brisk.ts",
+  "engines": { "node": ">=24" }
+}

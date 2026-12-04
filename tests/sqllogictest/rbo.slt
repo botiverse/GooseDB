@@ -1,0 +1,137 @@
+# RBO optimizer rules & PhysicalPlanner checks
+
+# 1. Constant folding + Filter merge + Predicate pushdown + Column pruning
+plan_optimized
+SELECT o_orderkey, o_totalprice
+FROM orders
+WHERE o_custkey > 10 + 5 AND true AND o_totalprice > 100.0
+----
+TableScan: orders projection=[o_orderkey, o_custkey, o_totalprice]
+15
+! (10 + 5)
+! true AND
+(o_custkey > 15)
+(o_totalprice > 100)
+
+trace_rbo
+SELECT o_orderkey
+FROM orders
+WHERE o_custkey > 10 + 5
+----
+Rule ConstantFolding APPLIED
+Rule PredicatePushdown APPLIED
+Rule ProjectionPruning APPLIED
+
+# 2. Cross-join converted to InnerJoin + dual-side predicate pushdown
+plan_optimized
+SELECT o.o_orderkey, c.c_mktsegment
+FROM orders o, customer c
+WHERE o.o_custkey = c.c_custkey AND o.o_shippriority = 1 AND c.c_mktsegment = 'BUILDING'
+----
+Join (Inner): on=[o_custkey = c_custkey]
+filters=[(o_shippriority = 1)]
+filters=[(c_mktsegment = 'BUILDING')]
+
+# 3. The right-side equality rejects NULLs, permitting an inner join and both scan filters.
+plan_optimized
+SELECT o.o_orderkey, c.c_mktsegment
+FROM orders o
+LEFT JOIN customer c ON o.o_custkey = c.c_custkey
+WHERE o.o_shippriority = 2 AND c.c_mktsegment = 'AUTOMOBILE'
+----
+filters=[(c_mktsegment = 'AUTOMOBILE')]
+Join (Inner): on=[o_custkey = c_custkey]
+filters=[(o_shippriority = 2)]
+
+# 4. Sort + Limit -> TopN fusion and ZERO shuffle exchange in Local mode
+plan_optimized
+SELECT o_orderkey, o_totalprice
+FROM orders
+ORDER BY o_totalprice DESC
+LIMIT 5
+----
+TopN: fetch=5
+projection=[o_orderkey, o_totalprice]
+
+trace_rbo
+SELECT o_orderkey, o_totalprice FROM orders ORDER BY o_totalprice DESC LIMIT 5
+----
+Rule LimitPushdown APPLIED
+Rule ProjectionPruning APPLIED
+
+plan_physical
+SELECT l_returnflag, SUM(l_quantity)
+FROM lineitem
+GROUP BY l_returnflag
+----
+HashAggExec (Single)
+MorselScanExec: lineitem
+
+# A safe string predicate reaches the scan, and a mixed-width equality still forms a join.
+statement ok
+CREATE TABLE key32 AS SELECT CAST(1 AS INT) AS k
+
+plan_optimized
+SELECT k FROM key32, customer
+WHERE k = c_custkey AND c_mktsegment LIKE 'B%'
+----
+Join (Inner)
+! Join (Cross)
+filters=[LIKE(c_mktsegment, 'B%')]
+
+# String lengths return INT and may overflow for unbounded input values.
+plan_optimized
+SELECT k FROM key32 JOIN customer ON k = c_custkey WHERE LENGTH(c_mktsegment) > 1
+----
+Filter: (LENGTH(c_mktsegment) > 1)
+! filters=[(LENGTH(c_mktsegment) > 1)]
+
+plan_optimized
+WITH labels AS (SELECT o_custkey AS k, MAX(o_orderdate) AS d FROM orders GROUP BY o_custkey)
+SELECT k, d, COUNT(*) AS n FROM labels GROUP BY k, d
+----
+! aggr=[[COUNT(*)]]
+Aggregate:
+
+# The global measure over the same joined bag combines exact group totals.
+plan_optimized
+SELECT o_custkey, SUM(o_orderkey) AS s FROM orders JOIN customer ON o_custkey = c_custkey
+GROUP BY o_custkey HAVING SUM(o_orderkey) > (SELECT SUM(o_orderkey) * 0.01 FROM orders JOIN customer ON o_custkey = c_custkey)
+----
+Window:
+! Join (Single)
+
+plan_optimized
+SELECT o.o_orderkey FROM orders o, customer c
+WHERE o.o_custkey = c.c_custkey AND c.c_mktsegment='BUILDING' AND o.o_orderkey < (
+  SELECT 0.2 * AVG(CAST(i.o_orderkey AS DECIMAL(20,0))) FROM orders i WHERE i.o_custkey = c.c_custkey
+)
+----
+Window:
+! Join (Left)
+
+plan_optimized
+SELECT o.o_orderkey FROM orders o JOIN customer c ON o.o_custkey=c.c_custkey
+WHERE o.o_orderkey = (SELECT MIN(i.o_orderkey) FROM orders i WHERE i.o_custkey=c.c_custkey)
+----
+Window:
+! Join (Left)
+
+# Floating equality and GROUP BY partition equality differ for NaN.
+plan_optimized
+SELECT o.o_orderkey FROM orders o WHERE o.o_orderkey=(SELECT MIN(i.o_orderkey) FROM orders i WHERE i.o_totalprice=o.o_totalprice)
+----
+! Window:
+
+# The outer filter can remove individual members of a correlated partition.
+plan_optimized
+SELECT o.o_orderkey FROM orders o WHERE o.o_orderkey>10 AND o.o_orderkey=(SELECT MIN(i.o_orderkey) FROM orders i WHERE i.o_custkey=o.o_custkey)
+----
+! Window:
+
+# Grouping sets expand the input and can duplicate the same original measure.
+plan_optimized
+SELECT o_custkey, SUM(o_orderkey) FROM orders GROUP BY GROUPING SETS ((o_custkey), ())
+HAVING SUM(o_orderkey) > (SELECT SUM(o_orderkey) FROM orders)
+----
+! Window:

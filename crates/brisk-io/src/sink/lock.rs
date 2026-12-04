@@ -1,0 +1,1152 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::marker::PhantomData;
+use std::path::Path;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::UNIX_EPOCH;
+
+use super::text::text_sink_matches_extension;
+use super::SinkCommitSummary;
+use super::SinkConfig;
+use super::SinkFormat;
+use super::SinkWriteMode;
+use super::StagedDataFile;
+use crate::adaptive_encoder::ParquetEncodeReport;
+use crate::child_uri;
+use crate::error::IoError;
+use crate::opendal_store::is_remote_uri;
+use crate::opendal_store::local_path_from_location;
+use crate::opendal_store::redact_uri;
+use crate::opendal_store::OpenDalObjectStore;
+use crate::opendal_store::RemoteCommitArtifacts;
+
+pub(super) const STAGING_DIR_PREFIX: &str = ".brisk-tmp-";
+
+/// Generates a unique run ID for staging directories and append-safe shard filenames.
+pub fn new_run_id() -> String {
+    let seq = crate::IoGlobalContext::next_run_sequence();
+    let nanos = brisk_ir::GlobalContext::current()
+        .now_system_time()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{:x}-{:x}-{}", std::process::id(), nanos, seq)
+}
+
+pub fn validate_sink_run_id(run_id: &str) -> exn::Result<(), IoError> {
+    if run_id.is_empty()
+        || run_id.len() > 128
+        || !run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(exn::Exn::new(IoError::invalid_sql("Invalid sink run ID")));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_staging_dir(target: &Path, dir: &Path) -> exn::Result<(), IoError> {
+    validate_staging_dir_location(&target.to_string_lossy(), dir)
+}
+
+pub(crate) fn validate_staging_dir_location(
+    target_location: &str,
+    dir: &Path,
+) -> exn::Result<(), IoError> {
+    let id = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(STAGING_DIR_PREFIX))
+        .ok_or_else(|| IoError::invalid_sql("Invalid sink staging directory name"))?;
+    validate_sink_run_id(id)?;
+    if staging_dir_for_location(target_location, id) != dir {
+        return Err(exn::Exn::new(IoError::internal(
+            "Sink staging directory is outside the target's parent",
+        )));
+    }
+    if !is_remote_uri(target_location) && dir.symlink_metadata().is_ok_and(|meta| !meta.is_dir()) {
+        return Err(exn::Exn::new(IoError::internal(
+            "Sink staging path must be a directory",
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_relative_file(path: &Path) -> exn::Result<(), IoError> {
+    if path.to_str().is_none_or(|path| {
+        path.contains(['\0', '\\']) || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+    }) || path
+        .components()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(exn::Exn::new(IoError::internal(
+            "Expected a relative sink file path with normal components",
+        )));
+    }
+    Ok(())
+}
+
+struct HeldSinkLock {
+    file: File,
+    depth: usize,
+}
+
+thread_local! {
+    static HELD_LOCKS: RefCell<BTreeMap<PathBuf, HeldSinkLock>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Keeps the publication lock held until its directory entry is removed.
+pub(crate) struct SinkTargetLock {
+    path: PathBuf,
+    thread_bound: PhantomData<Rc<()>>,
+}
+
+impl Drop for SinkTargetLock {
+    fn drop(&mut self) {
+        HELD_LOCKS.with_borrow_mut(|locks| {
+            let lock = locks.get_mut(&self.path).expect("held sink lock");
+            lock.depth -= 1;
+            if lock.depth == 0 {
+                let lock = locks.remove(&self.path).expect("held sink lock");
+                if lock_entry_matches(&lock.file, &self.path).unwrap_or(false) {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
+fn lock_entry_matches(file: &File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let opened = file.metadata()?;
+    let linked = path.symlink_metadata()?;
+    Ok(linked.is_file() && opened.ino() == linked.ino() && opened.dev() == linked.dev())
+}
+
+#[cfg(windows)]
+fn lock_entry_matches(file: &File, path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(Default, PartialEq, Eq)]
+    struct FileId {
+        volume: u64,
+        id: [u8; 16],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: std::os::windows::io::RawHandle,
+            class: i32,
+            output: *mut FileId,
+            size: u32,
+        ) -> i32;
+    }
+
+    fn identity(file: &File) -> std::io::Result<FileId> {
+        const FILE_ID_INFO: i32 = 18;
+        let mut id = FileId::default();
+        // SAFETY: The handle remains open and id is writable FILE_ID_INFO storage.
+        if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FILE_ID_INFO, &mut id, 24) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(id)
+    }
+
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(false);
+    }
+    Ok(identity(file)? == identity(&File::open(path)?)?)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_entry_matches(_file: &File, _path: &Path) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "Sink lock identity is unavailable",
+    ))
+}
+
+pub(crate) fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoError> {
+    let target = crate::policy::absolute_write_path(target)?;
+    reject_target_symlink(&target)?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = target
+        .file_name()
+        .ok_or_else(|| IoError::internal("Sink target must name a file or directory"))?;
+    let mut lock_name = std::ffi::OsString::from(".brisk-lock-");
+    lock_name.push(name);
+    std::fs::create_dir_all(parent)
+        .map_err(|e| IoError::internal(format!("Failed to create {}: {e}", parent.display())))?;
+    let path = parent
+        .canonicalize()
+        .map_err(|e| crate::local_access_error(parent, e))?
+        .join(lock_name);
+    let reentrant = HELD_LOCKS.with_borrow_mut(|locks| {
+        locks.get_mut(&path).is_some_and(|lock| {
+            lock.depth += 1;
+            true
+        })
+    });
+    if reentrant {
+        return Ok(SinkTargetLock {
+            path,
+            thread_bound: PhantomData,
+        });
+    }
+    loop {
+        let file = open_lock_file(&path).map_err(|e| {
+            IoError::internal(format!("Failed to open sink lock {}: {e}", path.display()))
+        })?;
+        file.lock().map_err(|e| {
+            IoError::internal(format!(
+                "Failed to lock sink target {}: {e}",
+                target.display()
+            ))
+        })?;
+        match lock_entry_matches(&file, &path) {
+            Ok(true) => {
+                HELD_LOCKS.with_borrow_mut(|locks| {
+                    locks.insert(path.clone(), HeldSinkLock { file, depth: 1 });
+                });
+                let guard = SinkTargetLock {
+                    path,
+                    thread_bound: PhantomData,
+                };
+                reject_target_symlink(&target)?;
+                return Ok(guard);
+            }
+            Ok(false) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => exn::bail!(IoError::internal(format!(
+                "Failed to verify sink lock: {error}"
+            ))),
+        }
+        // A previous holder removed this inode as it released its lock. Reopen
+        // the published entry before proceeding so queued writers cannot split.
+    }
+}
+
+/// Opens a private regular lock file without following a symlink on Unix.
+pub fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    if path.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
+        return Err(std::io::Error::other("Lock entry must be a regular file"));
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+fn reject_target_symlink(target: &Path) -> exn::Result<(), IoError> {
+    if target
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        exn::bail!(IoError::internal(format!(
+            "Sink target cannot be a symlink: {}",
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Computes a staging directory for either a local filesystem path/URI (sibling on the same
+/// mount point for atomic rename) or a remote object-storage URI (`s3://`, `gs://`, `az://`)
+/// using a purely logical virtual path (remote sinks encode 100% in memory with zero local
+/// filesystem touches).
+pub fn staging_dir_for_location(target_location: &str, run_id: &str) -> PathBuf {
+    if is_remote_uri(target_location) {
+        return PathBuf::from("remote-staging").join(format!("{STAGING_DIR_PREFIX}{run_id}"));
+    }
+    let resolved = local_path_from_location(target_location)
+        .unwrap_or_else(|_| PathBuf::from(target_location));
+    let parent = resolved
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join(format!("{STAGING_DIR_PREFIX}{run_id}"))
+}
+
+/// Computes a sibling staging directory path on the same filesystem as `target_path`
+/// so atomic renames never cross mount points and never pollute `target_path` on error.
+pub fn staging_dir_for(target_path: &Path, run_id: &str) -> PathBuf {
+    staging_dir_for_location(&target_path.to_string_lossy(), run_id)
+}
+
+/// Best-effort cleanup of a temporary staging directory.
+pub fn cleanup_staging_dir(staging_dir: &Path) {
+    if staging_dir.exists() {
+        let _ = std::fs::remove_dir_all(staging_dir);
+    }
+}
+
+pub(super) fn remote_single_file_staging_prefix(
+    target: &str,
+    run_id: &str,
+) -> exn::Result<String, IoError> {
+    let (scheme, path) = target
+        .split_once("://")
+        .ok_or_else(|| IoError::invalid_sql("Expected a remote sink URI"))?;
+    let (parent, file) = path
+        .rsplit_once('/')
+        .ok_or_else(|| IoError::invalid_sql("A remote single-file sink needs an object key"))?;
+    Ok(format!(
+        "{scheme}://{parent}/.brisk-staged-{run_id}-{file}-"
+    ))
+}
+
+pub(super) fn delete_remote_if_present(
+    store: &OpenDalObjectStore,
+    key: &str,
+) -> exn::Result<(), IoError> {
+    match crate::block_on_io(store.delete_object(key)) {
+        Err(e) if e.code == brisk_ir::ErrorCode::TableNotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub(super) fn publish_remote_single_file(
+    store: &OpenDalObjectStore,
+    mode: SinkWriteMode,
+    target: &str,
+    file: &StagedDataFile,
+) -> exn::Result<u64, IoError> {
+    let uri = file
+        .remote_uri
+        .as_deref()
+        .ok_or_else(|| IoError::internal("Remote sink requires a remote staged object"))?;
+    if crate::same_storage_location(uri, target) {
+        if mode == SinkWriteMode::ErrorIfExists {
+            return Ok(file.bytes_written);
+        }
+        exn::bail!(IoError::internal(
+            "Invalid remote single-file staging object"
+        ));
+    }
+    let bytes = crate::block_on_io(store.read_all(uri))?;
+    let len = bytes.len() as u64;
+    if mode == SinkWriteMode::ErrorIfExists {
+        crate::block_on_io(store.write_if_not_exists(target, bytes))?;
+    } else {
+        crate::block_on_io(store.write_all(target, bytes))?;
+    }
+    if let Err(error) = crate::object_store::block_on_cleanup_io(store.delete_object(uri)) {
+        log::warn!("Failed to remove published sink staging object: {error}");
+    }
+    Ok(len)
+}
+
+/// Creates only ordinary directories below the sink's trusted root.
+pub(crate) fn ensure_directories(root: &Path, relative: &Path) -> exn::Result<(), IoError> {
+    match std::fs::create_dir(root) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && root.symlink_metadata().is_ok_and(|m| m.is_dir()) => {}
+        Err(e) => {
+            return Err(exn::Exn::new(IoError::internal(format!(
+                "Failed to create directory {}: {e}",
+                root.display()
+            ))))
+        }
+    }
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(exn::Exn::new(IoError::invalid_sql(
+                "Invalid sink directory component",
+            )));
+        };
+        path.push(name);
+        match std::fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && path.symlink_metadata().is_ok_and(|m| m.is_dir()) => {}
+            Err(e) => {
+                return Err(exn::Exn::new(IoError::internal(format!(
+                    "Failed to create directory {}: {e}",
+                    path.display()
+                ))))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn publish_single_file(mode: SinkWriteMode, src: &Path, dst: &Path) -> exn::Result<(), IoError> {
+    let device =
+        crate::local_io::Device::for_parent(dst).map_err(|e| crate::local_access_error(dst, e))?;
+    let _publish = device.acquire(0)?;
+    let result = if mode == SinkWriteMode::ErrorIfExists {
+        std::fs::hard_link(src, dst)
+    } else {
+        std::fs::rename(src, dst)
+    };
+    result.map_err(|e| {
+        let msg = format!(
+            "Failed to publish {} as {}: {e}",
+            src.display(),
+            dst.display()
+        );
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            exn::Exn::new(IoError::cas_conflict(msg))
+        } else {
+            exn::Exn::new(IoError::internal(msg))
+        }
+    })
+}
+
+pub(super) fn dir_is_empty(path: &Path) -> exn::Result<bool, IoError> {
+    let mut rd = crate::local_io::read_dir(path)
+        .map_err(|e| IoError::internal(format!("Failed to read dir {}: {e}", path.display())))?;
+    Ok(rd.next().is_none())
+}
+
+pub(super) fn validate_local_dir_overwrite_target(config: &SinkConfig) -> exn::Result<(), IoError> {
+    let target = crate::policy::absolute_write_path(&config.target_path)?;
+    match target.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => exn::bail!(IoError::cas_conflict("Sink target must be a directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(crate::local_access_error(&target, error).into()),
+    }
+    let custom = config.resolve_custom_driver()?;
+    let mut dirs = vec![target];
+    while let Some(dir) = dirs.pop() {
+        for entry in
+            crate::local_io::read_dir(&dir).map_err(|e| crate::local_access_error(&dir, e))?
+        {
+            let entry = entry.map_err(|e| crate::local_access_error(&dir, e))?;
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|e| crate::local_access_error(&path, e))?;
+            let name = entry.file_name();
+            let name = name.to_str().unwrap_or("");
+            if kind.is_dir()
+                && name
+                    .split_once('=')
+                    .is_some_and(|(key, _)| !key.is_empty() && !key.starts_with('.'))
+            {
+                dirs.push(path);
+                continue;
+            }
+            let matching = if let Some(driver) = &custom {
+                path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case(driver.sink_file_extension())
+                        || driver
+                            .extensions()
+                            .iter()
+                            .any(|ext| e.eq_ignore_ascii_case(ext))
+                })
+            } else if config.format == SinkFormat::Parquet {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("parquet"))
+            } else {
+                text_sink_matches_extension(name, config.format)
+            };
+            if !kind.is_file() || !matching {
+                exn::bail!(IoError::cas_conflict(format!(
+                    "Cannot overwrite dataset directory containing '{}'",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn link_existing_tree(source: &Path, destination: &Path) -> exn::Result<(), IoError> {
+    for entry in crate::local_io::read_dir(source)
+        .map_err(|e| IoError::internal(format!("Failed to read {}: {e}", source.display())))?
+    {
+        let entry = entry.map_err(|e| IoError::internal(e.to_string()))?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        let ty = entry
+            .file_type()
+            .map_err(|e| IoError::internal(e.to_string()))?;
+        if ty.is_dir() {
+            std::fs::create_dir(&to).map_err(|e| {
+                IoError::internal(format!("Failed to create {}: {e}", to.display()))
+            })?;
+            link_existing_tree(&from, &to)?;
+        } else if ty.is_file() {
+            std::fs::hard_link(&from, &to).map_err(|e| {
+                IoError::internal(format!("Failed to preserve {}: {e}", from.display()))
+            })?;
+        } else {
+            return Err(exn::Exn::new(IoError::internal(format!(
+                "Cannot append to a dataset containing a non-regular entry: {}",
+                from.display()
+            ))));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+fn replace_directory(target: &Path, replacement: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(replacement.as_os_str().as_bytes())?;
+    let to = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: Both arguments are valid NUL-terminated paths and remain live for
+    // the syscall. On success the old directory moves to the staging path.
+    let rc = unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP)
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        }
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+fn replace_directory(target: &Path, replacement: &Path) -> std::io::Result<()> {
+    // The target lock serializes writers on platforms without directory exchange.
+    let backup = replacement.with_extension("backup");
+    std::fs::rename(target, &backup)?;
+    if let Err(e) = std::fs::rename(replacement, target) {
+        std::fs::rename(&backup, target)?;
+        return Err(e);
+    }
+    cleanup_staging_dir(&backup);
+    Ok(())
+}
+
+/// Publishes one custom output file using a filesystem rename or a single object write.
+/// For an empty result, the driver supplies a complete empty-format representation.
+pub fn commit_custom_single_file(
+    config: &SinkConfig,
+    files: Vec<StagedDataFile>,
+    write_empty: impl FnOnce() -> exn::Result<Vec<u8>, IoError>,
+) -> exn::Result<SinkCommitSummary, IoError> {
+    let location = config.target_location();
+    config
+        .credentials
+        .location_policy()
+        .check_write_path(&location)?;
+    let driver = config
+        .resolve_custom_driver()?
+        .ok_or_else(|| IoError::invalid_sql("Custom commit requires a registered sink driver"))?;
+    let label = driver.sink_file_extension();
+    let mut owned = config.clone();
+    if !is_remote_uri(&location) {
+        owned.target_path = local_path_from_location(&location)?;
+        owned
+            .credentials
+            .location_policy()
+            .check_contained_write_path(&owned.target_path)?;
+        let _lock = lock_sink_target(&owned.target_path)?;
+        return commit_local_single_file(&owned, files, label, |path| {
+            let bytes = write_empty()?;
+            crate::local_io::AdmittedFile::write_file(path, &bytes)
+                .map_err(|error| crate::local_access_error(path, error))?;
+            Ok((bytes.len() as u64, Vec::new()))
+        });
+    }
+
+    let canonical_target = crate::canonicalize_remote_uri(&location)?;
+    let trimmed = canonical_target.trim_end_matches('/');
+    let (scheme, path) = trimmed
+        .split_once("://")
+        .ok_or_else(|| IoError::invalid_sql("Expected a remote sink URI"))?;
+    let (parent, target_file) = path
+        .rsplit_once('/')
+        .ok_or_else(|| IoError::invalid_sql("A remote single-file sink needs an object key"))?;
+    if !owned.partition_by.is_empty() {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Cannot use PARTITION BY with a single {label} file target; use a directory path"
+        ))));
+    }
+    if owned.write_mode == SinkWriteMode::Append {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Cannot APPEND to a single {label} file; use a directory target"
+        ))));
+    }
+    if files.len() > 1 {
+        return Err(exn::Exn::new(IoError::internal(format!(
+            "Cannot commit {} staged files to single-file target '{}'",
+            files.len(),
+            redact_uri(trimmed)
+        ))));
+    }
+    let prefix = format!("{scheme}://{parent}/.brisk-staged-");
+    let mut staged_files = Vec::with_capacity(files.len());
+    for mut file in files {
+        let rel = Path::new(&file.relative_path);
+        validate_relative_file(rel)?;
+        if rel.components().count() != 1 {
+            return Err(exn::Exn::new(IoError::internal(
+                "Remote staged sink URI does not belong to target location",
+            )));
+        }
+        let raw_uri = file
+            .remote_uri
+            .as_deref()
+            .filter(|uri| is_remote_uri(uri))
+            .ok_or_else(|| IoError::internal("Remote sink requires a remote staged object"))?;
+        let canonical_uri = crate::canonicalize_remote_uri(raw_uri)?;
+        let suffix = format!("-{target_file}-{}", file.relative_path);
+        let Some(run_id) = canonical_uri
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(&suffix))
+        else {
+            exn::bail!(IoError::internal(
+                "Remote staged sink URI does not belong to target location"
+            ));
+        };
+        validate_sink_run_id(run_id)?;
+        file.remote_uri = Some(canonical_uri);
+        staged_files.push(file);
+    }
+    let store = std::sync::Arc::new(OpenDalObjectStore::from_uri(
+        trimmed,
+        owned.credentials.clone(),
+    )?);
+    let mut remote_artifacts = RemoteCommitArtifacts::new(store.clone());
+    for file in &staged_files {
+        if let Some(uri) = &file.remote_uri {
+            remote_artifacts.push(uri.clone());
+        }
+    }
+    commit_remote_single_file(
+        &owned,
+        RemoteSingleFileCommit {
+            store: &store,
+            target_location: trimmed,
+            trimmed,
+            single_label: label,
+            staged_files,
+            remote_artifacts,
+        },
+        || Ok((write_empty()?, Vec::new())),
+    )
+}
+
+/// Atomically replaces a local dataset directory using validated staged parts.
+/// Overwriting is allowed only for directories containing the driver's dataset files.
+pub fn commit_custom_local_directory(
+    config: &SinkConfig,
+    files: Vec<StagedDataFile>,
+    write_empty: impl FnOnce() -> exn::Result<Vec<u8>, IoError>,
+) -> exn::Result<SinkCommitSummary, IoError> {
+    let location = config.target_location();
+    config
+        .credentials
+        .location_policy()
+        .check_write_path(&location)?;
+    if is_remote_uri(&location) {
+        exn::bail!(IoError::invalid_sql(
+            "Directory exchange requires a local path"
+        ));
+    }
+    let mut local = config.clone();
+    local.target_path = local_path_from_location(&location)?;
+    local
+        .credentials
+        .location_policy()
+        .check_contained_write_path(&local.target_path)?;
+    let _lock = lock_sink_target(&local.target_path)?;
+    if local.write_mode == SinkWriteMode::ErrorIfExists && local.target_path.exists() {
+        exn::bail!(IoError::cas_conflict("Custom sink target already exists"));
+    }
+    if local.target_path.exists() && !local.target_path.is_dir() {
+        exn::bail!(IoError::invalid_sql(
+            "Custom directory target is an existing file"
+        ));
+    }
+    if local.write_mode == SinkWriteMode::Overwrite {
+        validate_local_dir_overwrite_target(&local)?;
+    }
+    commit_local_dir_atomic(&local, files, true, false, |path| {
+        let bytes = write_empty()?;
+        crate::local_io::AdmittedFile::write_file(path, &bytes)
+            .map_err(|error| crate::local_access_error(path, error))?;
+        Ok((bytes.len() as u64, None))
+    })
+}
+
+fn validate_local_staged_source(
+    config: &SinkConfig,
+    file: &StagedDataFile,
+) -> exn::Result<(), IoError> {
+    if file.remote_uri.is_some() {
+        exn::bail!(IoError::invalid_sql(
+            "Local sink requires a local staged file"
+        ));
+    }
+    let path = &file.staged_path;
+    let location = path
+        .to_str()
+        .ok_or_else(|| IoError::invalid_sql("Staged sink path must be UTF-8"))?;
+    let policy = config.credentials.location_policy();
+    policy.check_read_path(location)?;
+    policy.check_write_path(location)?;
+    policy.check_contained_write_path(path)?;
+    if !path
+        .symlink_metadata()
+        .map_err(|error| crate::local_access_error(path, error))?
+        .is_file()
+    {
+        exn::bail!(IoError::invalid_sql(
+            "Staged sink path must be a regular file"
+        ));
+    }
+    Ok(())
+}
+
+struct SingleFileCleanup<'a>(&'a Path);
+
+impl Drop for SingleFileCleanup<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
+pub(super) fn commit_local_single_file(
+    config: &SinkConfig,
+    staged_files: Vec<StagedDataFile>,
+    single_label: &str,
+    write_empty: impl FnOnce(&Path) -> exn::Result<(u64, Vec<ParquetEncodeReport>), IoError>,
+) -> exn::Result<SinkCommitSummary, IoError> {
+    let target = &config.target_path;
+    config
+        .credentials
+        .location_policy()
+        .check_contained_write_path(target)?;
+    if !config.partition_by.is_empty() {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Cannot use PARTITION BY with a single {single_label} file target; use a directory path"
+        ))));
+    }
+    if config.write_mode == SinkWriteMode::Append {
+        let suffix = if config.format == SinkFormat::Parquet {
+            "; use a directory target or Iceberg format"
+        } else {
+            "; use a directory target"
+        };
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Cannot APPEND to a single {single_label} file{suffix}"
+        ))));
+    }
+    if config.write_mode == SinkWriteMode::ErrorIfExists && target.exists() {
+        return Err(exn::Exn::new(IoError::cas_conflict(format!(
+            "Target file already exists: {}",
+            target.display()
+        ))));
+    }
+    if target.is_dir() {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Target single-file path is an existing directory: {}",
+            target.display()
+        ))));
+    }
+    if staged_files.len() > 1 {
+        return Err(exn::Exn::new(IoError::internal(format!(
+            "Cannot commit {} staged files to single-file target '{}'",
+            staged_files.len(),
+            target.display()
+        ))));
+    }
+    if let Some(file) = staged_files.first() {
+        validate_relative_file(Path::new(&file.relative_path))?;
+        validate_local_staged_source(config, file)?;
+    }
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                IoError::internal(format!("Failed to create {}: {e}", parent.display()))
+            })?;
+        }
+    }
+    if let Some(sf) = staged_files.into_iter().next() {
+        publish_single_file(config.write_mode, &sf.staged_path, target)?;
+        let encode_reports = if config.format == SinkFormat::Parquet {
+            vec![sf.encode_report]
+        } else {
+            Vec::new()
+        };
+        return Ok(SinkCommitSummary {
+            target_path: target.clone(),
+            format: config.format,
+            custom_driver: config.custom_driver.clone(),
+            write_mode: config.write_mode,
+            rows_written: sf.rows_written,
+            files_written: 1,
+            bytes_written: sf.bytes_written,
+            output_files: vec![target.clone()],
+            snapshot_id: None,
+            format_version: None,
+            encode_reports,
+        });
+    }
+    let tmp_path = target.with_extension(format!(
+        "tmp-{}.{}",
+        new_run_id(),
+        config.part_file_extension()
+    ));
+    let _cleanup = SingleFileCleanup(&tmp_path);
+    let (bytes_written, encode_reports) = write_empty(&tmp_path)?;
+    publish_single_file(config.write_mode, &tmp_path, target)?;
+    Ok(SinkCommitSummary {
+        target_path: target.clone(),
+        format: config.format,
+        custom_driver: config.custom_driver.clone(),
+        write_mode: config.write_mode,
+        rows_written: 0,
+        files_written: 1,
+        bytes_written,
+        output_files: vec![target.clone()],
+        snapshot_id: None,
+        format_version: None,
+        encode_reports,
+    })
+}
+
+pub(super) struct RemoteSingleFileCommit<'a> {
+    pub(super) store: &'a OpenDalObjectStore,
+    pub(super) target_location: &'a str,
+    pub(super) trimmed: &'a str,
+    pub(super) single_label: &'a str,
+    pub(super) staged_files: Vec<StagedDataFile>,
+    pub(super) remote_artifacts: RemoteCommitArtifacts,
+}
+
+pub(super) fn commit_remote_single_file(
+    config: &SinkConfig,
+    mut ctx: RemoteSingleFileCommit<'_>,
+    write_empty: impl FnOnce() -> exn::Result<(Vec<u8>, Vec<ParquetEncodeReport>), IoError>,
+) -> exn::Result<SinkCommitSummary, IoError> {
+    if !config.partition_by.is_empty() {
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Cannot use PARTITION BY with a single {} file target; use a directory path",
+            ctx.single_label
+        ))));
+    }
+    if config.write_mode == SinkWriteMode::Append {
+        let suffix = if config.format == SinkFormat::Parquet {
+            "; use a directory target or Iceberg format"
+        } else {
+            "; use a directory target"
+        };
+        return Err(exn::Exn::new(IoError::data_corruption(format!(
+            "Cannot APPEND to a single {} file{suffix}",
+            ctx.single_label
+        ))));
+    }
+    if ctx.staged_files.len() > 1 {
+        return Err(exn::Exn::new(IoError::internal(format!(
+            "Cannot commit {} staged files to single-file target '{}'",
+            ctx.staged_files.len(),
+            redact_uri(ctx.target_location)
+        ))));
+    }
+    if let Some(sf) = ctx.staged_files.into_iter().next() {
+        let bytes_written =
+            publish_remote_single_file(ctx.store, config.write_mode, ctx.trimmed, &sf)?;
+        ctx.remote_artifacts.disarm();
+        let encode_reports = if config.format == SinkFormat::Parquet {
+            vec![sf.encode_report]
+        } else {
+            Vec::new()
+        };
+        return Ok(SinkCommitSummary {
+            target_path: PathBuf::from(ctx.trimmed),
+            format: config.format,
+            custom_driver: config.custom_driver.clone(),
+            write_mode: config.write_mode,
+            rows_written: sf.rows_written,
+            files_written: 1,
+            bytes_written,
+            output_files: vec![PathBuf::from(ctx.trimmed)],
+            snapshot_id: None,
+            format_version: None,
+            encode_reports,
+        });
+    }
+    let (bytes, encode_reports) = write_empty()?;
+    let bytes_written = bytes.len() as u64;
+    if config.write_mode == SinkWriteMode::ErrorIfExists {
+        crate::block_on_io(ctx.store.write_if_not_exists(ctx.trimmed, bytes))?;
+    } else {
+        crate::block_on_io(ctx.store.write_all(ctx.trimmed, bytes))?;
+    }
+    ctx.remote_artifacts.disarm();
+    Ok(SinkCommitSummary {
+        target_path: PathBuf::from(ctx.trimmed),
+        format: config.format,
+        custom_driver: config.custom_driver.clone(),
+        write_mode: config.write_mode,
+        rows_written: 0,
+        files_written: 1,
+        bytes_written,
+        output_files: vec![PathBuf::from(ctx.trimmed)],
+        snapshot_id: None,
+        format_version: None,
+        encode_reports,
+    })
+}
+
+struct CommitStagingDirectory<'a>(&'a Path);
+
+impl Drop for CommitStagingDirectory<'_> {
+    fn drop(&mut self) {
+        cleanup_staging_dir(self.0);
+    }
+}
+
+pub(super) fn commit_local_dir_atomic(
+    config: &SinkConfig,
+    staged_files: Vec<StagedDataFile>,
+    allow_empty_part_on_empty: bool,
+    keep_encode_reports: bool,
+    write_empty: impl FnOnce(&Path) -> exn::Result<(u64, Option<ParquetEncodeReport>), IoError>,
+) -> exn::Result<SinkCommitSummary, IoError> {
+    let target = &config.target_path;
+    config
+        .credentials
+        .location_policy()
+        .check_contained_write_path(target)?;
+    let mut seen = BTreeSet::new();
+    for file in &staged_files {
+        validate_relative_file(Path::new(&file.relative_path))?;
+        if !seen.insert(&file.relative_path) {
+            exn::bail!(IoError::invalid_sql("Duplicate staged sink file path"));
+        }
+        validate_local_staged_source(config, file)?;
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| IoError::internal(format!("Failed to create {}: {e}", parent.display())))?;
+
+    let commit_run = new_run_id();
+    let commit_tmp = parent.join(format!(".brisk-commit-{commit_run}"));
+    std::fs::create_dir(&commit_tmp).map_err(|e| {
+        IoError::internal(format!(
+            "Failed to create commit staging {}: {e}",
+            commit_tmp.display()
+        ))
+    })?;
+
+    let _cleanup = CommitStagingDirectory(&commit_tmp);
+    let build_res =
+        (|| -> exn::Result<(Vec<PathBuf>, Vec<ParquetEncodeReport>, u64, u64), IoError> {
+            let mut rel_outputs = Vec::new();
+            let mut encode_reports = Vec::new();
+            let mut rows_written = 0u64;
+            let mut bytes_written = 0u64;
+            if config.write_mode == SinkWriteMode::Append && target.exists() {
+                link_existing_tree(target, &commit_tmp)?;
+            }
+
+            if staged_files.is_empty() && allow_empty_part_on_empty {
+                let custom = config.resolve_custom_driver()?;
+                let extension = custom.as_ref().map_or_else(
+                    || config.part_file_extension(),
+                    |driver| driver.sink_file_extension(),
+                );
+                let rel = format!("part-{commit_run}-00000.{extension}");
+                let empty_path = commit_tmp.join(&rel);
+                let (written_bytes, report) = write_empty(&empty_path)?;
+                bytes_written = written_bytes;
+                rel_outputs.push(PathBuf::from(rel));
+                if keep_encode_reports {
+                    if let Some(rep) = report {
+                        encode_reports.push(rep);
+                    }
+                }
+            } else {
+                for sf in staged_files {
+                    let relative = Path::new(&sf.relative_path);
+                    let dest_parent = relative.parent().expect("validated relative sink path");
+                    ensure_directories(&commit_tmp, dest_parent)?;
+                    let dst = commit_tmp.join(relative);
+                    let mode = if config.write_mode == SinkWriteMode::Append {
+                        SinkWriteMode::ErrorIfExists
+                    } else {
+                        SinkWriteMode::Overwrite
+                    };
+                    publish_single_file(mode, &sf.staged_path, &dst)?;
+                    rows_written += sf.rows_written;
+                    bytes_written += sf.bytes_written;
+                    rel_outputs.push(PathBuf::from(sf.relative_path));
+                    if keep_encode_reports {
+                        encode_reports.push(sf.encode_report);
+                    }
+                }
+            }
+            Ok((rel_outputs, encode_reports, rows_written, bytes_written))
+        })();
+
+    let (rel_outputs, encode_reports, rows_written, bytes_written) = build_res?;
+
+    let device = crate::local_io::Device::for_parent(target)
+        .map_err(|e| crate::local_access_error(target, e))?;
+    let _publish = device.acquire(0)?;
+    let publish = if target.exists() {
+        replace_directory(target, &commit_tmp)
+    } else {
+        std::fs::rename(&commit_tmp, target)
+    };
+    publish.map_err(|e| {
+        IoError::internal(format!(
+            "Failed to publish directory {}: {e}",
+            target.display()
+        ))
+    })?;
+
+    let output_files: Vec<PathBuf> = rel_outputs.into_iter().map(|r| target.join(r)).collect();
+    Ok(SinkCommitSummary {
+        target_path: target.clone(),
+        format: config.format,
+        custom_driver: config.custom_driver.clone(),
+        write_mode: config.write_mode,
+        rows_written,
+        files_written: output_files.len() as u64,
+        bytes_written,
+        output_files,
+        snapshot_id: None,
+        format_version: None,
+        encode_reports,
+    })
+}
+
+pub(super) struct RemoteDatasetCommit<'a> {
+    pub(super) store: &'a OpenDalObjectStore,
+    pub(super) trimmed: &'a str,
+    pub(super) staged_files: Vec<StagedDataFile>,
+    pub(super) existing_keys: Vec<String>,
+    pub(super) remote_artifacts: RemoteCommitArtifacts,
+    pub(super) allow_empty_part_on_empty: bool,
+    pub(super) keep_encode_reports: bool,
+}
+
+pub(super) fn commit_remote_dataset_files(
+    config: &SinkConfig,
+    mut ctx: RemoteDatasetCommit<'_>,
+    write_empty: impl FnOnce() -> exn::Result<(Vec<u8>, Option<ParquetEncodeReport>), IoError>,
+) -> exn::Result<SinkCommitSummary, IoError> {
+    let mut output_files = Vec::new();
+    let mut encode_reports = Vec::new();
+    let mut rows_written = 0u64;
+    let mut bytes_written = 0u64;
+
+    if ctx.staged_files.is_empty() && ctx.allow_empty_part_on_empty {
+        let (data, report) = write_empty()?;
+        let key = child_uri(
+            ctx.trimmed,
+            &format!(
+                "part-{}-00000.{}",
+                new_run_id(),
+                config.part_file_extension()
+            ),
+        );
+        bytes_written = data.len() as u64;
+        crate::block_on_io(ctx.store.write_all(&key, data))?;
+        ctx.remote_artifacts.push(key.clone());
+        output_files.push(PathBuf::from(key));
+        if ctx.keep_encode_reports {
+            if let Some(rep) = report {
+                encode_reports.push(rep);
+            }
+        }
+    } else {
+        for sf in ctx.staged_files {
+            let expected_key = child_uri(ctx.trimmed, &sf.relative_path);
+            let key = sf
+                .remote_uri
+                .ok_or_else(|| IoError::internal("Remote sink requires a remote staged object"))?;
+            if key != expected_key {
+                exn::bail!(IoError::internal(
+                    "Remote staged URI does not match relative target path"
+                ));
+            }
+            rows_written += sf.rows_written;
+            bytes_written += sf.bytes_written;
+            output_files.push(PathBuf::from(key));
+            if ctx.keep_encode_reports {
+                encode_reports.push(sf.encode_report);
+            }
+        }
+    }
+
+    ctx.remote_artifacts.disarm();
+    if config.write_mode == SinkWriteMode::Overwrite {
+        let new_set: BTreeSet<String> = output_files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        for old_key in ctx.existing_keys {
+            if !new_set.contains(&old_key) {
+                delete_remote_if_present(ctx.store, &old_key)
+                    .map_err(IoError::after_sink_publication)?;
+            }
+        }
+    }
+
+    Ok(SinkCommitSummary {
+        target_path: PathBuf::from(ctx.trimmed),
+        format: config.format,
+        custom_driver: config.custom_driver.clone(),
+        write_mode: config.write_mode,
+        rows_written,
+        files_written: output_files.len() as u64,
+        bytes_written,
+        output_files,
+        snapshot_id: None,
+        format_version: None,
+        encode_reports,
+    })
+}

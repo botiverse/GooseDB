@@ -1,0 +1,192 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package brisk
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestExactRowsAndCancellation(t *testing.T) {
+	cancelled := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Error("missing bearer")
+		}
+		w.Header().Set("X-Brisk-Coordinator-Id", "one")
+		if strings.HasSuffix(r.URL.Path, "/results") {
+			if r.Header.Get("X-Brisk-Coordinator-Id") != "one" || r.Header.Get("Accept") != "application/x-ndjson" {
+				t.Error("missing affinity or Accept")
+			}
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			fmt.Fprintln(w, `{"v":9223372036854775807,"v_2":"18446744073709551615","d":1.2300}`)
+			return
+		}
+		state := "SUCCEEDED"
+		if r.Method == "POST" {
+			var q struct {
+				SQL  string
+				Mode string `json:"stage_execution_mode"`
+				Key  string `json:"idempotency_key"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&q); err != nil || len(q.Key) != 36 {
+				t.Error("invalid submit")
+			}
+			if q.SQL == "invalid" {
+				w.WriteHeader(400)
+				fmt.Fprint(w, `{"error":"unknown mode","error_code":"invalid_sql"}`)
+				return
+			}
+			if q.SQL == "wait" && q.Mode != "interactive" {
+				t.Error("missing interactive mode")
+			}
+			if q.SQL == "running" || q.SQL == "wait" {
+				state = "RUNNING"
+			}
+		}
+		if r.Method == "GET" && r.URL.Query().Get("wait_ms") != "5000" {
+			t.Error("missing long poll")
+		}
+		if r.Method == "DELETE" {
+			state = "CANCELLED"
+			select {
+			case cancelled <- struct{}{}:
+			default:
+			}
+		}
+		fmt.Fprintf(w, `{"state":"%s","job_id":7,"schema":[{"name":"v","data_type":"INT64"},{"name":"v","data_type":"UINT64"},{"name":"d","data_type":"DECIMAL(9,4)"}]}`, state)
+	}))
+	defer srv.Close()
+	c, err := Connect(srv.URL, WithToken("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := c.Query(context.Background(), "select")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal(rows.Err())
+	}
+	v := rows.Row()
+	if v["v"] != int64(9223372036854775807) || v["v_2"] != uint64(18446744073709551615) || v["d"] != "1.2300" {
+		t.Fatal(v)
+	}
+	job, err := c.Submit(context.Background(), "wait", WithStageExecutionMode("interactive"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = job.Wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Submit(context.Background(), "invalid"); err == nil || !strings.Contains(err.Error(), "400 [invalid_sql]: unknown mode") {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	_, err = c.Submit(ctx, "running")
+	if err != nil {
+		stop()
+		t.Fatal(err)
+	}
+	stop()
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("missing cancellation")
+	}
+}
+
+func TestLiveCoordinator(t *testing.T) {
+	binary := "brisk"
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	if _, err := os.Stat(filepath.Join("../../target/debug", binary)); os.IsNotExist(err) {
+		t.Skip("build the brisk CLI for the live test")
+	}
+	cmd := exec.Command("python3", "../../scripts/sdk-test-server.py")
+	cmd.Stderr = os.Stderr
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		input.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Error(err)
+		}
+	}()
+	endpoint, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Connect(strings.TrimSpace(endpoint), WithToken("sdk-test-fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, done := context.WithTimeout(context.Background(), 15*time.Second)
+	defer done()
+	job, err := c.Submit(ctx, "SELECT CAST($v AS BIGINT) AS n, CAST('12.340' AS DECIMAL(9,3)) AS d", WithParams(map[string]any{"v": int64(9007199254740993)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = job.Progress(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := job.Rows(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() || rows.Row()["n"] != int64(9007199254740993) || rows.Row()["d"] != "12.340" {
+		t.Fatal(rows.Row(), rows.Err())
+	}
+	run, cancel := context.WithCancel(ctx)
+	job, err = c.Submit(run, "SELECT SUM(a.l_orderkey + b.l_orderkey) FROM sample.tpch.lineitem a CROSS JOIN sample.tpch.lineitem b")
+	cancel()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	for job.State() != "CANCELLED" {
+		select {
+		case <-deadline:
+			t.Fatal("job cancellation timed out")
+		case <-time.After(10 * time.Millisecond):
+		}
+		if _, err = job.Progress(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

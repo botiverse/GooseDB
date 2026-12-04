@@ -1,0 +1,203 @@
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: manylinux_2_39_x86_64
+            target: x86_64-unknown-linux-gnu
+            shared: libbrisk_dataframe.so
+          - runner: ubuntu-24.04-arm
+            platform: manylinux_2_39_aarch64
+            target: aarch64-unknown-linux-gnu
+            shared: libbrisk_dataframe.so
+          - runner: macos-15
+            platform: macosx_14_0_arm64
+            target: aarch64-apple-darwin
+            shared: libbrisk_dataframe.dylib
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_BUILD_JOBS: "2"
+      RUSTUP_TOOLCHAIN: stable
+      WHEEL_PLATFORM: ${{ matrix.platform }}
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      TARGET: ${{ matrix.target }}
+      SHARED_LIBRARY: ${{ matrix.shared }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build and verify release binaries
+        run: |
+          cargo build --release --locked --target "$TARGET" -p brisk-cli -p brisk-dataframe
+          scripts/verify-release.sh "target/$TARGET/release"
+      - name: Package CLI and C sandbox
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            package_tag="$GITHUB_REF_NAME"
+          else
+            package_tag="snapshot-${GITHUB_SHA:0:12}"
+          fi
+          [[ "$package_tag" =~ ^[[:alnum:]][[:alnum:]._-]*$ ]]
+          build_dir="target/$TARGET/release"
+          mkdir -p dist package/cli package/cabi/lib package/cabi/include
+          cp "$build_dir/brisk" LICENSE README.md CHANGELOG.md package/cli/
+          cp "$build_dir/$SHARED_LIBRARY" "$build_dir/libbrisk_dataframe.a" package/cabi/lib/
+          cp crates/brisk-dataframe/include/brisk.h package/cabi/include/
+          cp LICENSE README.md package/cabi/
+          tar -czf "dist/brisk-$package_tag-$TARGET.tar.gz" -C package/cli brisk LICENSE README.md CHANGELOG.md
+          tar -czf "dist/libbrisk_dataframe-$package_tag-$TARGET.tar.gz" -C package/cabi lib include LICENSE README.md
+      - name: Build and verify the platform wheel
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/brisk-build"
+          build_bin="$RUNNER_TEMP/brisk-build/bin"
+          "$build_bin/python" -m pip install build
+          export BRISK_LIB_PATH="$PWD/target/$TARGET/release/$SHARED_LIBRARY"
+          if [[ "$RUNNER_OS" == macOS ]]; then export BRISK_WHEEL_PLAT_NAME="$WHEEL_PLATFORM"; fi
+          "$build_bin/python" -m build --wheel --outdir "$RUNNER_TEMP/wheels" python
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            "$build_bin/python" -m pip install auditwheel patchelf
+            PATH="$build_bin:$PATH" "$build_bin/auditwheel" repair --plat "$WHEEL_PLATFORM" --only-plat \
+              -w dist "$RUNNER_TEMP"/wheels/*.whl
+          else
+            cp "$RUNNER_TEMP"/wheels/*.whl dist/
+          fi
+          scripts/verify-wheel.sh dist/*.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.whl
+          if-no-files-found: error
+          compression-level: 0
+
+  python:
+    name: Package Python
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the Python source distribution
+        run: |
+          python3 -m venv "$RUNNER_TEMP/brisk-build"
+          "$RUNNER_TEMP/brisk-build/bin/python" -m pip install build
+          BRISK_NO_BUNDLE_LIB=1 "$RUNNER_TEMP/brisk-build/bin/python" -m build --sdist --outdir "$PWD/dist" python
+          python3 -I scripts/verify-python-package.py dist/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-python
+          path: dist/brisk-*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  docker:
+    name: Build multi-architecture image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=tag
+            type=sha,enable=${{ github.event_name == 'workflow_dispatch' }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [package, python, docker]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release with checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          shopt -s nullglob
+          packages=(*.tar.gz *.whl)
+          sdists=(brisk-[0-9]*.tar.gz)
+          wheels=(brisk-*.whl)
+          if [[ "${#packages[@]}" != 10 || "${#sdists[@]}" != 1 || "${#wheels[@]}" != 3 ]]; then
+            echo "Expected six Rust archives, one Python sdist and three platform wheels." >&2
+            exit 1
+          fi
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            test -f "brisk-$GITHUB_REF_NAME-$target.tar.gz"
+            test -f "libbrisk_dataframe-$GITHUB_REF_NAME-$target.tar.gz"
+          done
+          prefix=${sdists[0]%.tar.gz}
+          [[ "$prefix" == "brisk-${GITHUB_REF_NAME#v}" ]]
+          for platform in manylinux_2_39_x86_64 manylinux_2_39_aarch64 macosx_14_0_arm64; do
+            test -f "$prefix-py3-none-$platform.whl"
+          done
+          sha256sum "${packages[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "${packages[@]}" SHA256SUMS --verify-tag --generate-notes

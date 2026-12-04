@@ -1,0 +1,328 @@
+# Window order, peer groups, frames, and partitioned ranking limits.
+
+statement ok
+CREATE TABLE win AS
+SELECT id, grp, k, CAST(v AS DECIMAL(10,2)) AS v
+FROM (VALUES (1,NULL,NULL,10), (2,NULL,NULL,20), (3,NULL,3,NULL),
+             (4,7,2,4), (5,7,2,6), (6,7,5,-3), (7,7,5,8)) t(id,grp,k,v)
+
+query IIII nosort
+SELECT id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY k NULLS FIRST,id),
+       RANK() OVER (PARTITION BY grp ORDER BY k NULLS FIRST),
+       DENSE_RANK() OVER (PARTITION BY grp ORDER BY k NULLS FIRST)
+FROM win ORDER BY id
+----
+1 1 1 1
+2 2 1 1
+3 3 3 2
+4 1 1 1
+5 2 1 1
+6 3 3 2
+7 4 3 2
+
+query ITTTIR nosort
+SELECT id, SUM(v) OVER (PARTITION BY grp ORDER BY k NULLS FIRST),
+       MAX(v) OVER (PARTITION BY grp ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING),
+       MIN(v) OVER (PARTITION BY grp ORDER BY k DESC RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+       COUNT(v) OVER (PARTITION BY grp), AVG(v) OVER (PARTITION BY grp)
+FROM win ORDER BY id
+----
+1 30.00 20.00 10.00 2 15.0000
+2 30.00 20.00 10.00 2 15.0000
+3 30.00 20.00 10.00 2 15.0000
+4 10.00 6.00 4.00 4 3.7500
+5 10.00 6.00 4.00 4 3.7500
+6 15.00 8.00 -3.00 4 3.7500
+7 15.00 8.00 -3.00 4 3.7500
+
+query IITI nosort
+SELECT id, COUNT(*) OVER (ORDER BY id ROWS BETWEEN 20 PRECEDING AND 19 PRECEDING),
+       SUM(v) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING),
+       COUNT(*) OVER (ORDER BY id ROWS BETWEEN 3 FOLLOWING AND 2 FOLLOWING)
+FROM win ORDER BY id
+----
+1 0 4.00 0
+2 0 10.00 0
+3 0 3.00 0
+4 0 5.00 0
+5 0 8.00 0
+6 0 NULL 0
+7 0 NULL 0
+
+query IT nosort
+SELECT grp, SUM(SUM(v)) OVER (ORDER BY SUM(v) DESC)
+FROM win GROUP BY grp HAVING COUNT(*)>2 ORDER BY grp NULLS FIRST
+----
+NULL 30.00
+7 45.00
+
+query II nosort
+SELECT id,r FROM (SELECT id,rank() OVER (PARTITION BY grp ORDER BY k NULLS FIRST) AS r FROM win) s WHERE r <= 3 ORDER BY id
+----
+1 1
+2 1
+3 3
+4 1
+5 1
+6 3
+7 3
+
+query II nosort
+SELECT id,r FROM (SELECT id,dense_rank() OVER (PARTITION BY grp ORDER BY k NULLS FIRST) AS r FROM win) s WHERE r = 1 ORDER BY id
+----
+1 1
+2 1
+4 1
+5 1
+
+query II nosort
+SELECT id,r FROM (SELECT id,row_number() OVER (PARTITION BY grp ORDER BY k NULLS FIRST,id) AS r FROM win) s WHERE r < 3 ORDER BY id
+----
+1 1
+2 2
+4 1
+5 2
+
+query II nosort
+SELECT id,r FROM (SELECT id,rank() OVER (PARTITION BY grp ORDER BY k NULLS FIRST) AS r FROM win) s WHERE r < 0 ORDER BY id
+----
+
+query II nosort
+SELECT id,r FROM (SELECT id,ROW_NUMBER() OVER (PARTITION BY id % 2 ORDER BY id) AS r FROM win) s
+WHERE id>=5 ORDER BY id
+----
+5 3
+6 3
+7 4
+
+query I nosort
+SELECT id FROM win ORDER BY SUM(v) OVER (PARTITION BY grp) DESC, id
+----
+1
+2
+3
+4
+5
+6
+7
+
+query II nosort
+SELECT id, COUNT(*) OVER () FROM win WHERE id<0
+----
+
+statement error
+SELECT COUNT(DISTINCT k) OVER () FROM win
+
+query T nosort
+SELECT SUM(v) FILTER (WHERE id=1) OVER () FROM win LIMIT 1
+----
+10.00
+
+statement error InvalidSql GROUPS window frames
+SELECT COUNT(*) OVER (ORDER BY k GROUPS CURRENT ROW) FROM win
+
+statement error
+SELECT SUM(v) OVER (ORDER BY k RANGE 1 PRECEDING) FROM win
+
+statement error
+SELECT SUM(v) OVER (ORDER BY k ROWS UNBOUNDED FOLLOWING) FROM win
+
+statement error
+SELECT SUM(v) OVER (ORDER BY k ROWS BETWEEN CURRENT ROW AND 2 PRECEDING) FROM win
+
+statement error
+SELECT SUM(v) OVER (ORDER BY k ROWS UNBOUNDED PRECEDING EXCLUDE CURRENT ROW) FROM win
+
+statement error
+SELECT RANK() IGNORE NULLS OVER () FROM win
+
+statement error
+SELECT SUM(RANK() OVER ()) OVER () FROM win
+
+statement error
+SELECT SUM(RANK() OVER ()) FROM win
+
+statement error
+SELECT id FROM win WHERE ROW_NUMBER() OVER ()=1
+
+statement error
+SELECT DISTINCT id FROM win ORDER BY ROW_NUMBER() OVER (ORDER BY id)
+
+query III nosort
+WITH vals(x,y) AS (VALUES (1,20),(2,10),(3,10))
+SELECT id, RANK() OVER (ORDER BY (SELECT MAX(y) FROM vals WHERE x=id)),
+       SUM((SELECT MAX(y) FROM vals WHERE x=id)) OVER (ORDER BY (SELECT MAX(y) FROM vals WHERE x=id))
+FROM win WHERE id<=3 ORDER BY id
+----
+1 3 40
+2 1 20
+3 1 20
+
+query II nosort
+SELECT id,r FROM (SELECT id,RANK() OVER (PARTITION BY grp ORDER BY k NULLS FIRST) AS r FROM win) s
+WHERE r=3 ORDER BY id
+----
+3 3
+6 3
+7 3
+
+query II nosort
+SELECT id, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id) AS rn
+FROM win QUALIFY rn <= 2 ORDER BY id
+----
+1 1
+2 2
+4 1
+5 2
+
+query I nosort
+SELECT id FROM win
+QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id DESC) = 1 ORDER BY id
+----
+3
+7
+
+query II nosort
+SELECT grp, COUNT(*) AS n FROM win GROUP BY ROLLUP(grp)
+QUALIFY GROUPING(grp) = 0 AND COUNT(*) > 3
+        AND ROW_NUMBER() OVER (ORDER BY n DESC) <= 2
+ORDER BY grp
+----
+7 4
+
+statement error
+SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM win QUALIFY SUM(rn) > 0
+
+statement error
+SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM win
+QUALIFY ROW_NUMBER() OVER (ORDER BY rn) > 0
+
+query IITT nosort
+SELECT k, LAG(k, 0) OVER (ORDER BY k),
+       LAG(s) OVER (ORDER BY k),
+       LEAD(s, 1, 'fallback') OVER (ORDER BY k)
+FROM (VALUES (1, 'first'), (2, NULL), (3, 'third')) t(k, s)
+ORDER BY k
+----
+1 1 NULL NULL
+2 2 first third
+3 3 NULL fallback
+
+query II nosort
+SELECT id, CAST(LAG(id, 1, 100 / (3 - id)) OVER (ORDER BY id) AS BIGINT)
+FROM (VALUES (1), (2), (3)) t(id) ORDER BY id
+----
+1 50
+2 1
+3 2
+
+query ITT nosort
+SELECT id,
+       FIRST_VALUE(s) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING),
+       LAST_VALUE(s) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+FROM (VALUES (1,'first'),(2,NULL),(3,'third')) t(id,s)
+ORDER BY id
+----
+1 NULL NULL
+2 first third
+3 first third
+
+query III nosort
+WITH peers AS (
+    SELECT grp, LAST_VALUE(s) OVER (ORDER BY grp) AS last_s
+    FROM (VALUES (1,'first'),(1,'peer'),(2,'last')) t(grp,s)
+)
+SELECT grp, COUNT(DISTINCT last_s),
+       BOOL_AND(CASE WHEN grp = 1 THEN last_s IN ('first','peer') ELSE last_s = 'last' END)
+FROM peers GROUP BY grp ORDER BY grp
+----
+1 1 true
+2 1 true
+
+query IIII nosort
+SELECT id,
+       COUNT(*) FILTER (WHERE ok) OVER (ORDER BY id ROWS 1 PRECEDING),
+       CAST(SUM(SQRT(k)) FILTER (WHERE ok) OVER (ORDER BY id) AS BIGINT),
+       COUNT(NULL) OVER ()
+FROM (VALUES (1,4,true),(2,-1,false),(3,9,true)) t(id,k,ok)
+ORDER BY id
+----
+1 1 2 0
+2 1 2 0
+3 1 5 0
+
+query II nosort
+SELECT SUM(id) FILTER (WHERE id <= 2) OVER () AS low,
+       SUM(id) FILTER (WHERE id > 2) OVER () AS high
+FROM win LIMIT 1
+----
+3 25
+
+query III nosort
+SELECT id, DENSE_RANK() OVER (ORDER BY id) AS r, LEAD(id) OVER (ORDER BY id)
+FROM win QUALIFY r <= 1
+----
+1 1 2
+
+statement error
+SELECT LAG(id, -1) OVER (ORDER BY id) FROM win
+
+statement error
+SELECT ROW_NUMBER() FILTER (WHERE id > 0) OVER () FROM win
+
+statement error
+SELECT LAG(id) FILTER (WHERE id > 0) OVER () FROM win
+
+query II rowsort
+SELECT x, row_number() OVER w1 FROM (VALUES (3),(1),(2)) t(x)
+WINDOW w1 AS (w2 ORDER BY x), w2 AS (PARTITION BY x % 2)
+----
+1 1
+2 1
+3 2
+
+statement error InvalidSql Cyclic window
+SELECT row_number() OVER w1 FROM (VALUES (1)) t(x) WINDOW w1 AS (w2), w2 AS (w1)
+
+statement error InvalidSql Unknown window
+SELECT * FROM (SELECT row_number() OVER w) t WINDOW w AS ()
+
+statement error InvalidSql Unknown window
+SELECT * FROM (SELECT row_number() OVER w UNION ALL SELECT 1) t WINDOW w AS ()
+
+# Invariant: a rank bound retains the partition and ordering columns; only the partition predicate can reach the scan.
+plan_optimized
+SELECT r FROM (
+  SELECT o_custkey, o_totalprice, RANK() OVER w AS r, MIN(o_orderstatus) OVER w AS unused
+  FROM orders WINDOW w AS (PARTITION BY o_custkey ORDER BY o_totalprice DESC)
+) q WHERE r < 4 AND o_custkey = 1 AND o_totalprice > 12
+----
+Window: [RANK() OVER (PARTITION BY o_custkey ORDER BY o_totalprice DESC NULLS LAST) AS __col_0_window], partition_limit=Some(3)
+TableScan: orders projection=[o_custkey, o_totalprice], filters=[(o_custkey = 1)]
+! o_orderstatus
+< 4) AND (o_totalprice > 12))
+
+plan_optimized
+SELECT o_orderkey FROM (
+  SELECT o_orderkey, RANK() OVER (PARTITION BY o_custkey ORDER BY o_totalprice DESC) AS r
+  FROM orders
+) q
+----
+TableScan: orders projection=[o_orderkey]
+! Window:
+
+query II
+SELECT id, r FROM (
+  SELECT id, p, score, RANK() OVER (PARTITION BY p ORDER BY score) AS r
+  FROM (VALUES (1,1,5),(2,1,20),(3,1,30),(4,1,40),(5,2,25)) t(id,p,score)
+) q WHERE r < 4 AND p = 1 AND score > 12 ORDER BY r
+----
+2 2
+3 3
+
+# Duplicate output aliases cannot resolve an ORDER BY, and window SUM retains overflow errors.
+statement error AmbiguousColumn
+SELECT 1 AS duplicate, 2 AS duplicate ORDER BY duplicate
+
+statement error Overflow
+SELECT SUM(n) OVER () FROM (VALUES (9223372036854775807), (1)) AS numbers(n)

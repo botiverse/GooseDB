@@ -1,0 +1,322 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::common::pipe;
+use crate::common::start_server;
+use crate::common::CliFixture;
+
+fn command(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_brisk"));
+    cmd.current_dir(home)
+        .env("HOME", home)
+        .env("COLUMNS", "120")
+        .env_remove("BRISK_WORKSPACE")
+        .env_remove("BRISK_ENDPOINT")
+        .env_remove("BRISK_TOKEN")
+        .env_remove("BRISK_TOKEN_FILE")
+        .env_remove("BRISK_WAREHOUSE")
+        .env_remove("BRISK_SERVER_CONFIG")
+        .env_remove("BRISK_ALLOW_LOCAL_PATHS");
+    cmd
+}
+
+#[test]
+fn embedded_cli_keeps_workspace_temp_tables_and_typed_stdin_in_one_session() {
+    let home = CliFixture::new();
+    let query =
+        "use sample.tpch; CREATE TEMP TABLE t AS SELECT count(*) AS n FROM nation; SELECT n FROM t";
+    let output = command(&home.0)
+        .args(["sql", "--no-workspace", "--format", "jsonl", "-c", query])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line == r#"{"n":25}"#));
+    let data = pipe(
+        command(&home.0),
+        &[
+            "sql",
+            "--no-workspace",
+            "--format",
+            "jsonl",
+            "-c",
+            "SELECT sum(CAST(n AS BIGINT)) AS total FROM read_csv('-')",
+        ],
+        "n\n20\n22\n",
+    );
+    assert_eq!(data.trim(), r#"{"total":42}"#);
+    let array = pipe(
+        command(&home.0),
+        &[
+            "sql",
+            "--no-workspace",
+            "--format",
+            "jsonl",
+            "-c",
+            "SELECT sum(n) AS total FROM '-'",
+        ],
+        "[\n  {\n   \"n\": 20\n },\n {\"n\": 22}\n]\n",
+    );
+    assert_eq!(array.trim(), r#"{"total":42}"#);
+}
+
+#[test]
+fn local_workspace_reset_restores_the_startup_mount_and_warehouse() {
+    let home = CliFixture::new();
+    let startup = home.0.join("startup.briskfile");
+    std::fs::write(&startup, "mount fixture sample \"tpch\"\nuse fixture\n").unwrap();
+    let db = home.0.join("test.brisk");
+    let output = pipe(
+        command(&home.0),
+        &[
+            db.to_str().unwrap(),
+            "-w",
+            startup.to_str().unwrap(),
+            "--format",
+            "jsonl",
+        ],
+        "unmount fixture;\n.workspace reset\n.workspace show\nSELECT count(*) AS n FROM nation;\n",
+    );
+    assert!(output.contains("mount main brisk"), "{output}");
+    assert!(output.contains("mount fixture sample"), "{output}");
+    assert!(output.contains(r#"{"n":25}"#), "{output}");
+}
+
+#[test]
+fn positional_sql_runs_samples_with_an_empty_workspace() {
+    let home = CliFixture::new();
+    for sql in [
+        "CALL tpch(6)",
+        "EXPLAIN CALL tpch(6)",
+        "CALL sample_query('telemetry', 1)",
+        "CALL sample_query('market', 1)",
+    ] {
+        let output = command(&home.0)
+            .current_dir(&home.0)
+            .arg(sql)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.stdout.is_empty(), "{sql}");
+    }
+}
+
+#[test]
+fn repl_catalog_commands_accept_aliases_and_qualified_identifiers() {
+    let home = CliFixture::new();
+    let db = home.0.join("test.brisk");
+    let db = db.to_str().unwrap();
+    let setup = command(&home.0)
+        .args([
+            db,
+            "-c",
+            "CREATE TABLE turtles AS SELECT 42 AS age; CREATE TABLE dogs AS SELECT 18 AS age;",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let list = pipe(command(&home.0), &[db], ".tables;\n\\q;\n");
+    assert!(list.contains("turtles") && list.contains("dogs"), "{list}");
+    let filtered = pipe(
+        command(&home.0),
+        &[db, "--format", "jsonl"],
+        "\\dt TURT%;\nexit;\n",
+    );
+    assert!(
+        filtered.contains("turtles") && !filtered.contains("dogs"),
+        "{filtered}"
+    );
+    let details = pipe(
+        command(&home.0),
+        &[db, "--format", "jsonl"],
+        ".schema main.turtles;\n\\d main.turtles;\n.describe main.turtles;\n.summarize main.turtles;\n\\l;\nquit;\n",
+    );
+    assert_eq!(
+        details.matches("\"column_name\":\"age\"").count(),
+        4,
+        "{details}"
+    );
+    assert!(details.contains("\"name\":\"main\""), "{details}");
+}
+
+#[test]
+fn local_and_remote_repls_share_settings_and_output_destinations() {
+    let home = CliFixture::new();
+    std::fs::write(home.0.join("it's a file.sql"), "SELECT 22 AS from_file;").unwrap();
+    std::fs::create_dir(home.0.join("warehouse")).unwrap();
+    let (_server, endpoint) = start_server(command(&home.0), &["warehouse"]);
+    let input = concat!(
+        ".mode;\n.maxrows;\n.width;\n.nullvalue;\n.headers;\n.timer;\n",
+        ".profile;\n.explain;\n.echo;\n.output;\n",
+        ".format tsv;\n.maxrows 1;\n.headers off;\n.nullvalue 'empty';\n",
+        ".output results.tsv;\nSELECT NULL AS n, 11 AS v;\n",
+        ".once 'once file.tsv';\n.echo on;\n\\i 'it''s a file.sql';\n.echo off;\n",
+        "SELECT v FROM (VALUES (33),(44),(55)) AS t(v) ORDER BY v;\n",
+        ".output stdout;\n\\timing on;\nSELECT 66 AS answer;\n\\timing off;\n",
+        ".headers on;\n.mode box;\n.width 25;\nSELECT 77 AS value;\n\\q;\n"
+    );
+    for args in [&["sql"][..], &["sql", "--endpoint", &endpoint][..]] {
+        let result = pipe(command(&home.0), args, input);
+        assert!(
+            result.starts_with("table\n0\nauto\nNULL\non\noff\noff\noff\noff\nstdout\n"),
+            "{result}"
+        );
+        assert!(result.contains("66\nTime: "));
+        assert!(
+            result.contains("┌") && result.contains("value") && result.contains("77"),
+            "{result}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.0.join("results.tsv")).unwrap(),
+            "empty\t11\n33\n44\n55\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.0.join("once file.tsv")).unwrap(),
+            "SELECT 22 AS from_file\n22\n"
+        );
+    }
+}
+
+#[test]
+fn repl_help_lists_sample_discovery_and_queries() {
+    let home = CliFixture::new();
+    let help = pipe(command(&home.0), &["sql"], ".help\n.quit\n");
+    assert!(help.contains("\nSamples\n"), "{help}");
+    for example in [
+        "SELECT * FROM sample_datasets()",
+        "SELECT * FROM sample_queries('telemetry')",
+        "CALL tpch(6); SELECT * FROM sample.market.trades LIMIT 5;",
+        "CALL dbgen(sf = 0.01)",
+    ] {
+        assert!(help.contains(example), "Missing {example}:\n{help}");
+    }
+}
+
+#[test]
+fn workspace_scaffolding_refuses_overwrite_and_uses_the_loaded_workspace() {
+    let home = CliFixture::new();
+    let created = command(&home.0)
+        .args(["sql", "--init-workspace"])
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let path = home.0.join("Briskfile");
+    let starter = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        starter.contains("iceberg_rest") && starter.contains("env(") && starter.contains("file(")
+    );
+    std::fs::write(&path, "// edited\n").unwrap();
+    let second = command(&home.0)
+        .args(["sql", "--init-workspace", "Briskfile"])
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "// edited\n");
+    let output = pipe(
+        command(&home.0),
+        &["sql", "--format", "jsonl"],
+        concat!(
+            ".workspace init 'example workspace'\n",
+            ".workspace load 'example workspace'\n",
+            "mount demo sample \"tpch\" {\n  sf = 0.01\n}\nuse demo\n",
+            "SELECT count(*) AS countries FROM nation;\nSELECT count(*) AS sample_countries FROM sample.tpch.nation;\n"
+        ),
+    );
+    assert!(
+        output.contains(r#"{"countries":25}"#) && output.contains(r#"{"sample_countries":25}"#),
+        "{output}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.0.join("example workspace")).unwrap(),
+        starter
+    );
+    let removed = command(&home.0)
+        .args(["serve", "--state-dir", "."])
+        .output()
+        .unwrap();
+    assert!(!removed.status.success());
+    assert!(String::from_utf8_lossy(&removed.stderr).contains("--state-dir"));
+}
+
+#[test]
+fn connect_switches_local_and_remote_sessions_with_fresh_workspaces() {
+    let home = CliFixture::new();
+    std::fs::write(home.0.join("test token"), "fixture-token\n").unwrap();
+    let (_server, endpoint) = start_server(command(&home.0), &["--token", "fixture-token"]);
+    let input = format!(
+        "CREATE TEMP TABLE private_rows AS SELECT 1 AS n;\n.connect {endpoint} --token-file 'test token'\nSELECT 42 AS remote_answer;\n.connect 'local file.brisk'\nCREATE TABLE persistent AS SELECT 7 AS n;\n.connect :memory:\nSELECT 9 AS memory_answer;\n.connect 'local file.brisk'\nSELECT n FROM persistent;\n"
+    );
+    let output = pipe(
+        command(&home.0),
+        &["sql", "--no-workspace", "--format", "jsonl"],
+        &input,
+    );
+    for row in [
+        r#"{"remote_answer":42}"#,
+        r#"{"memory_answer":9}"#,
+        r#"{"n":7}"#,
+    ] {
+        assert!(output.contains(row), "{output}");
+    }
+    assert!(!output.contains("fixture-token"));
+}
+
+#[cfg(unix)]
+#[test]
+fn real_terminal_switches_backend_continues_blocks_and_erases_progress() {
+    let home = CliFixture::new();
+    let (_server, endpoint) = start_server(command(&home.0), &[]);
+    let result = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/it/repl_terminal.py"
+        ))
+        .args([env!("CARGO_BIN_EXE_brisk"), &endpoint])
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env_remove("BRISK_ENDPOINT")
+        .env_remove("BRISK_TOKEN")
+        .env_remove("BRISK_TOKEN_FILE")
+        .env_remove("BRISK_SERVER_CONFIG")
+        .env_remove("BRISK_ALLOW_LOCAL_PATHS")
+        .env_remove("BRISK_WORKSPACE")
+        .env_remove("BRISK_WAREHOUSE")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

@@ -1,0 +1,76 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::process::Command;
+
+use crate::common::start_server;
+use crate::common::CliFixture;
+
+#[test]
+fn cli_idle_exit_secs_exits_cleanly_zero() {
+    let bin = env!("CARGO_BIN_EXE_brisk");
+    let output = Command::new(bin)
+        .args([
+            "serve",
+            "--http",
+            "127.0.0.1:0",
+            "--idle-exit-secs",
+            "1",
+            "--drain-timeout-secs",
+            "5",
+        ])
+        .output()
+        .expect("spawn brisk serve --idle-exit-secs 1");
+    assert!(
+        output.status.success(),
+        "brisk serve --idle-exit-secs 1 failed: status={:?}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn cli_worker_direct_by_default_honors_brisk_idle_exit_secs() {
+    let bin = env!("CARGO_BIN_EXE_brisk");
+    let fixture = CliFixture::new();
+    let mut server = Command::new(bin);
+    server.env("HOME", &fixture.0);
+    let (srv, url) = start_server(server, &[]);
+
+    // Direct TCP worker by default, exiting cleanly via
+    // `BRISK_IDLE_EXIT_SECS=1`.
+    let worker_out = Command::new(bin)
+        .env("BRISK_IDLE_EXIT_SECS", "1")
+        .env("POD_IP", "192.0.2.1")
+        .args([
+            "worker",
+            "--join",
+            &url,
+            "--id",
+            "direct-idle-worker",
+            "--threads",
+            "2",
+        ])
+        .output()
+        .expect("run brisk worker direct-by-default");
+
+    drop(srv);
+
+    assert!(
+        worker_out.status.success(),
+        "brisk worker --join (direct by default + BRISK_IDLE_EXIT_SECS=1) failed: status={:?}, stderr={}",
+        worker_out.status,
+        String::from_utf8_lossy(&worker_out.stderr)
+    );
+}

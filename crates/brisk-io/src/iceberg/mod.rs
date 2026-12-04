@@ -1,0 +1,68 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+pub mod compact;
+pub mod deletion_vector;
+pub mod manifest;
+pub mod metadata;
+pub mod reader;
+pub mod rest_client;
+pub mod writer;
+
+pub use compact::cleanup_aborted_remote_compaction;
+pub use compact::commit_data_compaction;
+pub use compact::commit_data_compaction_location;
+pub use compact::decode_compaction_outcome_json;
+pub use compact::decode_compaction_task_json;
+pub use compact::encode_compaction_outcome_json;
+pub use compact::encode_compaction_task_json;
+pub use compact::execute_compaction_group;
+pub use compact::execute_compaction_group_location;
+pub use compact::expire_snapshots;
+pub use compact::expire_snapshots_location;
+pub use compact::plan_data_compaction;
+pub use compact::plan_data_compaction_location;
+pub use compact::remote_compaction_staging_dir;
+pub use compact::remove_orphan_files;
+pub use compact::remove_orphan_files_location;
+pub use compact::rewrite_manifests;
+pub use compact::rewrite_manifests_location;
+pub use compact::CompactionGroupOutcome;
+pub use compact::CompactionGroupPlan;
+pub use compact::CompactionGroupTask;
+pub use compact::CompactionStagedOutput;
+pub use compact::DataCompactionConfig;
+pub use compact::DataCompactionPlan;
+pub use compact::DataCompactionReport;
+pub use compact::ExpireSnapshotsReport;
+pub use compact::OrphanFilesReport;
+pub use compact::RewriteManifestsReport;
+pub use compact::DEFAULT_COMPACT_MANIFEST_BYTES;
+pub use compact::DEFAULT_COMPACT_MIN_FILE_BYTES;
+pub use compact::DEFAULT_COMPACT_TARGET_FILE_BYTES;
+pub use deletion_vector::decode_deletion_vector_v1;
+pub use deletion_vector::encode_deletion_vector_v1;
+pub use deletion_vector::read_puffin_deletion_vector;
+pub use deletion_vector::write_puffin_deletion_vectors;
+pub use deletion_vector::WrittenDeletionVector;
+pub use metadata::IcebergSnapshot;
+pub use metadata::IcebergTableMetadata;
+pub use reader::IcebergTableSource;
+pub use writer::IcebergCommitMode;
+pub use writer::IcebergCommitResult;
+pub use writer::IcebergStagedFile;
+pub use writer::IcebergTableWriter;
+pub use writer::PartitionConfig;
+pub use writer::PartitionTransform;
+pub use writer::DEFAULT_ICEBERG_FORMAT_VERSION;

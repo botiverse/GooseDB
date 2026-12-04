@@ -1,0 +1,107 @@
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Prometheus alerting rules for Brisk coordinator and elastic worker pools.
+# Every metric name matches GET /metrics emitted by `brisk serve`.
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: brisk-alerts
+  labels:
+    app: brisk-coordinator
+spec:
+  groups:
+    - name: brisk.availability
+      interval: 15s
+      rules:
+        - alert: BriskCoordinatorDown
+          expr: up{job=~".*brisk.*"} == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Brisk coordinator scrape target is down ({{ $labels.instance }})"
+            description: "Prometheus cannot scrape /metrics from Brisk coordinator {{ $labels.instance }} for more than 1 minute."
+
+        - alert: BriskCoordinatorDrainingTooLong
+          expr: brisk_draining == 1
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Brisk coordinator stuck in draining state ({{ $labels.instance }})"
+            description: "Coordinator {{ $labels.instance }} has been draining for >2 minutes (default --drain-timeout-secs is 25s). Check long-running queries or pod termination hooks."
+
+    - name: brisk.elasticity
+      interval: 15s
+      rules:
+        - alert: BriskWorkerProvisioningStuck
+          expr: (brisk_desired_workers > brisk_healthy_workers) and (brisk_provisioning_jobs > 0)
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Brisk workers failing to join ({{ $labels.instance }})"
+            description: "Desired workers ({{ $value }}) exceeds healthy workers while jobs remain in PROVISIONING for >3 minutes. Check KEDA/webhook scaler, cluster token, worker POD_IP advertisement, and NetworkPolicy port 9001."
+
+        - alert: BriskAllWorkersDraining
+          expr: brisk_healthy_workers == 0 and brisk_draining_workers > 0 and brisk_active_queries > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "All Brisk workers are draining while queries are active"
+            description: "No healthy workers remain while {{ $value }} workers are draining and queries are still active."
+
+        - alert: BriskQueryQueueBacklog
+          expr: (brisk_queued_jobs > 0) or (brisk_queued_queries > 5)
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Sustained Brisk query queue backlog ({{ $labels.instance }})"
+            description: "Queries have been queued for >5 minutes. Inspect Cluster worker capacity, --max-workers, and per-tenant concurrency limits."
+
+    - name: brisk.io_and_cache
+      interval: 30s
+      rules:
+        - alert: BriskIoQueueContention
+          expr: sum by (instance, resource) (brisk_io_queue_waiting) > 32
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High object-store I/O queue contention on {{ $labels.resource }}"
+            description: "More than 32 transfers are waiting in brisk_io_queue_waiting{resource=\"{{ $labels.resource }}\"} for 3 minutes."
+
+        - alert: BriskObjectCacheL2Overload
+          expr: sum by (instance, role, worker) (rate(brisk_object_cache_l2_read_overloads[5m])) > 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Brisk L2 disk cache experiencing sustained read overloads"
+            description: "L2 disk cache on {{ $labels.role }} {{ $labels.worker }} is shedding reads (>1/s for 5m). Check local NVMe/scratch IOPS or increase worker replicas."
+
+        - alert: BriskObjectCacheMemoryNearLimit
+          expr: |
+            brisk_object_cache_managed_memory_limit_bytes > 0
+            and (brisk_object_cache_managed_memory_bytes / brisk_object_cache_managed_memory_limit_bytes) > 0.95
+          for: 10m
+          labels:
+            severity: info
+          annotations:
+            summary: "Brisk object cache memory >95% of configured limit"
+            description: "Managed cache memory on {{ $labels.role }} {{ $labels.worker }} has stayed above 95% of limit for 10 minutes; verify cache eviction rate and hit ratio."

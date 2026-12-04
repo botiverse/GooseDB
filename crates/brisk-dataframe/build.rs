@@ -1,0 +1,68 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::fs;
+use std::path::PathBuf;
+
+// Build scripts have no runtime dependencies. Reuse the same host boundary.
+#[path = "../brisk-ir/src/global.rs"]
+pub mod global;
+
+fn main() {
+    const SYMBOLS: [&str; 11] = [
+        "brisk_version",
+        "brisk_db_open",
+        "brisk_db_close",
+        "brisk_session_open",
+        "brisk_session_close",
+        "brisk_session_apply_workspace",
+        "brisk_session_import_arrow_stream",
+        "brisk_session_query_arrow_stream",
+        "brisk_session_cancel",
+        "brisk_session_progress",
+        "brisk_session_last_error",
+    ];
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../brisk-ir/src/global.rs");
+    println!("cargo:rerun-if-changed=../../.cargo/brisk-linker");
+    let host = global::GlobalContext::global();
+    let target = host.env_var("CARGO_CFG_TARGET_OS").expect("target OS");
+    let out = PathBuf::from(host.env_var_os("OUT_DIR").expect("build output directory"));
+    match target.as_str() {
+        "macos" => {
+            let path = out.join("brisk_dataframe.exports");
+            let exports: String = SYMBOLS.iter().map(|name| format!("_{name}\n")).collect();
+            fs::write(&path, exports).expect("write C ABI symbol list");
+            println!(
+                "cargo:rustc-cdylib-link-arg=-Wl,-exported_symbols_list,{}",
+                path.display()
+            );
+            println!(
+                "cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libbrisk_dataframe.dylib"
+            );
+        }
+        "linux" | "android" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" => {
+            let path = out.join("brisk_dataframe.version");
+            let exports = SYMBOLS.join("; ");
+            fs::write(&path, format!("{{ global: {exports}; local: *; }};\n"))
+                .expect("write C ABI version script");
+            println!(
+                "cargo:rustc-cdylib-link-arg=-Wl,--version-script={}",
+                path.display()
+            );
+            println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,libbrisk_dataframe.so");
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,376 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use brisk_control::http_post_json;
+use brisk_exec::ExecutionConfig;
+use brisk_exec::WorkerNode;
+use serde_json::json;
+
+use crate::cli::WorkerArgs;
+use crate::config;
+use crate::config::ServerConfigFile;
+use crate::error::CliError;
+use crate::platform::close_cache;
+use crate::platform::derive_memory_envelope;
+use crate::platform::detect_cgroup_memory_limit_bytes;
+use crate::platform::open_cache;
+use crate::platform::resolve_cache_settings;
+use crate::platform::resolve_drain_timeout;
+use crate::platform::resolve_idle_exit_secs;
+use crate::platform::resolve_scratch_dir;
+use crate::platform::resolve_size;
+use crate::platform::resolve_threads;
+use crate::platform::wait_for_shutdown_signal;
+
+pub(crate) struct ResolvedWorkerConfig {
+    scratch_dir: Option<PathBuf>,
+    cache: brisk_io::caching::CacheSettings,
+    pub(crate) threads: usize,
+    pub(crate) memory_limit_bytes: Option<usize>,
+    pub(crate) shuffle_inbox_limit_bytes: Option<usize>,
+    pub(crate) idle_exit: Option<Duration>,
+    drain_timeout: Duration,
+}
+
+pub(crate) fn resolve_worker_token(
+    args: &WorkerArgs,
+    file: &ServerConfigFile,
+) -> exn::Result<Option<String>, CliError> {
+    if let Some(cluster) =
+        config::cluster_credential(args.cluster_token_file.as_deref(), &file.auth)?
+    {
+        return Ok(Some(cluster));
+    }
+    let token = config::resolve_bearer_credential(
+        args.token.as_deref(),
+        args.token_file.as_deref(),
+        || file.auth_credential(),
+    )?;
+    if token
+        .as_deref()
+        .is_some_and(|s| !brisk_io::auth::valid_bearer(s))
+    {
+        return Err(CliError::auth_required("Invalid worker credential").into());
+    }
+    Ok(token)
+}
+
+pub(crate) fn resolve_worker_config(
+    args: &WorkerArgs,
+    file: &ServerConfigFile,
+) -> exn::Result<ResolvedWorkerConfig, CliError> {
+    let scratch_dir = resolve_scratch_dir(
+        args.scratch_dir.as_deref(),
+        file.server.scratch_dir.as_deref(),
+    );
+    let cache = resolve_cache_settings(&args.cache, &file.cache, scratch_dir.as_deref())?;
+    let threads = resolve_threads(args.threads, file.execution.threads)?;
+    let memory_limit_bytes = resolve_size(
+        args.memory_limit,
+        "BRISK_MEMORY_LIMIT",
+        file.execution.memory_limit,
+    )?
+    .map(crate::config::ByteSize::as_usize)
+    .transpose()?;
+    let shuffle_inbox_limit_bytes =
+        detect_cgroup_memory_limit_bytes().map(|b| derive_memory_envelope(b).1);
+    let idle_exit = resolve_idle_exit_secs(args.idle_exit_secs, file.server.idle_exit_secs)?
+        .map(Duration::from_secs);
+    let drain_timeout =
+        resolve_drain_timeout(args.drain_timeout_secs, file.server.drain_timeout_secs)?;
+
+    Ok(ResolvedWorkerConfig {
+        scratch_dir,
+        cache,
+        threads,
+        memory_limit_bytes,
+        shuffle_inbox_limit_bytes,
+        idle_exit,
+        drain_timeout,
+    })
+}
+
+pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
+    let server_file = ServerConfigFile::load(args.config.as_deref())?;
+    let resolved = resolve_worker_config(&args, &server_file)?;
+
+    if let Some(scratch) = &resolved.scratch_dir {
+        brisk_io::DiskSpillRuntime::reclaim_orphans(&scratch.join("spill"))
+            .map_err(|e| CliError::invalid_arg(format!("Cannot recover scratch directory: {e}")))?;
+    }
+
+    let explicit_url = args
+        .join
+        .clone()
+        .or_else(|| config::non_empty_env("BRISK_COORDINATOR_URL"));
+
+    let mut exec_cfg = ExecutionConfig::default()
+        .with_num_drivers(resolved.threads)
+        .with_memory_limit_bytes(resolved.memory_limit_bytes);
+    if let Some(limit_bytes) = resolved.shuffle_inbox_limit_bytes {
+        exec_cfg.worker_inbox_limit_bytes = limit_bytes;
+    }
+
+    let wid = args
+        .id
+        .clone()
+        .or_else(|| config::non_empty_env("HOSTNAME"))
+        .unwrap_or_else(|| format!("worker-{}", std::process::id()));
+
+    let scope = brisk_io::caching::worker_cache_scope(&wid);
+    open_cache(&resolved.cache, &scope).await?;
+
+    let coord_token = resolve_worker_token(&args, &server_file)?;
+    let endpoint = explicit_url
+        .ok_or_else(|| CliError::invalid_arg("Missing required --join <coordinator_http_url>"))?;
+    let seed_urls = brisk_control::parse_coordinator_urls(&endpoint);
+    let mut coord_url = seed_urls.first().cloned().unwrap_or(endpoint);
+
+    let external = coord_token.is_some() || config::insecure_no_auth(false)?;
+    let bind =
+        args.direct_bind
+            .as_deref()
+            .unwrap_or(if external { "0.0.0.0:0" } else { "127.0.0.1:0" });
+    let bind = tokio::net::lookup_host(bind)
+        .await
+        .map_err(|_| CliError::invalid_arg("Invalid worker bind address"))?
+        .next()
+        .ok_or_else(|| CliError::invalid_arg("Missing worker bind address"))?;
+    if !external && !bind.ip().to_canonical().is_loopback() {
+        return Err(CliError::auth_required("Non-loopback worker RPC requires a cluster credential or explicit BRISK_INSECURE_NO_AUTH=true").into());
+    }
+    let worker_spill = resolved.scratch_dir.as_ref().map(|d| d.join("spill"));
+    let mut worker = WorkerNode::start_with_storage_and_token(
+        &bind.to_string(),
+        exec_cfg,
+        brisk_io::io_storage_provider_with_spill_dir(worker_spill),
+        coord_token
+            .as_deref()
+            .map(brisk_exec::distributed::transport::RpcAuthToken::new),
+    )
+    .map_err(CliError::from_distributed)?;
+    refresh_coord_http_url(&seed_urls, coord_token.as_deref(), &mut coord_url).await;
+    let bound = worker
+        .addr()
+        .parse::<std::net::SocketAddr>()
+        .map_err(|e| CliError::internal(format!("Invalid bound worker address: {e}")))?;
+    let rpc_addr = if let Some(addr) = args.advertise {
+        addr
+    } else if let Some(host) = config::non_empty_env("BRISK_ADVERTISE_HOST") {
+        brisk_control::format_host_port(&host, bound.port())
+    } else if bound.ip().is_unspecified() {
+        let host = match config::non_empty_env("POD_IP") {
+            Some(host) => host,
+            None => route_host(&coord_url, bound)
+                .await
+                .unwrap_or_else(|| if bound.is_ipv6() { "::1" } else { "127.0.0.1" }.into()),
+        };
+        brisk_control::format_host_port(&host, bound.port())
+    } else {
+        bound.to_string()
+    };
+    let cpu_cores = worker.cpu_cores();
+    let reg_payload = json!({
+        "instance_id": worker.instance_id(),
+        "worker_id": wid,
+        "rpc_addr": rpc_addr,
+        "cpu_cores": cpu_cores
+    });
+    let reg_url = format!(
+        "{}/api/v1/internal/worker/register",
+        coord_url.trim_end_matches('/')
+    );
+    let mut generation =
+        register_worker_session(&reg_url, &reg_payload, coord_token.as_deref()).await?;
+
+    crate::output::stdout_line(format_args!(
+        "Brisk worker '{wid}' started (rpc={rpc_addr}, cores={}, memory={}), joined {coord_url}",
+        cpu_cores,
+        crate::output::memory_limit(resolved.memory_limit_bytes)
+    ))?;
+
+    let mut interval = tokio::time::interval(Duration::from_secs(3));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_active = tokio::time::Instant::now();
+    tokio::select! {
+        _ = wait_for_shutdown_signal() => {}
+        _ = async {
+            loop {
+                interval.tick().await;
+                let active = worker.active_tasks();
+                if active > 0 {
+                    last_active = tokio::time::Instant::now();
+                } else if let Some(ttl) = resolved.idle_exit {
+                    if last_active.elapsed() >= ttl {
+                        eprintln!("Worker '{wid}' idle for {}s; exiting cleanly.", ttl.as_secs());
+                        break;
+                    }
+                }
+                let heartbeat = json!({
+                    "worker_id": wid,
+                    "generation": generation,
+                    "active_tasks": active,
+                    "cache": brisk_io::caching::process_stats(),
+                    "cpu_cores": cpu_cores
+                });
+                let hb_url = format!("{}/api/v1/internal/worker/heartbeat", coord_url.trim_end_matches('/'));
+                let needs_reattach = match worker_post(&hb_url, &heartbeat, coord_token.as_deref()).await {
+                    Ok(response) if response.status == 200 => false,
+                    Ok(response) if matches!(response.status, 404 | 409 | 503) => true,
+                    Ok(response) => {
+                        eprintln!("Worker '{wid}' heartbeat returned HTTP {}", response.status);
+                        false
+                    }
+                    Err(e) => {
+                        eprintln!("Worker '{wid}' heartbeat failed ({e}); rediscovering leader...");
+                        true
+                    }
+                };
+                if needs_reattach {
+                    refresh_coord_http_url(&seed_urls, coord_token.as_deref(), &mut coord_url)
+                        .await;
+                    let new_reg_url =
+                        format!("{}/api/v1/internal/worker/register", coord_url.trim_end_matches('/'));
+                    match register_worker_session(&new_reg_url, &reg_payload, coord_token.as_deref()).await {
+                        Ok(new_generation) => {
+                            generation = new_generation;
+                            eprintln!("Worker '{wid}' re-attached to {coord_url} (gen={generation})");
+                        }
+                        Err(e) => eprintln!("Worker '{wid}' could not re-register at {coord_url}: {e}"),
+                    }
+                }
+            }
+        } => {}
+    }
+
+    eprintln!("Draining worker '{wid}'...");
+    worker.begin_drain();
+    let drain_url = format!(
+        "{}/api/v1/internal/worker/{wid}/drain",
+        coord_url.trim_end_matches('/')
+    );
+    let drain_body = json!({"generation": generation});
+    let drain_request = async {
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                worker_post(&drain_url, &drain_body, coord_token.as_deref()),
+            )
+            .await,
+            Ok(Ok(response)) if response.status == 200
+        ) {
+            eprintln!("Coordinator did not acknowledge drain for worker '{wid}'");
+        }
+    };
+    let drain_tasks = tokio::time::timeout(resolved.drain_timeout, async {
+        while worker.active_tasks() != 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let (_, drained) = tokio::join!(drain_request, drain_tasks);
+    if drained.is_err() {
+        eprintln!(
+            "Worker '{wid}' drain timed out with {} active stages",
+            worker.active_tasks()
+        );
+    }
+    tokio::task::spawn_blocking(move || worker.stop())
+        .await
+        .map_err(|e| CliError::internal(format!("Worker shutdown failed: {e}")))?;
+    close_cache().await?;
+    eprintln!("Worker '{wid}' stopped.");
+    Ok(())
+}
+
+// UDP connect selects a local route without sending a packet or contacting the coordinator.
+async fn route_host(url: &str, bind: std::net::SocketAddr) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']);
+    let port = url.port_or_known_default()?;
+    for remote in tokio::net::lookup_host((host, port)).await.ok()? {
+        if remote.is_ipv4() == bind.is_ipv4() {
+            let socket = std::net::UdpSocket::bind((bind.ip(), 0)).ok()?;
+            if socket.connect(remote).is_ok() {
+                let ip = socket.local_addr().ok()?.ip();
+                if !ip.is_unspecified() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn refresh_coord_http_url(seed_urls: &[String], token: Option<&str>, coord_url: &mut String) {
+    if let Ok(boot) = brisk_control::discover_worker_bootstrap(seed_urls, token).await {
+        if let Some(coordinator_url) = boot.coordinator_http_url.filter(|u| !u.is_empty()) {
+            *coord_url = coordinator_url;
+        }
+    }
+}
+
+async fn worker_post(
+    url: &str,
+    body: &serde_json::Value,
+    token: Option<&str>,
+) -> exn::Result<brisk_control::HttpResponse, CliError> {
+    if let Some(token) = token {
+        let body = serde_json::to_vec(body).map_err(|e| CliError::internal(e.to_string()))?;
+        return brisk_control::http_request(
+            "POST",
+            url,
+            Some(&body),
+            &[
+                ("Authorization", &format!("Bearer {token}")),
+                ("Content-Type", "application/json"),
+            ],
+        )
+        .await
+        .map_err(CliError::from_control);
+    }
+    http_post_json(url, body)
+        .await
+        .map_err(CliError::from_control)
+}
+
+async fn register_worker_session(
+    url: &str,
+    payload: &serde_json::Value,
+    token: Option<&str>,
+) -> exn::Result<u64, CliError> {
+    let response = worker_post(url, payload, token).await?;
+    if matches!(response.status, 401 | 403) {
+        return Err(CliError::from_http_status(response.status, format!(
+            "Worker registration returned HTTP {}. Check --cluster-token-file against the coordinator's cluster credential.", response.status)).into());
+    }
+    if response.status != 200 {
+        return Err(CliError::from_http_status(
+            response.status,
+            format!(
+                "Worker registration returned HTTP {}: {}",
+                response.status,
+                String::from_utf8_lossy(&response.body)
+            ),
+        )
+        .into());
+    }
+    let registered: serde_json::Value = serde_json::from_slice(&response.body)
+        .map_err(|e| CliError::transport(format!("Invalid worker registration response: {e}")))?;
+    registered["generation"]
+        .as_u64()
+        .ok_or_else(|| CliError::transport("Worker registration response lacks generation").into())
+}

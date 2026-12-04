@@ -1,0 +1,300 @@
+# Tables join on visible names, independent of identifier case.
+query III nosort
+SELECT * FROM (VALUES (1,10),(2,20)) l(id,x)
+NATURAL LEFT JOIN (VALUES (2,30),(3,40)) r(ID,y)
+ORDER BY id
+----
+1 10 NULL
+2 20 30
+
+query II nosort
+SELECT l.id, r.n FROM (VALUES (1),(2),(3)) l(id),
+LATERAL (SELECT COUNT(*) AS n FROM (VALUES (1),(1),(2)) t(id) WHERE t.id=l.id) r
+ORDER BY l.id
+----
+1 2
+2 1
+3 0
+
+query II nosort
+SELECT l.id, r.y FROM (VALUES (1),(2)) l(id)
+LEFT JOIN LATERAL (SELECT l.id + 5 AS y WHERE l.id=1) r ON TRUE
+ORDER BY l.id
+----
+1 6
+2 NULL
+
+query II nosort
+WITH trades AS (SELECT * FROM (VALUES (1,1),(1,3),(1,5),(2,2)) t(sym,ts))
+SELECT l.ts, r.price FROM trades l
+LEFT ASOF JOIN (VALUES (1,2,20),(1,4,40)) r(sym,ts,price)
+ON r.ts<=l.ts AND l.sym=r.sym
+ORDER BY l.sym,l.ts
+----
+1 NULL
+3 20
+5 40
+2 NULL
+
+query II nosort
+SELECT l.ts, r.price FROM (VALUES (1),(3),(5)) l(ts)
+ASOF INNER JOIN (VALUES (2,20),(4,40)) r(ts,price)
+ON l.ts>=r.ts
+ORDER BY l.ts
+----
+3 20
+5 40
+
+query II nosort
+SELECT l.ts, r.price FROM (VALUES (1),(3)) l(ts)
+ASOF JOIN (VALUES (2,20),(4,40)) r(ts,price)
+MATCH_CONDITION(l.ts>=r.ts)
+ORDER BY l.ts
+----
+1 NULL
+3 20
+
+query TII rowsort
+PIVOT (VALUES ('a','red',2),('a','blue',3),('b','red',4)) t(g,k,v)
+ON k IN ('blue','red') USING SUM(v) GROUP BY g
+----
+a 3 2
+b NULL 4
+
+query TII rowsort
+PIVOT (VALUES ('a','red',2),('a','blue',3),('b','red',4)) t(g,k,v)
+ON k USING SUM(v) GROUP BY g
+----
+a 3 2
+b NULL 4
+
+query TII rowsort
+SELECT * FROM (VALUES ('a','red',2),('a','blue',3),('b','red',4)) t(g,k,v)
+PIVOT(SUM(v) FOR k IN (ANY))
+----
+a 3 2
+b NULL 4
+
+query ITI rowsort
+UNPIVOT (VALUES (1,10,NULL),(2,20,30)) t(id,a,b)
+ON a,b INTO NAME field VALUE metric
+----
+1 a 10
+2 a 20
+2 b 30
+
+query ITI nosort
+SELECT * FROM (VALUES (1,10,NULL),(2,20,30)) t(id,a,b)
+UNPIVOT INCLUDE NULLS (metric FOR field IN (a,b))
+ORDER BY id,field
+----
+1 a 10
+1 b NULL
+2 a 20
+2 b 30
+
+query TTTTIRRRRRIR
+SUMMARIZE SELECT * FROM (VALUES (2),(2),(NULL),(NULL)) t(n)
+----
+n Int64 2 2 1 2 0 2 2 2 4 50
+
+statement error Did you mean
+SELECT slat FROM (VALUES (1)) t(salt)
+
+statement error invalid_sql ASOF requires one inequality
+SELECT * FROM (VALUES (1)) l(k) ASOF JOIN (VALUES (1)) r(k) ON l.k=r.k
+
+query I rowsort
+SELECT id FROM range(7, 0, -3) AS r(id)
+----
+1
+4
+7
+
+query I rowsort
+SELECT n FROM generate_series(2, 6, 2) AS s(n)
+----
+2
+4
+6
+
+query I
+SELECT COUNT(*) FROM range(3, 3)
+----
+0
+
+query I rowsort
+SELECT column1 FROM (VALUES (20 + 22), (3::BIGINT)) v
+----
+3
+42
+
+query I
+WITH a AS (SELECT l.k AS summary FROM (VALUES (2)) l(k) ASOF LEFT JOIN (VALUES (1)) r(k) ON l.k>=r.k)
+SELECT summary FROM a
+----
+2
+
+# An empty dynamic domain produces neither columns nor rows for either syntax.
+statement ok
+CREATE TABLE empty_pivot_input AS SELECT 7 AS n WHERE false
+
+query_schema
+PIVOT empty_pivot_input ON n USING COUNT(*)
+----
+
+query
+PIVOT empty_pivot_input ON n USING COUNT(*)
+----
+
+query_schema
+SELECT * FROM empty_pivot_input PIVOT(COUNT(*) FOR n IN (ANY))
+----
+
+query
+SELECT * FROM empty_pivot_input PIVOT(COUNT(*) FOR n IN (ANY))
+----
+
+# Each aggregate respects its own ordering direction.
+query TT
+WITH t(i,k) AS (VALUES (3,'c'),(1,'a'),(2,'b'))
+SELECT STRING_AGG(k,',' ORDER BY i), TO_JSON(ARRAY_AGG(i ORDER BY i DESC)) FROM t
+----
+a,b,c [3,2,1]
+
+# An empty literal has an array value.
+query T
+SELECT TO_JSON([])
+----
+[]
+
+# Dynamic pivot discovers all three CTE values.
+query III
+WITH t(i,k) AS (VALUES (3,'c'),(1,'a'),(2,'b'))
+PIVOT t ON k USING SUM(i)
+----
+1 2 3
+
+# Ordering and limiting the SUMMARIZE input happens before calculating statistics.
+query TTTTIRRRRRIR
+SUMMARIZE SELECT a FROM (VALUES (1),(2)) t(a) ORDER BY a DESC LIMIT 1
+----
+a Int64 2 2 1 2 NULL 2 2 2 1 0
+
+# Sampling a materialized CTE preserves its projected columns.
+query I
+WITH t AS MATERIALIZED (SELECT * EXCLUDE (b) FROM (SELECT 1 a,2 b) src GROUP BY ALL)
+SELECT s.a FROM t TABLESAMPLE SYSTEM(100 PERCENT) AS s
+----
+1
+
+# A keyword used as a column name remains addressable during pivot discovery.
+query I
+PIVOT (SELECT 'q' AS offset) p ON offset USING COUNT(*)
+----
+1
+
+# The outer ORDER BY and LIMIT apply to the summary rows.
+query TTTTIRRRRRIR
+WITH t AS NOT MATERIALIZED (SELECT 1 AS a,2 AS b)
+SUMMARIZE t ORDER BY column_name DESC LIMIT 1
+----
+b Int64 2 2 1 2 NULL 2 2 2 1 0
+
+# Quoted apostrophes survive pivot domain discovery.
+query I
+WITH t AS (SELECT 'O''Reilly' AS k) SELECT * FROM t PIVOT (COUNT(*) FOR k IN (ANY))
+----
+1
+
+# ORDER BY and LIMIT apply after unpivoting the CTE.
+query TI
+WITH t AS (SELECT 1 AS a,2 AS b) UNPIVOT t ON a,b INTO NAME k VALUE v ORDER BY v DESC LIMIT 1
+----
+b 2
+
+# Sampling endpoint returns the exact population size.
+query I
+SELECT COUNT(*) FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE BERNOULLI(0 PERCENT) REPEATABLE(42)
+----
+0
+
+# Sampling endpoint returns the exact population size.
+query I
+SELECT COUNT(*) FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE BERNOULLI(100 PERCENT) REPEATABLE(42)
+----
+200
+
+statement ok
+CREATE TABLE sample_bernoulli_45 AS SELECT id FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE BERNOULLI(45 PERCENT) REPEATABLE(42)
+
+statement ok
+CREATE TABLE sample_bernoulli_45_repeat AS SELECT id FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE BERNOULLI(45 PERCENT) REPEATABLE(42)
+
+# A repeated seed preserves membership as well as sample size.
+query II
+SELECT (SELECT COUNT(*) BETWEEN 1 AND 199 FROM sample_bernoulli_45),
+  (SELECT COUNT(*) FROM sample_bernoulli_45 a FULL JOIN sample_bernoulli_45_repeat b ON a.id=b.id
+   WHERE a.id IS NULL OR b.id IS NULL)
+----
+true 0
+
+statement ok
+CREATE TABLE sample_bernoulli_11 AS SELECT id FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE BERNOULLI(11 ROWS) REPEATABLE(42)
+
+statement ok
+CREATE TABLE sample_bernoulli_11_repeat AS SELECT id FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE BERNOULLI(11 ROWS) REPEATABLE(42)
+
+# A repeated seed preserves membership as well as sample size.
+query II
+SELECT (SELECT COUNT(*) = 11 FROM sample_bernoulli_11),
+  (SELECT COUNT(*) FROM sample_bernoulli_11 a FULL JOIN sample_bernoulli_11_repeat b ON a.id=b.id
+   WHERE a.id IS NULL OR b.id IS NULL)
+----
+true 0
+
+statement error InvalidSql Sample percentage must be between 0 and 100
+SELECT * FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE BERNOULLI(101 PERCENT)
+
+# Sampling endpoint returns the exact population size.
+query I
+SELECT COUNT(*) FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE SYSTEM(0 PERCENT) REPEATABLE(42)
+----
+0
+
+# Sampling endpoint returns the exact population size.
+query I
+SELECT COUNT(*) FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE SYSTEM(100 PERCENT) REPEATABLE(42)
+----
+200
+
+statement ok
+CREATE TABLE sample_system_45 AS SELECT id FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE SYSTEM(45 PERCENT) REPEATABLE(42)
+
+statement ok
+CREATE TABLE sample_system_45_repeat AS SELECT id FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE SYSTEM(45 PERCENT) REPEATABLE(42)
+
+# A repeated seed preserves membership as well as sample size.
+query II
+SELECT (SELECT COUNT(*) BETWEEN 1 AND 199 FROM sample_system_45),
+  (SELECT COUNT(*) FROM sample_system_45 a FULL JOIN sample_system_45_repeat b ON a.id=b.id
+   WHERE a.id IS NULL OR b.id IS NULL)
+----
+true 0
+
+statement ok
+CREATE TABLE sample_system_11 AS SELECT id FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE SYSTEM(11 ROWS) REPEATABLE(42)
+
+statement ok
+CREATE TABLE sample_system_11_repeat AS SELECT id FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE SYSTEM(11 ROWS) REPEATABLE(42)
+
+# A repeated seed preserves membership as well as sample size.
+query II
+SELECT (SELECT COUNT(*) = 11 FROM sample_system_11),
+  (SELECT COUNT(*) FROM sample_system_11 a FULL JOIN sample_system_11_repeat b ON a.id=b.id
+   WHERE a.id IS NULL OR b.id IS NULL)
+----
+true 0
+
+statement error InvalidSql Sample percentage must be between 0 and 100
+SELECT * FROM (SELECT range AS id FROM range(200) ORDER BY range) t TABLESAMPLE SYSTEM(101 PERCENT)

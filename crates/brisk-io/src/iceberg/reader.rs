@@ -1,0 +1,1980 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+mod deletes;
+mod evolution;
+mod morsel;
+mod partition;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::RwLock;
+
+use brisk_ir::DataType;
+use brisk_ir::Expr;
+use brisk_ir::Schema;
+use brisk_vector::RowVector;
+use deletes::bind_equality_deletes;
+use deletes::LazyDeleteCache;
+use deletes::ResolvedDeletes;
+use evolution::adapted_rg_compressed_bytes;
+use evolution::adapted_rg_stats;
+use evolution::build_file_column_mapping;
+use morsel::collect_expr_col_indices;
+use morsel::stream_adapted_iceberg_morsel;
+pub use morsel::IcebergAdaptedMorsel;
+use parquet::file::metadata::ParquetMetaData;
+use parquet::file::reader::FileReader;
+use parquet::file::reader::Length;
+use parquet::file::reader::RowGroupReader;
+use parquet::file::reader::SerializedFileReader;
+use partition::PartitionPruner;
+use partition::Transform;
+
+use crate::error::IoError;
+use crate::iceberg::manifest::decode_iceberg_bound;
+use crate::iceberg::manifest::read_manifest_list_at;
+use crate::iceberg::manifest::read_snapshot_manifest_at;
+use crate::iceberg::manifest::DataFileEntry;
+use crate::iceberg::manifest::ManifestListEntry;
+use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
+use crate::iceberg::manifest::ROW_ID;
+use crate::iceberg::metadata::iceberg_schema_to_ir;
+use crate::iceberg::metadata::local_iceberg_path;
+use crate::iceberg::metadata::resolve_iceberg_location;
+use crate::iceberg::metadata::resolve_iceberg_path_with_location;
+use crate::iceberg::metadata::IcebergField;
+use crate::iceberg::metadata::IcebergSchema;
+use crate::iceberg::metadata::IcebergSnapshot;
+use crate::iceberg::metadata::IcebergTableMetadata;
+use crate::iceberg::metadata::PartitionSpec;
+use crate::object_store::load_parquet_metadata_from_store;
+use crate::object_store::ObjectStore;
+use crate::object_store::ObjectStoreChunkReader;
+use crate::parquet_reader::extract_rg_stats_with_metadata;
+use crate::parquet_reader::page_index::IndexFile;
+use crate::parquet_reader::page_index::PageIndexCache;
+use crate::parquet_reader::page_index::PageScanPlan;
+use crate::parquet_reader::parquet_supports_exact_filter;
+use crate::parquet_reader::parquet_supports_exact_runtime_filter;
+use crate::parquet_reader::rg_compressed_bytes;
+use crate::pread::PreadFile;
+use crate::prefetch::MorselPrefetchHub;
+use crate::prefetch::ObjectStoreScanMode;
+use crate::prefetch::ObjectStoreScanOptions;
+use crate::prefetch::RgPrefetchPlan;
+use crate::runtime_filter::RuntimeFilter;
+use crate::runtime_filter::RuntimeFilterKind;
+use crate::stats::can_prune_with_filters;
+use crate::stats::ColumnStats;
+use crate::table_source::IoMorsel;
+use crate::table_source::ObjectStoreMorselContext;
+use crate::table_source::ParquetMorsel;
+use crate::table_source::ScanPlanStats;
+use crate::table_source::TableSource;
+
+struct SurvivingDataEntry<'a> {
+    file_key: String,
+    tracked: &'a TrackedFile,
+    lineage: (Option<i64>, i64),
+}
+
+struct PrunedManifestScan<'a> {
+    surviving: Vec<SurvivingDataEntry<'a>>,
+    legacy_pos_deletes: Vec<TrackedFile>,
+    legacy_eq_deletes: Vec<TrackedFile>,
+}
+
+struct IcebergOpenContext {
+    name: String,
+    table_dir: PathBuf,
+    metadata: IcebergTableMetadata,
+    snapshot_id: Option<i64>,
+    allowed_keys: Option<HashSet<String>>,
+    for_compaction: bool,
+    store: Option<Arc<dyn ObjectStore>>,
+    storage_credentials: crate::credentials::StorageCredentials,
+}
+
+#[derive(Clone)]
+pub(crate) enum IcebergParquetReader {
+    Local(Arc<SerializedFileReader<PreadFile>>),
+    Store(Arc<SerializedFileReader<ObjectStoreChunkReader>>),
+}
+
+impl IcebergParquetReader {
+    pub(super) fn get_row_group(
+        &self,
+        rg_idx: usize,
+    ) -> exn::Result<Box<dyn RowGroupReader + '_>, IoError> {
+        match self {
+            Self::Local(r) => r.get_row_group(rg_idx),
+            Self::Store(r) => r.get_row_group(rg_idx),
+        }
+        .map_err(|error| crate::object_store::parquet_error_to_io(error).into())
+    }
+}
+
+struct ParsedManifest {
+    data: Vec<(TrackedFile, (Option<i64>, i64))>,
+    pos_deletes: Vec<TrackedFile>,
+    eq_deletes: Vec<TrackedFile>,
+}
+
+struct CachedIcebergFooter {
+    indexes: PageIndexCache,
+    file_len: u64,
+    metadata: Arc<ParquetMetaData>,
+    local: Option<(PreadFile, Arc<SerializedFileReader<PreadFile>>)>,
+}
+
+pub struct IcebergTableSource {
+    metadata_location: Option<String>,
+    properties: HashMap<String, String>,
+    storage_credentials: crate::credentials::StorageCredentials,
+    store: Option<Arc<dyn ObjectStore>>,
+    object_store_opts: ObjectStoreScanOptions,
+    name: String,
+    table_dir: PathBuf,
+    table_location: String,
+    format_version: i32,
+    current_snapshot_id: Option<i64>,
+    snapshots: Vec<IcebergSnapshot>,
+    active_snapshot_summary: HashMap<String, String>,
+    next_row_id: Option<i64>,
+    schema: Schema,
+    ice_fields: Vec<IcebergField>,
+    all_schemas: Vec<IcebergSchema>,
+    id_to_col_idx: HashMap<i32, usize>,
+    name_mapping: Arc<HashMap<String, i32>>,
+    default_spec_id: i32,
+    partition_specs: HashMap<i32, PartitionSpec>,
+    manifest_list: Vec<ManifestListEntry>,
+    data_manifest_indices: Vec<usize>,
+    delete_manifest_indices: Vec<usize>,
+    allowed_keys: Option<HashSet<String>>,
+    manifest_cache: RwLock<HashMap<usize, Arc<ParsedManifest>>>,
+    delete_cache: RwLock<LazyDeleteCache>,
+    footer_cache: RwLock<HashMap<String, Arc<CachedIcebergFooter>>>,
+    all_data_files: RwLock<Option<Vec<DataFileEntry>>>,
+    manifests_loaded: AtomicUsize,
+    delete_files_loaded: AtomicUsize,
+    footer_reads: AtomicUsize,
+    pre_pruned_files: usize,
+}
+
+impl IcebergTableSource {
+    pub fn write_options(&self) -> exn::Result<brisk_ir::SinkOptions, IoError> {
+        super::metadata::read_write_options(&self.properties)
+    }
+
+    pub fn with_storage_credentials(
+        mut self,
+        grants: crate::credentials::StorageCredentials,
+    ) -> Self {
+        self.storage_credentials = grants;
+        self
+    }
+
+    pub fn storage_credentials(&self) -> Option<&crate::credentials::StorageCredentials> {
+        (!self.storage_credentials.is_empty()).then_some(&self.storage_credentials)
+    }
+
+    pub(crate) fn from_stage_scan(
+        name: &str,
+        schema: Schema,
+        scan: crate::stage_scan::IcebergStageScan,
+        credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let check_file = |raw: &str| {
+            let location = resolve_iceberg_location(
+                Path::new(&scan.table_dir),
+                Some(&scan.table_location),
+                raw,
+            );
+            credentials.location_policy().check_read_path(&location)
+        };
+        credentials
+            .location_policy()
+            .check_read_path(&scan.table_location)?;
+        let mut id_to_col_idx = HashMap::with_capacity(scan.ice_fields.len());
+        for (idx, f) in scan.ice_fields.iter().enumerate() {
+            id_to_col_idx.insert(f.id, idx);
+        }
+        let name_mapping: HashMap<String, i32> = scan.name_mapping.into_iter().collect();
+        let partition_specs: HashMap<i32, PartitionSpec> =
+            scan.partition_specs.into_iter().collect();
+
+        let mut data = Vec::with_capacity(scan.surviving_data.len());
+        let mut total_records = 0i64;
+        let mut total_bytes = 0i64;
+        let mut first_remote: Option<String> =
+            crate::is_remote_uri(&scan.table_location).then(|| scan.table_location.clone());
+        for entry in scan.surviving_data {
+            let tracked = entry.tracked.into_tracked()?;
+            check_file(&tracked.file.file_path)?;
+            if first_remote.is_none() && crate::is_remote_uri(&tracked.file.file_path) {
+                first_remote = Some(tracked.file.file_path.clone());
+            }
+            total_records = total_records.saturating_add(tracked.file.record_count.max(0));
+            total_bytes = total_bytes.saturating_add(tracked.file.file_size_in_bytes.max(0));
+            data.push((tracked, (entry.first_row_id, entry.sequence_number)));
+        }
+        let mut pos_deletes = Vec::with_capacity(scan.applicable_pos_deletes.len());
+        for d in scan.applicable_pos_deletes {
+            let tracked = d.into_tracked()?;
+            check_file(&tracked.file.file_path)?;
+            if first_remote.is_none() && crate::is_remote_uri(&tracked.file.file_path) {
+                first_remote = Some(tracked.file.file_path.clone());
+            }
+            pos_deletes.push(tracked);
+        }
+        let mut eq_deletes = Vec::with_capacity(scan.applicable_eq_deletes.len());
+        for d in scan.applicable_eq_deletes {
+            let tracked = d.into_tracked()?;
+            check_file(&tracked.file.file_path)?;
+            if first_remote.is_none() && crate::is_remote_uri(&tracked.file.file_path) {
+                first_remote = Some(tracked.file.file_path.clone());
+            }
+            eq_deletes.push(tracked);
+        }
+
+        let store: Option<Arc<dyn ObjectStore>> = if data.is_empty() {
+            None
+        } else if let Some(remote) = first_remote {
+            Some(crate::open_store_for_location(
+                &remote,
+                credentials.clone(),
+            )?)
+        } else {
+            crate::caching::process_cache().map(|c| c as Arc<dyn ObjectStore>)
+        };
+
+        let mut active_snapshot_summary = HashMap::new();
+        active_snapshot_summary.insert("total-records".to_string(), total_records.to_string());
+        active_snapshot_summary.insert("total-files-size".to_string(), total_bytes.to_string());
+        let has_deletes = !pos_deletes.is_empty() || !eq_deletes.is_empty();
+        active_snapshot_summary.insert(
+            "total-delete-files".to_string(),
+            (pos_deletes.len() + eq_deletes.len()).to_string(),
+        );
+
+        let mut manifest_list = Vec::new();
+        let mut data_manifest_indices = Vec::new();
+        let mut delete_manifest_indices = Vec::new();
+        let mut manifest_cache: HashMap<usize, Arc<ParsedManifest>> = HashMap::new();
+        if !data.is_empty() {
+            let idx = manifest_list.len();
+            manifest_list.push(ManifestListEntry {
+                manifest_path: "<stage-data>".to_string(),
+                manifest_length: 0,
+                partition_spec_id: scan.default_spec_id,
+                content: 0,
+                sequence_number: 0,
+                min_sequence_number: 0,
+                added_snapshot_id: scan.current_snapshot_id.unwrap_or(0),
+                added_files_count: data.len() as i32,
+                existing_files_count: 0,
+                deleted_files_count: 0,
+                added_rows_count: total_records,
+                existing_rows_count: 0,
+                deleted_rows_count: 0,
+                partitions: None,
+                first_row_id: None,
+            });
+            data_manifest_indices.push(idx);
+            manifest_cache.insert(
+                idx,
+                Arc::new(ParsedManifest {
+                    data,
+                    pos_deletes: Vec::new(),
+                    eq_deletes: Vec::new(),
+                }),
+            );
+            if has_deletes {
+                let del_idx = manifest_list.len();
+                manifest_list.push(ManifestListEntry {
+                    manifest_path: "<stage-deletes>".to_string(),
+                    manifest_length: 0,
+                    partition_spec_id: scan.default_spec_id,
+                    content: 1,
+                    sequence_number: 0,
+                    min_sequence_number: 0,
+                    added_snapshot_id: scan.current_snapshot_id.unwrap_or(0),
+                    added_files_count: (pos_deletes.len() + eq_deletes.len()) as i32,
+                    existing_files_count: 0,
+                    deleted_files_count: 0,
+                    added_rows_count: 0,
+                    existing_rows_count: 0,
+                    deleted_rows_count: 0,
+                    partitions: None,
+                    first_row_id: None,
+                });
+                delete_manifest_indices.push(del_idx);
+                manifest_cache.insert(
+                    del_idx,
+                    Arc::new(ParsedManifest {
+                        data: Vec::new(),
+                        pos_deletes,
+                        eq_deletes,
+                    }),
+                );
+            }
+        }
+
+        Ok(Self {
+            metadata_location: None,
+            properties: HashMap::new(),
+            storage_credentials: credentials,
+            store,
+            object_store_opts: ObjectStoreScanOptions::default(),
+            name: name.to_owned(),
+            table_dir: PathBuf::from(scan.table_dir),
+            table_location: scan.table_location,
+            format_version: scan.format_version,
+            current_snapshot_id: scan.current_snapshot_id,
+            snapshots: Vec::new(),
+            active_snapshot_summary,
+            next_row_id: scan.next_row_id,
+            schema,
+            ice_fields: scan.ice_fields,
+            all_schemas: scan.all_schemas,
+            id_to_col_idx,
+            name_mapping: Arc::new(name_mapping),
+            default_spec_id: scan.default_spec_id,
+            partition_specs,
+            manifest_list,
+            data_manifest_indices,
+            delete_manifest_indices,
+            allowed_keys: None,
+            manifest_cache: RwLock::new(manifest_cache),
+            delete_cache: RwLock::new(LazyDeleteCache::default()),
+            footer_cache: RwLock::new(HashMap::new()),
+            all_data_files: RwLock::new(None),
+            manifests_loaded: AtomicUsize::new(0),
+            delete_files_loaded: AtomicUsize::new(0),
+            footer_reads: AtomicUsize::new(0),
+            pre_pruned_files: scan.pre_pruned_files,
+        })
+    }
+
+    fn open_local_metadata(
+        name: String,
+        table_dir: PathBuf,
+        metadata: IcebergTableMetadata,
+        snapshot_id: Option<i64>,
+    ) -> exn::Result<Self, IoError> {
+        let store = crate::caching::process_cache().map(|c| c as Arc<dyn ObjectStore>);
+        Self::from_metadata_filtered(IcebergOpenContext {
+            name,
+            table_dir,
+            metadata,
+            snapshot_id,
+            allowed_keys: None,
+            for_compaction: false,
+            store,
+            storage_credentials: Default::default(),
+        })
+    }
+
+    /// Opens an Apache Iceberg table from either a local table directory (containing `metadata/`)
+    /// or a direct local path to a `*.metadata.json` file.
+    pub fn open(
+        name: impl Into<String>,
+        table_dir: impl AsRef<Path>,
+        snapshot_id: Option<i64>,
+    ) -> exn::Result<Self, IoError> {
+        let p = table_dir.as_ref();
+        let p = brisk_ir::GlobalContext::current()
+            .absolute_path(p)
+            .map_err(|e| crate::local_access_error(p, e))?;
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            return Self::open_metadata_file(name, p, snapshot_id);
+        }
+        let table_dir = p;
+        let (_, meta_path) =
+            super::metadata::find_latest_metadata_file_with_version(&table_dir.join("metadata"))?;
+        let metadata = IcebergTableMetadata::load_from_file(&meta_path)?;
+        let mut table = Self::open_local_metadata(name.into(), table_dir, metadata, snapshot_id)?;
+        table.metadata_location = Some(meta_path.to_string_lossy().into_owned());
+        Ok(table)
+    }
+
+    pub fn open_metadata_file(
+        name: impl Into<String>,
+        meta_path: impl AsRef<Path>,
+        snapshot_id: Option<i64>,
+    ) -> exn::Result<Self, IoError> {
+        let meta_path = meta_path.as_ref();
+        let meta_path = brisk_ir::GlobalContext::current()
+            .absolute_path(meta_path)
+            .map_err(|e| crate::local_access_error(meta_path, e))?;
+        let metadata = IcebergTableMetadata::load_from_file(&meta_path)?;
+        let table_dir = derive_local_table_dir(&meta_path, &metadata.location);
+        let mut table = Self::open_local_metadata(name.into(), table_dir, metadata, snapshot_id)?;
+        table.metadata_location = Some(meta_path.to_string_lossy().into_owned());
+        Ok(table)
+    }
+
+    /// Opens an Apache Iceberg table from either a remote object-storage URI (`s3://`, `gs://`,
+    /// `az://`, `http(s)://`) — pointing to either a table directory or a specific
+    /// `*.metadata.json` object — or a local path / `file://` URI, wiring remote tables through
+    /// `OpenDalObjectStore` composed under the process-wide `cache2` `CachingObjectStore` when
+    /// active.
+    pub fn open_location(
+        name: impl Into<String>,
+        location: &str,
+        snapshot_id: Option<i64>,
+        credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let policy = credentials.location_policy();
+        if crate::is_remote_uri(location) || crate::is_stdin_location(location) {
+            policy.check_read_path(location)?;
+        }
+        if crate::is_remote_uri(location) {
+            let opendal = Arc::new(crate::OpenDalObjectStore::from_uri(
+                location,
+                credentials.clone(),
+            )?);
+            let metadata_location = if location.trim_end_matches('/').ends_with(".json") {
+                location.to_owned()
+            } else {
+                let Some((_, meta_uri, _)) =
+                    crate::iceberg::metadata::find_latest_metadata_location_in_store(
+                        &opendal, location,
+                    )?
+                else {
+                    return Err(exn::Exn::new(IoError::table_not_found(format!(
+                        "No Iceberg *.metadata.json found under '{}'",
+                        crate::redact_uri(location)
+                    ))));
+                };
+                meta_uri
+            };
+            let store = crate::caching::wrap_with_process_cache(opendal as Arc<dyn ObjectStore>);
+            return Self::open_with_store(
+                name,
+                &metadata_location,
+                snapshot_id,
+                store,
+                credentials,
+            );
+        }
+        let local_path = crate::absolute_local_path(location)?;
+        policy.local.check_path(&local_path)?;
+        if policy.local == crate::LocalPathPolicy::Unrestricted {
+            return Ok(
+                Self::open(name, &local_path, snapshot_id)?.with_storage_credentials(credentials)
+            );
+        }
+        let metadata_path = if local_path.is_file() {
+            local_path
+        } else {
+            crate::iceberg::metadata::discover_local_metadata_checked(
+                &local_path.join("metadata"),
+                &policy.local,
+            )?
+            .map(|(_, path)| path)
+            .ok_or_else(|| {
+                IoError::table_not_found("No Iceberg metadata at the requested location")
+            })?
+        };
+        let store = crate::OpenDalObjectStore::with_credentials(credentials.clone());
+        Self::open_with_store(
+            name,
+            &metadata_path.to_string_lossy(),
+            snapshot_id,
+            Arc::new(store),
+            credentials,
+        )
+    }
+
+    pub(crate) fn open_location_for_compaction(
+        name: String,
+        location: &str,
+        snapshot_id: i64,
+        allowed_keys: &HashSet<String>,
+        credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        if !crate::is_remote_uri(location) {
+            let local_path = crate::absolute_local_path(location)?;
+            let allowed_paths: HashSet<PathBuf> = allowed_keys.iter().map(PathBuf::from).collect();
+            return Self::open_for_compaction(name, &local_path, snapshot_id, &allowed_paths);
+        }
+        let opendal = Arc::new(crate::OpenDalObjectStore::from_uri(
+            location,
+            credentials.clone(),
+        )?);
+        let Some((_, _, metadata)) =
+            crate::iceberg::metadata::find_latest_metadata_location_in_store(&opendal, location)?
+        else {
+            return Err(exn::Exn::new(IoError::table_not_found(format!(
+                "No Iceberg *.metadata.json found under '{}'",
+                crate::redact_uri(location)
+            ))));
+        };
+        let store = crate::caching::wrap_with_process_cache(opendal as Arc<dyn ObjectStore>);
+        Self::from_metadata_filtered(IcebergOpenContext {
+            name,
+            table_dir: PathBuf::new(),
+            metadata,
+            snapshot_id: Some(snapshot_id),
+            allowed_keys: Some(allowed_keys.clone()),
+            for_compaction: true,
+            store: Some(store),
+            storage_credentials: credentials,
+        })
+    }
+
+    /// Opens an Apache Iceberg table backed by an explicit [`ObjectStore`] (e.g.
+    /// `OpenDalObjectStore`, `CachingObjectStore`, or a test store).
+    pub fn open_with_store(
+        name: impl Into<String>,
+        metadata_location: &str,
+        snapshot_id: Option<i64>,
+        store: Arc<dyn ObjectStore>,
+        credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let metadata = IcebergTableMetadata::load_from_store(&store, metadata_location)?;
+        Self::open_loaded_metadata(
+            name,
+            metadata_location,
+            snapshot_id,
+            store,
+            credentials,
+            metadata,
+        )
+    }
+
+    pub(crate) fn open_loaded_metadata(
+        name: impl Into<String>,
+        metadata_location: &str,
+        snapshot_id: Option<i64>,
+        store: Arc<dyn ObjectStore>,
+        credentials: crate::credentials::StorageCredentials,
+        metadata: IcebergTableMetadata,
+    ) -> exn::Result<Self, IoError> {
+        let table_dir = if crate::is_remote_uri(metadata_location) {
+            PathBuf::new()
+        } else {
+            derive_local_table_dir(&local_iceberg_path(metadata_location), &metadata.location)
+        };
+        let mut table = Self::from_metadata_filtered(IcebergOpenContext {
+            name: name.into(),
+            table_dir,
+            metadata,
+            snapshot_id,
+            allowed_keys: None,
+            for_compaction: false,
+            store: Some(store),
+            storage_credentials: credentials,
+        })?;
+        table.metadata_location = Some(metadata_location.to_owned());
+        Ok(table)
+    }
+
+    pub(crate) fn open_for_compaction(
+        name: String,
+        table_dir: &Path,
+        snapshot_id: i64,
+        allowed_keys: &HashSet<PathBuf>,
+    ) -> exn::Result<Self, IoError> {
+        let metadata = IcebergTableMetadata::load_from_table_dir(table_dir)?;
+        let allowed: HashSet<String> = allowed_keys
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        Self::from_metadata_filtered(IcebergOpenContext {
+            name,
+            table_dir: table_dir.to_owned(),
+            metadata,
+            snapshot_id: Some(snapshot_id),
+            allowed_keys: Some(allowed),
+            for_compaction: true,
+            store: None,
+            storage_credentials: Default::default(),
+        })
+    }
+
+    fn from_metadata_filtered(ctx: IcebergOpenContext) -> exn::Result<Self, IoError> {
+        let IcebergOpenContext {
+            name,
+            table_dir,
+            metadata,
+            snapshot_id,
+            allowed_keys,
+            for_compaction,
+            store,
+            storage_credentials,
+        } = ctx;
+        let table_dir = if table_dir.as_os_str().is_empty() {
+            table_dir
+        } else {
+            brisk_ir::GlobalContext::current()
+                .absolute_path(&table_dir)
+                .map_err(|e| crate::local_access_error(&table_dir, e))?
+        };
+        let snapshot = metadata.resolve_snapshot(snapshot_id)?;
+        let historical_schema_id = snapshot_id
+            .filter(|_| !for_compaction)
+            .and_then(|_| snapshot.and_then(|s| s.schema_id));
+        let ice_schema = if let Some(id) = historical_schema_id {
+            metadata
+                .schemas
+                .iter()
+                .find(|schema| schema.schema_id == id)
+                .ok_or_else(|| {
+                    IoError::data_corruption(format!(
+                        "Iceberg snapshot references unknown schema {id}"
+                    ))
+                })?
+        } else {
+            metadata.current_schema()?
+        };
+        let (mut schema, id_to_col_idx) = iceberg_schema_to_ir(ice_schema)?;
+        let mut ice_fields = ice_schema.fields.clone();
+        if for_compaction && metadata.format_version >= 3 {
+            for (id, name) in [
+                (ROW_ID, "_row_id"),
+                (LAST_UPDATED_SEQUENCE, "_last_updated_sequence_number"),
+            ] {
+                if schema.index_of(name).is_some() || id_to_col_idx.contains_key(&id) {
+                    return Err(exn::Exn::new(IoError::cas_conflict(format!(
+                        "Reserved Iceberg lineage field conflicts with user schema: {name}"
+                    ))));
+                }
+                schema
+                    .fields
+                    .push(brisk_ir::Field::new(name, DataType::Int64, true));
+                ice_fields.push(IcebergField {
+                    id,
+                    name: name.into(),
+                    required: false,
+                    field_type: serde_json::json!("long"),
+                    initial_default: None,
+                    write_default: None,
+                });
+            }
+        }
+        let name_mapping = metadata.name_mapping()?;
+        let table_location = metadata.location.clone();
+        let default_spec_id = metadata.default_spec_id;
+        let partition_specs: HashMap<i32, PartitionSpec> = metadata
+            .partition_specs
+            .iter()
+            .cloned()
+            .map(|spec| (spec.spec_id, spec))
+            .collect();
+
+        let active_snapshot_summary = snapshot.map(|s| s.summary.clone()).unwrap_or_default();
+
+        // Read ONLY the manifest list during open() — individual manifest Avro files and
+        // delete files are loaded lazily after partition pruning in plan_morsels().
+        let manifest_list = if let Some(snapshot) = snapshot {
+            let ml_key = resolve_iceberg_location(
+                &table_dir,
+                Some(&table_location),
+                &snapshot.manifest_list,
+            );
+            read_manifest_list_at(store.as_ref(), &ml_key)?
+        } else {
+            Vec::new()
+        };
+
+        let mut data_manifest_indices = Vec::new();
+        let mut delete_manifest_indices = Vec::new();
+        for (idx, m) in manifest_list.iter().enumerate() {
+            if m.content == 1 {
+                delete_manifest_indices.push(idx);
+            } else {
+                data_manifest_indices.push(idx);
+            }
+        }
+
+        Ok(Self {
+            metadata_location: None,
+            properties: metadata.properties,
+            storage_credentials,
+            store,
+            object_store_opts: ObjectStoreScanOptions::default(),
+            name,
+            table_dir,
+            table_location,
+            format_version: metadata.format_version,
+            current_snapshot_id: metadata.current_snapshot_id,
+            snapshots: metadata.snapshots,
+            active_snapshot_summary,
+            next_row_id: metadata.next_row_id,
+            schema,
+            ice_fields,
+            all_schemas: metadata.schemas,
+            id_to_col_idx,
+            name_mapping: Arc::new(name_mapping),
+            default_spec_id,
+            partition_specs,
+            manifest_list,
+            data_manifest_indices,
+            delete_manifest_indices,
+            allowed_keys,
+            manifest_cache: RwLock::new(HashMap::new()),
+            delete_cache: RwLock::new(LazyDeleteCache::default()),
+            footer_cache: RwLock::new(HashMap::new()),
+            all_data_files: RwLock::new(None),
+            manifests_loaded: AtomicUsize::new(0),
+            delete_files_loaded: AtomicUsize::new(0),
+            footer_reads: AtomicUsize::new(0),
+            pre_pruned_files: 0,
+        })
+    }
+
+    /// Reopen a snapshot through the same metadata and storage grant that resolved this table.
+    pub fn at_snapshot(&self, name: &str, id: i64) -> exn::Result<Self, IoError> {
+        let location = self
+            .metadata_location
+            .as_deref()
+            .ok_or_else(|| IoError::invalid_sql("Snapshot metadata unavailable on this source"))?;
+        if let Some(store) = &self.store {
+            Self::open_with_store(
+                name,
+                location,
+                Some(id),
+                store.clone(),
+                self.storage_credentials.clone(),
+            )
+        } else {
+            Self::open_location(name, location, Some(id), self.storage_credentials.clone())
+        }
+    }
+
+    pub fn table_dir(&self) -> &Path {
+        &self.table_dir
+    }
+
+    pub fn table_location(&self) -> &str {
+        &self.table_location
+    }
+
+    pub fn object_store(&self) -> Option<&Arc<dyn ObjectStore>> {
+        self.store.as_ref()
+    }
+
+    pub fn format_version(&self) -> i32 {
+        self.format_version
+    }
+
+    pub fn current_snapshot_id(&self) -> Option<i64> {
+        self.current_snapshot_id
+    }
+
+    pub fn snapshots(&self) -> &[IcebergSnapshot] {
+        &self.snapshots
+    }
+
+    pub fn next_row_id(&self) -> Option<i64> {
+        self.next_row_id
+    }
+
+    #[cfg(test)]
+    pub(super) fn loaded_manifest_count(&self) -> usize {
+        self.manifests_loaded.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn loaded_delete_file_count(&self) -> usize {
+        self.delete_files_loaded.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_footer_count(&self) -> usize {
+        self.footer_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn parquet_footer_reads(&self) -> usize {
+        self.footer_reads.load(Ordering::Relaxed)
+    }
+
+    /// Returns all live data files in this snapshot, lazily loading all data manifests and
+    /// caching the result only when every manifest succeeds (avoiding permanent error poisoning on
+    /// transient object-storage failures).
+    pub fn try_data_files(&self) -> exn::Result<Vec<DataFileEntry>, IoError> {
+        {
+            let guard = self
+                .all_data_files
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(files) = guard.as_ref() {
+                return Ok(files.clone());
+            }
+        }
+        let mut out = Vec::new();
+        for &idx in &self.data_manifest_indices {
+            let parsed = self.load_manifest_cached(idx)?;
+            for (tf, _) in &parsed.data {
+                out.push(tf.file.clone());
+            }
+        }
+        let mut guard = self
+            .all_data_files
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let cached = guard.get_or_insert_with(|| out.clone());
+        Ok(cached.clone())
+    }
+
+    /// Best-effort convenience wrapper over [`Self::try_data_files`]. Does not poison the cache on
+    /// transient errors.
+    pub fn data_files(&self) -> Vec<DataFileEntry> {
+        self.try_data_files().unwrap_or_default()
+    }
+
+    pub fn delete_file_count(&self) -> usize {
+        self.try_delete_file_count().unwrap_or_default()
+    }
+
+    pub fn try_delete_file_count(&self) -> exn::Result<usize, IoError> {
+        if let Some(total) = self
+            .active_snapshot_summary
+            .get("total-delete-files")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            return Ok(total);
+        }
+        if !self.delete_manifest_indices.is_empty() {
+            return Ok(self
+                .delete_manifest_indices
+                .iter()
+                .map(|&idx| {
+                    let m = &self.manifest_list[idx];
+                    m.added_files_count.max(0) as usize + m.existing_files_count.max(0) as usize
+                })
+                .sum());
+        }
+        let mut count = 0usize;
+        for &idx in &self.data_manifest_indices {
+            let parsed = self.load_manifest_cached(idx)?;
+            count += parsed.pos_deletes.len() + parsed.eq_deletes.len();
+        }
+        Ok(count)
+    }
+
+    /// Returns the Iceberg field IDs corresponding to each column in `self.schema()`.
+    pub fn field_ids(&self) -> Vec<i32> {
+        self.ice_fields
+            .iter()
+            .take(self.schema.len())
+            .map(|f| f.id)
+            .collect()
+    }
+
+    /// Returns identity partition column names of the active partition spec (useful when
+    /// registering an external Iceberg table for subsequent `INSERT INTO`).
+    pub fn partition_columns(&self) -> Vec<String> {
+        let Some(spec) = self.partition_specs.get(&self.default_spec_id) else {
+            return Vec::new();
+        };
+        if spec
+            .fields
+            .iter()
+            .all(|f| f.transform.eq_ignore_ascii_case("identity"))
+        {
+            spec.fields.iter().map(|f| f.name.clone()).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Loads (or returns cached) Parquet metadata for `file_key` — avoiding repeat footer I/O
+    /// and Thrift parsing across queries.
+    pub fn load_cached_parquet_metadata(
+        &self,
+        raw_file_path: &str,
+    ) -> exn::Result<(u64, Arc<ParquetMetaData>), IoError> {
+        let resolved =
+            resolve_iceberg_location(&self.table_dir, Some(&self.table_location), raw_file_path);
+        let footer = self.load_footer_cached(&resolved)?;
+        Ok((footer.file_len, Arc::clone(&footer.metadata)))
+    }
+
+    fn load_manifest_cached(
+        &self,
+        manifest_idx: usize,
+    ) -> exn::Result<Arc<ParsedManifest>, IoError> {
+        {
+            let guard = self
+                .manifest_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(parsed) = guard.get(&manifest_idx) {
+                return Ok(Arc::clone(parsed));
+            }
+        }
+        let manifest = &self.manifest_list[manifest_idx];
+        let m_key = resolve_iceberg_location(
+            &self.table_dir,
+            Some(&self.table_location),
+            &manifest.manifest_path,
+        );
+        let entries = read_snapshot_manifest_at(self.store.as_ref(), &m_key, manifest)?;
+        let mut data = Vec::new();
+        let mut pos_deletes = Vec::new();
+        let mut eq_deletes = Vec::new();
+        for entry in entries {
+            if entry.status == 2 {
+                continue;
+            }
+            if !matches!(entry.status, 0 | 1) || entry.data_file.record_count < 0 {
+                return Err(exn::Exn::new(IoError::data_corruption(
+                    "Invalid Iceberg manifest entry status or row count",
+                )));
+            }
+            let tracked = TrackedFile {
+                file: entry.data_file,
+                spec_id: manifest.partition_spec_id,
+                sequence_number: entry.sequence_number.unwrap_or(manifest.sequence_number),
+                legacy_mixed_manifest: manifest.content == 0,
+            };
+            match tracked.file.content {
+                0 => {
+                    if let Some(ref allowed) = self.allowed_keys {
+                        let key = normalize_data_file_key(
+                            &self.table_dir,
+                            Some(&self.table_location),
+                            &tracked.file.file_path,
+                        );
+                        if !allowed.contains(&key) {
+                            continue;
+                        }
+                    }
+                    let lineage = (entry.first_row_id, tracked.sequence_number);
+                    data.push((tracked, lineage));
+                }
+                1 => pos_deletes.push(tracked),
+                2 => eq_deletes.push(tracked),
+                other => {
+                    return Err(exn::Exn::new(IoError::invalid_sql(format!(
+                        "Unsupported Iceberg data file content type {other}"
+                    ))));
+                }
+            }
+        }
+        self.manifests_loaded.fetch_add(1, Ordering::Relaxed);
+        let parsed = Arc::new(ParsedManifest {
+            data,
+            pos_deletes,
+            eq_deletes,
+        });
+        let mut guard = self
+            .manifest_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let cached = guard
+            .entry(manifest_idx)
+            .or_insert_with(|| Arc::clone(&parsed));
+        Ok(Arc::clone(cached))
+    }
+
+    fn load_footer_cached(
+        &self,
+        resolved_key: &str,
+    ) -> exn::Result<Arc<CachedIcebergFooter>, IoError> {
+        {
+            let guard = self.footer_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(footer) = guard.get(resolved_key) {
+                return Ok(Arc::clone(footer));
+            }
+        }
+        let footer = if let Some(ref store) = self.store {
+            let (file_len, metadata) = load_parquet_metadata_from_store(store, resolved_key)?;
+            Arc::new(CachedIcebergFooter {
+                indexes: PageIndexCache::default(),
+                file_len,
+                metadata,
+                local: None,
+            })
+        } else {
+            let path = Path::new(resolved_key);
+            let pread = PreadFile::open(path)?;
+            let file_len = pread.len();
+            let reader = Arc::new(SerializedFileReader::new(pread.clone()).map_err(|e| {
+                IoError::data_corruption(format!(
+                    "Failed to read Parquet footer of {resolved_key}: {e}",
+                ))
+            })?);
+            let metadata = Arc::new(reader.metadata().clone());
+            Arc::new(CachedIcebergFooter {
+                indexes: PageIndexCache::default(),
+                file_len,
+                metadata,
+                local: Some((pread, reader)),
+            })
+        };
+        self.footer_reads.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.footer_cache.write().unwrap_or_else(|e| e.into_inner());
+        let cached = guard
+            .entry(resolved_key.to_owned())
+            .or_insert_with(|| Arc::clone(&footer));
+        Ok(Arc::clone(cached))
+    }
+
+    pub(super) fn open_parquet_reader(
+        &self,
+        key: &str,
+    ) -> exn::Result<(Arc<ParquetMetaData>, IcebergParquetReader), IoError> {
+        if let Some(ref store) = self.store {
+            let file_len = crate::block_on_io(store.file_len(key))?;
+            let chunk_reader =
+                ObjectStoreChunkReader::new(Arc::clone(store), key.to_owned(), file_len);
+            let reader = Arc::new(
+                SerializedFileReader::new(chunk_reader)
+                    .map_err(crate::object_store::parquet_error_to_io)?,
+            );
+            let meta = Arc::new(reader.metadata().clone());
+            Ok((meta, IcebergParquetReader::Store(reader)))
+        } else {
+            let pread = PreadFile::open(Path::new(key))?;
+            let reader = Arc::new(SerializedFileReader::new(pread).map_err(|e| {
+                IoError::data_corruption(format!("Failed to read parquet {key}: {e}"))
+            })?);
+            let meta = Arc::new(reader.metadata().clone());
+            Ok((meta, IcebergParquetReader::Local(reader)))
+        }
+    }
+
+    pub(super) fn can_prune_manifest(
+        &self,
+        manifest: &ManifestListEntry,
+        zone_filters: &[Expr],
+    ) -> bool {
+        if zone_filters.is_empty() {
+            return false;
+        }
+        let (Some(summaries), Some(spec)) = (
+            manifest.partitions.as_ref(),
+            self.partition_specs.get(&manifest.partition_spec_id),
+        ) else {
+            return false;
+        };
+        if summaries.len() != spec.fields.len() || spec.fields.is_empty() {
+            return false;
+        }
+        let mut pruner = PartitionPruner::new(&self.schema);
+        for (field, summary) in spec.fields.iter().zip(summaries) {
+            if let (Some(&column), Some(transform)) = (
+                self.id_to_col_idx.get(&field.source_id),
+                Transform::parse(&field.transform),
+            ) {
+                pruner.add_summary(column, transform, summary);
+            }
+        }
+        pruner.can_prune(zone_filters)
+    }
+
+    fn prune_data_manifests(
+        &self,
+        zone_filters: &[Expr],
+        has_empty_rf: bool,
+        pruned_counter: &mut usize,
+        total_counter: &mut usize,
+    ) -> exn::Result<Vec<Arc<ParsedManifest>>, IoError> {
+        // Guard against legacy mixed `content == 0` manifests that may embed deletes with unset
+        // partition tuples (`contains_null` or missing partition summaries) when the snapshot may
+        // contain delete files.
+        let snapshot_may_have_deletes = self
+            .active_snapshot_summary
+            .get("total-delete-files")
+            .is_none_or(|s| s != "0");
+        let mut surviving_manifests = Vec::new();
+        for &m_idx in &self.data_manifest_indices {
+            let manifest = &self.manifest_list[m_idx];
+            let may_carry_legacy_deletes = snapshot_may_have_deletes
+                && manifest
+                    .partitions
+                    .as_ref()
+                    .is_none_or(|ps| ps.is_empty() || ps.iter().any(|p| p.contains_null));
+            if has_empty_rf
+                || (!may_carry_legacy_deletes && self.can_prune_manifest(manifest, zone_filters))
+            {
+                let est_files = (manifest.added_files_count.max(0)
+                    + manifest.existing_files_count.max(0))
+                    as usize;
+                let count = est_files.max(1);
+                *total_counter += count;
+                *pruned_counter += count;
+                continue;
+            }
+            surviving_manifests.push(self.load_manifest_cached(m_idx)?);
+        }
+        Ok(surviving_manifests)
+    }
+
+    fn collect_surviving_data_entries<'a>(
+        &self,
+        surviving_manifests: &'a [Arc<ParsedManifest>],
+        zone_filters: &[Expr],
+        has_empty_rf: bool,
+        pruned_counter: &mut usize,
+        total_counter: &mut usize,
+    ) -> exn::Result<PrunedManifestScan<'a>, IoError> {
+        let mut surviving = Vec::new();
+        let mut legacy_pos_deletes = Vec::new();
+        let mut legacy_eq_deletes = Vec::new();
+        let mut seen_data_keys = HashSet::new();
+
+        for parsed in surviving_manifests {
+            legacy_pos_deletes.extend(parsed.pos_deletes.iter().cloned());
+            legacy_eq_deletes.extend(parsed.eq_deletes.iter().cloned());
+            for (tracked, lineage) in &parsed.data {
+                *total_counter += 1;
+                let file_key = normalize_data_file_key(
+                    &self.table_dir,
+                    Some(&self.table_location),
+                    &tracked.file.file_path,
+                );
+                if !seen_data_keys.insert(file_key.clone()) {
+                    return Err(exn::Exn::new(IoError::internal(
+                        "Iceberg snapshot lists a data file more than once",
+                    )));
+                }
+                let part_spec = self.partition_specs.get(&tracked.spec_id);
+                let file_stats = self.build_data_file_stats(&tracked.file);
+                if has_empty_rf
+                    || can_prune_with_filters(zone_filters, &self.schema, &file_stats)
+                    || part_spec.is_some_and(|spec| {
+                        self.can_prune_data_partition(&tracked.file, spec, zone_filters)
+                    })
+                {
+                    *pruned_counter += 1;
+                    continue;
+                }
+                surviving.push(SurvivingDataEntry {
+                    file_key,
+                    tracked,
+                    lineage: *lineage,
+                });
+            }
+        }
+
+        Ok(PrunedManifestScan {
+            surviving,
+            legacy_pos_deletes,
+            legacy_eq_deletes,
+        })
+    }
+
+    fn can_prune_data_partition(
+        &self,
+        file: &DataFileEntry,
+        spec: &PartitionSpec,
+        filters: &[Expr],
+    ) -> bool {
+        if filters.is_empty() || spec.fields.is_empty() {
+            return false;
+        }
+        let mut pruner = PartitionPruner::new(&self.schema);
+        for field in &spec.fields {
+            if let (Some(&column), Some(transform), Some(value)) = (
+                self.id_to_col_idx.get(&field.source_id),
+                Transform::parse(&field.transform),
+                file.partition.get(&field.name),
+            ) {
+                pruner.add_file(column, transform, value.as_ref());
+            }
+        }
+        pruner.can_prune(filters)
+    }
+
+    fn build_data_file_stats(&self, df: &DataFileEntry) -> Vec<Option<ColumnStats>> {
+        let mut out = vec![None; self.schema.len()];
+
+        for (&field_id, &col_idx) in &self.id_to_col_idx {
+            let dt = &self.schema.field(col_idx).data_type;
+            let min = df
+                .lower_bounds
+                .get(&field_id)
+                .and_then(|b| decode_iceberg_bound(b, dt));
+            let max = df
+                .upper_bounds
+                .get(&field_id)
+                .and_then(|b| decode_iceberg_bound(b, dt));
+            let null_count = df
+                .null_value_counts
+                .get(&field_id)
+                .map(|&c| c.max(0) as u64);
+            if min.is_some() || max.is_some() || null_count.is_some() {
+                out[col_idx] = Some(ColumnStats {
+                    min,
+                    max,
+                    null_count,
+                });
+            }
+        }
+
+        out
+    }
+}
+
+impl TableSource for IcebergTableSource {
+    fn arm_morsels(&self, morsels: &[IoMorsel]) {
+        if self.store.is_some() {
+            crate::parquet_reader::arm_parquet_prefetch(morsels);
+        }
+    }
+
+    fn prefers_cache_affinity(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn supports_distributed_scan(&self) -> bool {
+        true
+    }
+
+    fn storage_credentials_wire(&self) -> Vec<crate::table_source::WireGrantEntry> {
+        self.storage_credentials.to_wire_entries()
+    }
+
+    fn encode_stage_source(&self, filters: &[Expr]) -> exn::Result<Option<Vec<u8>>, IoError> {
+        use crate::stage_scan::encode_io_stage_scan;
+        use crate::stage_scan::IcebergStageDataEntry;
+        use crate::stage_scan::IcebergStageScan;
+        use crate::stage_scan::IoStageScanPayload;
+        use crate::stage_scan::WireTrackedFile;
+
+        let mut pre_pruned_files = self.pre_pruned_files;
+        let mut _ignored_total = self.pre_pruned_files;
+        let surviving_manifests =
+            self.prune_data_manifests(filters, false, &mut pre_pruned_files, &mut _ignored_total)?;
+        let PrunedManifestScan {
+            surviving: surviving_data,
+            legacy_pos_deletes,
+            legacy_eq_deletes,
+        } = self.collect_surviving_data_entries(
+            &surviving_manifests,
+            filters,
+            false,
+            &mut pre_pruned_files,
+            &mut _ignored_total,
+        )?;
+
+        let mut applicable_pos_deletes: Vec<WireTrackedFile> = Vec::new();
+        let mut applicable_eq_deletes: Vec<WireTrackedFile> = Vec::new();
+
+        if !surviving_data.is_empty() {
+            let (candidate_pos, candidate_eq) =
+                self.collect_candidate_deletes(&legacy_pos_deletes, &legacy_eq_deletes, filters)?;
+
+            let live_by_key: HashMap<&str, &TrackedFile> = surviving_data
+                .iter()
+                .map(|entry| (entry.file_key.as_str(), entry.tracked))
+                .collect();
+
+            for delete in &candidate_pos {
+                let applies = if let Some(target) = delete.file.referenced_data_file.as_deref() {
+                    let target_key = normalize_data_file_key(
+                        &self.table_dir,
+                        Some(&self.table_location),
+                        target,
+                    );
+                    live_by_key
+                        .get(target_key.as_str())
+                        .is_some_and(|data| pos_delete_applies(delete, data))
+                } else {
+                    surviving_data
+                        .iter()
+                        .any(|entry| pos_delete_applies(delete, entry.tracked))
+                };
+                if applies {
+                    applicable_pos_deletes.push(WireTrackedFile::from(delete));
+                }
+            }
+
+            for delete in &candidate_eq {
+                if surviving_data
+                    .iter()
+                    .any(|entry| eq_delete_applies(delete, entry.tracked, &self.partition_specs))
+                {
+                    applicable_eq_deletes.push(WireTrackedFile::from(delete));
+                }
+            }
+        }
+
+        let mut name_mapping: Vec<(String, i32)> = self
+            .name_mapping
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        name_mapping.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut partition_specs: Vec<(i32, PartitionSpec)> = self
+            .partition_specs
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        partition_specs.sort_by_key(|(k, _)| *k);
+
+        let wire_data = surviving_data
+            .iter()
+            .map(|entry| IcebergStageDataEntry {
+                tracked: WireTrackedFile::from(entry.tracked),
+                first_row_id: entry.lineage.0,
+                sequence_number: entry.lineage.1,
+            })
+            .collect();
+
+        let scan = IcebergStageScan {
+            table_dir: self.table_dir.to_string_lossy().into_owned(),
+            table_location: self.table_location.clone(),
+            format_version: self.format_version,
+            current_snapshot_id: self.current_snapshot_id,
+            next_row_id: self.next_row_id,
+            ice_fields: self.ice_fields.clone(),
+            all_schemas: self.all_schemas.clone(),
+            name_mapping,
+            default_spec_id: self.default_spec_id,
+            partition_specs,
+            surviving_data: wire_data,
+            applicable_pos_deletes,
+            applicable_eq_deletes,
+            pre_pruned_files,
+        };
+        let encoded = encode_io_stage_scan(
+            &IoStageScanPayload::Iceberg(scan),
+            &[],
+            self.storage_credentials.location_policy().http,
+        )?;
+        Ok(Some(encoded))
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        if let Some(sz) = self
+            .active_snapshot_summary
+            .get("total-files-size")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            return Some(sz);
+        }
+        if self.data_manifest_indices.is_empty() {
+            return Some(0);
+        }
+        let guard = self
+            .all_data_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|files| {
+            files
+                .iter()
+                .map(|f| f.file_size_in_bytes.max(0) as u64)
+                .fold(0, u64::saturating_add)
+        })
+    }
+
+    fn column_stats(&self, name: &str) -> Option<brisk_ir::ColumnStatistics> {
+        let index = self.schema.index_of(name)?;
+        let field = self.ice_fields.get(index)?;
+        let ty = &self.schema.field(index).data_type;
+        // Manifest bounds use the file's stored type. Only use single-schema snapshots
+        // here, so promoted or defaulted columns cannot inherit the wrong range.
+        if self.all_schemas.len() != 1 || self.allowed_keys.is_some() {
+            return None;
+        }
+        let files = self
+            .all_data_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::stats::planning_stats(files.as_ref()?.iter().map(|file| {
+            Some((
+                u64::try_from(file.record_count).ok()?,
+                ColumnStats {
+                    min: file
+                        .lower_bounds
+                        .get(&field.id)
+                        .and_then(|v| decode_iceberg_bound(v, ty)),
+                    max: file
+                        .upper_bounds
+                        .get(&field.id)
+                        .and_then(|v| decode_iceberg_bound(v, ty)),
+                    null_count: file
+                        .null_value_counts
+                        .get(&field.id)
+                        .and_then(|n| u64::try_from(*n).ok()),
+                },
+            ))
+        }))
+    }
+
+    fn estimated_row_count(&self) -> Option<u64> {
+        if let Some(rc) = self
+            .active_snapshot_summary
+            .get("total-records")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            return Some(rc);
+        }
+        let from_list: u64 = self
+            .data_manifest_indices
+            .iter()
+            .map(|&idx| {
+                let m = &self.manifest_list[idx];
+                (m.added_rows_count.max(0) + m.existing_rows_count.max(0)) as u64
+            })
+            .fold(0, u64::saturating_add);
+        if from_list > 0 || self.data_manifest_indices.is_empty() {
+            return Some(from_list);
+        }
+        let guard = self
+            .all_data_files
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|files| {
+            files
+                .iter()
+                .map(|f| f.record_count.max(0) as u64)
+                .fold(0, u64::saturating_add)
+        })
+    }
+
+    fn supports_exact_filter(&self, expr: &Expr) -> bool {
+        parquet_supports_exact_filter(&self.schema, expr)
+    }
+
+    fn supports_exact_runtime_filter(&self, rf: &RuntimeFilter) -> bool {
+        parquet_supports_exact_runtime_filter(&self.schema, rf)
+    }
+
+    fn supports_unprojected_filters(&self) -> bool {
+        true
+    }
+
+    fn plan_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        morsel_size: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.plan_morsels_with_runtime_filters(projection, filters, &[], morsel_size)
+    }
+
+    fn plan_morsels_with_runtime_filters(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let m_size = morsel_size.max(1);
+        let proj_opt = projection.map(|p| p.to_vec());
+        let proj_indices: Vec<usize> = match projection {
+            Some(p) => p.to_vec(),
+            None => (0..self.schema.len()).collect(),
+        };
+        enum PendingIcebergMorsel {
+            Parquet(ParquetMorsel, Option<Arc<PageScanPlan>>),
+            Adapted(Box<IcebergAdaptedMorsel>),
+        }
+        let mut raw_morsels: Vec<PendingIcebergMorsel> = Vec::new();
+        let mut stats = ScanPlanStats {
+            total_files: self.pre_pruned_files,
+            pruned_files: self.pre_pruned_files,
+            ..Default::default()
+        };
+
+        let has_empty_rf = runtime_filters
+            .iter()
+            .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty));
+        let mut zone_filters = filters.to_vec();
+        for rf in runtime_filters {
+            zone_filters.push(rf.to_zone_map_expr_for_schema(&self.schema));
+        }
+        let rf_arc = Arc::new(runtime_filters.to_vec());
+        let sf_arc = Arc::new(filters.to_vec());
+
+        // Phase 1 & 2: Manifest-list & data-file pruning.
+        let surviving_manifests = self.prune_data_manifests(
+            &zone_filters,
+            has_empty_rf,
+            &mut stats.pruned_files,
+            &mut stats.total_files,
+        )?;
+        let PrunedManifestScan {
+            surviving: surviving_entries,
+            legacy_pos_deletes,
+            legacy_eq_deletes,
+        } = self.collect_surviving_data_entries(
+            &surviving_manifests,
+            &zone_filters,
+            has_empty_rf,
+            &mut stats.pruned_files,
+            &mut stats.total_files,
+        )?;
+
+        if surviving_entries.is_empty() {
+            return Ok((Vec::new(), stats));
+        }
+
+        // Phase 3: Lazily load ONLY deletes applicable to the surviving data files.
+        let surviving_refs: Vec<(String, &TrackedFile)> = surviving_entries
+            .iter()
+            .map(|entry| (entry.file_key.clone(), entry.tracked))
+            .collect();
+        let ResolvedDeletes {
+            pos: pos_deletes,
+            eq: eq_deletes_map,
+        } = self.resolve_deletes_for_surviving_files(
+            &surviving_refs,
+            &legacy_pos_deletes,
+            &legacy_eq_deletes,
+            &zone_filters,
+        )?;
+
+        let enable_prefetch = self.store.is_some()
+            && self.object_store_opts.mode == ObjectStoreScanMode::AsyncPrefetchCoalesced;
+        let mut rg_plans: Vec<RgPrefetchPlan> = Vec::new();
+        let mut morsel_slot_ids: Vec<Option<usize>> = Vec::new();
+        let filter_feedback = (!filters.is_empty() || !runtime_filters.is_empty())
+            .then(|| crate::table_source::AdaptiveFilterFeedback::new(self.schema.len()));
+
+        let mut prefetch_cols = proj_indices;
+        for expr in filters {
+            collect_expr_col_indices(expr, &self.schema, &mut prefetch_cols);
+        }
+        for rf in runtime_filters {
+            if let Some(ci) = self.schema.index_of(&rf.column_name) {
+                prefetch_cols.push(ci);
+            }
+        }
+        prefetch_cols.sort_unstable();
+        prefetch_cols.dedup();
+
+        // Phase 4: Plan row-group morsels using cached Parquet footers.
+        for SurvivingDataEntry {
+            file_key,
+            tracked,
+            lineage,
+        } in surviving_entries
+        {
+            let df = &tracked.file;
+            let part_spec = self.partition_specs.get(&tracked.spec_id);
+            let resolved_key = resolve_iceberg_location(
+                &self.table_dir,
+                Some(&self.table_location),
+                &df.file_path,
+            );
+
+            let delete_positions = pos_deletes.get(&file_key).cloned();
+            let raw_eq_deletes = eq_deletes_map.get(&file_key);
+            let footer = self.load_footer_cached(&resolved_key)?;
+            let meta = footer.metadata.as_ref();
+
+            let (target_schema, target_fields, bound_eq_deletes) =
+                bind_equality_deletes(self, raw_eq_deletes)?;
+            let (mut column_sources, is_identity) = build_file_column_mapping(
+                meta,
+                &target_schema,
+                &target_fields,
+                &self.name_mapping,
+                df,
+                part_spec,
+                lineage,
+            )?;
+            let use_fast_path = is_identity && bound_eq_deletes.is_empty();
+            let eq_deletes_arc = Arc::new(bound_eq_deletes);
+            let adapted = if !use_fast_path {
+                let (schema, _) = crate::parquet_variant::top_level_parquet_schema_lenient(meta)?;
+                let template = ParquetMorsel {
+                    file_key: resolved_key.clone(),
+                    row_group_idx: 0,
+                    start_row_in_rg: 0,
+                    num_rows: 0,
+                    rg_file_row_offset: 0,
+                    projection: None,
+                    struct_leaf_paths: None,
+                    full_schema: schema,
+                    delete_positions: None,
+                    cached_reader: footer.local.as_ref().map(|(_, r)| r.clone()),
+                    pread_file: footer.local.as_ref().map(|(file, _)| file.clone()),
+                    runtime_filters: Arc::default(),
+                    scan_filters: Arc::default(),
+                    filter_feedback: None,
+                    object_store: self.store.as_ref().map(|store| {
+                        Box::new(ObjectStoreMorselContext {
+                            file_metadata: Arc::clone(&footer.metadata),
+                            file_len: footer.file_len,
+                            store: Arc::clone(store),
+                            opts: self.object_store_opts.clone(),
+                            prefetch_ticket: None,
+                        })
+                    }),
+                };
+                let mut cache = crate::parquet_variant::ArrowScanCache::default();
+                for (source, field) in column_sources.iter_mut().zip(&target_fields) {
+                    if let evolution::FileColumnSource::Nested { root, leaves } = source {
+                        if field.field_type.is_object() {
+                            let first = leaves.first().copied().ok_or_else(|| {
+                                IoError::data_corruption("Iceberg nested root has no leaves")
+                            })?;
+                            *leaves = cache.select_iceberg_children(
+                                meta,
+                                *root,
+                                first,
+                                field,
+                                &self.name_mapping,
+                            )?;
+                        }
+                    }
+                }
+                Some(Arc::new(morsel::PhysicalColumns {
+                    projected: Default::default(),
+                    template,
+                    metadata: Arc::clone(&footer.metadata),
+                    cache,
+                }))
+            } else {
+                None
+            };
+            let col_sources_arc = (!use_fast_path).then(|| Arc::new(column_sources.clone()));
+            // Page statistics use physical leaf ordinals and file types. Constants, promoted
+            // values and nested roots are evaluated after schema adaptation.
+            let flat = !crate::parquet_variant::has_nested_parquet_fields(meta);
+            let direct = |ci: usize| match column_sources.get(ci)? {
+                evolution::FileColumnSource::Direct { file_col_idx } => Some(*file_col_idx),
+                _ => None,
+            };
+            let page_predicates = crate::parquet_reader::collect_table_early_predicates(
+                &target_schema,
+                runtime_filters,
+                filters,
+            )
+            .into_iter()
+            .filter_map(|(ci, preds)| Some((direct(ci)?, preds)))
+            .collect::<Vec<_>>();
+            let index_file = IndexFile {
+                key: &resolved_key,
+                metadata: meta,
+                file_size: footer.file_len,
+                file_schema: adapted
+                    .as_ref()
+                    .map_or(&self.schema, |f| &f.template.full_schema),
+                pread: footer.local.as_ref().map(|(file, _)| file),
+                tail_bytes: None,
+            };
+            let index_cols = prefetch_cols
+                .iter()
+                .copied()
+                .filter_map(direct)
+                .collect::<Vec<_>>();
+            let mut rg_offset = 0u64;
+            for rg_idx in 0..meta.num_row_groups() {
+                stats.total_row_groups += 1;
+                let rg_meta = meta.row_group(rg_idx);
+                let rg_rows = crate::parquet_reader::row_group_rows(rg_meta)?;
+                let cur_offset = rg_offset;
+                rg_offset += rg_rows as u64;
+
+                let rg_stats = if use_fast_path {
+                    extract_rg_stats_with_metadata(rg_meta, meta.file_metadata(), &self.schema)
+                } else {
+                    adapted_rg_stats(
+                        &column_sources,
+                        &self.schema,
+                        rg_meta,
+                        meta.file_metadata(),
+                        rg_rows,
+                    )
+                };
+
+                if can_prune_with_filters(&zone_filters, &self.schema, &rg_stats) {
+                    stats.pruned_row_groups += 1;
+                    continue;
+                }
+                let pages = if flat {
+                    footer.indexes.plan(
+                        &index_file,
+                        rg_idx,
+                        &index_cols,
+                        Some(&page_predicates),
+                        self.store.as_ref(),
+                        self.object_store_opts.coalesce,
+                    )?
+                } else {
+                    None
+                };
+                if pages.as_ref().is_some_and(|p| p.rows.is_empty()) {
+                    stats.pruned_row_groups += 1;
+                    continue;
+                }
+                stats.bytes_scanned += if use_fast_path {
+                    rg_compressed_bytes(rg_meta, projection)
+                } else {
+                    adapted_rg_compressed_bytes(&column_sources, rg_meta, projection)
+                };
+
+                let num_morsels_in_rg = if rg_rows == 0 {
+                    0
+                } else {
+                    rg_rows.div_ceil(m_size)
+                };
+                let slot_id_opt =
+                    if pages.is_none() && use_fast_path && enable_prefetch && num_morsels_in_rg > 0
+                    {
+                        let cols = prefetch_cols
+                            .iter()
+                            .map(|&ci| {
+                                let (start, len) = rg_meta.column(ci).byte_range();
+                                let len = usize::try_from(len).map_err(|_| {
+                                    IoError::data_corruption(
+                                        "Parquet column chunk exceeds addressable size",
+                                    )
+                                })?;
+                                Ok((ci, start, len))
+                            })
+                            .collect::<exn::Result<Vec<_>, IoError>>()?;
+                        let sid = rg_plans.len();
+                        rg_plans.push(RgPrefetchPlan {
+                            file_key: resolved_key.clone(),
+                            file_len: footer.file_len,
+                            cols,
+                            morsel_count: num_morsels_in_rg,
+                        });
+                        Some(sid)
+                    } else {
+                        None
+                    };
+
+                let all = 0..rg_rows;
+                let ranges = pages
+                    .as_ref()
+                    .map_or(std::slice::from_ref(&all), |p| p.rows.as_slice());
+                for range in ranges {
+                    for start in range.clone().step_by(m_size) {
+                        let count = (range.end - start).min(m_size);
+                        if use_fast_path {
+                            morsel_slot_ids.push(slot_id_opt);
+                            raw_morsels.push(PendingIcebergMorsel::Parquet(
+                                ParquetMorsel {
+                                    file_key: resolved_key.clone(),
+                                    row_group_idx: rg_idx,
+                                    start_row_in_rg: start,
+                                    num_rows: count,
+                                    rg_file_row_offset: cur_offset,
+                                    projection: proj_opt.clone(),
+                                    struct_leaf_paths: None,
+                                    full_schema: self.schema.clone(),
+                                    delete_positions: delete_positions.clone(),
+                                    cached_reader: footer
+                                        .local
+                                        .as_ref()
+                                        .map(|(_, r)| Arc::clone(r)),
+                                    pread_file: footer.local.as_ref().map(|(p, _)| p.clone()),
+                                    runtime_filters: Arc::clone(&rf_arc),
+                                    scan_filters: Arc::clone(&sf_arc),
+                                    filter_feedback: filter_feedback.as_ref().map(Arc::clone),
+                                    object_store: self.store.as_ref().map(|store| {
+                                        Box::new(ObjectStoreMorselContext {
+                                            file_metadata: Arc::clone(&footer.metadata),
+                                            file_len: footer.file_len,
+                                            store: Arc::clone(store),
+                                            opts: self.object_store_opts.clone(),
+                                            prefetch_ticket: None,
+                                        })
+                                    }),
+                                },
+                                pages.clone(),
+                            ));
+                        } else {
+                            morsel_slot_ids.push(None);
+                            raw_morsels.push(PendingIcebergMorsel::Adapted(Box::new(
+                                IcebergAdaptedMorsel {
+                                    pages: pages.clone(),
+                                    projected: None,
+                                    file_key: resolved_key.clone(),
+                                    row_group_idx: rg_idx,
+                                    start_row_in_rg: start,
+                                    num_rows: count,
+                                    rg_file_row_offset: cur_offset,
+                                    projection: proj_opt.clone().or_else(|| {
+                                        (target_schema.len() != self.schema.len())
+                                            .then(|| (0..self.schema.len()).collect())
+                                    }),
+                                    full_schema: target_schema.clone(),
+                                    physical: adapted.as_ref().unwrap().clone(),
+                                    column_sources: Arc::clone(col_sources_arc.as_ref().unwrap()),
+                                    delete_positions: delete_positions.clone(),
+                                    eq_deletes: Arc::clone(&eq_deletes_arc),
+                                    runtime_filters: Arc::clone(&rf_arc),
+                                    scan_filters: Arc::clone(&sf_arc),
+                                },
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        if enable_prefetch && !rg_plans.is_empty() {
+            let store = Arc::clone(self.store.as_ref().expect("store checked"));
+            let hub =
+                MorselPrefetchHub::new_deferred(store, self.object_store_opts.clone(), rg_plans);
+            for (morsel, slot_id_opt) in raw_morsels.iter_mut().zip(morsel_slot_ids) {
+                if let (PendingIcebergMorsel::Parquet(pm, _), Some(slot_id)) = (morsel, slot_id_opt)
+                {
+                    if let Some(os_ctx) = pm.object_store.as_mut() {
+                        os_ctx.prefetch_ticket = Some(hub.new_ticket(slot_id));
+                    }
+                }
+            }
+        }
+
+        let morsels = raw_morsels
+            .into_iter()
+            .map(|m| match m {
+                PendingIcebergMorsel::Parquet(pm, pages) => {
+                    crate::parquet_reader::indexed_morsel(pm, pages)
+                }
+                PendingIcebergMorsel::Adapted(am) => IoMorsel::custom(*am),
+            })
+            .collect();
+        Ok((morsels, stats))
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        crate::table_source::collect_morsel(self, morsel, batch_size)
+    }
+
+    fn read_morsel_streaming(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
+        if let Some(adapted) = morsel.downcast_custom::<IcebergAdaptedMorsel>() {
+            return stream_adapted_iceberg_morsel(adapted, batch_size, max_window_bytes, on_batch);
+        }
+        crate::parquet_reader::stream_parquet_or_hive(
+            morsel,
+            batch_size,
+            max_window_bytes,
+            on_batch,
+        )
+    }
+}
+
+fn derive_local_table_dir(meta_path: &Path, metadata_location: &str) -> PathBuf {
+    let loc_path = local_iceberg_path(metadata_location);
+    if !crate::is_remote_uri(metadata_location) && loc_path.exists() {
+        loc_path
+    } else {
+        meta_path
+            .parent()
+            .and_then(|p| {
+                if p.file_name().and_then(|n| n.to_str()) == Some("metadata") {
+                    p.parent()
+                } else {
+                    Some(p)
+                }
+            })
+            .unwrap_or(meta_path)
+            .to_path_buf()
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TrackedFile {
+    pub(crate) file: DataFileEntry,
+    pub(crate) spec_id: i32,
+    pub(crate) sequence_number: i64,
+    // Earlier Brisk writers put deletes in a data manifest and left
+    // their partition tuples unset. They still carry explicit data paths.
+    pub(crate) legacy_mixed_manifest: bool,
+}
+
+pub(crate) fn pos_delete_applies(delete: &TrackedFile, data: &TrackedFile) -> bool {
+    data.sequence_number <= delete.sequence_number
+        && data.spec_id == delete.spec_id
+        && (delete.legacy_mixed_manifest || data.file.partition == delete.file.partition)
+}
+
+pub(crate) fn eq_delete_applies(
+    delete: &TrackedFile,
+    data: &TrackedFile,
+    partition_specs: &HashMap<i32, PartitionSpec>,
+) -> bool {
+    // Per Iceberg spec: equality deletes apply strictly to older data files (`data.seq <
+    // delete.seq`).
+    if data.sequence_number >= delete.sequence_number {
+        return false;
+    }
+    let delete_unpartitioned = partition_specs
+        .get(&delete.spec_id)
+        .is_none_or(|spec| spec.fields.is_empty());
+    if delete_unpartitioned {
+        return true;
+    }
+    data.spec_id == delete.spec_id && data.file.partition == delete.file.partition
+}
+
+pub(crate) fn data_file_key(
+    table_dir: &Path,
+    table_location: Option<&str>,
+    location: &str,
+) -> PathBuf {
+    let path = resolve_iceberg_path_with_location(table_dir, table_location, location);
+    path.canonicalize().unwrap_or(path)
+}
+
+pub(crate) fn normalize_data_file_key(
+    table_dir: &Path,
+    table_location: Option<&str>,
+    location: &str,
+) -> String {
+    let resolved = resolve_iceberg_location(table_dir, table_location, location);
+    if crate::is_remote_uri(&resolved) {
+        return resolved;
+    }
+    let path = PathBuf::from(&resolved);
+    path.canonicalize()
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}

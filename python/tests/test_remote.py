@@ -1,0 +1,221 @@
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import io
+import os
+import subprocess
+import sys
+import unittest
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+if os.environ.get("BRISK_TEST_INSTALLED") != "1":
+    sys.path.insert(0, str(ROOT / "python" / "src"))
+import brisk
+from brisk._ipc import Reader
+from brisk._remote import _HttpError, _ResultBody
+
+
+class RemoteStreamTest(unittest.TestCase):
+    def test_attach_while_running(self):
+        record = {"job_id": 17, "state": "RUNNING"}
+        with brisk.connect("http://localhost") as db, patch.object(db, "_request") as request:
+            body = io.BytesIO()
+            request.side_effect = [record, record, body]
+            with patch("brisk._remote.Reader") as reader:
+                result = db.sql("SELECT 17")
+            self.assertIs(result, reader.return_value.result.return_value)
+            self.assertIs(reader.call_args.args[0], body)
+            submit, pending, ready = request.call_args_list
+            self.assertEqual(submit.args[2]["result_mode"], "stream_arrow")
+            self.assertEqual(pending.args, ("GET", "/17/results?wait_ms=5000"))
+            self.assertEqual(ready, pending)
+
+    def test_truncated_live_stream_reports_terminal_job_failure_without_resubmitting(self):
+        with brisk.connect("http://localhost") as db, patch.object(db, "_request") as request:
+            job = {"job_id": 17, "state": "RUNNING"}
+            failed = {**job, "state": "FAILED", "error_code": "type_mismatch", "error": "Invalid decimal"}
+            request.side_effect = [job, _ResultBody(io.BytesIO(b"abc"), io.BytesIO()), failed]
+            with self.assertRaisesRegex(brisk.BriskError, r"\[type_mismatch\] Invalid decimal"):
+                db.sql("SELECT 17")
+            self.assertEqual([call.args[0] for call in request.call_args_list], ["POST", "GET", "GET"])
+            self.assertEqual(request.call_args.args[1], "/17")
+
+    def test_only_retry_preflight_mode_rejection(self):
+        record = {"job_id": 17, "state": "SUCCEEDED"}
+        for reason in ("Invalid result_mode", "stream_arrow requires a single read-only statement"):
+            with self.subTest(reason=reason), brisk.connect("http://localhost") as db:
+                attempts = []
+                def request(method, path, payload=None, **kwargs):
+                    if method == "GET":
+                        self.assertEqual(path, "/17/results")
+                        return io.BytesIO()
+                    attempts.append(payload.copy())
+                    if len(attempts) == 1:
+                        raise _HttpError(400, {"error": reason, "error_code": "invalid_sql"})
+                    return record
+                with patch.object(db, "_request", request), patch("brisk._remote.Reader"):
+                    db.sql("SELECT 17")
+                self.assertEqual(attempts[0].pop("result_mode"), "stream_arrow")
+                self.assertEqual(attempts[0], attempts[1])
+        with brisk.connect("http://localhost") as db, patch.object(db, "_request") as request:
+            request.side_effect = _HttpError(400, {"error": "bad SQL", "error_code": "invalid_sql"})
+            with self.assertRaisesRegex(brisk.BriskError, "bad SQL"):
+                db.sql("SELECT 17")
+            request.assert_called_once()
+
+
+class RemoteTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not (ROOT / "target/debug" / ("brisk.exe" if os.name == "nt" else "brisk")).is_file():
+            raise unittest.SkipTest("build the brisk CLI for remote integration tests")
+        server = subprocess.Popen([sys.executable, str(ROOT / "scripts/sdk-test-server.py")],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        def stop():
+            server.stdin.close()
+            server.stdout.close()
+            server.wait(timeout=10)
+        cls.addClassCleanup(stop)
+        cls.endpoint = server.stdout.readline().strip()
+        if not cls.endpoint:
+            raise RuntimeError("Could not start authenticated coordinator")
+
+    def connect(self, **kwargs):
+        return brisk.connect(self.endpoint, token="sdk-test-fixture", timeout=5, **kwargs)
+
+    def test_remote_parameters_workspace_progress_and_types(self):
+        with patch("brisk._ffi.library", side_effect=AssertionError("unexpected native load")):
+            with self.connect(workspace="use sample.tpch") as db:
+                self.assertEqual(db.sql("SELECT COUNT(*) FROM region").fetchall(), [(5,)])
+                job = db.submit("SELECT $n AS n, CAST('123456789012345.67' AS DECIMAL(20,2)) AS d, "
+                                "CAST(NULL AS VARCHAR) AS s, TIMESTAMP '2020-01-02 03:04:05' AS t",
+                                params={"n": 9007199254740993}, stage_execution_mode="batch")
+                self.assertEqual(job.wait(5).state, "SUCCEEDED")
+                self.assertIsInstance(job.progress(), dict)
+                self.assertEqual(job.stage_execution_mode, "batch")
+                self.assertGreaterEqual(job.wall_ms, 0)
+                self.assertGreaterEqual(job.queue_ms, 0)
+                self.assertGreaterEqual(job.elapsed_ms, job.queue_ms)
+                self.assertGreaterEqual(job.bytes_scanned, 0)
+                self.assertIsInstance(job.profile, dict)
+                self.assertIn("SUCCEEDED", job._repr_html_())
+                self.assertEqual(job.result().fetchall(), [(9007199254740993, Decimal("123456789012345.67"),
+                                                            None, datetime(2020, 1, 2, 3, 4, 5))])
+            with brisk.connect(self.endpoint, token="different-test-fixture") as db:
+                with self.assertRaisesRegex(brisk.BriskError, "401.*Bearer authorization required"):
+                    db.submit("SELECT 1")
+
+    def test_remote_typed_bindings_and_workspace_edits(self):
+        with self.connect(workspace='mount data sample "sample://market"; use data') as db:
+            db.apply_workspace("unmount data; use sample.tpch")
+            self.assertEqual(db.sql("SELECT COUNT(*) FROM region").fetchone(), (5,))
+            for value in [float("nan"), float("inf"), float("-inf")]:
+                with self.assertRaisesRegex(ValueError, "Non-finite numeric parameter"):
+                    db.sql("SELECT ?", [value])
+            self.assertEqual(db.sql("SELECT ?, ?, ?", (b"\x00\xff", Decimal("2.30"), ["a", None])).fetchone(),
+                             (b"\x00\xff", Decimal("2.30"), ["a", None]))
+
+    def test_remote_result_preview_and_display(self):
+        query = "SELECT i AS n FROM generate_series(1, 3) s(i) ORDER BY i"
+        with self.connect() as db:
+            result = db.sql(query)
+            self.assertEqual(repr(result), "<QueryResult columns=[n: int64] unconsumed>")
+            self.assertEqual(result.columns, ("n",))
+            self.assertEqual(list(result), [(1,), (2,), (3,)])
+            self.assertTrue(repr(result).endswith(" consumed>"))
+            result = db.sql(query)
+            repr(result)
+            self.assertEqual(result.fetchall(), [(1,), (2,), (3,)])
+            out = io.StringIO()
+            db.sql(query).show(max_rows=1, file=out)
+            self.assertIn("| 1 |", out.getvalue())
+            self.assertIn("showing first 1 rows", out.getvalue())
+            self.assertIn("| 3 |", db.sql(query).format_table())
+
+    def test_empty_and_consumer_ownership(self):
+        try:
+            import pyarrow as pa
+            import polars as pl
+        except ImportError:
+            self.skipTest("optional Arrow consumers unavailable")
+        with self.connect() as db:
+            result = db.sql("SELECT 'hello' AS s WHERE false")
+            self.assertIn("s: utf8", repr(result))
+            self.assertEqual(pa.RecordBatchReader.from_stream(result).read_all().to_pydict(), {"s": []})
+            result = db.sql("SELECT i AS n FROM generate_series(1, 3) s(i) ORDER BY i")
+            self.assertIn("unconsumed", repr(result))
+            self.assertEqual(pa.RecordBatchReader.from_stream(result).read_all().to_pydict(), {"n": [1, 2, 3]})
+            self.assertTrue(repr(result).endswith(" consumed>"))
+            result = db.sql("SELECT CAST(NULL AS BIGINT) AS n, '你好' AS s")
+            self.assertIn("s: utf8", repr(result))
+            frame = pl.from_arrow(result)
+            if isinstance(frame, pl.Series):
+                frame = frame.struct.unnest()
+            self.assertEqual(frame.to_dict(as_series=False), {"n": [None], "s": ["你好"]})
+
+    def test_cancel_and_interrupt_issue_delete(self):
+        with self.connect() as db:
+            sql = "SELECT SUM(a.l_orderkey + b.l_orderkey) FROM sample.tpch.lineitem a CROSS JOIN sample.tpch.lineitem b"
+            job = db.submit(sql)
+            job.cancel()
+            self.assertEqual(job.wait(5).state, "CANCELLED")
+            job = db.submit(sql)
+            request = job._request
+            def interrupted(method, *args, **kwargs):
+                if method == "GET":
+                    raise KeyboardInterrupt
+                return request(method, *args, **kwargs)
+            with patch.object(job, "_request", interrupted), self.assertRaises(KeyboardInterrupt):
+                job.wait()
+            self.assertEqual(job.wait(5).state, "CANCELLED")
+
+    def test_local_job_cancellation_is_scoped_to_its_submission(self):
+        with brisk.connect() as db:
+            session = db._default
+            import threading
+            entered, resume = threading.Event(), threading.Event()
+            execute = session._query
+            def delayed(*args):
+                entered.set()
+                if not resume.wait(3):
+                    raise RuntimeError("Timed out waiting for test submission")
+                return execute(*args)
+            with patch.object(session, "_query", delayed):
+                job = db.submit("SELECT 1")
+                try:
+                    self.assertTrue(entered.wait(3))
+                    with self.assertRaisesRegex(brisk.BriskError, "active"):
+                        db.submit("SELECT 2")
+                    job.cancel()
+                finally:
+                    resume.set()
+                self.assertEqual(job.wait(3).state, "CANCELLED")
+            next_job = db.submit("SELECT 3")
+            job.cancel()
+            self.assertEqual(next_job.result().fetchall(), [(3,)])
+
+    def test_local_job_arrow_and_truncated_ipc(self):
+        with brisk.connect() as db:
+            self.assertEqual(db.submit("SELECT 17").wait(5).result().fetchall(), [(17,)])
+        for empty_or_truncated in (
+            b"\xff" * 4,
+            b"\x00" * 4,
+            b"\xff\xff\xff\xff\x00\x00\x00\x00",
+        ):
+            with self.assertRaises(brisk.BriskError):
+                Reader(io.BytesIO(empty_or_truncated), lambda: None)

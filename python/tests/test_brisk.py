@@ -1,0 +1,640 @@
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import ctypes as C
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic, sleep
+import gc
+import io
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, localcontext
+from pathlib import Path
+from uuid import UUID
+from unittest.mock import patch
+
+# Run from a source checkout without an editable install.
+if os.environ.get("BRISK_TEST_INSTALLED") != "1":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import brisk
+from brisk import _ffi, _stream
+
+try:
+    import pyarrow as pa
+except ImportError:
+    pa = None
+
+try:
+    import polars as pl
+except ImportError:
+    pl = None
+
+
+class DatabaseTest(unittest.TestCase):
+    @unittest.skipUnless(pa is not None, "PyArrow is optional")
+    def test_dictionary_and_timestamp_import(self):
+        with brisk.connect() as db:
+            values = pa.array(["unused", "red", None, "green"]).slice(1)
+            for dtype in (pa.int8(), pa.uint8(), pa.int16(), pa.uint16(),
+                          pa.int32(), pa.uint32(), pa.int64(), pa.uint64()):
+                indices = pa.array([0, 2, None, 0, 1], type=dtype).slice(1)
+                column = pa.DictionaryArray.from_arrays(indices, values)
+                db.register("codes", pa.table({"id": range(4), "color": column}))
+                self.assertEqual(db.sql("SELECT color FROM codes ORDER BY id").fetchall(),
+                                 [("green",), (None,), ("red",), (None,)])
+            db.register("stamps", pa.table({"t": pa.array([-1], type=pa.timestamp("ns", tz="UTC"))}))
+            self.assertEqual(db.sql("SELECT t FROM stamps").fetchall(),
+                             [(datetime(1969, 12, 31, 23, 59, 59, 999999),)])
+            with self.assertRaisesRegex(brisk.BriskError, "microsecond range"):
+                db.register("stamps", pa.table({"t": pa.array([2**63-1], type=pa.timestamp("s"))}))
+
+    @unittest.skipUnless(pa is not None, "PyArrow is optional")
+    def test_view_arrays_and_ipc(self):
+        from brisk._ipc import Reader
+        import io
+        strings = [None, "你", "a long out-of-line value", ""]
+        values = [None, b"x", b"another long value", b""]
+        table = pa.table({"v": pa.array(["skip"] + strings, type=pa.string_view()).slice(1),
+                          "b": pa.array([b"skip"] + values, type=pa.binary_view()).slice(1)})
+        with brisk.connect() as db:
+            db.register("views", table)
+            self.assertEqual(db.sql("SELECT * FROM views").fetchall(), list(zip(strings, values)))
+        data = io.BytesIO()
+        with pa.ipc.new_stream(data, table.schema) as writer:
+            writer.write_table(table)
+        data.seek(0)
+        self.assertEqual(Reader(data, lambda: None).result().fetchall(), list(zip(strings, values)))
+
+    @unittest.skipUnless(pa is not None, "PyArrow is optional")
+    def test_all_inline_views_without_variadic_buffers(self):
+        from brisk._frames import _pointer
+
+        class InlineColumn:
+            def __init__(self, array):
+                self.array = array
+
+            def __arrow_c_array__(self):
+                schema, array = self.array.__arrow_c_array__()
+                # All non-null values in this producer fit in their view descriptors.
+                _pointer(array, b"arrow_array", _ffi.ArrowArray).contents.n_buffers = 2
+                return schema, array
+
+        for kind, value in [(pa.string_view(), "短"), (pa.binary_view(), b"abc")]:
+            inline_column = InlineColumn(pa.array([value, None], type=kind))
+            with brisk.connect(memory_limit_bytes=1024*1024) as db:
+                self.assertEqual(db.sql("SELECT * FROM inline_column").fetchall(), [(value,), (None,)])
+
+    @unittest.skipUnless(pa is not None, "PyArrow is optional")
+    def test_nested_arrow_columns(self):
+        kinds = [pa.list_(pa.int64()), pa.large_list(pa.string()),
+                 pa.list_(pa.int32(), 2), pa.struct([("nested", pa.list_(pa.int32()))]),
+                 pa.map_(pa.int32(), pa.string())]
+        samples = [[None, [1,None], []], [None, ["x",None], []], [None, [2,3], [4,None]],
+                   [None, {"nested":[4,None]}, {"nested":[]}], [None, [(2,"b")], []]]
+        with brisk.connect() as db:
+            for t,rows in zip(kinds,samples):
+                for values in [pa.array(rows,type=t), pa.array(rows,type=t).slice(1)]:
+                    db.register("nested",pa.table({"v":values}))
+                    result = db.sql("SELECT * FROM nested").fetchall()
+                    expected = values.to_pylist()
+                    if pa.types.is_map(t):
+                        expected = [None if item is None else {str(k):v for k,v in item} for item in expected]
+                    self.assertEqual(result, [(v,) for v in expected])
+
+    def test_public_namespace(self):
+        expected = ["BriskError", "Database", "Job", "QueryResult", "RemoteSession", "SchemaField",
+                    "Session", "connect", "sql", "version"]
+        self.assertEqual(brisk.__all__, expected)
+        self.assertEqual(dir(brisk), sorted(expected))
+        for name in expected:
+            self.assertIsNotNone(getattr(brisk, name))
+        self.assertIs(brisk.SchemaField, _stream.SchemaField)
+
+    def test_version_and_library_override_errors(self):
+        self.assertRegex(brisk.version(), r"^\d+\.\d+\.\d+")
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing"
+            with patch.dict("os.environ", BRISK_LIB_PATH=str(missing)):
+                with self.assertRaisesRegex(brisk.BriskError, "BRISK_LIB_PATH"):
+                    _ffi._library_path()
+            missing.write_text("invalid shared library", encoding="utf-8")
+            with patch.dict("os.environ", BRISK_LIB_PATH=str(missing)):
+                with self.assertRaisesRegex(brisk.BriskError, "Could not load"):
+                    _ffi.library.__wrapped__()
+
+    def test_native_values_and_reusable_schema(self):
+        with brisk.connect(num_threads=2) as sandbox:
+            result = sandbox.sql(
+                """SELECT CAST(-128 AS TINYINT) AS i8, CAST(-32768 AS SMALLINT) AS i16,
+                   CAST(255 AS UINT8) AS u8, CAST(65535 AS UINT16) AS u16,
+                   CAST(4294967295 AS UINT32) AS u32, CAST(18446744073709551615 AS UINT64) AS u64,
+                   X'ff00' AS raw, CAST(NULL AS BLOB) AS absent, X'' AS empty,
+                   PARSE_JSON('{"ok":true,"tags":[1,2]}') AS meta, 'é' AS text,
+                   DATE '2026-01-02' AS day, TIMESTAMP '2026-01-02 03:04:05.000006' AS moment,
+                   CAST('12345678901234567890123456789.0001' AS DECIMAL(38,4)) AS cost,
+                   CAST(1.25 AS REAL) AS real_value, CAST(0.5 AS DOUBLE) AS float_value,
+                   FALSE AS flag, NULL AS empty_value"""
+            )
+            self.assertEqual([f.format for f in result.schema[:9]], list("csCSILzzz"))
+            self.assertEqual(result.schema[9].metadata["ARROW:extension:name"], "brisk.variant_json")
+            with localcontext() as ctx:
+                ctx.prec = 6
+                self.assertEqual(
+                    result.to_pylist(),
+                    [{
+                        "i8": -128, "i16": -32768,
+                        "u8": 255, "u16": 65535, "u32": 4294967295, "u64": 18446744073709551615,
+                        "raw": b"\xff\0", "absent": None, "empty": b"",
+                        "meta": {"ok": True, "tags": [1, 2]}, "text": "é",
+                        "day": date(2026, 1, 2), "moment": datetime(2026, 1, 2, 3, 4, 5, 6),
+                        "cost": Decimal("12345678901234567890123456789.0001"),
+                        "real_value": 1.25, "float_value": 0.5, "flag": False, "empty_value": None,
+                    }],
+                )
+            self.assertEqual(result.schema[0].name, "i8")
+            with self.assertRaisesRegex(brisk.BriskError, "already consumed"):
+                result.fetchall()
+
+    def test_capsule_transfer_gc_and_partial_iteration(self):
+        before = set(_stream._LIVE_STREAMS)
+        with brisk.Database() as sandbox:
+            result = sandbox.sql("SELECT 40 AS n")
+            with self.assertRaises(NotImplementedError):
+                result.__arrow_c_stream__(requested_schema=object())
+            self.assertIn("unconsumed", repr(result))
+            capsule = result.__arrow_c_stream__()
+            self.assertTrue(repr(result).endswith(" consumed>"))
+            with self.assertRaisesRegex(brisk.BriskError, "already consumed"):
+                result.__arrow_c_stream__()
+            sandbox.register("items", capsule)
+            self.assertEqual(sandbox.execute("SELECT n + 2 AS x FROM items").to_pydict(), {"x": [42]})
+            with self.assertRaisesRegex(brisk.BriskError, "already consumed"):
+                sandbox.register("again", capsule)
+            del capsule
+            abandoned = sandbox.sql("SELECT 1").__arrow_c_stream__()
+            self.assertNotEqual(set(_stream._LIVE_STREAMS), before)
+            del abandoned
+            gc.collect()
+            self.assertEqual(set(_stream._LIVE_STREAMS), before)
+
+            result = sandbox.sql("SELECT * FROM (VALUES (1), (2)) t(x) ORDER BY x")
+            rows = iter(result)
+            self.assertEqual(next(rows), (1,))
+            rows.close()
+            with self.assertRaisesRegex(brisk.BriskError, "already consumed"):
+                result.fetchall()
+            self.assertEqual(sandbox.sql("SELECT 1 AS x WHERE FALSE").to_pydict(), {"x": []})
+
+    def test_result_preview_and_bounded_table(self):
+        with brisk.connect() as db:
+            query = "SELECT i AS n, CAST(NULL AS VARCHAR) AS label FROM generate_series(1, 3) s(i) ORDER BY i"
+            result = db.sql(query)
+            self.assertEqual(result.columns, ("n", "label"))
+            self.assertEqual(repr(result), "<QueryResult columns=[n: int64, label: utf8] unconsumed>")
+            self.assertEqual(result.fetchall(), [(1, None), (2, None), (3, None)])
+            self.assertTrue(repr(result).endswith(" consumed>"))
+            result = db.sql(query)
+            with self.assertRaises(TypeError):
+                result.format_table(True)
+            with self.assertRaises(ValueError):
+                result.format_table(-1)
+            table = result.format_table(2)
+            self.assertEqual(table, "+---+-------+\n| n | label |\n+---+-------+\n| 1 | NULL  |\n| 2 | NULL  |\n+---+-------+\n... (showing first 2 rows)")
+            self.assertEqual(result.fetchmany(1), [(1, None)])
+            self.assertEqual(result.fetchall(), [(2, None), (3, None)])
+            self.assertEqual(db.sql("SELECT 99 AS n").fetchall(), [(99,)])
+            out = io.StringIO()
+            self.assertIsNone(db.sql(query).show(3, file=out))
+            self.assertIn("| 3 | NULL  |", out.getvalue())
+            self.assertNotIn("showing first", out.getvalue())
+            self.assertIn("showing first 0 rows", db.sql(query).format_table(0))
+            self.assertNotIn("showing first", db.sql("SELECT 1 AS n WHERE false").format_table(0))
+
+    def test_parent_and_child_offsets_and_validity(self):
+        values = (C.c_int32 * 5)(10, 20, 30, 40, 50)
+        child_valid = (C.c_ubyte * 1)(0b10111)
+        child_bufs = (C.c_void_p * 2)(C.addressof(child_valid), C.addressof(values))
+        child = _ffi.ArrowArray(length=4, offset=1, null_count=1, n_buffers=2, buffers=child_bufs)
+        parent_valid = (C.c_ubyte * 1)(0b11011)
+        parent_bufs = (C.c_void_p * 1)(C.addressof(parent_valid))
+        parent = _ffi.ArrowArray(length=3, offset=1, null_count=1, n_buffers=1, buffers=parent_bufs)
+        field = _stream.SchemaField("x", "i", True, {})
+        children = (C.POINTER(_ffi.ArrowArray) * 1)(C.pointer(child))
+        parent.children = children
+        parent.n_children = 1
+        self.assertEqual(list(_stream.QueryResult._batch_rows(parent, [field])), [(30,), (None,), (50,)])
+        child.null_count = parent.null_count = 0
+        self.assertEqual(list(_stream.QueryResult._batch_rows(parent, [field], eager=True)), [(30,), (40,), (50,)])
+
+        offsets = (C.c_int32 * 6)(0, 1, 3, 3, 6, 7)
+        data = C.create_string_buffer(b"abcXYZd")
+        buffers = (C.c_void_p * 3)(None, C.addressof(offsets), C.addressof(data))
+        child.n_buffers, child.buffers = 3, buffers
+        text = _stream.SchemaField("x", "u", False, {})
+        self.assertEqual(list(_stream.QueryResult._batch_rows(parent, [text], eager=True)), [("",), ("XYZ",), ("d",)])
+
+    def test_builtin_sample_load_and_query(self):
+        with brisk.connect(num_threads=2) as db:
+            result = db.sql("CALL dbgen(sf = 0.01)")
+            self.assertEqual(
+                [field.name for field in result.schema],
+                ["table_name", "rows", "format", "bytes", "status"],
+            )
+            loaded = result.to_pylist()
+            self.assertEqual(len(loaded), 8)
+            for row in loaded:
+                self.assertEqual(row["format"], "memory")
+                self.assertEqual(row["status"], "loaded")
+                self.assertGreater(row["bytes"], 0)
+            self.assertEqual(
+                next(row["rows"] for row in loaded if row["table_name"] == "lineitem"),
+                60_000,
+            )
+            rows = db.sql("CALL tpch(6)").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertGreater(rows[0][0], 0)
+        with brisk.connect(read_only=True) as db:
+            with self.assertRaisesRegex(brisk.BriskError, "(?i)read.only"):
+                db.sql("CALL dbgen(sf = 0.01)")
+            self.assertEqual(
+                db.sql("SELECT dataset FROM sample_datasets() ORDER BY dataset").fetchall(),
+                [("market",), ("telemetry",), ("tpch",)],
+            )
+            self.assertEqual(
+                db.sql("SELECT count(*) FROM tpch('lineitem', sf = 0.01)").fetchall(),
+                [(60_000,)],
+            )
+
+    def test_memory_limit_and_spill_are_database_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "input.parquet"
+            with brisk.connect() as db:
+                db.sql(f"COPY (SELECT i FROM generate_series(1,40000) AS s(i)) "
+                       f"TO '{path}' (FORMAT PARQUET)").fetchall()
+            query = "SELECT MEDIAN(i) FROM read_parquet($path)"
+            params = {"path": str(path)}
+            with brisk.connect(memory_limit_bytes=256 * 1024, num_threads=1) as db:
+                with self.assertRaisesRegex(brisk.BriskError, "(?i)memory"):
+                    db.sql(query, params).fetchall()
+            with brisk.connect(scratch_dir=root / "scratch", memory_limit_bytes=256 * 1024,
+                               num_threads=1) as db:
+                self.assertEqual(db.sql(query, params).fetchall(), [(20000.5,)])
+                self.assertGreater(db.progress()["spilled_bytes"], 0)
+
+    def test_parameters_and_one_shot_stream(self):
+        values = dict(s="O'Brien", n=-123, u=(1 << 64)-1, f=0.25, b=True, z=None, data=b"\x00\xff")
+        query = "SELECT " + ", ".join("$" + k for k in values)
+        self.assertEqual(brisk.sql(query, values).fetchall(), [tuple(values.values())])
+        self.assertEqual(brisk.sql("SELECT $s", {"s": ""}).fetchall(), [("",)])
+        self.assertEqual(brisk.sql("SELECT 1; SELECT 2").fetchall(), [(2,)])
+        with self.assertRaises(brisk.BriskError):
+            brisk.sql("SELECT $missing")
+        with self.assertRaises(OverflowError):
+            brisk.sql("SELECT $n", {"n": 1 << 64})
+
+    def test_rich_parameters_and_cursor(self):
+        stamp = datetime(1970, 1, 1, 1, tzinfo=timezone(timedelta(hours=1)))
+        uid = UUID(int=42)
+        with brisk.connect() as db, db.cursor() as cur:
+            cur.execute("SELECT ? AS x, '?', /* nested /* ? */ */ ?, ?, ?, ?",
+                        [Decimal("0.0010"), stamp, date(2000, 2, 29), uid, [2, None]])
+            self.assertEqual(cur.description[0][0], "x")
+            self.assertEqual(cur.fetchone(), (Decimal("0.0010"), "?", datetime(1970, 1, 1),
+                                              date(2000, 2, 29), str(uid), [2, None]))
+            self.assertEqual(cur.fetchall(), [])
+            cur.execute("SELECT $2 + $1 AS total", (40, 2))
+            self.assertEqual(cur.fetchmany(2), [(42,)])
+            with self.assertRaises(ValueError):
+                cur.execute("SELECT ?", [])
+
+    @unittest.skipIf(pa is None, "optional pyarrow unavailable")
+    def test_import_views_nested_and_dictionary_slices(self):
+        long = "an out-of-line UTF-8 view é"
+        types = [pa.int8(), pa.uint8(), pa.int16(), pa.uint16(), pa.int32(),
+                 pa.uint32(), pa.int64(), pa.uint64()]
+        with brisk.connect() as db:
+            for kind in types:
+                indices = pa.array([2, 1, None, 0], type=kind).slice(1)
+                dictionary = pa.array(["discard", "alpha", None, "gamma"]).slice(1)
+                values = pa.DictionaryArray.from_arrays(indices, dictionary)
+                db.register("entries", pa.table({"key": values}))
+                self.assertEqual(db.sql("SELECT key FROM entries").fetchall(),
+                                 [(None,), (None,), ("alpha",)])
+            db.register("views", pa.table({
+                "s": pa.array(["ignored", "a", long, None], type=pa.string_view()).slice(1),
+                "b": pa.array([b"ignored", b"a", long.encode(), None], type=pa.binary_view()).slice(1),
+                "t": pa.array([0, -1, 1500, None], type=pa.timestamp("ns", tz="UTC")).slice(1),
+            }))
+            self.assertEqual(db.sql("SELECT * FROM views").fetchall(),
+                             [("a", b"a", datetime(1969, 12, 31, 23, 59, 59, 999999)),
+                              (long, long.encode(), datetime(1970, 1, 1, 0, 0, 0, 1)),
+                              (None, None, None)])
+            nested = pa.array([None, {"rows": [1, None]}, {"rows": []}, None],
+                              type=pa.struct([("rows", pa.list_(pa.int64()))])).slice(1)
+            db.register("nested", pa.table({"v": nested}))
+            self.assertEqual(db.sql("SELECT v FROM nested").fetchall(),
+                             [({"rows": [1, None]},), ({"rows": []},), (None,)])
+
+    def test_native_statements_only_discover_frames_for_unbound_tables(self):
+        with brisk.connect() as db, patch("brisk._caller_frame", side_effect=AssertionError("unexpected frame discovery")):
+            self.assertEqual(db.sql("SELECT 1").fetchall(), [(1,)])
+            self.assertEqual(db.sql("SELECT ';'; SELECT 2").fetchall(), [(2,)])
+            with self.assertRaises(brisk.BriskError):
+                db.sql("SELECT (")
+
+    @unittest.skipIf(pa is None or pl is None, "optional dataframe libraries unavailable")
+    def test_discover_frames_and_preview_arrow(self):
+        pending = pl.LazyFrame({"x": [3, 4]})
+        chunks = pa.chunked_array([[5], [8]])
+        result = brisk.sql("SELECT x AS n FROM pending UNION ALL SELECT value FROM chunks ORDER BY n")
+        self.assertIn("showing first 1", result.format_table(1))
+        self.assertIn("<td>3</td>", result._repr_html_())
+        self.assertEqual(result.to_arrow().column(0).to_pylist(), [3, 4, 5, 8])
+        with brisk.connect() as db:
+            result = db.sql("CREATE TEMP TABLE once AS SELECT 42 AS x; SELECT * FROM chunks, once")
+            self.assertEqual(result.pl().rows(), [(5, 42), (8, 42)])
+
+    @unittest.skipIf(pa is None, "optional PyArrow fixture unavailable")
+    def test_statement_local_frame_ownership(self):
+        frame = pa.record_batch({"x": [2]})
+        with brisk.connect(read_only=True) as db:
+            before = db.sql("SHOW TABLES").fetchall()
+            self.assertEqual(db.sql("SELECT x FROM frame").arrow().column(0).to_pylist(), [2])
+            frame = pa.record_batch({"x": [3, 5]})
+            self.assertEqual(db.sql("SELECT sum(x) FROM frame").fetchall(), [(8,)])
+            job = db.submit("SELECT sum(x) FROM frame")
+            frame = pa.record_batch({"x": [999]})
+            self.assertEqual(job.result().fetchall(), [(8,)])
+            self.assertEqual(db.sql("SHOW TABLES").fetchall(), before)
+        with brisk.connect() as db:
+            for sql in ("DROP TABLE frame", "INSERT INTO frame VALUES (9)", "SELECT * FROM 'frame'"):
+                with self.subTest(sql=sql), self.assertRaises(brisk.BriskError):
+                    db.sql(sql).fetchall()
+            db.register("frame", pa.table({"x": [7]}))
+            other = pa.table({"v": [1]})
+            self.assertEqual(db.sql("SELECT x + v FROM frame, other").fetchall(), [(8,)])
+
+    @unittest.skipIf(pa is None, "optional PyArrow fixture unavailable")
+    def test_array_capsule_without_pyarrow_dependency(self):
+        class ArrayOnly:
+            def __init__(self, array):
+                self.capsules = array.__arrow_c_array__()
+
+            def __arrow_c_array__(self):
+                return self.capsules
+
+        values = ArrayOnly(pa.array([1, None, 3]).slice(1))
+        records = ArrayOnly(pa.record_batch({"s": ["a", "b"]}))
+        with patch.dict(sys.modules, {"pyarrow": None}):
+            self.assertEqual(brisk.sql("SELECT value FROM values").fetchall(), [(None,), (3,)])
+            self.assertEqual(brisk.sql("SELECT s FROM records").fetchall(), [("a",), ("b",)])
+
+    @unittest.skipIf(pa is None, "optional PyArrow fixture unavailable")
+    def test_discovered_stream_stops_at_remaining_session_budget(self):
+        schema = pa.schema([("n", pa.int64())])
+        def source(rows, pulled):
+            def batches():
+                for i in range(20):
+                    pulled.append(i)
+                    yield pa.record_batch([pa.array(range(rows), type=pa.int64())], schema=schema)
+            return pa.RecordBatchReader.from_batches(schema, batches())
+        with brisk.connect(memory_limit_bytes=128 << 10) as db:
+            pulled = []
+            frames = source(32768, pulled)
+            with self.assertRaisesRegex(brisk.BriskError, "memory_limit_bytes"):
+                db.sql("SELECT sum(n) FROM frames")
+            self.assertEqual(len(pulled), 1)
+            db.register("resident", pa.table({"n": pa.array(range(8192), type=pa.int64())}))
+            pulled.clear()
+            frames = source(4096, pulled)
+            with self.assertRaisesRegex(brisk.BriskError, "memory_limit_bytes"):
+                db.sql("SELECT sum(n) FROM frames")
+            self.assertEqual(len(pulled), 2)
+            frames = pa.table({"n": [4]})
+            self.assertEqual(db.sql("SELECT sum(n) FROM frames").fetchall(), [(4,)])
+
+    def test_positional_parameters_and_cursor_lifecycle(self):
+        from brisk._params import prepare
+        stmt = r"SELECT E'it\'s ?' AS v, arr[1:stop], ?AS n"
+        self.assertEqual(prepare(stmt, [4]), (stmt.replace("?AS", " $1 AS"), {"1": 4}))
+        wrapped, _ = prepare("SELECT [:v, :v][1:stop]", {"v": date(2025, 1, 1)})
+        self.assertEqual(wrapped.count("CAST($v AS DATE)"), 2)
+        self.assertIn("[1:stop]", wrapped)
+        with self.assertRaisesRegex(ValueError, "Cannot mix"):
+            prepare("SELECT ? + $1", [2])
+        self.assertEqual(brisk.sql("SELECT 1+?AS result", [2]).fetchall(), [(3,)])
+        with brisk.connect() as db:
+            with db.cursor() as cursor:
+                cursor.executemany("SELECT ? AS n", [(1,), (2,)])
+                cursor.execute("SELECT ? AS n", [3])
+                self.assertEqual(cursor.fetchone(), (3,))
+            with self.assertRaisesRegex(brisk.BriskError, "closed"):
+                with cursor:
+                    pass
+
+    def test_independent_databases_sessions_workspace_and_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = root / "Briskfile"
+            spec.write_text("use sample.tpch", encoding="utf-8")
+            with brisk.connect(scratch_dir=root / "a", workspace=spec) as a:
+                b = brisk.connect(scratch_dir=root / "b")
+                with b.session() as child:
+                    b.close()
+                    a.import_arrow_stream("private_rows", brisk.sql("SELECT 42 AS n"))
+                    self.assertEqual(a.sql("SELECT n FROM private_rows").fetchall(), [(42,)])
+                    with self.assertRaises(brisk.BriskError):
+                        child.sql("SELECT * FROM private_rows")
+                    result = a.sql("SELECT * FROM lineitem")
+                    a.cancel()
+                    with self.assertRaises(brisk.BriskError):
+                        result.fetchall()
+                    self.assertEqual(a.progress()["phase"], "cancelled")
+                    child.apply_workspace('set stage_execution_mode = "interactive"')
+                    with self.assertRaisesRegex(brisk.BriskError, "stage_execution_mode"):
+                        child.apply_workspace('set stage_execution_mode = "stream"')
+                    child.apply_workspace("use sample.tpch")
+                    self.assertEqual(child.sql("SELECT count(*) FROM nation").fetchall(), [(25,)])
+                    self.assertGreater(child.progress()["rows_scanned"], 0)
+
+    def test_workspace_file_paths_follow_the_config_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config"
+            config.mkdir()
+            for parent, count in ((root, 1), (config, 1000)):
+                with brisk.connect(str(parent / "store.brisk")) as db:
+                    db.sql(f"CREATE TABLE sequence_ids AS SELECT * FROM range({count})").fetchall()
+            (config / "secret file.txt").write_text("test-value", encoding="utf-8")
+            workspace = config / "Briskfile"
+            workspace.write_text(
+                '# mount unused brisk "./not-a-mount"\n'
+                'secret api bearer {token=file("secret file.txt")}\n'
+                'mount db brisk "./store.brisk" // local project database\nuse db\n',
+                encoding="utf-8",
+            )
+            previous = Path.cwd()
+            try:
+                os.chdir(root)
+                with brisk.connect(workspace=Path("config") / "Briskfile") as db:
+                    self.assertEqual(db.sql("SELECT count(*) FROM sequence_ids").fetchall(), [(1000,)])
+            finally:
+                os.chdir(previous)
+
+    def test_local_and_remote_workspace_secret_paths(self):
+        from brisk._remote import workspace_spec
+        from brisk._workspace import read_workspace
+
+        dsl = ('secret catalog bearer {token_file="token"}\n'
+               'secret storage gcs {credential_path="creds.json"}\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp).resolve()
+            workspace = config / "Briskfile"
+            workspace.write_text(dsl, encoding="utf-8")
+            embedded = workspace_spec(read_workspace(workspace))["secrets"]
+            self.assertEqual(embedded["catalog"]["token_file"], str(config / "token"))
+            self.assertEqual(embedded["storage"]["credential_path"], str(config / "creds.json"))
+            self.assertEqual(read_workspace(dsl), dsl)
+            self.assertEqual(workspace_spec(workspace), workspace_spec(dsl))
+
+    def test_parameter_edges_and_workspace_paths(self):
+        values = [False, -(1 << 63), (1 << 63)-1, "你好", b"", bytearray(b"hi"), memoryview(b"hi")]
+        for value in values:
+            with self.subTest(value=value):
+                actual = brisk.sql("SELECT $v", {"v": value}).fetchall()[0][0]
+                self.assertEqual(actual, value)
+        for value in [float("inf"), float("-inf"), float("nan")]:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "Non-finite numeric parameter"):
+                brisk.sql("SELECT $v", {"v": value})
+        self.assertEqual(brisk.sql("SELECT 42", {}).fetchall(), [(42,)])
+        with self.assertRaises(TypeError):
+            brisk.sql("SELECT $x", {"x": object()})
+        with self.assertRaises(ValueError):
+            brisk.connect(num_threads=False)
+        with tempfile.TemporaryDirectory() as tmp, brisk.connect(allow_local_paths=False) as db:
+            path = Path(tmp) / "Briskfile"
+            with self.assertRaises(FileNotFoundError):
+                db.apply_workspace(str(path))
+            with self.assertRaises(IsADirectoryError):
+                db.apply_workspace(tmp)
+            path.write_text("use sample.tpch")
+            db.apply_workspace(path)
+            self.assertEqual(db.sql("SELECT count(*) FROM nation").fetchall(), [(25,)])
+            with self.assertRaises(brisk.BriskError):
+                db.sql("SELECT * FROM read_csv($p)", {"p": str(path)})
+        with brisk.connect(read_only=True) as db, db.session(read_only=False) as session:
+            with self.assertRaises(TypeError):
+                brisk.Session(session)
+            with self.assertRaises(brisk.BriskError):
+                session.sql("CREATE TEMP TABLE t AS SELECT 42")
+
+    def test_concurrent_session_cancel_and_close(self):
+        query = ("SELECT SUM((a.l_orderkey + b.n_nationkey) % 7) FROM tpch('lineitem', sf=2) a "
+                 "CROSS JOIN sample.tpch.nation b")
+        with brisk.connect(num_threads=2) as db, ThreadPoolExecutor(1) as pool:
+            for close in (False, True):
+                with db.session() as session:
+                    submitted = pool.submit(lambda: session.sql(query).fetchall())
+                    deadline = monotonic() + 8
+                    while session.progress()["phase"] != "running" and monotonic() < deadline:
+                        sleep(0.001)
+                    self.assertEqual(session.progress()["phase"], "running")
+                    if close:
+                        session.close()
+                    else:
+                        session.cancel()
+                    with self.assertRaisesRegex(brisk.BriskError, "(?i)cancel"):
+                        submitted.result(8)
+                    if not close:
+                        self.assertEqual(session.sql("SELECT 42").fetchall(), [(42,)])
+
+    def test_trusted_tenant_options(self):
+        with brisk.connect(tenant_id="ops/acme", tenant_weight=300) as s:
+            self.assertEqual((s.tenant_id, s.tenant_weight), ("ops/acme", 300))
+            self.assertIn("tenant_id='ops/acme'", repr(s))
+            self.assertIn("tenant_weight=300", repr(s))
+            self.assertEqual(s.sql("SELECT 42").fetchall(), [(42,)])
+            with self.assertRaisesRegex(brisk.BriskError, "in a workspace"):
+                s.sql("SET brisk.tenant_weight = 10")
+        with brisk.Database() as s:
+            self.assertEqual((s.tenant_id, s.tenant_weight), ("default", 100))
+        for tenant in [b"bytes", "", "a\x00b", "a b", "界", "x" * 129]:
+            with self.assertRaises(ValueError):
+                brisk.Database(tenant_id=tenant)
+        for weight in [True, False, -1, 0, 10_001]:
+            with self.assertRaises(ValueError):
+                brisk.connect(tenant_weight=weight)
+
+    def test_options_errors_and_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            with brisk.Database(read_only=True, memory_limit_bytes=1024 * 1024, num_threads=2,
+                               scratch_dir=scratch) as sandbox:
+                self.assertIn("read_only=True", repr(sandbox))
+                self.assertIn("memory_limit_bytes=1048576", repr(sandbox))
+                self.assertIn("num_threads=2", repr(sandbox))
+                self.assertIn(str(scratch), repr(sandbox))
+                with self.assertRaisesRegex(brisk.BriskError, "(?i)read.only"):
+                    sandbox.sql("CREATE TABLE blocked AS SELECT 1 AS n")
+                sandbox.register("host_rows", sandbox.sql("SELECT 1 AS n"))
+                self.assertEqual(sandbox.sql("SELECT n FROM host_rows").fetchall(), [(1,)])
+                cache = scratch / "cache"
+                self.assertFalse(cache.exists() and any(cache.iterdir()))
+            sandbox.close()
+            with self.assertRaisesRegex(brisk.BriskError, "closed"):
+                sandbox.sql("SELECT 1")
+        with brisk.Database(memory_limit_bytes=1024) as sandbox:
+            with self.assertRaisesRegex(brisk.BriskError, "(?i)memory"):
+                sandbox.sql("SELECT REPEAT('x', 8192) AS x FROM generate_series(1, 32) ORDER BY x")
+        with self.assertRaises(ValueError):
+            brisk.Database(num_threads=-1)
+        with self.assertRaises(ValueError):
+            brisk.Database(memory_limit_bytes=1 << 64)
+
+    @unittest.skipUnless(pa is not None, "PyArrow is optional")
+    def test_pyarrow_interop_in_both_directions(self):
+        with brisk.Database(read_only=True) as sandbox:
+            table = pa.table({
+                "s8": pa.array([-128, None, 127], type=pa.int8()),
+                "s16": pa.array([-32768, 0, 32767], type=pa.int16()),
+                "u8": pa.array([255, 0, None], type=pa.uint8()),
+                "u16": pa.array([65535, 1, 0], type=pa.uint16()),
+                "u32": pa.array([4294967295, 0, 1], type=pa.uint32()),
+                "u64": pa.array([18446744073709551615, 0, 7], type=pa.uint64()),
+                "raw": pa.array([b"\xff", None, b""], type=pa.binary()),
+                "fixed": pa.array([Decimal("1.25"), None, Decimal("-99.00")], type=pa.decimal128(8, 2)),
+            })
+            sandbox.register("items", table.to_reader())
+            result = sandbox.sql("SELECT * FROM items ORDER BY u64")
+            self.assertIn("fixed: decimal(8,2)", repr(result))
+            self.assertEqual(pa.RecordBatchReader.from_stream(result).read_all(), table.sort_by("u64"))
+            with self.assertRaisesRegex(brisk.BriskError, "already consumed"):
+                result.fetchall()
+
+    @unittest.skipUnless(pl is not None, "Polars is optional")
+    def test_polars_interop_in_both_directions(self):
+        with brisk.Database(read_only=True) as sandbox:
+            data = pl.DataFrame({"k": [3, 1, 2], "v": [10, 20, None]})
+            sandbox.register("metrics", data)
+            result = sandbox.sql("SELECT k, v * 2 AS doubled FROM metrics ORDER BY k")
+            self.assertIn("unconsumed", repr(result))
+            actual = pl.DataFrame(result)
+            self.assertEqual(actual.to_dict(as_series=False), {"k": [1, 2, 3], "doubled": [40, None, 20]})

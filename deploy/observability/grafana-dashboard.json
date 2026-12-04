@@ -1,0 +1,203 @@
+{
+  "title": "Brisk Cluster Operations",
+  "uid": "brisk-cluster-ops",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "editable": true,
+  "tags": ["brisk", "sql", "analytics"],
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": { "text": "Prometheus", "value": "Prometheus" }
+      },
+      {
+        "name": "instance",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "query": "label_values(brisk_healthy_workers, instance)",
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "row",
+      "title": "Fleet & Elasticity",
+      "gridPos": { "x": 0, "y": 0, "w": 24, "h": 1 },
+      "collapsed": false
+    },
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Healthy Workers",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 0, "y": 1, "w": 4, "h": 4 },
+      "targets": [{ "expr": "sum(brisk_healthy_workers{instance=~\"$instance\"})", "legendFormat": "healthy" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Desired Workers",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 4, "y": 1, "w": 4, "h": 4 },
+      "targets": [{ "expr": "sum(brisk_desired_workers{instance=~\"$instance\"})", "legendFormat": "desired" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Active Queries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 8, "y": 1, "w": 4, "h": 4 },
+      "targets": [{ "expr": "sum(brisk_active_queries{instance=~\"$instance\"})", "legendFormat": "active" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Queued / Provisioning Jobs",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 12, "y": 1, "w": 4, "h": 4 },
+      "targets": [
+        { "expr": "sum(brisk_queued_jobs{instance=~\"$instance\"}) + sum(brisk_provisioning_jobs{instance=~\"$instance\"})", "legendFormat": "waiting" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Coordinator Draining",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 16, "y": 1, "w": 4, "h": 4 },
+      "targets": [{ "expr": "max(brisk_draining{instance=~\"$instance\"})", "legendFormat": "draining" }]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Scale-to-Zero Ready",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 20, "y": 1, "w": 4, "h": 4 },
+      "targets": [{ "expr": "min(brisk_scale_to_zero_ready{instance=~\"$instance\"})", "legendFormat": "ready" }]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Worker Pool: Healthy vs Desired vs Draining",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 0, "y": 5, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum(brisk_healthy_workers{instance=~\"$instance\"})", "legendFormat": "Healthy" },
+        { "expr": "sum(brisk_desired_workers{instance=~\"$instance\"})", "legendFormat": "Desired" },
+        { "expr": "sum(brisk_draining_workers{instance=~\"$instance\"})", "legendFormat": "Draining" },
+        { "expr": "max(brisk_max_workers{instance=~\"$instance\"})", "legendFormat": "Max Bound" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Active, Queued & Provisioning Concurrency",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 12, "y": 5, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum(brisk_active_queries{instance=~\"$instance\"})", "legendFormat": "Active Queries" },
+        { "expr": "sum(brisk_queued_queries{instance=~\"$instance\"})", "legendFormat": "Queued Queries" },
+        { "expr": "sum(brisk_queued_jobs{instance=~\"$instance\"})", "legendFormat": "Queued Jobs" },
+        { "expr": "sum(brisk_provisioning_jobs{instance=~\"$instance\"})", "legendFormat": "Provisioning Jobs" }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Object Cache, Queries & Spill",
+      "gridPos": { "x": 0, "y": 13, "w": 24, "h": 1 },
+      "collapsed": false
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Object Cache Hit & Miss Rate (ops/s)",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 0, "y": 14, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum(rate(brisk_object_cache_l1_hits{instance=~\"$instance\"}[1m]))", "legendFormat": "L1 RAM Hits/s" },
+        { "expr": "sum(rate(brisk_object_cache_l2_hits{instance=~\"$instance\"}[1m]))", "legendFormat": "L2 Disk Hits/s" },
+        { "expr": "sum(rate(brisk_object_cache_l2_misses{instance=~\"$instance\"}[1m]))", "legendFormat": "L2 Misses/s" },
+        { "expr": "sum(rate(brisk_object_cache_l2_read_overloads{instance=~\"$instance\"}[1m]))", "legendFormat": "L2 Overloads/s" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Backing Object Store Throughput (bytes/s)",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 12, "y": 14, "w": 12, "h": 8 },
+      "fieldConfig": { "defaults": { "unit": "Bps" } },
+      "targets": [
+        { "expr": "sum by (role) (rate(brisk_object_cache_inner_bytes_transferred{instance=~\"$instance\"}[1m]))", "legendFormat": "{{ role }} backing read B/s" }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Accepted Query Rate (queries/s)",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 0, "y": 22, "w": 6, "h": 7 },
+      "targets": [
+        { "expr": "sum(rate(brisk_queries_total{instance=~\"$instance\"}[1m]))", "legendFormat": "Queries/s" }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Disk Spill Rate (bytes/s)",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 6, "y": 22, "w": 6, "h": 7 },
+      "fieldConfig": { "defaults": { "unit": "Bps" } },
+      "targets": [
+        { "expr": "sum(rate(brisk_spill_bytes_total{instance=~\"$instance\"}[5m]))", "legendFormat": "Spill B/s" }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "I/O Queue In-Flight vs Waiting",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 12, "y": 22, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "sum by (resource) (brisk_io_queue_in_flight{instance=~\"$instance\"})", "legendFormat": "{{ resource }} in-flight" },
+        { "expr": "sum by (resource) (brisk_io_queue_waiting{instance=~\"$instance\"})", "legendFormat": "{{ resource }} waiting" }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Per-Tenant Fair Scheduling",
+      "gridPos": { "x": 0, "y": 29, "w": 24, "h": 1 },
+      "collapsed": false
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Tenant Active Queries & Leased Slots",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 0, "y": 30, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "sum by (tenant) (brisk_tenant_active_queries{instance=~\"$instance\"})", "legendFormat": "{{ tenant }} queries" },
+        { "expr": "sum by (tenant) (brisk_tenant_leased_slots{instance=~\"$instance\"})", "legendFormat": "{{ tenant }} slots" }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Tenant CPU & Charged I/O Rate",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "x": 12, "y": 30, "w": 12, "h": 7 },
+      "targets": [
+        { "expr": "sum by (tenant) (rate(brisk_tenant_cpu_seconds_total{instance=~\"$instance\"}[1m]))", "legendFormat": "{{ tenant }} CPU s/s" },
+        { "expr": "sum by (tenant) (rate(brisk_tenant_io_bytes_total{instance=~\"$instance\"}[1m])) / 1048576", "legendFormat": "{{ tenant }} I/O MiB/s" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,143 @@
+# Declared names fold only when unquoted, including TEMP table and CTAS storage keys.
+
+statement ok
+CREATE TEMP TABLE "DdlCase" ("Value" BIGINT, VALUE BIGINT)
+
+statement ok
+INSERT INTO "DdlCase" ("Value", "value") VALUES (1, 2)
+
+statement ok
+CREATE TEMP TABLE DDLCASE AS SELECT 3 AS VALUE
+
+query II
+SELECT "Value", "value" FROM "DdlCase"
+----
+1 2
+
+query I
+SELECT "value" FROM "ddlcase"
+----
+3
+
+query I
+SELECT "ddlcase"."value" FROM DDLCASE
+----
+3
+
+query I
+WITH cte AS (SELECT 8 AS x) SELECT "cte".x FROM CTE
+----
+8
+
+statement error TableNotFound
+INSERT INTO "DDLCASE" VALUES (4)
+
+statement error AmbiguousColumn
+INSERT INTO "DdlCase" (value, "Value") VALUES (4, 5)
+
+statement ok
+DROP TABLE DdlCase
+
+statement error TableNotFound
+SELECT * FROM "DdlCase"
+
+query I
+SELECT * FROM "ddlcase"
+----
+3
+
+statement ok
+DROP TABLE DDLCASE
+
+statement error InvalidSql Duplicate column name
+CREATE TEMP TABLE bad_ddl ("attr" BIGINT, ATTR BIGINT)
+
+query I
+SELECT q."Label" FROM (SELECT LABEL FROM (SELECT 7 AS "Label") s) q
+----
+7
+
+query I
+SELECT q."Label" FROM (SELECT * REPLACE (8 AS LABEL) FROM (SELECT 7 AS "Label") s) q
+----
+8
+
+query I
+SELECT q."Label" FROM (
+    SELECT * FROM (SELECT 7 AS "Label") l JOIN (SELECT 7 AS "Label") r USING (LABEL)
+) q
+----
+7
+
+query I
+SELECT CAST("u"."p" AS BIGINT) FROM UNNEST(PARSE_JSON('[9]')) AS U(P)
+----
+9
+
+query II
+SELECT "folded", "Exact"
+FROM (VALUES ('blue', 3), ('red', 2)) t(k, v)
+PIVOT(SUM(v) FOR k IN ('blue' AS FOLDED, 'red' AS "Exact"))
+----
+3 2
+
+query TI
+SELECT "folded", "Exact" FROM (VALUES (10)) t(a)
+UNPIVOT ("Exact" FOR FOLDED IN (a))
+----
+a 10
+
+query II
+SELECT "Blue_tot", "blue_tot"
+FROM (VALUES ('Blue', 3), ('blue', 2)) t(k, v)
+PIVOT(SUM(v) AS TOT FOR k IN ('Blue', 'blue'))
+----
+3 2
+
+query II
+SELECT "Blue", "blue"
+FROM (VALUES ('Blue', 3), ('blue', 2)) t(k, v)
+PIVOT(SUM(v) FOR k IN ('Blue', 'blue'))
+----
+3 2
+
+query TI
+SELECT "label", "Label" FROM (VALUES (10)) t(a)
+UNPIVOT ("Label" FOR LABEL IN (a))
+----
+a 10
+
+# TRY only wraps scalar expressions, and quoting never activates a syntactic construct.
+
+statement error InvalidSql TRY requires a scalar expression
+SELECT TRY(COUNT(*))
+
+statement error InvalidSql TRY requires a scalar expression
+SELECT TRY(ROW_NUMBER() OVER ())
+
+statement error InvalidSql TRY requires a scalar expression
+SELECT TRY(GROUPING(1))
+
+statement error InvalidSql TRY requires a scalar expression
+SELECT TRY(UNNEST(PARSE_JSON('[1]')))
+
+statement error InvalidSql TRY requires a scalar expression
+SELECT TRY((SELECT 1))
+
+statement error InvalidSql TRY requires a scalar expression
+SELECT TRY(1 IN (SELECT 1))
+
+statement error InvalidSql TRY requires a scalar expression
+SELECT TRY(EXISTS (SELECT 1))
+
+statement error InvalidSql TRY requires a scalar expression
+SELECT TRY(*)
+
+statement error InvalidSql
+SELECT "TRY"(1)
+
+statement error InvalidSql
+SELECT "GROUPING"(1)
+
+statement error InvalidSql
+SELECT * FROM "RANGE"(1)

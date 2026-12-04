@@ -1,0 +1,480 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Vectorization combinators that respect active rows.
+//!
+//! Every combinator accepts `active: Option<&SelectivityVector>` and guarantees that
+//! unselected lanes (`!sel.is_selected(i)`) NEVER invoke the inner scalar function `f`.
+//! This prevents spurious division-by-zero, `i64::MIN / -1`, checked-cast, or `DATE_ADD`
+//! overflows on masked-out rows in `CASE` arms and short-circuited `AND` predicates.
+
+use brisk_ir::DataType;
+use brisk_ir::ScalarValue;
+use brisk_vector::AlignedBuffer;
+use brisk_vector::ConcreteDatum;
+use brisk_vector::ConcreteFlatVector;
+use brisk_vector::ConcreteFlatVectorBuilder;
+use brisk_vector::ConcreteType;
+use brisk_vector::ConcreteVector;
+use brisk_vector::SelectivityVector;
+use brisk_vector::Vector;
+
+use crate::error::FunctionError;
+
+#[inline]
+fn lane_active(active: Option<&SelectivityVector>, row: usize) -> bool {
+    active.is_none_or(|sel| sel.is_selected(row))
+}
+
+#[inline]
+fn has_no_active_rows(len: usize, active: Option<&SelectivityVector>) -> bool {
+    len == 0 || active.is_some_and(|sel| sel.is_empty_selection())
+}
+
+/// The caller has already ruled out an empty selection before evaluating the callback.
+fn folded_constant<T: ConcreteType>(
+    value: Option<T::Datum>,
+    len: usize,
+    meta: T::Meta,
+    active: Option<&SelectivityVector>,
+) -> ConcreteVector<T> {
+    if let Some(mask) = active
+        .and_then(SelectivityVector::bitmap)
+        .filter(|_| value.is_some())
+    {
+        return ConcreteVector::Dictionary {
+            values: Box::new(ConcreteVector::Const {
+                value,
+                meta,
+                len: 1,
+            }),
+            indices: AlignedBuffer::new_filled(0, len),
+            nulls: Some(mask.clone()),
+        };
+    }
+    ConcreteVector::Const { value, meta, len }
+}
+
+macro_rules! with_getter {
+    ($input:expr, $get:ident => $body:expr) => {
+        match $input {
+            ConcreteVector::Flat(flat) => {
+                let $get = |row| flat.get(row);
+                $body
+            }
+            ConcreteVector::Const { value, .. } => {
+                let value = value.as_ref().map(ConcreteDatum::as_ref);
+                let $get = |_| value;
+                $body
+            }
+            ConcreteVector::Dictionary {
+                values,
+                indices,
+                nulls,
+            } => {
+                let $get = |row: usize| {
+                    if nulls.as_ref().is_some_and(|valid| !valid.is_set(row)) {
+                        None
+                    } else {
+                        values.get(indices[row] as usize)
+                    }
+                };
+                $body
+            }
+        }
+    };
+}
+
+pub fn vectorize_1<I, O, F>(
+    arg: &ConcreteVector<I>,
+    active: Option<&SelectivityVector>,
+    out_meta: O::Meta,
+    mut f: F,
+) -> ConcreteVector<O>
+where
+    I: ConcreteType,
+    O: ConcreteType,
+    F: FnMut(I::DatumRef<'_>) -> O::Datum,
+{
+    vectorize_1_nullable(arg, active, out_meta, |value| value.map(&mut f))
+}
+
+pub fn vectorize_1_fallible<I, O, F>(
+    arg: &ConcreteVector<I>,
+    active: Option<&SelectivityVector>,
+    out_meta: O::Meta,
+    mut f: F,
+) -> exn::Result<ConcreteVector<O>, FunctionError>
+where
+    I: ConcreteType,
+    O: ConcreteType,
+    F: FnMut(I::DatumRef<'_>) -> exn::Result<O::Datum, FunctionError>,
+{
+    vectorize_1_nullable_fallible(arg, active, out_meta, |value| value.map(&mut f).transpose())
+}
+
+pub fn vectorize_1_nullable<I, O, F>(
+    arg: &ConcreteVector<I>,
+    active: Option<&SelectivityVector>,
+    out_meta: O::Meta,
+    mut f: F,
+) -> ConcreteVector<O>
+where
+    I: ConcreteType,
+    O: ConcreteType,
+    F: FnMut(Option<I::DatumRef<'_>>) -> Option<O::Datum>,
+{
+    let len = arg.len();
+    if has_no_active_rows(len, active) {
+        return ConcreteVector::Const {
+            value: None,
+            len,
+            meta: out_meta,
+        };
+    }
+    if let ConcreteVector::Const { value, .. } = arg {
+        let out_val = f(value.as_ref().map(ConcreteDatum::as_ref));
+        return folded_constant(out_val, len, out_meta, active);
+    }
+    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
+    let mask = active.and_then(SelectivityVector::bitmap);
+    with_getter!(arg, get => {
+        for i in 0..len {
+            if mask.is_some_and(|bits| !bits.is_set(i)) {
+                builder.append_null();
+                continue;
+            }
+            match f(get(i)) {
+                Some(value) => builder.append(value.as_ref()),
+                None => builder.append_null(),
+            }
+        }
+    });
+    ConcreteVector::Flat(builder.finish())
+}
+
+pub fn vectorize_1_nullable_fallible<I, O, F>(
+    arg: &ConcreteVector<I>,
+    active: Option<&SelectivityVector>,
+    out_meta: O::Meta,
+    mut f: F,
+) -> exn::Result<ConcreteVector<O>, FunctionError>
+where
+    I: ConcreteType,
+    O: ConcreteType,
+    F: FnMut(Option<I::DatumRef<'_>>) -> exn::Result<Option<O::Datum>, FunctionError>,
+{
+    let len = arg.len();
+    if has_no_active_rows(len, active) {
+        return Ok(ConcreteVector::Const {
+            value: None,
+            len,
+            meta: out_meta,
+        });
+    }
+    if let ConcreteVector::Const { value, .. } = arg {
+        let out_val = f(value.as_ref().map(ConcreteDatum::as_ref))?;
+        return Ok(folded_constant(out_val, len, out_meta, active));
+    }
+    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
+    let mask = active.and_then(SelectivityVector::bitmap);
+    with_getter!(arg, get => {
+        for i in 0..len {
+            if mask.is_some_and(|bits| !bits.is_set(i)) {
+                builder.append_null();
+                continue;
+            }
+            match f(get(i))? {
+                Some(value) => builder.try_append(value.as_ref()).map_err(FunctionError::from_vector)?,
+                None => builder.append_null(),
+            }
+        }
+    });
+    Ok(ConcreteVector::Flat(builder.finish()))
+}
+
+pub fn vectorize_2<L, R, O, F>(
+    lhs: &ConcreteVector<L>,
+    rhs: &ConcreteVector<R>,
+    active: Option<&SelectivityVector>,
+    out_meta: O::Meta,
+    mut f: F,
+) -> ConcreteVector<O>
+where
+    L: ConcreteType,
+    R: ConcreteType,
+    O: ConcreteType,
+    F: FnMut(L::DatumRef<'_>, R::DatumRef<'_>) -> O::Datum,
+{
+    vectorize_2_nullable(lhs, rhs, active, out_meta, |l, r| {
+        l.zip(r).map(|(l, r)| f(l, r))
+    })
+}
+
+pub fn vectorize_2_fallible<L, R, O, F>(
+    lhs: &ConcreteVector<L>,
+    rhs: &ConcreteVector<R>,
+    active: Option<&SelectivityVector>,
+    out_meta: O::Meta,
+    mut f: F,
+) -> exn::Result<ConcreteVector<O>, FunctionError>
+where
+    L: ConcreteType,
+    R: ConcreteType,
+    O: ConcreteType,
+    F: FnMut(L::DatumRef<'_>, R::DatumRef<'_>) -> exn::Result<O::Datum, FunctionError>,
+{
+    vectorize_2_nullable_fallible(lhs, rhs, active, out_meta, |l, r| {
+        l.zip(r).map(|(l, r)| f(l, r)).transpose()
+    })
+}
+
+pub fn vectorize_2_nullable<L, R, O, F>(
+    lhs: &ConcreteVector<L>,
+    rhs: &ConcreteVector<R>,
+    active: Option<&SelectivityVector>,
+    out_meta: O::Meta,
+    mut f: F,
+) -> ConcreteVector<O>
+where
+    L: ConcreteType,
+    R: ConcreteType,
+    O: ConcreteType,
+    F: FnMut(Option<L::DatumRef<'_>>, Option<R::DatumRef<'_>>) -> Option<O::Datum>,
+{
+    let len = lhs.len();
+    if has_no_active_rows(len, active) {
+        return ConcreteVector::Const {
+            value: None,
+            len,
+            meta: out_meta,
+        };
+    }
+    if let (ConcreteVector::Const { value: lv, .. }, ConcreteVector::Const { value: rv, .. }) =
+        (lhs, rhs)
+    {
+        let out_val = f(
+            lv.as_ref().map(ConcreteDatum::as_ref),
+            rv.as_ref().map(ConcreteDatum::as_ref),
+        );
+        return folded_constant(out_val, len, out_meta, active);
+    }
+    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
+    let mask = active.and_then(SelectivityVector::bitmap);
+    with_getter!(lhs, get_left => with_getter!(rhs, get_right => {
+        for i in 0..len {
+            if mask.is_some_and(|bits| !bits.is_set(i)) {
+                builder.append_null();
+                continue;
+            }
+            match f(get_left(i), get_right(i)) {
+                Some(value) => builder.append(value.as_ref()),
+                None => builder.append_null(),
+            }
+        }
+    }));
+    ConcreteVector::Flat(builder.finish())
+}
+
+pub fn vectorize_2_nullable_fallible<L, R, O, F>(
+    lhs: &ConcreteVector<L>,
+    rhs: &ConcreteVector<R>,
+    active: Option<&SelectivityVector>,
+    out_meta: O::Meta,
+    mut f: F,
+) -> exn::Result<ConcreteVector<O>, FunctionError>
+where
+    L: ConcreteType,
+    R: ConcreteType,
+    O: ConcreteType,
+    F: FnMut(
+        Option<L::DatumRef<'_>>,
+        Option<R::DatumRef<'_>>,
+    ) -> exn::Result<Option<O::Datum>, FunctionError>,
+{
+    let len = lhs.len();
+    if has_no_active_rows(len, active) {
+        return Ok(ConcreteVector::Const {
+            value: None,
+            len,
+            meta: out_meta,
+        });
+    }
+    if let (ConcreteVector::Const { value: lv, .. }, ConcreteVector::Const { value: rv, .. }) =
+        (lhs, rhs)
+    {
+        let out_val = f(
+            lv.as_ref().map(ConcreteDatum::as_ref),
+            rv.as_ref().map(ConcreteDatum::as_ref),
+        )?;
+        return Ok(folded_constant(out_val, len, out_meta, active));
+    }
+    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
+    let mask = active.and_then(SelectivityVector::bitmap);
+    with_getter!(lhs, get_left => with_getter!(rhs, get_right => {
+        for i in 0..len {
+            if mask.is_some_and(|bits| !bits.is_set(i)) {
+                builder.append_null();
+                continue;
+            }
+            match f(get_left(i), get_right(i))? {
+                Some(value) => builder.try_append(value.as_ref()).map_err(FunctionError::from_vector)?,
+                None => builder.append_null(),
+            }
+        }
+    }));
+    Ok(ConcreteVector::Flat(builder.finish()))
+}
+
+pub fn vectorize_3<A, B, C, O, F>(
+    a: &ConcreteVector<A>,
+    b: &ConcreteVector<B>,
+    c: &ConcreteVector<C>,
+    active: Option<&SelectivityVector>,
+    out_meta: O::Meta,
+    mut f: F,
+) -> ConcreteVector<O>
+where
+    A: ConcreteType,
+    B: ConcreteType,
+    C: ConcreteType,
+    O: ConcreteType,
+    F: FnMut(A::DatumRef<'_>, B::DatumRef<'_>, C::DatumRef<'_>) -> O::Datum,
+{
+    let len = a.len();
+    if has_no_active_rows(len, active) {
+        return ConcreteVector::Const {
+            value: None,
+            len,
+            meta: out_meta,
+        };
+    }
+    if let (
+        ConcreteVector::Const { value: av, .. },
+        ConcreteVector::Const { value: bv, .. },
+        ConcreteVector::Const { value: cv, .. },
+    ) = (a, b, c)
+    {
+        let out_val = match (av, bv, cv) {
+            (Some(av), Some(bv), Some(cv)) => Some(f(av.as_ref(), bv.as_ref(), cv.as_ref())),
+            _ => None,
+        };
+        return folded_constant(out_val, len, out_meta, active);
+    }
+    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
+    for i in 0..len {
+        if !lane_active(active, i) {
+            builder.append_null();
+            continue;
+        }
+        match (a.get(i), b.get(i), c.get(i)) {
+            (Some(av), Some(bv), Some(cv)) => {
+                let out = f(av, bv, cv);
+                builder.append(out.as_ref());
+            }
+            _ => builder.append_null(),
+        }
+    }
+    ConcreteVector::Flat(builder.finish())
+}
+
+pub fn vectorize_3_fallible<A, B, C, O, F>(
+    a: &ConcreteVector<A>,
+    b: &ConcreteVector<B>,
+    c: &ConcreteVector<C>,
+    active: Option<&SelectivityVector>,
+    out_meta: O::Meta,
+    mut f: F,
+) -> exn::Result<ConcreteVector<O>, FunctionError>
+where
+    A: ConcreteType,
+    B: ConcreteType,
+    C: ConcreteType,
+    O: ConcreteType,
+    F: FnMut(
+        A::DatumRef<'_>,
+        B::DatumRef<'_>,
+        C::DatumRef<'_>,
+    ) -> exn::Result<O::Datum, FunctionError>,
+{
+    let len = a.len();
+    if has_no_active_rows(len, active) {
+        return Ok(ConcreteVector::Const {
+            value: None,
+            len,
+            meta: out_meta,
+        });
+    }
+    if let (
+        ConcreteVector::Const { value: av, .. },
+        ConcreteVector::Const { value: bv, .. },
+        ConcreteVector::Const { value: cv, .. },
+    ) = (a, b, c)
+    {
+        let out_val = match (av, bv, cv) {
+            (Some(av), Some(bv), Some(cv)) => Some(f(av.as_ref(), bv.as_ref(), cv.as_ref())?),
+            _ => None,
+        };
+        return Ok(folded_constant(out_val, len, out_meta, active));
+    }
+    let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
+    for i in 0..len {
+        if !lane_active(active, i) {
+            builder.append_null();
+            continue;
+        }
+        match (a.get(i), b.get(i), c.get(i)) {
+            (Some(av), Some(bv), Some(cv)) => {
+                let out = f(av, bv, cv)?;
+                builder
+                    .try_append(out.as_ref())
+                    .map_err(FunctionError::from_vector)?;
+            }
+            _ => builder.append_null(),
+        }
+    }
+    Ok(ConcreteVector::Flat(builder.finish()))
+}
+
+/// Evaluate a scalar row callback over the active lanes, preserving constant vectors.
+pub(crate) fn eval_masked_scalar(
+    args: &[&Vector],
+    active: Option<&SelectivityVector>,
+    out_type: &DataType,
+    len: usize,
+    mut eval: impl FnMut(&[ScalarValue]) -> exn::Result<ScalarValue, FunctionError>,
+) -> exn::Result<Vector, FunctionError> {
+    if len == 0 || active.is_some_and(|s| s.is_empty_selection()) {
+        return Ok(Vector::new_null(out_type.clone(), len));
+    }
+    if !args.is_empty() && args.iter().all(|v| matches!(v, Vector::Constant(_))) {
+        let row: Vec<ScalarValue> = args.iter().map(|v| v.get_scalar(0)).collect();
+        let val = eval(&row)?;
+        return Vector::new_constant(val, len)
+            .with_active_rows(active.and_then(SelectivityVector::bitmap))
+            .map_err(FunctionError::from_vector);
+    }
+    let mut row = Vec::with_capacity(args.len());
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        if active.is_some_and(|s| !s.is_selected(i)) {
+            out.push(ScalarValue::Null(out_type.clone()));
+            continue;
+        }
+        row.clear();
+        row.extend(args.iter().map(|v| v.get_scalar(i)));
+        out.push(eval(&row)?);
+    }
+    Vector::from_scalars(out_type, &out).map_err(FunctionError::from_vector)
+}

@@ -1,0 +1,365 @@
+# Correlated & uncorrelated EXISTS/NOT EXISTS/IN/NOT IN (including NULL-in-RHS 3VL),
+# scalar subqueries, single-use & multi-use WITH CTEs, nested CTEs,
+# and UNION [ALL] / INTERSECT [ALL] / EXCEPT [ALL].
+
+statement ok
+CREATE TABLE sq_left AS
+SELECT column1 AS id, column2 AS grp, column3 AS val
+FROM (VALUES
+  (1, 'a', 10),
+  (2, 'a', 20),
+  (3, 'b', 30),
+  (4, 'b', NULL),
+  (5, 'c', 50)
+)
+
+statement ok
+CREATE TABLE sq_right AS
+SELECT column1 AS id, column2 AS grp, column3 AS lim
+FROM (VALUES
+  (1, 'a', 5),
+  (2, 'a', 25),
+  (3, 'b', NULL),
+  (6, 'd', 60)
+)
+
+# Correlated EXISTS / NOT EXISTS
+query I nosort
+SELECT l.id
+FROM sq_left l
+WHERE EXISTS (SELECT 1 FROM sq_right r WHERE r.id = l.id AND r.lim < l.val)
+ORDER BY l.id
+----
+1
+
+query I nosort
+SELECT l.id
+FROM sq_left l
+WHERE NOT EXISTS (SELECT 1 FROM sq_right r WHERE r.grp = l.grp)
+ORDER BY l.id
+----
+5
+
+# Uncorrelated IN / NOT IN with NULL in RHS (SQL three-valued logic!)
+query I nosort
+SELECT id
+FROM sq_left
+WHERE id IN (SELECT lim FROM (VALUES (1), (NULL), (3)) t(lim))
+ORDER BY id
+----
+1
+3
+
+# NOT IN with NULL in RHS evaluates to UNKNOWN for all non-matching rows -> 0 rows!
+query I nosort
+SELECT id
+FROM sq_left
+WHERE id NOT IN (SELECT lim FROM (VALUES (1), (NULL)) t(lim))
+ORDER BY id
+----
+
+# NOT IN without NULL in RHS returns matching complement (excluding NULL lhs)
+query I nosort
+SELECT id
+FROM sq_left
+WHERE val NOT IN (SELECT lim FROM (VALUES (10), (30)) t(lim))
+ORDER BY id
+----
+2
+5
+
+# Correlated IN with NULL values in projection
+query IT nosort
+SELECT l.id,
+       l.val IN (SELECT r.lim FROM sq_right r WHERE r.grp = l.grp) AS in_grp
+FROM sq_left l
+ORDER BY l.id
+----
+1 false
+2 false
+3 NULL
+4 NULL
+5 false
+
+# Correlated scalar subqueries: MAX (empty -> NULL) and COUNT(*) (empty -> 0)
+query III nosort
+SELECT l.id,
+       (SELECT MAX(r.lim) FROM sq_right r WHERE r.grp = l.grp) AS max_lim,
+       (SELECT COUNT(*) FROM sq_right r WHERE r.grp = l.grp) AS cnt_grp
+FROM sq_left l
+ORDER BY l.id
+----
+1 25 2
+2 25 2
+3 NULL 1
+4 NULL 1
+5 NULL 0
+
+# Scalar subquery returning >1 row must error cleanly
+statement error Scalar subquery returned more than one row
+SELECT (SELECT id FROM sq_left)
+
+# Multi-use + nested WITH CTEs
+query TI nosort
+WITH base AS (
+  SELECT grp, SUM(COALESCE(val, 0)) AS total_val
+  FROM sq_left
+  GROUP BY grp
+),
+ranked AS (
+  SELECT grp, total_val FROM base WHERE total_val >= 30
+)
+SELECT grp, total_val FROM ranked
+UNION ALL
+SELECT 'MAX_GRP' AS grp, MAX(total_val) AS total_val FROM base
+ORDER BY grp, total_val
+----
+MAX_GRP 50
+a 30
+b 30
+c 50
+
+# Set operations: UNION, UNION ALL, INTERSECT, INTERSECT ALL, EXCEPT, EXCEPT ALL
+statement ok
+CREATE TABLE set_a AS
+SELECT column1 AS v FROM (VALUES (1), (1), (2), (2), (3), (NULL), (NULL))
+
+statement ok
+CREATE TABLE set_b AS
+SELECT column1 AS v FROM (VALUES (1), (2), (2), (4), (NULL))
+
+query I rowsort
+SELECT v FROM set_a UNION SELECT v FROM set_b
+----
+1
+2
+3
+4
+NULL
+
+query I rowsort
+SELECT v FROM set_a INTERSECT SELECT v FROM set_b
+----
+1
+2
+NULL
+
+query I rowsort
+SELECT v FROM set_a INTERSECT ALL SELECT v FROM set_b
+----
+1
+2
+2
+NULL
+
+query I rowsort
+SELECT v FROM set_a EXCEPT SELECT v FROM set_b
+----
+3
+
+query I rowsort
+SELECT v FROM set_a EXCEPT ALL SELECT v FROM set_b
+----
+1
+3
+NULL
+
+query II rowsort
+SELECT t.id, (SELECT s.v FROM (VALUES (1,20,7),(1,10,8),(2,30,4),(NULL,40,9)) s(k,v,priority)
+ WHERE s.k=t.id ORDER BY s.priority DESC LIMIT 1)
+FROM (VALUES (1),(1),(2),(3),(NULL)) t(id)
+----
+1 10
+1 10
+2 30
+3 NULL
+NULL NULL
+
+query II rowsort
+SELECT t.id, q.v FROM (VALUES (1),(2),(3)) t(id)
+LEFT JOIN LATERAL (SELECT s.v FROM (VALUES (1,10),(1,20),(1,30),(2,40)) s(k,v)
+ WHERE s.k=t.id ORDER BY v LIMIT 1 OFFSET 1) q ON true
+----
+1 20
+2 NULL
+3 NULL
+
+query III rowsort
+SELECT t.id, EXISTS(SELECT 1 FROM (VALUES (1),(1),(2)) s(k) WHERE s.k=t.id LIMIT 1 OFFSET 1),
+ (SELECT count(*) FROM (VALUES (1)) s(k) WHERE s.k=t.id LIMIT 1)
+FROM (VALUES (1),(2),(3)) t(id)
+----
+1 true 1
+2 false 0
+3 false 0
+
+query II
+SELECT (SELECT 9 WHERE t.k=1 LIMIT 0), (SELECT count(*) FROM (VALUES (1)) s(k) WHERE s.k=t.k LIMIT 1 OFFSET 1)
+FROM (VALUES (2)) t(k)
+----
+NULL NULL
+
+# Guard: decorrelate.rs Distinct must project away raw inner correlated columns (u.k1, u.k2)
+query II rowsort
+WITH corr_o(id, s) AS (VALUES (1, 20), (2, 999), (3, NULL)),
+     corr_u(k1, k2, v) AS (VALUES (1, 19, 42), (2, 18, 42))
+SELECT o.id, (SELECT DISTINCT u.v FROM corr_u u WHERE u.k1 + u.k2 = o.s) FROM corr_o o;
+----
+1 42
+2 NULL
+3 NULL
+
+# Guard: existential.rs must not rewrite IEEE float equijoins into GROUP BY (NaN != NaN, preserve -0.0)
+query R
+WITH float_edge(f, v) AS (
+  VALUES (CAST('NaN' AS DOUBLE), 1), (CAST('NaN' AS DOUBLE), 2), (CAST('-0' AS DOUBLE), 10), (CAST('0' AS DOUBLE), 20)
+)
+SELECT DISTINCT a.f FROM float_edge a JOIN float_edge b ON a.f = b.f WHERE a.v < b.v;
+----
+0.0000
+
+# Before DISTINCT groups equivalent zero keys, the join retains the left operand's sign.
+query T
+WITH zeros(f, v) AS (VALUES (CAST('-0' AS DOUBLE), 1), (CAST('0' AS DOUBLE), 2))
+SELECT CAST(a.f AS VARCHAR) FROM zeros a JOIN zeros b ON a.f=b.f WHERE a.v<b.v
+----
+-0
+
+# Guard: domain.rs needs_domain must inspect inner Join predicates for non-equality correlations
+query II rowsort
+WITH corr_o(id, s) AS (VALUES (1, 100), (2, 10)),
+     corr_u(id, k1, k2) AS (VALUES (1, 8, 9)),
+     corr_v(id) AS (VALUES (1))
+SELECT o.id, (SELECT COUNT(*) FROM corr_u u JOIN corr_v v ON u.id = v.id AND u.k1 + u.k2 > o.s) FROM corr_o o;
+----
+1 0
+2 1
+
+# Guard: disjunction.rs & predicate_pushdown.rs must not push fallible expressions below Join onto unmatched rows
+query III rowsort
+WITH guard_a(id, x) AS (VALUES (1, 2), (2, 5), (3, 0)),
+     guard_b(id, flag) AS (VALUES (1, 2), (2, 1))
+SELECT a.id, a.x, b.flag FROM guard_a a JOIN guard_b b ON a.id = b.id
+WHERE (b.flag = 1 AND 100 / a.x > 5) OR (b.flag = 2 AND a.id = 1);
+----
+1 2 2
+2 5 1
+
+# A simple one-side filter also must see only the joined rows.
+query I
+SELECT a.x FROM (VALUES (1,2),(2,0)) a(id,x) JOIN (VALUES (1)) b(id) ON a.id=b.id WHERE 100/a.x>5
+----
+2
+
+# Aliasing a correlated COUNT does not turn its absent-group default into NULL.
+query II
+SELECT k, (SELECT COUNT(*) AS n FROM (VALUES (1),(1)) i(v) WHERE v=o.k)
+FROM (VALUES (1),(2)) o(k) ORDER BY k
+----
+1 2
+2 0
+
+# A narrowing cast on an unmatched input row must not overflow before the join.
+query I
+SELECT a.id FROM (VALUES (1,3), (2,300)) a(id,v) JOIN (VALUES (1)) b(id) ON a.id=b.id
+WHERE CAST(a.v AS TINYINT) > 0
+----
+1
+
+# Invariant: only qualifying rows in the correlated domain contribute to IN, EXISTS and scalar cardinality.
+statement ok
+CREATE TABLE marks_rhs AS SELECT * FROM (VALUES
+  (1,7,TRUE),(1,NULL,NULL),(2,3,FALSE)) AS r(g,v,allow_match)
+
+query TTTTTI
+SELECT p IN (SELECT v FROM marks_rhs r WHERE r.g=l.g),
+       p IN (SELECT v FROM marks_rhs r WHERE r.g=l.g AND allow_match),
+       EXISTS (SELECT 1 FROM marks_rhs r WHERE r.g=l.g),
+       EXISTS (SELECT 1 FROM marks_rhs r WHERE r.g=l.g AND allow_match),
+       p IN (SELECT v FROM marks_rhs WHERE FALSE),
+       (SELECT v FROM marks_rhs r WHERE r.g=l.g AND allow_match)
+FROM (VALUES (1,1,7),(2,1,9),(3,1,NULL),(4,2,NULL),(5,3,NULL)) l(id,g,p)
+ORDER BY id
+----
+true true true true false 7
+NULL false true true false 7
+NULL NULL true true false 7
+NULL false true false false NULL
+false false false false false NULL
+
+statement error InvalidSql Scalar subquery returned more than one row
+SELECT (SELECT v FROM marks_rhs r WHERE r.g=l.g) FROM (VALUES (1)) l(g)
+
+# Invariant: NULL in a filtered or empty domain cannot hide a later match or make an empty IN unknown.
+query T
+SELECT probe IN (SELECT member FROM
+  (VALUES (2,11,1),(3,NULL,1),(4,NULL,1),(4,10,1),(5,1,1),(6,NULL,0),(6,5,0)) r(d,member,keep)
+  WHERE r.d=l.d AND keep=1)
+FROM (VALUES (1,NULL),(2,10),(3,10),(4,10),(5,NULL),(6,5)) l(d,probe)
+ORDER BY l.d
+----
+false
+false
+NULL
+true
+NULL
+false
+
+# UNION ALL widens a required INT to nullable BIGINT without dropping NULL or changing values.
+statement ok
+CREATE TEMP TABLE narrow_union_input(v INT NOT NULL)
+
+statement ok
+INSERT INTO narrow_union_input VALUES (7)
+
+statement ok
+CREATE TEMP TABLE wide_union_input(v BIGINT)
+
+statement ok
+INSERT INTO wide_union_input VALUES (NULL), (9)
+
+query_schema
+SELECT * FROM narrow_union_input UNION ALL SELECT * FROM wide_union_input
+----
+v:Int64:null
+
+query I rowsort
+SELECT * FROM narrow_union_input UNION ALL SELECT * FROM wide_union_input
+----
+7
+9
+NULL
+
+# A materialized CTE groups by (tag,id). An authoritative tag filter proves
+# that id alone is unique, so an unused LEFT JOIN cannot multiply input rows.
+plan_optimized
+WITH keys AS MATERIALIZED (
+  SELECT grp, id FROM sq_left GROUP BY grp, id
+)
+SELECT l.id FROM sq_left l LEFT JOIN (SELECT id FROM keys WHERE grp = 'a') k ON l.id = k.id
+----
+! Join (Left)
+TableScan: sq_left
+
+query I rowsort
+WITH keys AS MATERIALIZED (
+  SELECT grp, id FROM sq_left GROUP BY grp, id
+)
+SELECT count(*) FROM sq_left l LEFT JOIN (SELECT id FROM keys WHERE grp = 'a') k ON l.id = k.id
+----
+5
+
+query IT rowsort
+WITH keys AS MATERIALIZED (SELECT grp, id FROM sq_left WHERE grp = 'a' GROUP BY grp, id)
+SELECT DISTINCT k.id, k.grp FROM keys k
+----
+1 a
+2 a
+
+# The first join eliminates the invalid text row before the second join evaluates its key.
+query I
+SELECT COUNT(*) FROM (VALUES (0,'0'),(1,'1'),(2,'bad')) a(i,v)
+JOIN (VALUES (0),(1),(0)) b(j) ON a.i=b.j
+JOIN (VALUES (0)) c(k) ON CAST(a.v AS INTEGER)=c.k
+----
+2

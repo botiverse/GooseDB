@@ -1,0 +1,182 @@
+# Integer to float joins compare exactly above 2^53.
+query I
+WITH ints(k) AS (VALUES (CAST(9007199254740992 AS BIGINT)), (CAST(9007199254740993 AS BIGINT))),
+     floats(f) AS (VALUES (CAST(9007199254740992 AS DOUBLE)))
+SELECT k FROM ints JOIN floats ON k = f
+----
+9007199254740992
+
+# Division errors are deferred until a row needs evaluation.
+query I
+SELECT 1 / 0 FROM (SELECT 1 AS x WHERE FALSE) empty
+----
+
+query I
+SELECT a FROM (VALUES (10, 0), (20, 4)) t(a,b) WHERE b <> 0 AND a / b > 1
+----
+20
+
+query I
+SELECT -9223372036854775808 AS v
+----
+-9223372036854775808
+
+query I
+SELECT a FROM (VALUES (10, 0), (20, 4)) t(a,b) ORDER BY b DESC
+----
+20
+10
+
+query IIUUUUB
+SELECT CAST(-128 AS TINYINT), CAST(-32768 AS SMALLINT), CAST(255 AS UTINYINT),
+       CAST(65535 AS USMALLINT), CAST(4294967295 AS UINT32),
+       CAST(18446744073709551615 AS UINT64), CAST(X'ff00' AS BYTEA)
+----
+-128 -32768 255 65535 4294967295 18446744073709551615 \xff00
+
+query IITB
+SELECT LENGTH(X'ff00'), OCTET_LENGTH('é'), HEX(X'ff00'), UNHEX('Ff00')
+----
+2 2 FF00 \xff00
+
+query BI
+SELECT X'', LENGTH(CAST('é' AS BLOB))
+----
+\x 2
+
+query IIIIIU
+SELECT 7 & 3, 4 | 1, 7 ^ 3, 7 # 3, 3 << 2, ~CAST(1 AS UINT8)
+----
+3 5 4 4 12 254
+
+query II
+SELECT CAST(255 AS UINT8) >> CAST(1 AS UINT8),
+       CAST(-2 AS INT16) + CAST(65535 AS UINT16)
+----
+127 65533
+
+query II
+SELECT CAST(18446744073709551615 AS UINT64) + CAST(-1 AS BIGINT),
+       CASE WHEN CAST(18446744073709551615 AS UINT64) > CAST(18446744073709549568 AS DOUBLE) THEN 1 ELSE 0 END
+----
+18446744073709551614 1
+
+query IU
+SELECT SUM(s), SUM(u)
+FROM (SELECT CAST(-7 AS INT1) AS s, CAST(4294967295 AS UINTEGER) AS u
+      UNION ALL SELECT CAST(2 AS TINYINT), CAST(1 AS UINT32)) t
+----
+-5 4294967296
+
+query T
+SELECT CAST(X'c3a9' AS VARCHAR)
+----
+é
+
+query T
+SELECT TRY_CAST(X'ff' AS VARCHAR)
+----
+NULL
+
+statement error
+SELECT CAST(X'ff' AS VARCHAR)
+
+statement error
+SELECT X'0'
+
+statement error
+SELECT UNHEX('zz')
+
+statement error overflow
+SELECT CAST(256 AS UINT8)
+
+statement error Overflow
+SELECT CAST(255 AS UINT8) + CAST(1 AS UINT8)
+
+statement error
+SELECT CAST(1 AS UINT8) << CAST(8 AS UINT8)
+
+statement error
+SELECT CAST(1 AS INT) << -1
+
+statement error
+SELECT -CAST(1 AS UINT8)
+
+statement error
+SELECT CAST(1 AS UINT64) & CAST(1 AS BIGINT)
+
+statement error Overflow
+SELECT SUM(u) FROM (SELECT CAST(18446744073709551615 AS UINT64) AS u UNION ALL SELECT CAST(1 AS UINT64)) t
+
+query U
+SELECT CASE WHEN x = 8 THEN CAST(0 AS UINT8) ELSE CAST(1 AS UINT8) << CAST(x AS UINT8) END
+FROM (VALUES (4), (8)) t(x) ORDER BY x
+----
+16
+0
+
+# Signed overflow applies only to rows that reach the operation.
+statement error Overflow
+SELECT CAST(2147483647 AS INTEGER) + CAST(1 AS INTEGER)
+
+statement error overflow
+SELECT CAST(-9223372036854775808 AS BIGINT) - CAST(1 AS BIGINT)
+
+statement error Overflow
+SELECT v * CAST(2 AS BIGINT)
+FROM (VALUES (CAST(9223372036854775807 AS BIGINT)), (CAST(3 AS BIGINT))) t(v)
+
+query I
+SELECT v + CAST(1 AS BIGINT)
+FROM (VALUES (FALSE, CAST(9223372036854775807 AS BIGINT)), (TRUE, CAST(3 AS BIGINT))) t(ok,v)
+WHERE ok AND v + CAST(1 AS BIGINT) > 0
+----
+4
+
+query I nosort
+SELECT CASE WHEN ok THEN v * CAST(2 AS BIGINT) ELSE CAST(0 AS BIGINT) END
+FROM (VALUES (1,FALSE,CAST(9223372036854775807 AS BIGINT)), (2,TRUE,CAST(3 AS BIGINT))) t(i,ok,v)
+ORDER BY i
+----
+0
+6
+
+query I
+SELECT SUM(v)
+FROM (VALUES (CAST(9223372036854775807 AS BIGINT)), (CAST(2 AS BIGINT)), (CAST(-2 AS BIGINT))) t(v)
+----
+9223372036854775807
+
+statement error Overflow Integer SUM
+SELECT SUM(v)
+FROM (VALUES (CAST(9223372036854775807 AS BIGINT)), (CAST(2 AS BIGINT))) t(v)
+
+# Invariant: filtered rows cannot overflow division, negation or ABS, or fail a projected cast.
+query IIII
+SELECT a / -1, -a, ABS(a), CAST(s AS BIGINT)
+FROM (VALUES (CAST(-9223372036854775808 AS BIGINT),0,'bad'),(20,4,'42')) t(a,b,s)
+WHERE b <> 0 AND a / b > 1
+----
+-20 -20 20 42
+
+# Unsigned keys beyond i64::MAX and SQL NULL survive grouped partial merges.
+query UI
+SELECT k, COUNT(*) FROM
+  (SELECT CASE WHEN i % 3 = 0 THEN CAST(18446744073709551615 AS UINT64)
+               WHEN i % 3 = 1 THEN CAST(0 AS UINT64) END k FROM range(36) r(i)) t
+GROUP BY k ORDER BY k NULLS LAST
+----
+0 12
+18446744073709551615 12
+NULL 12
+
+# Dense repeated negative and positive keys share a table with NULL and an outlier.
+query IIII
+SELECT COUNT(k), SUM(c), MIN(c), MAX(c) FROM (
+  SELECT CASE WHEN i % 128 = 0 THEN NULL
+              WHEN i % 128 = 127 THEN 9223372036854775807
+              ELSE i % 128 - 64 END k, COUNT(*) c
+  FROM range(12288) r(i) GROUP BY k
+) t
+----
+127 12288 96 96

@@ -1,0 +1,803 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use brisk_ir::Partitioning;
+use brisk_vector::encode_row_vector_chunk;
+use brisk_vector::RowVector;
+use fastant::Instant;
+use parking_lot::Mutex;
+
+use super::coordinator::run_workers;
+use super::exchange_stream::StageExchanges;
+use super::worker::handle_worker_request;
+use super::Coordinator;
+use super::WorkerNode;
+use super::SHARED_EXCHANGE;
+use crate::config::ExecutionConfig;
+use crate::config::ExecutionMode;
+use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::send_rpc;
+use crate::distributed::transport::start_listener;
+use crate::distributed::DistributedError;
+use crate::planner::PhysicalPlan;
+
+#[test]
+fn registration_advertises_the_capacity_enforced_by_each_worker() {
+    for drivers in [1, 2, 16, 64] {
+        let worker = WorkerNode::start(
+            "127.0.0.1:0",
+            ExecutionConfig::default().with_num_drivers(drivers),
+        )
+        .unwrap();
+        let WireMessage::Pong {
+            instance_id,
+            slot_capacity,
+            cpu_cores,
+            ..
+        } = send_rpc(&worker.addr(), &WireMessage::ping()).unwrap()
+        else {
+            panic!("expected worker handshake")
+        };
+        let WireMessage::WorkerSlots {
+            instance_id: observed,
+            snapshot,
+        } = send_rpc(
+            &worker.addr(),
+            &WireMessage::ReadWorkerSlots { after: u64::MAX },
+        )
+        .unwrap()
+        else {
+            panic!("expected slot snapshot")
+        };
+        assert_eq!(instance_id, observed);
+        assert_eq!(cpu_cores as usize, worker.cpu_cores());
+        assert!(worker.cpu_cores() <= super::super::transport::host_cpus());
+        assert_eq!(snapshot.capacity, slot_capacity as usize);
+        assert_eq!(
+            snapshot.capacity,
+            crate::distributed::worker_capacity(drivers, None)
+        );
+        assert_eq!((snapshot.occupied, snapshot.pending), (0, 0));
+    }
+}
+
+#[test]
+fn prepared_consumer_rejects_replacement_at_the_same_address() {
+    let mut original = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let addr = original.addr();
+    let rpc = |msg: &WireMessage| send_rpc(&addr, msg);
+    let stage = super::PREPARED_STAGE | 1;
+    let open_job = WireMessage::OpenJob { job_id: 81 };
+    let prepare = WireMessage::PreparePipelineStage {
+        job_id: 81,
+        stage_id: stage,
+        reserve: true,
+        tenant: Default::default(),
+        deadline: Default::default(),
+    };
+    let open_exchange = WireMessage::OpenStreamExchange {
+        job_id: 81,
+        exchange_id: 7,
+        expected_producers: 1,
+        credit_window_bytes: 4096,
+    };
+    let run = WireMessage::RunStage {
+        job_id: 81,
+        stage_id: stage,
+        worker_id: 0,
+        num_workers: 1,
+        plan: PhysicalPlan::ExchangeSource {
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+            exchange_id: 7,
+            schema: brisk_ir::Schema::empty(),
+        },
+        incoming_exchanges: vec![super::IncomingExchangeSpec::assigned(7, 1, false, vec![0])],
+        incoming_shuffle: None,
+        outgoing: None,
+        stream_results: false,
+        stage_scans: Vec::new(),
+        split_policy: None,
+        deadline: Default::default(),
+        tenant: Default::default(),
+        max_scan_bytes: None,
+        memory_limit_bytes: None,
+    };
+    rpc(&open_job).unwrap();
+    assert!(
+        matches!(rpc(&prepare).unwrap(), WireMessage::Pong {instance_id, ..} if instance_id == original.instance_id())
+    );
+    rpc(&open_exchange).unwrap();
+    original.stop();
+    let replacement = WorkerNode::start(&addr, ExecutionConfig::default()).unwrap();
+    assert_ne!(original.instance_id(), replacement.instance_id());
+    // A producer can reach the replacement before the consumer RPC. Its failure
+    // must also permit pre-publication replay.
+    let stream = crate::distributed::protocol::ShuffleStreamId {
+        job: 81,
+        exchange: 7,
+        producer: 0,
+    };
+    let err = replacement
+        .state
+        .inbox
+        .mux_open(stream, 1, 4096, |_| {})
+        .err()
+        .unwrap();
+    assert_eq!(err.code, brisk_ir::ErrorCode::Transport);
+    let finish = WireMessage::FinishShuffleStream {
+        job_id: 81,
+        exchange_id: 7,
+        producer_id: 0,
+    };
+    assert_eq!(
+        rpc(&finish).unwrap_err().code,
+        brisk_ir::ErrorCode::Transport
+    );
+    rpc(&open_job).unwrap();
+    assert_eq!(rpc(&run).unwrap_err().code, brisk_ir::ErrorCode::Transport);
+    // Even a freshly opened exchange does not recreate the other generation's seat.
+    rpc(&open_exchange).unwrap();
+    assert_eq!(rpc(&run).unwrap_err().code, brisk_ir::ErrorCode::Transport);
+    rpc(&WireMessage::ClearJob { job_id: 81 }).unwrap();
+    rpc(&open_job).unwrap();
+    rpc(&prepare).unwrap();
+    assert_eq!(rpc(&run).unwrap_err().code, brisk_ir::ErrorCode::Transport);
+    rpc(&WireMessage::ClearJob { job_id: 81 }).unwrap();
+}
+
+#[test]
+fn draining_one_job_reports_other_worker_reservations() {
+    let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let rpc = |msg| send_rpc(&worker.addr(), &msg).unwrap();
+    for job_id in [71, 72] {
+        rpc(WireMessage::OpenJob { job_id });
+    }
+    assert!(matches!(
+        rpc(WireMessage::PreparePipelineStage {
+            job_id: 72,
+            stage_id: 1,
+            reserve: true,
+            tenant: Default::default(),
+            deadline: Default::default(),
+        }),
+        WireMessage::Ack
+    ));
+    assert!(
+        matches!(rpc(WireMessage::ClearJob { job_id: 71 }), WireMessage::Pong { instance_id, active_tasks: 1, .. } if instance_id == worker.instance_id())
+    );
+    assert!(
+        matches!(rpc(WireMessage::ClearJob { job_id: 72 }), WireMessage::Pong { instance_id, active_tasks: 0, .. } if instance_id == worker.instance_id())
+    );
+}
+
+#[test]
+fn independent_stages_overlap_and_preserve_branch_order() {
+    use std::sync::mpsc::sync_channel;
+
+    use brisk_ir::Schema;
+    let catalog = HashMap::new();
+    let stages = StageExchanges::new(&catalog, None);
+    let mut plan = PhysicalPlan::Union {
+        inputs: [false, true]
+            .map(|flag| PhysicalPlan::Exchange {
+                input: Box::new(PhysicalPlan::EmptyRelation {
+                    produce_one_row: flag,
+                    schema: Schema::empty(),
+                }),
+                partitioning: Partitioning::Single,
+            })
+            .to_vec(),
+        schema: Schema::empty(),
+    };
+    let (tx, rx) = sync_channel(1);
+    let rx = Mutex::new(rx);
+    let ids = Mutex::new([0; 2]);
+    stages
+        .resolve(&mut plan, 4, &|inner, id, _| {
+            let PhysicalPlan::EmptyRelation {
+                produce_one_row, ..
+            } = inner
+            else {
+                unreachable!()
+            };
+            ids.lock()[usize::from(*produce_one_row)] = id;
+            if *produce_one_row {
+                rx.lock()
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .map_err(|e| DistributedError::internal(e.to_string()))?;
+            } else {
+                tx.send(()).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+    let PhysicalPlan::Union { inputs, .. } = plan else {
+        unreachable!()
+    };
+    assert_ne!(ids.lock()[0], 0);
+    for (branch, id) in inputs.iter().zip(*ids.lock()) {
+        assert!(
+            matches!(branch, PhysicalPlan::ExchangeSource { exchange_id, .. } if *exchange_id == id)
+        );
+    }
+    assert_eq!(stages.single.lock().len(), 2);
+}
+
+#[test]
+fn concurrent_cte_consumers_observe_one_initialization_and_the_same_error() {
+    use brisk_ir::Schema;
+    for fail in [false, true] {
+        let catalog = HashMap::new();
+        let stages = StageExchanges::new(&catalog, None);
+        let leaf = PhysicalPlan::CteRef {
+            id: 8,
+            schema: Schema::empty(),
+            partitioning: None,
+        };
+        let mut plan = PhysicalPlan::WithCtes {
+            ctes: vec![crate::planner::PhysicalCteDef {
+                id: 8,
+                plan: PhysicalPlan::EmptyRelation {
+                    produce_one_row: true,
+                    schema: Schema::empty(),
+                },
+            }],
+            body: Box::new(PhysicalPlan::Union {
+                inputs: vec![leaf; 6],
+                schema: Schema::empty(),
+            }),
+        };
+        let count = AtomicUsize::new(0);
+        let result = stages.resolve(&mut plan, 4, &|_, _, _| {
+            count.fetch_add(1, Ordering::Relaxed);
+            if fail {
+                Err(DistributedError::internal("CTE producer failed"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(stages.cancelled.load(Ordering::Acquire), fail);
+        if fail {
+            assert_eq!(result.unwrap_err().message, "CTE producer failed");
+        } else {
+            result.unwrap();
+            let PhysicalPlan::Union { inputs, .. } = plan else {
+                unreachable!()
+            };
+            assert!(inputs.iter().all(|p| matches!(
+                p,
+                PhysicalPlan::ExchangeSource { exchange_id, .. } if *exchange_id == 1 | SHARED_EXCHANGE
+            )));
+        }
+    }
+}
+
+#[test]
+fn shared_ctes_bind_nested_names_and_reject_only_reachable_cycles() {
+    use brisk_ir::DataType;
+    use brisk_ir::Field;
+    use brisk_ir::ScalarValue;
+    use brisk_ir::Schema;
+
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let reference = |id| PhysicalPlan::CteRef {
+        id,
+        schema: schema.clone(),
+        partitioning: None,
+    };
+    let value = |v| PhysicalPlan::Values {
+        schema: schema.clone(),
+        rows: vec![vec![ScalarValue::Int64(v)]],
+    };
+    let define = |id, plan| crate::planner::PhysicalCteDef { id, plan };
+    let union = |inputs| PhysicalPlan::Union {
+        inputs,
+        schema: schema.clone(),
+    };
+    let inner = PhysicalPlan::WithCtes {
+        ctes: vec![define(7, reference(7)), define(8, value(2))],
+        body: Box::new(union(vec![reference(7), reference(8)])),
+    };
+    let outer = PhysicalPlan::WithCtes {
+        ctes: vec![define(7, value(1)), define(9, reference(9))],
+        body: Box::new(union(vec![reference(7), inner, reference(7)])),
+    };
+    let cyclic = PhysicalPlan::WithCtes {
+        ctes: vec![define(9, reference(9))],
+        body: Box::new(reference(9)),
+    };
+    for num_workers in [1, 2] {
+        let cfg = ExecutionConfig::default()
+            .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers });
+        let (batches, profile) = Coordinator::execute(&outer, &cfg, &HashMap::new()).unwrap();
+        let mut rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
+            .collect();
+        rows.sort();
+        assert_eq!(rows, [1, 1, 1, 2].map(|v| vec![ScalarValue::Int64(v)]));
+        if num_workers == 1 {
+            assert!(profile.exchange_profiles.is_empty());
+        }
+        let error = Coordinator::execute(&cyclic, &cfg, &HashMap::new()).unwrap_err();
+        assert!(error.to_string().contains("cyclic CTE"));
+    }
+}
+
+#[test]
+fn shared_hash_cte_stays_on_its_producer_workers_without_remote_pushes() {
+    use brisk_ir::col;
+    use brisk_ir::DataType;
+    use brisk_ir::Field;
+    use brisk_ir::ScalarValue;
+    use brisk_ir::Schema;
+    let base = ExecutionConfig::default().with_num_drivers(2);
+    let mut workers = Vec::new();
+    let mut observed = Vec::new();
+    let mut endpoints = Vec::new();
+    let shared = Arc::new(AtomicUsize::new(0));
+    let other = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    for _ in 0..3 {
+        let worker = WorkerNode::start("127.0.0.1:0", base.clone()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        endpoints.push(listener.local_addr().unwrap().to_string());
+        let (st, sh, cte, hash) = (
+            worker.state.clone(),
+            stop.clone(),
+            shared.clone(),
+            other.clone(),
+        );
+        observed.push(
+            start_listener(listener, stop.clone(), false, move |msg| {
+                if let WireMessage::PushShuffleChunk { exchange_id, .. } = &msg {
+                    if exchange_id & SHARED_EXCHANGE != 0 {
+                        &cte
+                    } else {
+                        &hash
+                    }
+                    .fetch_add(1, Ordering::Relaxed);
+                }
+                if matches!(&msg, WireMessage::ReadCommittedChunk { .. }) {
+                    hash.fetch_add(1, Ordering::Relaxed);
+                }
+                handle_worker_request(msg, &st, &sh)
+            })
+            .unwrap(),
+        );
+        workers.push(worker);
+    }
+    let cfg = base.with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: endpoints,
+    });
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let source = PhysicalPlan::Values {
+        schema: schema.clone(),
+        rows: (0..90).map(|k| vec![ScalarValue::Int64(k)]).collect(),
+    };
+    let hash = PhysicalPlan::Exchange {
+        input: Box::new(source),
+        partitioning: Partitioning::Hash(vec![col("k")], 3),
+    };
+    let c = PhysicalPlan::CteRef {
+        id: 1,
+        schema: schema.clone(),
+        partitioning: None,
+    };
+    let union = PhysicalPlan::WithCtes {
+        ctes: vec![crate::planner::PhysicalCteDef { id: 1, plan: hash }],
+        body: Box::new(PhysicalPlan::Union {
+            inputs: vec![c.clone(), c],
+            schema,
+        }),
+    };
+    let (batches, _) = Coordinator::execute(&union, &cfg, &HashMap::new()).unwrap();
+    let mut got = batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
+        .collect::<Vec<_>>();
+    got.sort();
+    let want = (0..90)
+        .flat_map(|k| std::iter::repeat_n(vec![ScalarValue::Int64(k)], 2))
+        .collect::<Vec<_>>();
+    assert_eq!(got, want);
+    assert!(other.load(Ordering::Relaxed) > 0);
+    assert_eq!(shared.load(Ordering::Relaxed), 0);
+    stop.store(true, Ordering::Release);
+    for h in observed {
+        h.thread().unpark();
+        h.join().unwrap();
+    }
+}
+
+#[test]
+fn single_worker_stage_uses_the_callers_context() {
+    let caller = std::thread::current().id();
+    let ids = run_workers(&Mutex::new(None), 1, &["one".into()], 1, |i, _| {
+        Ok((i, std::thread::current().id()))
+    })
+    .unwrap();
+    assert_eq!(ids, [(0, caller)]);
+}
+
+#[test]
+fn first_worker_error_cancels_sibling_before_its_stage_returns() {
+    let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let addr = worker.addr();
+    send_rpc(&addr, &WireMessage::OpenJob { job_id: 77 }).unwrap();
+    let flag = worker.state.inbox.flag(77).unwrap();
+    let start = Instant::now();
+    let result = run_workers(&Mutex::new(None), 77, &[addr.clone(), addr], 2, |i, _| {
+        if i == 1 {
+            return Err(DistributedError::internal("first stage error"));
+        }
+        while !flag.load(Ordering::Acquire) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(4));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().message, "first stage error");
+    assert!(worker.state.inbox.flag(77).is_err());
+}
+
+#[test]
+fn over_limit_wire_push_keeps_worker_reachable_and_late_chunks_are_rejected() {
+    let config = ExecutionConfig {
+        worker_inbox_limit_bytes: 1,
+        ..Default::default()
+    };
+    let worker = WorkerNode::start("127.0.0.1:0", config).unwrap();
+    let addr = worker.addr();
+    send_rpc(&addr, &WireMessage::OpenJob { job_id: 5 }).unwrap();
+    let batch =
+        RowVector::new_with_rows(Arc::new(brisk_ir::Schema::empty()), Vec::new(), 3).unwrap();
+    let push = WireMessage::PushShuffleChunk {
+        job_id: 5,
+        exchange_id: 1,
+        bucket_id: 0,
+        chunk_bytes: encode_row_vector_chunk(&[batch]),
+    };
+    assert!(send_rpc(&addr, &push)
+        .unwrap_err()
+        .message
+        .contains("Worker shuffle inbox memory limit exceeded"));
+    assert!(matches!(
+        send_rpc(&addr, &WireMessage::ping()),
+        Ok(WireMessage::Pong { .. })
+    ));
+    send_rpc(&addr, &WireMessage::CancelJob { job_id: 5 }).unwrap();
+    assert_eq!(
+        send_rpc(&addr, &push).unwrap_err().code,
+        brisk_ir::ErrorCode::Transport
+    );
+}
+
+#[test]
+fn direct_worker_explains_registration_version_mismatch() {
+    let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let wrong = super::super::protocol::PROTOCOL_VERSION + 1;
+    let err = send_rpc(&worker.addr(), &WireMessage::Ping { version: wrong }).unwrap_err();
+    assert_eq!(err.code, brisk_ir::ErrorCode::DataCorruption);
+    assert!(err
+        .message
+        .contains("Incompatible distributed protocol version"));
+    assert!(matches!(
+        send_rpc(&worker.addr(), &WireMessage::ping()).unwrap(),
+        WireMessage::Pong { .. }
+    ));
+}
+
+#[test]
+fn idle_connections_do_not_block_worker_or_credit_server_shutdown() {
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::time::Duration;
+    let mut worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let split = Coordinator::default()
+        .register_credit_job(1, &[worker.addr()])
+        .unwrap()
+        .unwrap();
+    let mut a = TcpStream::connect(worker.addr()).unwrap();
+    let mut b = TcpStream::connect(&split.server.endpoint.addr).unwrap();
+    crate::distributed::transport::write_frame(&mut a, &WireMessage::ping()).unwrap();
+    assert!(matches!(
+        crate::distributed::transport::read_frame(&mut a),
+        Ok(WireMessage::Pong { .. })
+    ));
+    crate::distributed::transport::write_frame(
+        &mut b,
+        &WireMessage::ChargeScanBytes {
+            worker: worker.addr(),
+            job_id: 1,
+            bytes: 1,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        crate::distributed::transport::read_frame(&mut b),
+        Ok(WireMessage::Ack)
+    ));
+    let start = Instant::now();
+    worker.stop();
+    drop(split);
+    for stream in [&mut a, &mut b] {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    }
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn terminal_read_replays_its_original_shard_on_a_survivor() {
+    let cfg = ExecutionConfig::default().with_num_drivers(1);
+    let survivor = WorkerNode::start("127.0.0.1:0", cfg.clone()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let failures = Arc::new(AtomicUsize::new(0));
+    let seen = failures.clone();
+    let worker = WorkerNode::start("127.0.0.1:0", cfg.clone()).unwrap();
+    let state = worker.state.clone();
+    let shutting_down = stop.clone();
+    let server = start_listener(listener, stop.clone(), false, move |msg| {
+        if matches!(msg, WireMessage::RunStage { .. })
+            && seen
+                .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return WireMessage::error(brisk_ir::ErrorCode::Transport, "Worker lost during stage");
+        }
+        handle_worker_request(msg, &state, &shutting_down)
+    })
+    .unwrap();
+    let cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: vec![addr, survivor.addr()],
+    });
+    let plan = PhysicalPlan::Values {
+        schema: brisk_ir::Schema::new(vec![brisk_ir::Field::new(
+            "k",
+            brisk_ir::DataType::Int64,
+            false,
+        )]),
+        rows: (0..151)
+            .map(|k| vec![brisk_ir::ScalarValue::Int64(k)])
+            .collect(),
+    };
+    let result = Coordinator::execute(&plan, &cfg, &HashMap::new());
+    stop.store(true, Ordering::Release);
+    server.thread().unpark();
+    server.join().unwrap();
+    let (batches, _) = result.unwrap();
+    let mut rows: Vec<_> = batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
+        .collect();
+    rows.sort();
+    let PhysicalPlan::Values { rows: expected, .. } = plan else {
+        unreachable!()
+    };
+    assert_eq!(rows, expected);
+    assert_eq!(failures.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
+    use brisk_ir::DataType;
+    use brisk_ir::Field;
+    use brisk_ir::ScalarValue;
+    use brisk_ir::Schema;
+
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let values: Vec<_> = (0..8).map(|i| vec![ScalarValue::Int64(i)]).collect();
+    let edge = PhysicalPlan::Exchange {
+        input: Box::new(PhysicalPlan::Values {
+            schema: schema.clone(),
+            rows: values.clone(),
+        }),
+        partitioning: Partitioning::RoundRobin(2),
+    };
+    let plan = PhysicalPlan::Union {
+        inputs: vec![edge.clone(), edge],
+        schema,
+    };
+    #[derive(Clone, Copy, PartialEq)]
+    enum Failure {
+        Producer,
+        Cancel,
+        LostConsumer,
+        LostConsumerAndRetry,
+    }
+    for failure in [
+        Failure::Producer,
+        Failure::Cancel,
+        Failure::LostConsumer,
+        Failure::LostConsumerAndRetry,
+    ] {
+        let cfg = ExecutionConfig::default().with_num_drivers(2);
+        let jobs = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut proxies = Vec::new();
+        for _ in 0..2 {
+            let worker = WorkerNode::start("127.0.0.1:0", cfg.clone()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let jobs = jobs.clone();
+            let state = worker.state.clone();
+            let stopped = stop.clone();
+            let cancel = cancel.clone();
+            let mux = crate::distributed::transport::mux::MuxServer::new(
+                state.inbox.clone(),
+                cfg.worker_inbox_limit_bytes,
+                cfg.exchange_credit_window_bytes,
+            );
+            let server = crate::distributed::transport::start_stage_listener(
+                listener,
+                stop.clone(),
+                false,
+                None,
+                Some(mux),
+                move |msg, socket| {
+                    if let WireMessage::RunStage {
+                        job_id,
+                        outgoing,
+                        incoming_exchanges,
+                        ..
+                    } = &msg
+                    {
+                        let first = {
+                            let mut jobs = jobs.lock();
+                            if !jobs.contains(job_id) {
+                                jobs.push(*job_id);
+                            }
+                            jobs[0] == *job_id
+                        };
+                        if first
+                            && matches!(failure, Failure::Producer | Failure::Cancel)
+                            && outgoing.as_ref().is_some_and(|out| out.attempt.is_none())
+                        {
+                            cancel.store(failure == Failure::Cancel, Ordering::Release);
+                            return WireMessage::error(
+                                brisk_ir::ErrorCode::Transport,
+                                "Lost direct producer",
+                            );
+                        }
+                        if first
+                            && matches!(
+                                failure,
+                                Failure::LostConsumer | Failure::LostConsumerAndRetry
+                            )
+                            && incoming_exchanges
+                                .iter()
+                                .any(|edge| edge.producer_addrs.is_empty())
+                        {
+                            // Both producer edges have succeeded. A fresh instance at the
+                            // consumer's address has no copy of the pushed inbox.
+                            state.inbox.clear(*job_id).unwrap();
+                        }
+                        if !first && failure == Failure::LostConsumerAndRetry && outgoing.is_none()
+                        {
+                            return WireMessage::error(
+                                brisk_ir::ErrorCode::Transport,
+                                "Lost materialized retry consumer",
+                            );
+                        }
+                    }
+                    super::worker::handle_stage_request(msg, &state, &stopped, socket)
+                },
+            )
+            .unwrap();
+            proxies.push((worker, addr, server));
+        }
+        let cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: proxies.iter().map(|(_, addr, _)| addr.clone()).collect(),
+        });
+        let result = Coordinator::default().execute_plan_cancellable(
+            &plan,
+            &cfg,
+            &HashMap::new(),
+            Some(cancel),
+        );
+        stop.store(true, Ordering::Release);
+        for (_, _, server) in proxies {
+            server.thread().unpark();
+            server.join().unwrap();
+        }
+        if failure == Failure::Cancel {
+            assert_eq!(result.unwrap_err().code, brisk_ir::ErrorCode::Cancelled);
+            assert_eq!(jobs.lock().len(), 1);
+        } else if failure == Failure::LostConsumerAndRetry {
+            assert_eq!(result.unwrap_err().code, brisk_ir::ErrorCode::Transport);
+            assert_eq!(jobs.lock().len(), 2);
+        } else {
+            let (batches, profile) = result.unwrap();
+            let mut actual = batches
+                .iter()
+                .flat_map(|batch| (0..batch.num_rows).map(|i| batch.get_row(i)))
+                .collect::<Vec<_>>();
+            actual.sort();
+            let mut expected = values.clone();
+            expected.extend(values.iter().cloned());
+            expected.sort();
+            assert_eq!(actual, expected);
+            assert_eq!(jobs.lock().len(), 2);
+            assert!(profile
+                .exchange_profiles
+                .values()
+                .all(|p| !p.operator.contains("0 retained")));
+        }
+    }
+}
+
+#[test]
+fn published_direct_exchange_never_replays_the_root_output() {
+    use brisk_ir::DataType;
+    use brisk_ir::Field;
+    use brisk_ir::ScalarValue;
+    use brisk_ir::Schema;
+
+    let cfg = ExecutionConfig::default().with_num_drivers(2);
+    let workers: [WorkerNode; 2] =
+        std::array::from_fn(|_| WorkerNode::start("127.0.0.1:0", cfg.clone()).unwrap());
+    let cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: workers.iter().map(WorkerNode::addr).collect(),
+    });
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let edge = PhysicalPlan::Exchange {
+        input: Box::new(PhysicalPlan::Values {
+            schema: schema.clone(),
+            rows: (0..8).map(|i| vec![ScalarValue::Int64(i)]).collect(),
+        }),
+        partitioning: Partitioning::RoundRobin(2),
+    };
+    let plan = PhysicalPlan::Exchange {
+        input: Box::new(PhysicalPlan::Union {
+            inputs: vec![edge.clone(), edge],
+            schema,
+        }),
+        partitioning: Partitioning::Single,
+    };
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let calls = delivered.clone();
+    let output: crate::engine::RootOutput = Arc::new(move |rows| {
+        assert!(rows.num_rows > 0);
+        calls.fetch_add(1, Ordering::Relaxed);
+        Err(crate::ExecError::transport("Root connection closed after delivery").into())
+    });
+    let error = Coordinator::default()
+        .execute_plan_with_output(
+            &plan,
+            &cfg,
+            &HashMap::new(),
+            None,
+            None,
+            None,
+            Some(&output),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, brisk_ir::ErrorCode::Transport);
+    assert_eq!(delivered.load(Ordering::Relaxed), 1);
+}

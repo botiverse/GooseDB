@@ -1,0 +1,261 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashSet;
+
+use crate::expr::Expr;
+use crate::expr::ScalarFunc;
+use crate::types::ColumnId;
+use crate::types::ColumnKey;
+use crate::types::Schema;
+
+/// Store plans and expressions at their own sizes while preserving worklist order.
+#[derive(Default)]
+pub(crate) struct DropWorklist {
+    exprs: Vec<Expr>,
+    plans: Vec<(usize, crate::LogicalPlan)>,
+}
+
+impl DropWorklist {
+    pub(crate) fn push_expr(&mut self, expr: Expr) {
+        if !expr.is_leaf() {
+            self.exprs.push(expr);
+        }
+    }
+
+    pub(crate) fn push_plan(&mut self, plan: crate::LogicalPlan) {
+        // A plan follows every expression pushed after it in the worklist.
+        if !plan.is_leaf_for_drop() {
+            self.plans.push((self.exprs.len(), plan));
+        }
+    }
+
+    pub(crate) fn drain(mut self) {
+        loop {
+            if self
+                .plans
+                .last()
+                .is_some_and(|(depth, _)| *depth == self.exprs.len())
+            {
+                let (_, mut node) = self.plans.pop().expect("plan in drop worklist");
+                crate::plan::push_plan_drop_children(&mut node, &mut self);
+            } else if let Some(mut node) = self.exprs.pop() {
+                push_expr_drop_children(&mut node, &mut self);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn push_expr_drop_children(node: &mut Expr, stack: &mut DropWorklist) {
+    // Ordinary child traversal respects lexical scopes. Destruction owns the
+    // nested query itself as well, so transfer it to the same iterative worklist.
+    match node {
+        Expr::ScalarSubquery(plan)
+        | Expr::Exists { subquery: plan, .. }
+        | Expr::InSubquery { subquery: plan, .. } => stack.push_plan(plan.take()),
+        _ => {}
+    }
+    let Ok(()) = node.try_for_each_child_mut(|child| {
+        stack.push_expr(child.take());
+        Ok::<_, std::convert::Infallible>(())
+    });
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        if self.is_leaf() {
+            return;
+        }
+        let mut stack = DropWorklist::default();
+        push_expr_drop_children(self, &mut stack);
+        stack.drain();
+    }
+}
+
+enum ScopeRef<'a> {
+    Column(ColumnId, Option<&'a str>, &'a str),
+    Subquery(&'a crate::LogicalPlan),
+}
+
+macro_rules! expr_children {
+    ($name:ident, $iter:ident, $deref:ident $(,$mutable:ident)?) => {
+        pub(crate) fn $name<'a, E>(
+            &'a $($mutable)? self,
+            mut visit: impl FnMut(&'a $($mutable)? Self) -> Result<(), E>,
+        ) -> Result<(), E> {
+            match self {
+                Self::Grouping(args) | Self::ScalarFunction { args, .. } =>
+                    args.$iter().try_for_each(visit),
+                Self::WindowFunction(w) => w.args.$iter().chain(&$($mutable)? w.partition_by)
+                    .chain(w.order_by.$iter().map(|s| &$($mutable)? s.expr))
+                    .chain(w.filter.$deref()).try_for_each(visit),
+                Self::Aggregate { args, filter, order_by, .. } => args.$iter()
+                    .chain(order_by.$iter().map(|s| &$($mutable)? s.expr))
+                    .chain(filter.$deref()).try_for_each(visit),
+                Self::BinaryExpr { left, right, .. } => {
+                    visit(left)?;
+                    visit(right)
+                }
+                Self::UnaryExpr { expr, .. } | Self::Cast { expr, .. }
+                | Self::TryCast { expr, .. } | Self::Try(expr) | Self::Alias { expr, .. }
+                | Self::InSubquery { expr, .. } | Self::IsNull(expr) | Self::IsNotNull(expr) => visit(expr),
+                Self::Case { operand, when_then, else_expr, .. } => {
+                    if let Some(e) = operand { visit(e)?; }
+                    for (w, t) in when_then { visit(w)?; visit(t)?; }
+                    if let Some(e) = else_expr { visit(e)?; }
+                    Ok(())
+                }
+                Self::Between { expr, low, high, .. } => {
+                    visit(expr)?;
+                    visit(low)?;
+                    visit(high)
+                }
+                Self::InList { expr, list, .. } => {
+                    visit(expr)?;
+                    list.$iter().try_for_each(visit)
+                }
+                Self::Column { .. } | Self::OuterColumn { .. } | Self::ScalarSubquery(_)
+                | Self::Exists { .. } | Self::Wildcard { .. } | Self::Literal(_) => Ok(()),
+            }
+        }
+    };
+}
+pub(crate) use expr_children;
+
+macro_rules! impl_expr_walk {
+    ($ty:ident) => {
+        impl $ty {
+            $crate::expr::expr_children!(try_for_each_child_mut, iter_mut, as_deref_mut, mut);
+            fn is_leaf(&self) -> bool {
+                matches!(
+                    self,
+                    Self::Literal(_)
+                        | Self::Column { .. }
+                        | Self::OuterColumn { .. }
+                        | Self::Wildcard { .. }
+                )
+            }
+            $crate::expr::expr_children!(try_for_each_child, iter, as_deref);
+            /// Walk this expression within its lexical scope. Subquery plans are separate scopes.
+            #[stacksafe::stacksafe]
+            pub fn any_expr<'a>(&'a self, test: &mut impl FnMut(&'a Self) -> bool) -> bool {
+                test(self) || self.any_child(|e| e.any_expr(test))
+            }
+
+            /// Test immediate expression children, excluding nested query scopes.
+            pub fn any_child<'a>(&'a self, mut visit: impl FnMut(&'a Self) -> bool) -> bool {
+                self.try_for_each_child(|child| if visit(child) { Err(()) } else { Ok(()) })
+                    .is_err()
+            }
+        }
+    };
+}
+pub(crate) use impl_expr_walk;
+
+impl_expr_walk!(Expr);
+
+impl Expr {
+    fn walk_scope_refs<'a>(&'a self, visit: &mut impl FnMut(ScopeRef<'a>)) {
+        self.any_expr(&mut |expr| {
+            match expr {
+                Self::Column {
+                    id,
+                    qualifier,
+                    name,
+                    ..
+                } => {
+                    visit(ScopeRef::Column(*id, qualifier.as_deref(), name));
+                }
+                Self::InSubquery { subquery, .. }
+                | Self::Exists { subquery, .. }
+                | Self::ScalarSubquery(subquery) => visit(ScopeRef::Subquery(subquery)),
+                _ => {}
+            }
+            false
+        });
+    }
+
+    /// Collects authoritative [`ColumnKey`]s referenced by this expression, resolving any unbound
+    /// `ColumnId::UNBOUND` references against `schema` so bound and unbound expressions
+    /// interoperate.
+    pub fn referenced_keys_in(&self, schema: &Schema, out: &mut HashSet<ColumnKey>) {
+        self.walk_scope_refs(&mut |node| match node {
+            ScopeRef::Column(id, qualifier, name) => {
+                let key = if id.is_bound() {
+                    ColumnKey::Id(id)
+                } else if let Some(idx) = schema.index_of_column(qualifier, name) {
+                    schema.field(idx).key()
+                } else {
+                    ColumnKey::Name(name.to_owned())
+                };
+                out.insert(key);
+            }
+            ScopeRef::Subquery(subquery) => subquery.outer_reference_keys_in(1, schema, out),
+        });
+    }
+
+    /// Collects authoritative [`ColumnKey`]s referenced by this expression.
+    pub fn referenced_column_keys(&self, out: &mut HashSet<ColumnKey>) {
+        self.walk_scope_refs(&mut |node| match node {
+            ScopeRef::Column(id, _qualifier, name) => {
+                out.insert(ColumnKey::from_column(id, name));
+            }
+            ScopeRef::Subquery(subquery) => subquery.outer_reference_keys(1, out),
+        });
+    }
+
+    pub fn referenced_columns(&self, out: &mut HashSet<String>) {
+        self.walk_scope_refs(&mut |node| match node {
+            ScopeRef::Column(_id, _qualifier, name) => {
+                out.insert(name.to_owned());
+            }
+            ScopeRef::Subquery(subquery) => subquery.outer_references(1, out),
+        });
+    }
+
+    pub fn contains_subquery(&self) -> bool {
+        self.any_expr(&mut |expr| {
+            matches!(
+                expr,
+                Self::ScalarSubquery(_) | Self::InSubquery { .. } | Self::Exists { .. }
+            )
+        })
+    }
+
+    pub fn contains_aggregate(&self) -> bool {
+        self.any_expr(&mut |e| matches!(e, Self::Aggregate { .. }))
+    }
+
+    pub fn contains_grouping(&self) -> bool {
+        self.any_expr(&mut |e| matches!(e, Self::Grouping(_)))
+    }
+
+    pub fn contains_unnest(&self) -> bool {
+        self.any_expr(&mut |expr| {
+            matches!(
+                expr,
+                Self::ScalarFunction {
+                    func: ScalarFunc::Unnest,
+                    ..
+                }
+            )
+        })
+    }
+
+    pub fn contains_window(&self) -> bool {
+        self.any_expr(&mut |e| matches!(e, Self::WindowFunction(_)))
+    }
+}

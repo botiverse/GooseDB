@@ -1,0 +1,250 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Integration tests for the reproducible `brisk-bench` 8-workload suite, deterministic dataset
+//! caching, checksum verification, `--save-baseline`, and `--compare-baseline` regression gate.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use brisk_bench::suite::compare_reports;
+use brisk_bench::suite::generate_or_load_dataset;
+use brisk_bench::suite::load_baseline;
+use brisk_bench::suite::run_benchmark;
+use brisk_bench::suite::save_baseline;
+use brisk_bench::suite::BenchConfig;
+use brisk_bench::suite::ComparisonVerdict;
+use brisk_bench::suite::DEFAULT_BENCH_SEED;
+
+fn temp_bench_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "brisk_bench_test_{tag}_{}_{}",
+        std::process::id(),
+        brisk_io::new_run_id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn deterministic_dataset_manifest_caching_and_eight_workloads_verify_checksums() {
+    let dir = temp_bench_dir("det_cache");
+    let data_dir = dir.join("dataset");
+
+    // 1. First call generates; second call with same (seed, rows, rg) reuses cached files.
+    let ds1 = generate_or_load_dataset(&data_dir, DEFAULT_BENCH_SEED, 4_000, 512).unwrap();
+    assert!(!ds1.cache_reused);
+    assert!(ds1.total_bytes > 0);
+    let ds2 = generate_or_load_dataset(&data_dir, DEFAULT_BENCH_SEED, 4_000, 512).unwrap();
+    assert!(ds2.cache_reused);
+    assert_eq!(ds1.total_bytes, ds2.total_bytes);
+
+    // 2. Run all 8 workloads twice and confirm exact deterministic checksums + spill execution.
+    let cfg = BenchConfig {
+        seed: DEFAULT_BENCH_SEED,
+        rows: 4_000,
+        row_group_size: 512,
+        threads: 2,
+        warmup: 0,
+        iterations: 2,
+        data_dir: Some(data_dir),
+        ..Default::default()
+    };
+    let (r1, reused1) = run_benchmark(&cfg).unwrap();
+    let (r2, reused2) = run_benchmark(&cfg).unwrap();
+    assert!(reused1 && reused2);
+    assert_eq!(r1.workloads.len(), 8);
+    assert_eq!(r2.workloads.len(), 8);
+
+    for (w1, w2) in r1.workloads.iter().zip(r2.workloads.iter()) {
+        assert_eq!(w1.name, w2.name);
+        assert_eq!(w1.rows_out, w2.rows_out);
+        assert_eq!(w1.checksum, w2.checksum, "checksum must be deterministic");
+        assert!(w1.rows_out > 0, "workload {} produced 0 rows", w1.name);
+    }
+
+    let q1 = r1
+        .workloads
+        .iter()
+        .find(|w| w.name == "q01_scan_filter_prune")
+        .unwrap();
+    assert!(
+        q1.pruned_row_groups > 0,
+        "q01_scan_filter_prune should prune Parquet row groups via ZoneMaps"
+    );
+
+    let q8 = r1
+        .workloads
+        .iter()
+        .find(|w| w.name == "q08_external_lz4_spill")
+        .unwrap();
+    assert!(
+        q8.spilled_bytes > 0,
+        "q08_external_lz4_spill must exercise DiskSpillRuntime"
+    );
+
+    // 3. Baseline save/load + comparison pass, regression fail, and checksum mismatch fail.
+    let base_path = dir.join("baseline.json");
+    save_baseline(&base_path, &r1).unwrap();
+    let loaded = load_baseline(&base_path).unwrap();
+
+    // Exact match passes cleanly
+    let ok_cmp = compare_reports(&loaded, &r1, 15.0);
+    assert!(ok_cmp.passed);
+    assert!(ok_cmp.checksum_enforced);
+
+    let mut changed = r1.clone();
+    changed.rows += 1;
+    changed.threads += 1;
+    changed.seed += 1;
+    changed.row_group_size += 1;
+    let report = compare_reports(&loaded, &changed, 15.0);
+    assert!(!report.passed);
+    assert_eq!(report.config_mismatches.len(), 4);
+    let allowed = |base: &_, current: &_| {
+        brisk_bench::suite::compare_reports_with_options(base, current, 15.0, true).passed
+    };
+    assert!(allowed(&loaded, &changed));
+    let mut partial = loaded.clone();
+    partial.workloads.pop();
+    assert!(!compare_reports(&partial, &r1, 15.0).passed);
+    assert!(allowed(&partial, &r1));
+
+    // Simulated 50% slower current median triggers REGRESSION failure
+    let mut regressed = r1.clone();
+    regressed.workloads[0].median_ms = loaded.workloads[0].median_ms * 1.50 + 1.0;
+    let reg_cmp = compare_reports(&loaded, &regressed, 15.0);
+    assert!(!reg_cmp.passed);
+    assert_eq!(reg_cmp.rows[0].verdict, ComparisonVerdict::Regression);
+
+    // A changed exact fingerprint fails even when the current run is faster.
+    let mut bad_hash = r1.clone();
+    bad_hash.workloads[1].median_ms = loaded.workloads[1].median_ms * 0.5;
+    bad_hash.workloads[1].exact_checksum = Some("0xdeadbeef00000000".to_owned());
+    let hash_cmp = compare_reports(&loaded, &bad_hash, 15.0);
+    assert!(!hash_cmp.passed);
+    assert_eq!(
+        hash_cmp.rows[1].verdict,
+        ComparisonVerdict::ChecksumMismatch
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bench_cli_save_and_compare_baseline_exit_codes() {
+    let dir = temp_bench_dir("cli_gate");
+    let data_dir = dir.join("data");
+    let base_path = dir.join("baseline.json");
+    let bin = env!("CARGO_BIN_EXE_brisk-bench");
+
+    // 1. Save baseline with 2 workloads for speed
+    let save_out = Command::new(bin)
+        .args([
+            "--rows",
+            "3000",
+            "--row-group-size",
+            "512",
+            "--threads",
+            "2",
+            "--warmup",
+            "0",
+            "--iterations",
+            "1",
+            "--filter",
+            "q01_scan_filter_prune",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--save-baseline",
+            base_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        save_out.status.success(),
+        "save-baseline failed: {}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+    assert!(base_path.exists());
+
+    // 2. Compare against generous threshold -> exits 0
+    let pass_out = Command::new(bin)
+        .args([
+            "--rows",
+            "3000",
+            "--row-group-size",
+            "512",
+            "--threads",
+            "2",
+            "--warmup",
+            "0",
+            "--iterations",
+            "1",
+            "--filter",
+            "q01_scan_filter_prune",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--compare-baseline",
+            base_path.to_str().unwrap(),
+            "--max-regression-pct",
+            "500",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pass_out.status.success(),
+        "compare-baseline pass run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pass_out.stdout),
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+
+    // 3. Rewrite baseline median to tiny 0.0001 ms so current run must fail with exit code 1
+    let mut base = load_baseline(&base_path).unwrap();
+    base.workloads[0].median_ms = 0.0001;
+    save_baseline(&base_path, &base).unwrap();
+
+    let fail_out = Command::new(bin)
+        .args([
+            "--rows",
+            "3000",
+            "--row-group-size",
+            "512",
+            "--threads",
+            "2",
+            "--warmup",
+            "0",
+            "--iterations",
+            "1",
+            "--filter",
+            "q01_scan_filter_prune",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--compare-baseline",
+            base_path.to_str().unwrap(),
+            "--max-regression-pct",
+            "15",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        fail_out.status.code(),
+        Some(1),
+        "expected exit code 1 on regression, got {:?}",
+        fail_out.status.code()
+    );
+    assert!(String::from_utf8_lossy(&fail_out.stdout).contains("REGRESSION"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

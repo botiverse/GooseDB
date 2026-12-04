@@ -1,0 +1,390 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+pub use brisk_ir::stats::cardinality::estimate_cardinality;
+pub(crate) use brisk_ir::stats::cardinality::estimate_cardinality_with_ctes;
+pub(crate) use brisk_ir::stats::cardinality::foreign_key_estimate_with_ctes;
+pub(crate) use brisk_ir::stats::cardinality::key_ndv_expr_with_ctes;
+pub use brisk_ir::stats::estimate_predicate_selectivity;
+pub(crate) use brisk_ir::stats::extra_key_selectivity;
+pub use brisk_ir::stats::CardinalityEstimate;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use brisk_ir::Expr;
+    use brisk_ir::JoinType;
+    use brisk_ir::LogicalPlan;
+    use brisk_ir::Schema;
+    use brisk_ir::SetOp;
+    use brisk_ir::StatisticsProvider;
+    use brisk_ir::TableScanSpec;
+
+    use super::*;
+
+    fn foreign_key_estimate(
+        fact: (&LogicalPlan, &Expr, CardinalityEstimate),
+        dimension: (&LogicalPlan, &Expr, CardinalityEstimate),
+        uniform: f64,
+        stats: &dyn StatisticsProvider,
+    ) -> Option<f64> {
+        foreign_key_estimate_with_ctes(fact, dimension, uniform, stats, &HashMap::new())
+    }
+
+    use crate::test_utils::MockStats;
+    #[test]
+    fn bounded_stats_apply_to_stacked_scan_filters_and_projected_cte_columns() {
+        use brisk_ir::col_ref;
+        use brisk_ir::lit;
+        use brisk_ir::CteDef;
+        use brisk_ir::DataType;
+        use brisk_ir::Field;
+        use brisk_ir::ScalarValue;
+        let stats = MockStats {
+            column: Some((
+                "origin",
+                "k",
+                brisk_ir::stats::ColumnStatistics {
+                    min_value: Some(ScalarValue::Int64(0)),
+                    max_value: Some(ScalarValue::Int64(99)),
+                    null_count: Some(0),
+                    distinct_count: Some(100),
+                },
+            )),
+            ..MockStats::rows([("origin", 100)])
+        };
+
+        let key = Field::new("k", DataType::Int64, false).with_id(brisk_ir::next_column_id());
+        let schema = Schema::new(vec![key.clone()]);
+        let scan = || LogicalPlan::TableScan(TableScanSpec::new("origin", schema.clone()));
+        let filter = |input, predicate| LogicalPlan::Filter {
+            input: Box::new(input),
+            predicate,
+        };
+        let combined = filter(
+            filter(scan(), col_ref(&key).gte(lit(20_i64))),
+            col_ref(&key).lt(lit(30_i64)),
+        );
+        assert_eq!(estimate_cardinality(&combined, Some(&stats)).est_rows, 10.0);
+        let impossible = filter(combined, col_ref(&key).gt(lit(100_i64)));
+        assert_eq!(
+            estimate_cardinality(&impossible, Some(&stats)).est_rows,
+            1.0
+        );
+
+        let mut in_scan = TableScanSpec::new("origin", schema.clone());
+        in_scan.filters.push(Expr::InList {
+            expr: Box::new(col_ref(&key)),
+            list: vec![lit(10_i64), lit(20_i64)],
+            negated: false,
+        });
+        let in_scan = LogicalPlan::TableScan(in_scan);
+        let redundant = filter(
+            in_scan.clone(),
+            col_ref(&key)
+                .gte(lit(10_i64))
+                .and(col_ref(&key).lte(lit(20_i64))),
+        );
+        assert_eq!(
+            estimate_cardinality(&redundant, Some(&stats)),
+            estimate_cardinality(&in_scan, Some(&stats))
+        );
+
+        let projected_key =
+            Field::new("renamed", DataType::Int64, false).with_id(brisk_ir::next_column_id());
+        let projected_schema = Schema::new(vec![projected_key.clone()]);
+        let project = LogicalPlan::Project {
+            input: Box::new(scan()),
+            exprs: vec![col_ref(&key).alias("renamed")],
+            schema: projected_schema.clone(),
+        };
+        let stacked = filter(
+            filter(project.clone(), col_ref(&projected_key).gte(lit(20_i64))),
+            col_ref(&projected_key).lt(lit(30_i64)),
+        );
+        assert_eq!(estimate_cardinality(&stacked, Some(&stats)).est_rows, 10.0);
+        let impossible = filter(stacked, col_ref(&projected_key).lt(lit(20_i64)));
+        assert_eq!(
+            estimate_cardinality(&impossible, Some(&stats)).est_rows,
+            1.0
+        );
+        let cte = LogicalPlan::WithCtes {
+            ctes: vec![CteDef {
+                id: 1,
+                plan: project,
+            }],
+            body: Box::new(filter(
+                filter(
+                    LogicalPlan::CteRef {
+                        id: 1,
+                        schema: projected_schema,
+                    },
+                    col_ref(&projected_key).gte(lit(20_i64)),
+                ),
+                col_ref(&projected_key).lt(lit(25_i64)),
+            )),
+        };
+        assert_eq!(estimate_cardinality(&cte, Some(&stats)).est_rows, 5.0);
+    }
+
+    fn key_domains() -> MockStats {
+        MockStats::rows([("left", 1000), ("right", 1000)])
+            .with_ndvs([("left", "k", 10), ("right", "k", 20)])
+    }
+
+    #[test]
+    fn column_origin_stops_at_a_filter_on_its_key() {
+        use brisk_ir::col_ref;
+        use brisk_ir::lit;
+        use brisk_ir::DataType;
+        use brisk_ir::Field;
+
+        let key = Field::new("k", DataType::Int64, false).with_id(brisk_ir::next_column_id());
+        let other = Field::new("v", DataType::Int64, false).with_id(brisk_ir::next_column_id());
+        let schema = Schema::new(vec![key.clone(), other.clone()]);
+        let expr = col_ref(&key);
+        let mut scan = TableScanSpec::new("left", schema);
+        let predicate = expr.clone().gte(lit(2i64));
+        scan.filters.push(predicate.clone());
+        let scan = LogicalPlan::TableScan(scan);
+        let unrelated = LogicalPlan::Filter {
+            input: Box::new(scan.clone()),
+            predicate: col_ref(&other).gte(lit(2i64)),
+        };
+        let related = LogicalPlan::Filter {
+            input: Box::new(unrelated.clone()),
+            predicate,
+        };
+        let definitions = HashMap::new();
+        assert_eq!(
+            key_ndv_expr_with_ctes(&scan, &expr, &key_domains(), &definitions),
+            Some(10)
+        );
+        assert_eq!(
+            key_ndv_expr_with_ctes(&unrelated, &expr, &key_domains(), &definitions),
+            Some(10)
+        );
+        assert_eq!(
+            key_ndv_expr_with_ctes(&related, &expr, &key_domains(), &definitions),
+            None
+        );
+    }
+
+    #[test]
+    fn distinct_aggregate_and_join_resolve_cte_key_domains() {
+        use brisk_ir::col_ref;
+        use brisk_ir::CteDef;
+        use brisk_ir::DataType;
+        use brisk_ir::Field;
+
+        let left_key = Field::new("k", DataType::Int64, false).with_id(brisk_ir::next_column_id());
+        let right_key = Field::new("k", DataType::Int64, false).with_id(brisk_ir::next_column_id());
+        let left_schema = Schema::new(vec![left_key.clone()]);
+        let right_schema = Schema::new(vec![right_key.clone()]);
+        let left = || {
+            Box::new(LogicalPlan::CteRef {
+                id: 1,
+                schema: left_schema.clone(),
+            })
+        };
+        let right = || {
+            Box::new(LogicalPlan::CteRef {
+                id: 2,
+                schema: right_schema.clone(),
+            })
+        };
+        let estimate = |body| {
+            estimate_cardinality(
+                &LogicalPlan::WithCtes {
+                    ctes: vec![
+                        CteDef {
+                            id: 1,
+                            plan: LogicalPlan::TableScan(TableScanSpec::new(
+                                "left",
+                                left_schema.clone(),
+                            )),
+                        },
+                        CteDef {
+                            id: 2,
+                            plan: LogicalPlan::TableScan(TableScanSpec::new(
+                                "right",
+                                right_schema.clone(),
+                            )),
+                        },
+                    ],
+                    body: Box::new(body),
+                },
+                Some(&key_domains()),
+            )
+            .est_rows
+        };
+        assert_eq!(estimate(LogicalPlan::Distinct { input: left() }), 10.0);
+        assert_eq!(
+            estimate(LogicalPlan::Aggregate {
+                input: left(),
+                group_exprs: vec![col_ref(&left_key)],
+                aggr_exprs: Vec::new(),
+                default_groups: Vec::new(),
+                schema: left_schema.clone(),
+            }),
+            10.0
+        );
+        assert_eq!(
+            estimate(LogicalPlan::Join {
+                left: left(),
+                right: right(),
+                join_type: JoinType::Inner,
+                on: vec![(col_ref(&left_key), col_ref(&right_key))],
+                filter: None,
+                schema: Schema::new(vec![left_key.clone(), right_key.clone()]),
+            }),
+            50_000.0
+        );
+    }
+
+    #[test]
+    fn leaf_estimates_follow_external_cte_definitions_and_nested_aliases() {
+        use brisk_ir::col_ref;
+        use brisk_ir::DataType;
+        use brisk_ir::Field;
+
+        let raw = Field::new("k", DataType::Int64, false).with_id(brisk_ir::next_column_id());
+        let output =
+            Field::new("renamed", DataType::Int64, false).with_id(brisk_ir::next_column_id());
+        let schema = Schema::new(vec![output]);
+        let definition = LogicalPlan::Project {
+            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                "left",
+                Schema::new(vec![raw.clone()]),
+            ))),
+            exprs: vec![col_ref(&raw).alias("intermediate").alias("renamed")],
+            schema: schema.clone(),
+        };
+        let leaf = LogicalPlan::Distinct {
+            input: Box::new(LogicalPlan::CteRef { id: 1, schema }),
+        };
+        let estimates =
+            HashMap::from([(1, estimate_cardinality(&definition, Some(&key_domains())))]);
+        let definitions = HashMap::from([(1, definition)]);
+        assert_eq!(
+            estimate_cardinality_with_ctes(&leaf, Some(&key_domains()), &estimates, |id| {
+                definitions.get(&id)
+            })
+            .est_rows,
+            10.0
+        );
+    }
+
+    #[test]
+    fn set_estimates_respect_smallest_input_and_left_difference() {
+        let values = |n| LogicalPlan::Values {
+            rows: vec![vec![]; n],
+            schema: Schema::empty(),
+        };
+        for (op, all, expected, base) in [
+            (SetOp::Intersect, false, 5., 10.),
+            (SetOp::Intersect, true, 7., 10.),
+            (SetOp::Except, false, 40., 80.),
+        ] {
+            let plan = LogicalPlan::SetOperation {
+                inputs: vec![values(80), values(10), values(30)],
+                op,
+                all,
+                schema: Schema::empty(),
+            };
+            assert_eq!(
+                estimate_cardinality(&plan, None),
+                CardinalityEstimate {
+                    est_rows: expected,
+                    base_rows: base
+                }
+            );
+        }
+    }
+    #[test]
+    fn foreign_key_overlap_requires_filtered_key_and_bounds_the_fact() {
+        use brisk_ir::col;
+        use brisk_ir::DataType;
+        use brisk_ir::Field;
+        use brisk_ir::TableScanSpec;
+        let stats = MockStats::default().with_ndvs([
+            ("fact", "k", 100),
+            ("unique", "k", 10_000),
+            ("nonunique", "k", 500),
+        ]);
+        let scan = |t| {
+            LogicalPlan::TableScan(TableScanSpec::new(
+                t,
+                Schema::new(vec![Field::new("k", DataType::Int64, false)]),
+            ))
+        };
+        let (f, d, n) = (scan("fact"), scan("unique"), scan("nonunique"));
+        let key = col("k");
+        let fact = (
+            &f,
+            &key,
+            CardinalityEstimate {
+                base_rows: 1_000_000.,
+                est_rows: 400_000.,
+            },
+        );
+        let dim = CardinalityEstimate {
+            base_rows: 10_000.,
+            est_rows: 10.,
+        };
+        assert_eq!(
+            foreign_key_estimate(fact, (&d, &key, dim), 400., &stats),
+            Some(4_000.)
+        );
+        assert!(foreign_key_estimate(fact, (&n, &key, dim), 400., &stats).is_none());
+        assert!(foreign_key_estimate(
+            fact,
+            (
+                &d,
+                &key,
+                CardinalityEstimate {
+                    est_rows: 10_000.,
+                    ..dim
+                }
+            ),
+            400_000.,
+            &stats
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn broad_semi_keys_preserve_fact_probe_and_narrow_keys_still_discount() {
+        let left = CardinalityEstimate {
+            est_rows: 800_000.,
+            base_rows: 2_000_000.,
+        };
+        let estimate = |n| {
+            brisk_ir::stats::estimate_join_cardinality(
+                left,
+                CardinalityEstimate {
+                    est_rows: n,
+                    base_rows: 4_000_000.,
+                },
+                JoinType::LeftSemi,
+                1,
+                None,
+            )
+        };
+        assert!(estimate(40_000.).est_rows > 600_000.);
+        assert!(estimate(1.).est_rows < 1_000.);
+        assert_eq!(estimate(40_000.).base_rows, left.base_rows);
+    }
+}

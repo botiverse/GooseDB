@@ -1,0 +1,341 @@
+export type Palette = "paper" | "slate" | "dark";
+export type PageId = "overview" | "sql" | "jobs" | "sources" | "cluster" | "cache";
+export type StageExecutionMode = "auto" | "interactive" | "batch";
+
+export interface HealthResponse {
+  status: string;
+  draining: boolean;
+}
+
+export interface SandboxPosture {
+  local_path_confinement: boolean;
+  auth_required: boolean;
+  memory_limit_bytes: number | null;
+  default_max_scan_bytes: number | null;
+  default_timeout_ms: number | null;
+  scratch_enabled: boolean;
+  object_cache_enabled: boolean;
+}
+
+export interface CacheStats {
+  l1_hits: number;
+  l2_hits: number;
+  l2_misses: number;
+  l2_read_overloads: number;
+  l2_read_busy_misses: number;
+  l2_read_memory_misses: number;
+  write_rejections: number;
+  bypasses: number;
+  managed_memory_bytes: number;
+  managed_memory_limit_bytes: number;
+  peak_disk_bytes: number;
+  startup_mode: string;
+  inner_get_requests: number;
+  inner_bytes_transferred: number;
+}
+
+export interface WorkerEntry {
+  worker_id: string;
+  rpc_addr: string;
+  http_addr: string | null;
+  cpu_cores: number;
+  slot_capacity: number;
+  active_tasks: number;
+  last_heartbeat_ms: number;
+  registered_at_ms: number;
+  state: string;
+  generation: number;
+  instance_id: number;
+  cache?: CacheStats | null;
+}
+
+export interface AutoscalerMetrics {
+  queued_queries: number;
+  active_queries: number;
+  healthy_workers: number;
+  draining_workers: number;
+  desired_workers: number;
+  idle_seconds: number;
+  scale_to_zero_ready: boolean;
+  scale_out_threshold_bytes: number;
+  total_cluster_cores: number;
+  provisioning_jobs: number;
+  queued_jobs: number;
+  min_workers: number;
+  max_workers: number;
+  provisioner: string;
+  drain_worker_ids: string[];
+}
+
+export interface ClusterResponse {
+  mode: string;
+  scale_out_threshold_bytes: number;
+  workers: WorkerEntry[];
+  autoscaler: AutoscalerMetrics;
+  sandbox: SandboxPosture;
+}
+
+export interface FieldDto {
+  name: string;
+  data_type: string;
+  nullable: boolean;
+}
+
+export interface TableRecord {
+  name: string;
+  kind: string;
+  location: string | null;
+  paths: string[];
+  partition_by: string[];
+  namespace: string | null;
+  snapshot_id: number | null;
+  format_version?: number | null;
+  estimated_rows: number | null;
+  estimated_bytes: number | null;
+  schema_fields: FieldDto[];
+}
+
+export interface CatalogView {
+  tables: TableRecord[];
+  catalogs: Record<string, string[]>;
+}
+
+export interface IcebergSnapshotDto {
+  snapshot_id: number;
+  timestamp_ms: number;
+  operation?: string | null;
+  summary?: Record<string, string>;
+}
+
+export interface FileDiagnosticDto {
+  path: string;
+  size_bytes: number;
+  row_count?: number | null;
+  row_group_count?: number | null;
+}
+
+export interface TableMaintenanceReport {
+  table_name: string;
+  format: string;
+  format_version?: number | null;
+  location: string;
+  file_count: number;
+  total_bytes: number;
+  total_rows: number;
+  total_row_groups: number;
+  avg_file_size_bytes: number;
+  avg_row_group_rows: number;
+  small_file_count: number;
+  small_file_threshold_bytes: number;
+  delete_file_count: number;
+  compaction_recommended: boolean;
+  compaction_reason: string;
+  current_snapshot_id?: number | null;
+  snapshots: IcebergSnapshotDto[];
+  files: FileDiagnosticDto[];
+}
+
+export interface ScanTimingDto {
+  read_intervals: number;
+  cpu_samples: number;
+  unavailable_samples: number;
+  sampled_source_cpu_ms: number | null;
+  sampled_source_wall_ms: number;
+  claim_calls: number;
+  claim_ms: number;
+}
+
+export interface MetricsDto {
+  wall_time_ms: number;
+  rows_in: number;
+  rows_out: number;
+  batches_in: number;
+  batches_out: number;
+  morsels_processed: number;
+  bytes_scanned: number;
+  pruned_row_groups: number;
+  pruned_files: number;
+  scan_timing?: ScanTimingDto | null;
+}
+
+export interface ProfileNodeDto {
+  operator: string;
+  metrics: MetricsDto;
+  children: ProfileNodeDto[];
+}
+
+export interface RboTraceDto {
+  iteration: number;
+  rule: string;
+  changed: boolean;
+  plan_after: string;
+}
+
+export interface FragmentAttemptDto {
+  stage: number;
+  shard: number;
+  width: number;
+  attempt: number;
+  worker: string;
+  replay: boolean;
+  committed: boolean;
+  scanned_splits: number;
+  output_chunks: number;
+}
+
+export interface JobProgressDto {
+  fragment_attempts?: FragmentAttemptDto[];
+  distributed_execution_id?: number | null;
+  phase?: string | null;
+  current_stage: number;
+  total_stages: number;
+  splits_done: number;
+  splits_total: number;
+  rows_scanned: number;
+  bytes_scanned: number;
+  charged_scan_bytes?: number | null;
+  estimated_scan_bytes: number;
+  spilled_bytes: number;
+  active_workers: number;
+}
+
+export interface JobResultManifestDto {
+  chunk_count: number;
+  total_rows: number;
+  total_bytes?: number;
+  preferred_chunk_rows?: number;
+  binary_encoding?: string;
+  expires_at_ms?: number | null;
+  inline?: boolean;
+  spilled?: boolean;
+  expired?: boolean;
+}
+
+export interface EncodeReportDto {
+  profile?: string;
+  format?: string;
+  codec?: string;
+  rows_written?: number;
+  bytes_written?: number;
+  uncompressed_bytes?: number;
+  uncompressed_estimate_bytes?: number;
+  compression_ratio?: number;
+  [key: string]: unknown;
+}
+
+export interface SinkCommitSummary {
+  location?: string;
+  rows_written?: number;
+  files_written?: number;
+  bytes_written?: number;
+  snapshot_id?: number | null;
+}
+
+export interface JobRecord {
+  job_id: number;
+  owner_subject?: string;
+  tenant_id?: string;
+  sql: string;
+  params?: Record<string, unknown>;
+  state: string;
+  routing_mode: string | null;
+  stage_execution_mode?: StageExecutionMode | string | null;
+  submitted_at_ms?: number | null;
+  started_at_ms?: number | null;
+  finished_at_ms?: number | null;
+  wall_ms: number;
+  total_rows: number;
+  bytes_scanned: number;
+  pruned_row_groups: number;
+  pruned_files: number;
+  needed_workers?: number | null;
+  schema: FieldDto[];
+  coordinator_id: string;
+  result?: JobResultManifestDto | null;
+  progress?: JobProgressDto | null;
+  logical_plan?: string | null;
+  optimized_plan?: string | null;
+  physical_plan?: string | null;
+  rbo_trace?: RboTraceDto[];
+  profile?: ProfileNodeDto | null;
+  sink_summary?: SinkCommitSummary | null;
+  encode_report?: EncodeReportDto | null;
+  result_uri?: string | null;
+  error?: string | null;
+  error_code?: string | null;
+  explain_text?: string | null;
+}
+
+export interface JobsListResponse {
+  total_count: number;
+  returned_count: number;
+  truncated: boolean;
+  jobs: JobRecord[];
+}
+
+export interface QueryRecord {
+  tenant_id: string;
+  query_id: number;
+  sql: string;
+  status: string;
+  routing_mode: string;
+  started_at_ms: number;
+  wall_ms: number;
+  rows_out: number;
+  bytes_scanned: number;
+  pruned_row_groups: number;
+  pruned_files: number;
+  logical_plan?: string | null;
+  optimized_plan?: string | null;
+  physical_plan?: string | null;
+  rbo_trace?: RboTraceDto[];
+  profile?: ProfileNodeDto | null;
+  error?: string | null;
+}
+
+export interface ResultChunkResponse {
+  chunk_index: number;
+  chunk_count: number;
+  row_count: number;
+  rows: unknown[][];
+}
+
+export interface CacheStatsResponse {
+  coordinator: CacheStats | null;
+  workers: Record<string, CacheStats>;
+}
+
+export interface WorkerSlotDriver {
+  tenant: string;
+  weight: number;
+  service_ns: number;
+  runnable: boolean;
+}
+
+export interface WorkerSlotEvent {
+  sequence: number;
+  elapsed_ns: number;
+  ticket: number;
+  job: number;
+  stage: number;
+  tenant: string;
+  action: string;
+  occupied: number;
+  pending: number;
+}
+
+export interface WorkerSlotsResponse {
+  worker_id: string;
+  instance_id: number;
+  capacity: number;
+  occupied: number;
+  pending: number;
+  peak: number;
+  weight_conflicts: number;
+  elapsed_ns: number;
+  thread_cpu_clock?: string | null;
+  remote_payload_bytes: number;
+  remote_read_ns: number;
+  drivers: WorkerSlotDriver[];
+  events: WorkerSlotEvent[];
+}

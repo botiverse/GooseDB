@@ -1,0 +1,1768 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use brisk_ir::ErrorCode;
+use brisk_ir::Partitioning;
+use brisk_vector::decode_row_vector_chunk;
+use brisk_vector::RowVector;
+use brisk_vector::SinkCommitInfo;
+use brisk_vector::SinkRuntime;
+use brisk_vector::TableSource;
+use exn::Exn;
+use fastant::Instant;
+use parking_lot::Mutex;
+
+use super::aqe::plan_stage_inputs;
+use super::broadcast_job_control;
+use super::encode_stage_scans_for_plan;
+use super::exchange_stream::read_exchange;
+use super::exchange_stream::CompletedExchange;
+use super::exchange_stream::StageExchanges;
+use super::exchange_stream::StageInboxes;
+use super::merge_optional_profile;
+use super::worker_stage_sample;
+use super::FragmentSources;
+use super::StageInputPlan;
+use super::TcpExecEnv;
+use super::NEXT_DISTRIBUTED_ID;
+use super::SHARED_EXCHANGE;
+use crate::config::ExecutionConfig;
+use crate::config::ExecutionMode;
+use crate::config::StageExecutionMode;
+use crate::distributed::protocol::BucketStat;
+use crate::distributed::protocol::ChunkPayload;
+use crate::distributed::protocol::EncodedStageScan;
+use crate::distributed::protocol::IncomingExchangeSpec;
+use crate::distributed::protocol::KeyRange;
+use crate::distributed::protocol::ObjectStoreShuffleSpec;
+use crate::distributed::protocol::OutgoingExchange;
+use crate::distributed::protocol::WireMessage;
+use crate::distributed::transport::send_rpc_typed;
+use crate::distributed::transport::spawn_rpc;
+use crate::distributed::transport::RpcAuthScope;
+use crate::distributed::transport::RpcAuthToken;
+use crate::distributed::DistributedError;
+use crate::engine::execute_physical_plan;
+use crate::engine::sink_summary_to_batch;
+use crate::engine::BoundedBatchCollector;
+use crate::engine::ExchangeOverride;
+use crate::engine::ExecutionContext;
+use crate::engine::RemoteSinkAbortCleanup;
+use crate::engine::SinkStagingCleanup;
+use crate::error::ExecError;
+use crate::memory_pool::MemoryReservation;
+use crate::metrics::ExecutionProfile;
+use crate::metrics::ExecutionProfileNode;
+use crate::metrics::StageExecutionSummary;
+use crate::metrics::WorkerStageSample;
+use crate::operators::exchange::partition_batch;
+use crate::planner::PhysicalPlan;
+
+pub(super) type WorkerSinkOutcomes = Vec<(usize, Vec<u8>)>;
+type StageRows<T = BucketStat> = (Vec<RowVector>, ExecutionProfileNode, Vec<T>);
+type QueryRows = (Vec<RowVector>, ExecutionProfileNode, Option<SinkCommitInfo>);
+type TcpStageResult = (StageRows, WorkerSinkOutcomes);
+
+#[derive(Clone, Copy)]
+struct TcpSink<'a> {
+    run_id: &'a str,
+    credentials: &'a [brisk_vector::WireGrantEntry],
+    single_file: bool,
+}
+
+/// Workers eligible at a materialized stage boundary, in admission order.
+#[derive(Clone, Copy)]
+pub struct StageMembership<'a> {
+    pub capacity: usize,
+    pub discover: &'a (dyn Fn() -> Vec<(String, u64, String)> + Sync),
+}
+
+/// Distributed query coordinator supporting both `DistributedInProcess` and `DistributedTcp`.
+#[derive(Default)]
+pub struct Coordinator {
+    worker_activity: Option<Arc<dyn super::WorkerActivityObserver>>,
+    pub(super) advertise_host: Option<String>,
+    pub(super) auth: Mutex<Option<RpcAuthToken>>,
+    pub(super) credit_servers: Mutex<HashMap<String, Arc<super::scan_credit::CreditServer>>>,
+    pub(super) sink_runtime: Option<Arc<dyn SinkRuntime>>,
+}
+
+/// Local and TCP stages consume the same graph, with local inboxes preserving
+/// each shared producer's worker ownership.
+struct LocalStages<'a> {
+    workers: usize,
+    state: &'a StageExchanges<'a>,
+    config: &'a ExecutionConfig,
+    inboxes: StageInboxes,
+    output: Option<&'a crate::engine::RootOutput>,
+}
+
+impl LocalStages<'_> {
+    fn execute(
+        &self,
+        plan: &PhysicalPlan,
+        runtime: Option<&Arc<dyn SinkRuntime>>,
+    ) -> Result<QueryRows, DistributedError> {
+        let sink = runtime_for_sink(plan, runtime)?;
+        let mut plan = match sink {
+            Some(rt) => constrain_custom_sink_stage(plan, rt.as_ref(), self.workers).into_owned(),
+            None => plan.clone(),
+        };
+        self.state
+            .resolve(&mut plan, self.workers, &|child, eid, part| {
+                let (_, profile, _) = self.dispatch(child, Some((eid, part)), None)?;
+                self.state.record_exchange_profile(eid, profile);
+                Ok(())
+            })?;
+        crate::planner::build_side::prepare(&mut plan, self.state.catalog);
+        let Some(runtime) = sink else {
+            let (rows, profile, _) = self.dispatch(&plan, None, None)?;
+            return Ok((rows, profile, None));
+        };
+        run_staged_sink(&plan, runtime, self.state, |_, run_id| {
+            let (_, profile, outcomes) = self.dispatch(&plan, None, Some((runtime, run_id)))?;
+            Ok((profile, StagedOutcomes::Local(outcomes)))
+        })
+    }
+
+    fn dispatch(
+        &self,
+        plan: &PhysicalPlan,
+        outgoing: Option<(u64, Partitioning)>,
+        sink: Option<(&Arc<dyn SinkRuntime>, &str)>,
+    ) -> Result<StageRows<Vec<u8>>, DistributedError> {
+        let single_sink = matches!((plan,sink),(PhysicalPlan::Sink{spec,..},Some((rt,_))) if rt.is_single_file_target(spec));
+        let sources = FragmentSources::inspect(plan, &self.state.single.lock());
+        let n = if single_sink || sources.single {
+            1
+        } else {
+            self.workers
+        };
+        let _progress = brisk_vector::ScanByteBudget::current().enter_stage();
+        let stage = self.state.next_stage.fetch_add(1, Ordering::Relaxed);
+        let start = Instant::now();
+        let cfg = self
+            .config
+            .clone()
+            .with_execution_mode(ExecutionMode::Local);
+        let run = |wid: usize| -> exn::Result<_, ExecError> {
+            let started = Instant::now();
+            let mut ctx = ExecutionContext::local(&cfg, self.state.catalog);
+            ctx.cancelled = Some(&self.state.cancelled);
+            ctx.parent_cancelled = self.state.parent_cancelled;
+            ctx.shared_cancelled = Some(self.state.cancelled.clone());
+            ctx.worker_shard = Some((wid, n));
+            ctx.stage_split_policy = Some(self.config.stage_split_policy(n));
+            ctx.exchange_override = Some(build_in_process_exchange_override(
+                &sources.exchanges,
+                &self.inboxes,
+                wid,
+            ));
+            if let Some((rt, id)) = sink {
+                ctx.sink_runtime = Some(rt.clone());
+                ctx.staged_sink_run_id = Some(id.to_owned());
+                ctx.staged_sink_outcomes = Some(Default::default());
+            }
+            let (mut batches, profile) =
+                match self.output.filter(|_| outgoing.is_none() && sink.is_none()) {
+                    Some(output) => crate::engine::execute_to_output(plan, &ctx, output)?,
+                    None => execute_physical_plan(plan, &ctx)?,
+                };
+            let root = profile
+                .root
+                .ok_or_else(|| ExecError::internal("Stage returned no profile"))?;
+            let sample = worker_stage_sample(
+                format!("inproc://worker-{wid}"),
+                started.elapsed().as_secs_f64() * 1000.,
+                &root,
+                profile.peak_memory_bytes,
+            );
+            if let Some((eid, part)) = &outgoing {
+                if eid & SHARED_EXCHANGE != 0 && n == self.workers {
+                    self.inboxes
+                        .lock()
+                        .entry((wid, *eid))
+                        .or_default()
+                        .append(&mut batches);
+                } else {
+                    let rr = Default::default();
+                    for batch in batches.drain(..) {
+                        for (target, batch) in partition_batch(batch, part, self.workers, &rr)? {
+                            self.inboxes
+                                .lock()
+                                .entry((target, *eid))
+                                .or_default()
+                                .push(batch);
+                        }
+                    }
+                }
+            }
+            let outcomes = ctx
+                .staged_sink_outcomes
+                .map(|o| std::mem::take(&mut *o.lock()))
+                .unwrap_or_default();
+            Ok((batches, outcomes, root, sample))
+        };
+        let run = |wid| {
+            run(wid).map_err(|e| {
+                self.state
+                    .record_failure(DistributedError::from_exec_value(&e))
+            })
+        };
+        let results = map_workers(0..n, run);
+        let mut batches = BoundedBatchCollector::new(self.state.coordinator_pool.clone());
+        let mut outcomes = Vec::new();
+        let mut profiles = WorkerProfiles::default();
+        for result in results {
+            let (rows, out, profile, sample) = result?;
+            if sink.is_none() {
+                batches
+                    .extend(rows)
+                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+            }
+            outcomes.extend(out);
+            profiles.merge(profile, sample);
+        }
+        Ok((
+            batches.into_batches(),
+            profiles.finish(self.state, stage, start)?,
+            outcomes,
+        ))
+    }
+}
+
+#[derive(Default)]
+struct WorkerProfiles {
+    profile: Option<ExecutionProfileNode>,
+    samples: Vec<WorkerStageSample>,
+    peak: u64,
+}
+impl WorkerProfiles {
+    fn merge(&mut self, profile: ExecutionProfileNode, sample: WorkerStageSample) {
+        self.peak = self.peak.saturating_add(sample.peak_memory_bytes);
+        self.samples.push(sample);
+        merge_optional_profile(&mut self.profile, profile);
+    }
+    fn finish(
+        self,
+        state: &StageExchanges<'_>,
+        id: u64,
+        start: Instant,
+    ) -> Result<ExecutionProfileNode, DistributedError> {
+        record_stage_telemetry(state, id, start, self.peak, self.samples);
+        self.profile
+            .ok_or_else(|| DistributedError::internal("Distributed stage returned no profile"))
+    }
+}
+
+struct OverlapStageGuard<'a> {
+    job_id: u64,
+    workers: &'a [String],
+    finished: bool,
+}
+
+impl OverlapStageGuard<'_> {
+    fn run<T>(
+        env: &TcpExecEnv<'_>,
+        f: impl FnOnce() -> Result<T, DistributedError>,
+    ) -> Result<T, DistributedError> {
+        let mut guard = OverlapStageGuard {
+            job_id: env.job_id,
+            workers: env.worker_addrs,
+            finished: false,
+        };
+        let result = f().map_err(|error| env.stages.record_failure(error));
+        guard.finished = result.is_ok();
+        result
+    }
+}
+
+impl Drop for OverlapStageGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            broadcast_job_control(
+                self.workers,
+                &WireMessage::CancelJob {
+                    job_id: self.job_id,
+                },
+            );
+        }
+    }
+}
+
+struct ShuffleJobCleanupGuard {
+    store: Option<Arc<dyn brisk_vector::ShuffleStore>>,
+    job_id: u64,
+}
+
+impl Drop for ShuffleJobCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref store) = self.store {
+            let _ = store.cleanup_job(self.job_id);
+        }
+    }
+}
+
+fn resolve_object_store_shuffle(
+    config: &ExecutionConfig,
+) -> exn::Result<Option<ObjectStoreShuffleSpec>, DistributedError> {
+    if config.shuffle_mode != crate::ShuffleMode::ObjectStore {
+        return Ok(None);
+    }
+    let uri =
+        config
+            .shuffle_uri
+            .as_deref()
+            .filter(|uri| !uri.trim().is_empty())
+            .ok_or_else(|| {
+                Exn::new(DistributedError::new(ErrorCode::InvalidSql,
+            "ShuffleMode::ObjectStore requires shuffle_uri (--shuffle-uri or remote warehouse)"))
+            })?;
+    Ok(Some(ObjectStoreShuffleSpec {
+        shuffle_uri: uri.to_owned(),
+        credentials: config.shuffle_credentials.clone(),
+    }))
+}
+
+pub(super) fn finalize_execution_profile_fields(profile: &mut ExecutionProfile) {
+    profile.spilled_bytes = profile.aggregate_spilled_bytes();
+    profile.spill_files = profile.aggregate_spill_files();
+}
+
+fn finalize_execution_profile(
+    t0: Instant,
+    root: ExecutionProfileNode,
+    sink_summary: Option<SinkCommitInfo>,
+    stages: StageExchanges<'_>,
+) -> ExecutionProfile {
+    let mut profile = ExecutionProfile {
+        total_wall_ns: t0.elapsed().as_nanos() as u64,
+        root: Some(root),
+        sink_summary,
+        peak_memory_bytes: stages.peak_memory_bytes.load(Ordering::Relaxed),
+        spilled_bytes: 0,
+        spill_files: 0,
+        stage_telemetry: stages.stage_telemetry.into_inner(),
+        exchange_profiles: stages.exchange_profiles.into_inner(),
+    };
+    finalize_execution_profile_fields(&mut profile);
+    profile
+}
+
+fn record_stage_telemetry(
+    stages: &StageExchanges<'_>,
+    stage_id: u64,
+    stage_t0: Instant,
+    stage_peak: u64,
+    samples: Vec<WorkerStageSample>,
+) {
+    stages.record_stage_peak(stage_peak);
+    stages.record_stage_summary(StageExecutionSummary {
+        stage_id,
+        wall_ms: stage_t0.elapsed().as_secs_f64() * 1000.0,
+        worker_samples: samples,
+    });
+}
+
+enum StagedOutcomes {
+    Local(Vec<Vec<u8>>),
+    Remote(WorkerSinkOutcomes),
+}
+
+fn runtime_for_sink<'a>(
+    plan: &PhysicalPlan,
+    runtime: Option<&'a Arc<dyn SinkRuntime>>,
+) -> Result<Option<&'a Arc<dyn SinkRuntime>>, DistributedError> {
+    if matches!(plan, PhysicalPlan::Sink { .. }) && runtime.is_none() {
+        return Err(DistributedError::internal(
+            "Distributed sink execution requires a SinkRuntime configured on Coordinator",
+        ));
+    }
+    Ok(runtime.filter(|_| matches!(plan, PhysicalPlan::Sink { .. })))
+}
+
+fn run_staged_sink(
+    plan: &PhysicalPlan,
+    runtime: &Arc<dyn SinkRuntime>,
+    stages: &StageExchanges<'_>,
+    run: impl FnOnce(
+        &brisk_ir::SinkSpec,
+        &str,
+    ) -> Result<(ExecutionProfileNode, StagedOutcomes), DistributedError>,
+) -> Result<QueryRows, DistributedError> {
+    let PhysicalPlan::Sink { input, spec } = plan else {
+        unreachable!("stage extraction preserves the sink root")
+    };
+    let schema = input.schema();
+    runtime
+        .prepare_remote_sink(spec, &schema)
+        .map_err(|e| DistributedError::from_io_value(&e))?;
+    let run_id = runtime.new_run_id();
+    let cleanup = SinkStagingCleanup {
+        runtime: runtime.clone(),
+        staging_dir: runtime.staging_dir_for(&spec.target_path, &run_id),
+    };
+    let mut abort = RemoteSinkAbortCleanup::new(runtime.as_ref(), spec, &run_id);
+    let (mut profile, outcomes) = run(spec, &run_id)?;
+    stages.check_aborted()?;
+    let start = Instant::now();
+    let result = match outcomes {
+        StagedOutcomes::Local(outcomes) => runtime.commit_sink_local(spec, &schema, &outcomes),
+        StagedOutcomes::Remote(outcomes) => {
+            runtime.commit_sink_distributed(spec, &schema, &cleanup.staging_dir, &outcomes)
+        }
+    };
+    abort.observe_commit(&result);
+    let summary = result.map_err(|e| DistributedError::from_io_value(&e))?;
+    let commit_ns = start.elapsed().as_nanos() as u64;
+    let batch =
+        sink_summary_to_batch(&summary).map_err(|e| DistributedError::from_exec_value(&e))?;
+    profile.metrics.rows_out = 1;
+    profile.metrics.batches_out = 1;
+    profile.metrics.wall_time_ns += commit_ns;
+    Ok((vec![batch], profile, Some(summary)))
+}
+
+fn constrain_custom_sink_stage<'a>(
+    plan: &'a PhysicalPlan,
+    runtime: &dyn SinkRuntime,
+    workers: usize,
+) -> Cow<'a, PhysicalPlan> {
+    let PhysicalPlan::Sink { input, spec } = plan else {
+        return Cow::Borrowed(plan);
+    };
+    if workers <= 1 || spec.format.custom_driver().is_none() || !runtime.is_single_file_target(spec)
+    {
+        return Cow::Borrowed(plan);
+    }
+    // The planner cannot resolve a custom driver's layout. Gather before the sink so any
+    // existing upstream exchanges can retain their original worker topology.
+    Cow::Owned(PhysicalPlan::Sink {
+        input: Box::new(crate::planner::wrap_single_exchange(
+            input.as_ref().clone(),
+            workers,
+        )),
+        spec: spec.clone(),
+    })
+}
+
+fn build_in_process_exchange_override(
+    needed: &[u64],
+    inboxes: &StageInboxes,
+    wid: usize,
+) -> ExchangeOverride {
+    let ex_map: HashMap<u64, Vec<RowVector>> = {
+        let mut guard = inboxes.lock();
+        needed
+            .iter()
+            .map(|&eid| (eid, read_exchange(&mut guard, (wid, eid), eid)))
+            .collect()
+    };
+    let ex_arc = Arc::new(ex_map);
+    Arc::new(move |node| {
+        if let PhysicalPlan::ExchangeSource { exchange_id, .. } = node {
+            Some(ex_arc.get(exchange_id).cloned().unwrap_or_default())
+        } else {
+            None
+        }
+    })
+}
+
+pub(super) fn send_tracked_stage(
+    env: &TcpExecEnv<'_>,
+    addr: &str,
+    msg: &WireMessage,
+) -> Result<WireMessage, DistributedError> {
+    if brisk_vector::ScanByteBudget::current().progress().is_some() {
+        env.stages
+            .static_progress
+            .lock()
+            .entry(addr.to_owned())
+            .or_default();
+    }
+    let response = match (msg, env.output) {
+        (
+            WireMessage::RunStage {
+                stream_results: true,
+                ..
+            },
+            Some(output),
+        ) => super::super::transport::send_result_stage(
+            addr,
+            msg,
+            output,
+            env.stages.coordinator_pool.clone(),
+        ),
+        _ => send_rpc_typed(addr, msg),
+    };
+    let resp = match response {
+        Ok(reply) => reply,
+        Err(error) if error.code == brisk_ir::ErrorCode::Transport => {
+            // A producer can lose its reply after sealing the attempt. Read back that
+            // exact completion record before the scheduler fences or replays its inputs.
+            let (out, fragment) = match msg {
+                WireMessage::RunStage {
+                    outgoing: Some(out),
+                    worker_id,
+                    ..
+                } => (out, *worker_id),
+                _ => return Err((*error).clone()),
+            };
+            let Some(attempt) = out.attempt else {
+                return Err((*error).clone());
+            };
+            let bucket = crate::distributed::protocol::COMPLETION_BUCKET;
+            let bytes = if let Some(store) = env.shuffle_store {
+                let id = brisk_vector::ShuffleSegmentId {
+                    job: env.job_id,
+                    attempt,
+                    fragment: fragment as u32,
+                };
+                match store.completion(id, crate::distributed::transport::MAX_FRAME_BYTES) {
+                    Ok(bytes) => Some(ChunkPayload::from(bytes)),
+                    Err(e) if e.code == brisk_ir::ErrorCode::TableNotFound => None,
+                    Err(e) => return Err(DistributedError::from_io_value(&e)),
+                }
+            } else {
+                match send_rpc_typed(
+                    addr,
+                    &WireMessage::ReadCommittedChunk {
+                        job: env.job_id,
+                        attempt,
+                        bucket,
+                        seq: 0,
+                    },
+                ) {
+                    Ok(WireMessage::CommittedChunk { bytes }) => Some(bytes),
+                    _ => None,
+                }
+            };
+            let bytes = bytes.ok_or_else(|| (*error).clone())?;
+            let result = WireMessage::decode(&bytes).map_err(|e| (*e).clone())?;
+            if !matches!(&result,WireMessage::StageResult{bucket_stats,..} if bucket_stats.iter().all(|s| s.output.is_some_and(|r|r.attempt==attempt && r.fragment as usize==fragment)))
+            {
+                return Err(DistributedError::data_corruption(
+                    "Invalid exchange completion record",
+                ));
+            }
+            result
+        }
+        Err(error) => return Err((*error).clone()),
+    };
+    if let WireMessage::StageResult { progress, .. }
+    | WireMessage::SinkStageResult { progress, .. } = &resp
+    {
+        if let Some(prior) = env.stages.static_progress.lock().get_mut(addr) {
+            brisk_vector::ScanByteBudget::current().merge_static_snapshot(prior, *progress);
+        }
+    }
+    Ok(resp)
+}
+
+impl Coordinator {
+    pub fn with_worker_activity(
+        mut self,
+        observer: Arc<dyn super::WorkerActivityObserver>,
+    ) -> Self {
+        self.worker_activity = Some(observer);
+        self
+    }
+
+    pub(super) fn clear_job(&self, peers: &[String], job_id: u64) {
+        super::broadcast_job_control_observed(
+            peers,
+            &WireMessage::ClearJob { job_id },
+            self.worker_activity.as_deref(),
+        );
+    }
+
+    /// Sets the host advertised to direct workers for coordinator-owned split jobs.
+    pub fn with_advertise_host(mut self, host: Option<String>) -> Self {
+        self.advertise_host = host
+            .as_deref()
+            .map(str::trim)
+            .filter(|host| !host.is_empty())
+            .map(str::to_owned);
+        self
+    }
+
+    pub fn set_rpc_auth(&self, auth: Option<RpcAuthToken>) {
+        let mut servers = self.credit_servers.lock();
+        let mut current = self.auth.lock();
+        if *current != auth {
+            *current = auth;
+            servers.clear();
+        }
+    }
+
+    pub fn with_sink_runtime(sink_runtime: Arc<dyn SinkRuntime>) -> Self {
+        Self {
+            sink_runtime: Some(sink_runtime),
+            ..Self::default()
+        }
+    }
+
+    pub fn execute(
+        plan: &PhysicalPlan,
+        config: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+    ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
+        Self::default().execute_plan(plan, config, catalog)
+    }
+
+    pub fn execute_with_sink_runtime(
+        plan: &PhysicalPlan,
+        config: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+        sink_runtime: Arc<dyn SinkRuntime>,
+    ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
+        Self::with_sink_runtime(sink_runtime).execute_plan(plan, config, catalog)
+    }
+
+    /// Keep scan credit listeners and their pooled connections across independent jobs.
+    pub fn execute_plan(
+        &self,
+        plan: &PhysicalPlan,
+        config: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+    ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
+        self.execute_plan_cancellable(plan, config, catalog, None)
+    }
+
+    /// Cancel an active local pipeline or signal every participant of this TCP job.
+    pub fn execute_plan_cancellable(
+        &self,
+        plan: &PhysicalPlan,
+        config: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
+        self.execute_plan_typed(plan, config, catalog, cancel)
+    }
+
+    /// Execute a physical plan and preserve the typed `ErrorCode` across local and TCP boundaries.
+    pub fn execute_plan_typed(
+        &self,
+        plan: &PhysicalPlan,
+        config: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
+        self.execute_plan_with_sink_runtime(plan, config, catalog, cancel, None)
+    }
+
+    /// Execute a physical plan with an optional per-query [`SinkRuntime`] override (for per-table
+    /// remote sink credentials) while reusing this coordinator's pooled split servers.
+    pub fn execute_plan_with_sink_runtime(
+        &self,
+        plan: &PhysicalPlan,
+        config: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+        cancel: Option<Arc<AtomicBool>>,
+        sink_runtime_override: Option<Arc<dyn SinkRuntime>>,
+    ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
+        self.execute_plan_with_membership(
+            plan,
+            config,
+            catalog,
+            cancel,
+            sink_runtime_override,
+            None,
+        )
+    }
+
+    /// Discover eligible workers again at materialized stage boundaries.
+    pub fn execute_plan_with_membership(
+        &self,
+        plan: &PhysicalPlan,
+        config: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+        cancel: Option<Arc<AtomicBool>>,
+        sink_runtime_override: Option<Arc<dyn SinkRuntime>>,
+        membership: Option<&(dyn Fn() -> Vec<(String, u64)> + Sync)>,
+    ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
+        let by_endpoint = || {
+            membership
+                .into_iter()
+                .flat_map(|get| get())
+                .map(|(addr, instance)| (addr.clone(), instance, addr))
+                .collect()
+        };
+
+        self.execute_plan_with_stage_membership(
+            plan,
+            config,
+            catalog,
+            cancel,
+            sink_runtime_override,
+            membership.map(|_| StageMembership {
+                capacity: usize::MAX,
+                discover: &by_endpoint,
+            }),
+        )
+    }
+
+    /// Rediscover replacements while keeping stages within the admitted capacity.
+    pub fn execute_plan_with_stage_membership(
+        &self,
+        plan: &PhysicalPlan,
+        config: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+        cancel: Option<Arc<AtomicBool>>,
+        sink_runtime_override: Option<Arc<dyn SinkRuntime>>,
+        membership: Option<StageMembership<'_>>,
+    ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
+        self.execute_plan_with_output(
+            plan,
+            config,
+            catalog,
+            cancel,
+            sink_runtime_override,
+            membership,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Execution resources and optional output are independent"
+    )]
+    pub fn execute_plan_with_output(
+        &self,
+        plan: &PhysicalPlan,
+        config: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+        cancel: Option<Arc<AtomicBool>>,
+        sink_runtime_override: Option<Arc<dyn SinkRuntime>>,
+        membership: Option<StageMembership<'_>>,
+        output: Option<&crate::engine::RootOutput>,
+    ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
+        let _auth = RpcAuthScope::enter(self.auth.lock().as_ref());
+        let effective_sink_runtime = sink_runtime_override.or_else(|| self.sink_runtime.clone());
+        let is_cancelled = || {
+            cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        };
+        if is_cancelled() {
+            exn::bail!(DistributedError::cancelled("Job cancelled"));
+        }
+        let t0 = Instant::now();
+        let job_id = NEXT_DISTRIBUTED_ID.fetch_add(1, Ordering::Relaxed);
+        match &config.execution_mode {
+            ExecutionMode::Local => {
+                let query_spill = effective_sink_runtime
+                    .as_ref()
+                    .map(|rt| rt.open_spill_runtime())
+                    .transpose()
+                    .map_err(DistributedError::from_io)?
+                    .flatten();
+                let mut ctx = ExecutionContext::local(config, catalog);
+                ctx.sink_runtime = effective_sink_runtime;
+                ctx.spill_runtime = query_spill;
+                ctx.cancelled = cancel.as_deref();
+                ctx.shared_cancelled = cancel.clone();
+                match output.filter(|_| !matches!(plan, PhysicalPlan::Sink { .. })) {
+                    Some(sink) => crate::engine::execute_to_output(plan, &ctx, sink),
+                    None => execute_physical_plan(plan, &ctx),
+                }
+                .map_err(|e| {
+                    if is_cancelled() {
+                        Exn::new(DistributedError::cancelled("Job cancelled"))
+                    } else {
+                        DistributedError::from_exec(e)
+                    }
+                })
+            }
+            ExecutionMode::DistributedInProcess { num_workers } => {
+                let nw = (*num_workers).max(1);
+                let mut stages = StageExchanges::new(catalog, config.memory_limit_bytes);
+                stages.parent_cancelled = cancel.as_deref();
+                let local = LocalStages {
+                    workers: nw,
+                    state: &stages,
+                    config,
+                    inboxes: Default::default(),
+                    output,
+                };
+                let (batches, root, summary) = local
+                    .execute(plan, effective_sink_runtime.as_ref())
+                    .map_err(Exn::new)?;
+                Ok((
+                    batches,
+                    finalize_execution_profile(t0, root, summary, stages),
+                ))
+            }
+            ExecutionMode::DistributedTcp { worker_addrs } => {
+                brisk_vector::ScanByteBudget::current().set_distributed_execution_id(job_id);
+                if worker_addrs.is_empty() {
+                    exn::bail!(DistributedError::internal(
+                        "DistributedTcp requires at least one worker address"
+                    ));
+                }
+                let shuffle_spec = resolve_object_store_shuffle(config)?;
+                let shuffle_cleanup_store = match (&shuffle_spec, &effective_sink_runtime) {
+                    (Some(spec), Some(rt)) => rt
+                        .open_query_shuffle_store(
+                            &spec.shuffle_uri,
+                            spec.credentials.clone(),
+                            cancel.clone(),
+                        )
+                        .map_err(DistributedError::from_io)?,
+                    _ => None,
+                };
+                let _shuffle_cleanup = ShuffleJobCleanupGuard {
+                    store: shuffle_cleanup_store,
+                    job_id,
+                };
+                let mut stages = StageExchanges::new(catalog, config.memory_limit_bytes);
+                stages.parent_cancelled = cancel.as_deref();
+
+                let credit_server = if brisk_vector::ScanByteBudget::current()
+                    .remaining()
+                    .is_some()
+                {
+                    self.register_credit_job(job_id, worker_addrs)?
+                } else {
+                    None
+                };
+                let start = run_workers(
+                    &stages.failure,
+                    job_id,
+                    worker_addrs,
+                    worker_addrs.len(),
+                    |_, addr| match send_rpc_typed(
+                        addr,
+                        &super::scan_credit::CreditJob::open_message(
+                            job_id,
+                            credit_server.as_ref(),
+                            addr,
+                        )?,
+                    )
+                    .map_err(|e| (*e).clone())?
+                    {
+                        WireMessage::Ack => Ok(()),
+                        _ => Err(DistributedError::transport("Unexpected OpenJob response")),
+                    },
+                );
+                let memory_limit_bytes = config.memory_limit_bytes.map(|n| n as u64);
+                // Pushed inbox partitions and stream credit belong to these physical workers.
+                // Moving a downstream fragment to a different worker loses those rows.
+                let fixed = config.stage_execution_mode == StageExecutionMode::Interactive;
+                let roster = super::stage_recovery::StageRoster::new(
+                    worker_addrs,
+                    membership.filter(|_| !fixed),
+                );
+                let output_started = Arc::new(AtomicBool::new(false));
+                let guarded_output = output.map(|sink| {
+                    let started = output_started.clone();
+                    let sink = sink.clone();
+                    Arc::new(move |batch| {
+                        started.store(true, Ordering::Release);
+                        sink(batch)
+                    }) as crate::engine::RootOutput
+                });
+                let pair_checkpoint = std::sync::OnceLock::new();
+                let checkpoint_live_query = || {
+                    pair_checkpoint
+                        .get_or_init(|| brisk_vector::ScanByteBudget::current().checkpoint());
+                };
+                let tcp_env = TcpExecEnv {
+                    direct_output: None,
+                    checkpoint_live_query: &checkpoint_live_query,
+                    output: guarded_output.as_ref(),
+                    output_started: &output_started,
+                    roster: &roster,
+                    job_id,
+                    worker_addrs,
+                    stages: &stages,
+                    config,
+                    credit_job: credit_server.as_ref(),
+                    shuffle_spec: shuffle_spec.as_ref(),
+                    shuffle_store: _shuffle_cleanup.store.as_ref(),
+                    memory_limit_bytes,
+                };
+                let run = || {
+                    start?;
+                    if let Some(members) = membership.filter(|_| fixed) {
+                        roster.freeze_identities(members)?;
+                    }
+                    if is_cancelled() {
+                        return Err(DistributedError::cancelled("Job cancelled"));
+                    }
+                    if let Some(runtime) = runtime_for_sink(plan, effective_sink_runtime.as_ref())?
+                    {
+                        Self::exec_tcp_sink_stage(plan, &tcp_env, runtime)
+                    } else {
+                        let root = super::stage_dag::StageDag::resolve_tcp(
+                            plan,
+                            &tcp_env,
+                            Self::can_overlap_pipeline(&tcp_env),
+                        )?;
+                        Self::run_tcp_fragment(&root.plan, root.pipeline, &tcp_env, None, None)
+                            .map(|((rows, profile, _), _)| (rows, profile, None))
+                    }
+                };
+                // A static partition has no split-claim RPC. Sample its cumulative counters
+                // over the existing worker transport while a tracked query is running.
+                let run = || {
+                    let budget = brisk_vector::ScanByteBudget::current();
+                    if budget.progress().is_none() {
+                        return run();
+                    }
+                    std::thread::scope(|scope| {
+                        let (done, finished) = std::sync::mpsc::channel::<()>();
+                        let stages = &stages;
+                        spawn_rpc(scope, move || {
+                            use std::sync::mpsc::RecvTimeoutError;
+                            use std::time::Duration;
+                            while finished.recv_timeout(Duration::from_millis(150))
+                                == Err(RecvTimeoutError::Timeout)
+                            {
+                                let workers: Vec<_> =
+                                    stages.static_progress.lock().keys().cloned().collect();
+                                for addr in workers {
+                                    if finished.try_recv().is_err_and(|e| {
+                                        e == std::sync::mpsc::TryRecvError::Disconnected
+                                    }) {
+                                        return;
+                                    }
+                                    if let Ok(WireMessage::StaticProgress { sample }) =
+                                        crate::distributed::transport::read_static_progress(
+                                            &addr, job_id,
+                                        )
+                                    {
+                                        let mut seen = stages.static_progress.lock();
+                                        budget.merge_static_snapshot(
+                                            seen.entry(addr).or_default(),
+                                            sample,
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                        let result = run();
+                        drop(done);
+                        result
+                    })
+                };
+                let cancelled_broadcast = AtomicBool::new(false);
+                let res = if cancel.is_some() {
+                    std::thread::scope(|scope| {
+                        let (done, finished) = std::sync::mpsc::channel::<()>();
+                        // OpenJob has completed. A cancellation cannot arrive before
+                        // the workers have installed their per-job flags.
+                        let stages = &stages;
+                        let cancelled_broadcast = &cancelled_broadcast;
+                        let roster = &roster;
+                        spawn_rpc(scope, move || loop {
+                            if is_cancelled() {
+                                stages.record_failure(DistributedError::cancelled("Job cancelled"));
+                                if broadcast_job_control(
+                                    &roster.opened(),
+                                    &WireMessage::CancelJob { job_id },
+                                ) {
+                                    cancelled_broadcast.store(true, Ordering::Release);
+                                }
+                                break;
+                            }
+                            if finished.recv_timeout(std::time::Duration::from_millis(10))
+                                != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                            {
+                                break;
+                            }
+                        });
+                        let result = run();
+                        drop(done);
+                        result.map_err(|e| {
+                            if is_cancelled() {
+                                DistributedError::cancelled("Job cancelled")
+                            } else {
+                                e
+                            }
+                        })
+                    })
+                } else {
+                    run()
+                };
+                drop(credit_server);
+                // Clean up job inbox state on all workers unless CancelJob already cleared it.
+                if !cancelled_broadcast.load(Ordering::Acquire) {
+                    self.clear_job(&roster.opened(), job_id);
+                }
+                // Both participants and the progress sampler have joined. Discard
+                // all exchange state before restarting this unpublished root pair.
+                if let (Some(checkpoint), Err(error)) = (pair_checkpoint.get(), &res) {
+                    if (error.code == ErrorCode::Transport
+                        || (error.code == ErrorCode::MemoryLimitExceeded && roster.owns_inboxes()))
+                        && !output_started.load(Ordering::Acquire)
+                        && !is_cancelled()
+                        && config.query_deadline.remaining_ms() != Some(0)
+                    {
+                        let candidates = membership.map_or_else(
+                            || worker_addrs.clone(),
+                            |members| {
+                                (members.discover)()
+                                    .into_iter()
+                                    .map(|(addr, _, _)| addr)
+                                    .collect()
+                            },
+                        );
+                        let workers: Vec<_> = candidates
+                            .into_iter()
+                            .filter(|addr| {
+                                crate::distributed::transport::probe_worker(addr).is_ok()
+                            })
+                            .take(membership.map_or(worker_addrs.len(), |members| members.capacity))
+                            .collect();
+                        if !workers.is_empty() {
+                            let mut retry =
+                                config
+                                    .clone()
+                                    .with_execution_mode(ExecutionMode::DistributedTcp {
+                                        worker_addrs: workers,
+                                    });
+                            retry.pipeline_overlap_enabled = false;
+                            retry.stage_execution_mode = StageExecutionMode::Batch;
+                            drop(roster);
+                            drop(stages);
+                            drop(_shuffle_cleanup);
+                            brisk_vector::ScanByteBudget::current().restore_checkpoint(checkpoint);
+                            return self.execute_plan_with_output(
+                                plan,
+                                &retry,
+                                catalog,
+                                cancel,
+                                effective_sink_runtime,
+                                membership,
+                                output,
+                            );
+                        }
+                    }
+                }
+                let (batches, prof_root, sink_summary) = res.map_err(Exn::new)?;
+                Ok((
+                    batches,
+                    finalize_execution_profile(t0, prof_root, sink_summary, stages),
+                ))
+            }
+        }
+    }
+
+    pub(super) fn run_and_record_exchange(
+        input: &PhysicalPlan,
+        eid: u64,
+        part: Partitioning,
+        filter_key: Option<u32>,
+        pipeline: Option<super::stage_dag::PipelineEdge>,
+        push_estimate: Option<(u64, u64)>,
+        env: &TcpExecEnv<'_>,
+    ) -> Result<KeyRange, DistributedError> {
+        let mut out =
+            build_outgoing_exchange(eid, part.clone(), env.worker_addrs.to_vec(), env, false);
+        out.filter_key = filter_key.map(|slot| {
+            let rows = crate::engine::estimated_filter_rows(input, env.stages.catalog);
+            (slot, KeyRange::capacity(rows) as u32)
+        });
+        let budget = env.direct_exchange_budget();
+        let retain = env.stages.retain_after_input(input, budget);
+        let paired = pipeline.is_some();
+        let direct = push_estimate.is_some()
+            && !retain
+            && env.roster.workers(env.job_id, env.credit_job)? == env.worker_addrs
+            && env.roster.pin_inboxes(env.worker_addrs);
+        let env = &TcpExecEnv {
+            direct_output: direct.then_some(eid),
+            ..*env
+        };
+        let ((_, mut prof, mut bucket_stats), _) =
+            Self::run_tcp_fragment(input, pipeline, env, Some(out.clone()), None)?;
+        let key_range = bucket_stats
+            .iter_mut()
+            .find_map(|s| s.key_range.take())
+            .unwrap_or_default();
+        let mut completed = CompletedExchange::from_stage_result(&part, &out, &bucket_stats);
+        if let Some(estimate) = push_estimate.filter(|_| direct) {
+            completed.check_direct_volume(estimate, env.worker_addrs.len(), budget);
+            let next = if completed.retain_next {
+                ", retain downstream"
+            } else {
+                ""
+            };
+            prof.operator.push_str(&format!(
+                " [direct exchange, {} rows, {} bytes, 0 retained{next}]",
+                completed.total_rows, completed.total_bytes
+            ));
+        }
+        // A materialized intermediate still carries the observed decision to
+        // every dependent exchange. A paired input may only now be complete.
+        completed.retain_next |= retain || (paired && env.stages.retain_after_input(input, budget));
+        env.stages.record_exchange_profile(eid, prof);
+        env.stages.record_completed_exchange(eid, completed);
+        Ok(key_range)
+    }
+
+    fn can_overlap_pipeline(env: &TcpExecEnv<'_>) -> bool {
+        (match env.config.stage_execution_mode {
+            StageExecutionMode::Auto => env.config.pipeline_overlap_enabled,
+            StageExecutionMode::Interactive => true,
+            StageExecutionMode::Batch => false,
+        }) && env.shuffle_spec.is_none()
+            && env.worker_addrs.len() > 1
+            && env.worker_addrs.len() <= 32
+    }
+
+    fn run_with_overlap_producer(
+        producer: super::stage_dag::PipelineEdge,
+        cons_plan: &PhysicalPlan,
+        outgoing: Option<OutgoingExchange>,
+        env: &TcpExecEnv<'_>,
+        sink: Option<TcpSink<'_>>,
+    ) -> Result<TcpStageResult, DistributedError> {
+        let single_file_consumer = sink.is_some_and(|s| s.single_file);
+        let terminal = outgoing.is_none();
+        let super::stage_dag::PipelineEdge {
+            plan: resolved_prod,
+            partition: part,
+            exchange: eid,
+        } = producer;
+        let consumer_workers = if matches!(part, Partitioning::Single) || single_file_consumer {
+            1
+        } else {
+            env.worker_addrs.len()
+        };
+        let mut prod_inputs = plan_stage_inputs(&resolved_prod, false, false, env)?;
+        // Catalog encoding can fail without contacting a worker. Finish it before
+        // claiming either seat and reuse these descriptors on the fallback path.
+        let producer_scans = encode_stage_scans_for_plan(&resolved_prod, env.stages.catalog)?;
+        let consumer_scans = encode_stage_scans_for_plan(cons_plan, env.stages.catalog)?;
+        let run_consumer = |inputs| {
+            Self::dispatch_tcp(cons_plan, env, outgoing, inputs, Some(consumer_scans), sink)
+        };
+        // Repair lost committed predecessors before either half takes its seat. Replay
+        // needs an ordinary worker slot and could otherwise wait behind both halves.
+        for inputs in &mut prod_inputs.per_worker_specs {
+            env.roster.refresh_inputs(env, inputs)?;
+        }
+        let producer_workers = prod_inputs.active_workers;
+        let producer_stage = env.stages.next_stage.fetch_add(1, Ordering::Relaxed);
+        let consumer_stage = env.stages.next_stage.fetch_add(1, Ordering::Relaxed);
+        let participants = [
+            (producer_stage, producer_workers),
+            (consumer_stage, consumer_workers),
+        ];
+        let prepare = |reserve| {
+            let ready = run_workers(
+                &env.stages.failure,
+                env.job_id,
+                env.worker_addrs,
+                producer_workers.max(consumer_workers),
+                |wid, addr| {
+                    let mut prepared_instance = None;
+                    for &(stage_id, count) in &participants {
+                        if wid >= count {
+                            continue;
+                        }
+                        let request = WireMessage::PreparePipelineStage {
+                            job_id: env.job_id,
+                            stage_id: stage_id | super::PREPARED_STAGE,
+                            reserve,
+                            tenant: brisk_ir::TenantTag::current(),
+                            deadline: env.config.query_deadline,
+                        };
+                        match send_rpc_typed(addr, &request).map_err(|e| (*e).clone())? {
+                            WireMessage::Pong { instance_id, .. } if reserve => {
+                                if prepared_instance.is_some_and(|id| id != instance_id)
+                                    || !env.roster.matches_instance(addr, instance_id)
+                                {
+                                    return Err(DistributedError::transport(
+                                        "Pipeline worker instance changed",
+                                    ));
+                                }
+                                prepared_instance = Some(instance_id);
+                            }
+                            // Earlier workers acknowledge the seat without enforcing it at
+                            // dispatch. Release it and run the materialized stages instead.
+                            WireMessage::Ack if reserve => return Ok(None),
+                            WireMessage::Ack => {}
+                            WireMessage::PipelineBusy if reserve => return Ok(None),
+                            _ => {
+                                return Err(DistributedError::transport(
+                                    "Unexpected pipeline reservation response",
+                                ))
+                            }
+                        }
+                    }
+                    Ok(prepared_instance)
+                },
+            )?;
+            Ok::<Option<Arc<[u64]>>, DistributedError>(ready.into_iter().collect())
+        };
+        // Neither side may wait while holding a seat needed by its peer. If a worker
+        // cannot admit the whole pair immediately, run the stages in dependency order.
+        let overlap = OverlapStageGuard::run(env, || {
+            let overlap = prepare(true)?;
+            if overlap.is_some() {
+                open_consumer_stream_exchange(env, eid, consumer_workers, producer_workers)?;
+            } else {
+                prepare(false)?;
+            }
+            Ok(overlap)
+        })?;
+        if let Some(instances) = &overlap {
+            prod_inputs.reserved_stage = Some((producer_stage, instances.clone()));
+        }
+        let prod_out = build_outgoing_exchange(
+            eid,
+            part.clone(),
+            env.worker_addrs[..consumer_workers].to_vec(),
+            env,
+            overlap.is_some(),
+        );
+        let Some(instances) = overlap else {
+            let ((_, profile, stats), _) = Self::dispatch_tcp(
+                &resolved_prod,
+                env,
+                Some(prod_out.clone()),
+                prod_inputs,
+                Some(producer_scans),
+                None,
+            )?;
+            env.stages.record_exchange_profile(eid, profile);
+            env.stages.record_completed_exchange(
+                eid,
+                CompletedExchange::from_stage_result(&part, &prod_out, &stats),
+            );
+            let inputs = plan_stage_inputs(cons_plan, false, single_file_consumer, env)?;
+            return run_consumer(inputs);
+        };
+        env.stages.record_completed_exchange(
+            eid,
+            CompletedExchange::from_stage_result(&part, &prod_out, &[]),
+        );
+        let cons_inputs = StageInputPlan {
+            reserved_stage: Some((consumer_stage, instances)),
+            active_workers: consumer_workers,
+            per_worker_specs: (0..consumer_workers)
+                .map(|w| {
+                    vec![IncomingExchangeSpec::assigned(
+                        eid,
+                        prod_out.num_buckets,
+                        false,
+                        (0..prod_out.num_buckets)
+                            .filter(|b| usize::from(prod_out.bucket_owners[usize::from(*b)]) == w)
+                            .collect(),
+                    )]
+                })
+                .collect(),
+        };
+        let stops_gather = terminal
+            && sink.is_none()
+            && env.output.is_some()
+            && consumer_workers == 1
+            && matches!(cons_plan, PhysicalPlan::Limit { fetch: Some(_), .. });
+        let (prod_res, cons_res, stopped) = std::thread::scope(|scope| {
+            let prod_out_ref = &prod_out;
+            let resolved_prod_ref = &resolved_prod;
+            let h_prod = spawn_rpc(scope, move || {
+                OverlapStageGuard::run(env, || {
+                    Self::dispatch_tcp(
+                        resolved_prod_ref,
+                        env,
+                        Some(prod_out_ref.clone()),
+                        prod_inputs,
+                        Some(producer_scans),
+                        None,
+                    )
+                })
+            });
+            let cons_res = OverlapStageGuard::run(env, || run_consumer(cons_inputs));
+            // Fence a successful terminal LIMIT before CancelJob removes the remote
+            // inbox. Late producer RPCs then observe this stop or an earlier failure.
+            let stopped = stops_gather && cons_res.is_ok() && !h_prod.is_finished() && {
+                let stop = DistributedError::cancelled("Root gather limit satisfied");
+                env.stages.record_failure(stop.clone()) == stop
+            };
+            if stopped {
+                // The final consumer has released the only live edge. Cancellation
+                // wakes blocked remote credits and local scans before joining.
+                broadcast_job_control(
+                    env.worker_addrs,
+                    &WireMessage::CancelJob { job_id: env.job_id },
+                );
+            }
+            let prod_res = h_prod.join().expect("overlap producer panicked");
+            (prod_res, cons_res, stopped)
+        });
+        if stopped
+            && prod_res
+                .as_ref()
+                .is_err_and(|e| e.code == brisk_ir::ErrorCode::Cancelled)
+            && !env
+                .stages
+                .parent_cancelled
+                .is_some_and(|f| f.load(Ordering::Acquire))
+            && env.config.query_deadline.remaining_ms() != Some(0)
+        {
+            return cons_res;
+        }
+        let ((_, prod_prof, prod_stats), _) = prod_res?;
+        env.stages.record_exchange_profile(eid, prod_prof);
+        env.stages.record_completed_exchange(
+            eid,
+            CompletedExchange::from_stage_result(&part, &prod_out, &prod_stats),
+        );
+        cons_res
+    }
+
+    fn run_tcp_fragment(
+        plan: &PhysicalPlan,
+        pipeline: Option<super::stage_dag::PipelineEdge>,
+        env: &TcpExecEnv<'_>,
+        outgoing: Option<OutgoingExchange>,
+        sink: Option<TcpSink<'_>>,
+    ) -> Result<TcpStageResult, DistributedError> {
+        let mut workers = env.roster.workers(env.job_id, env.credit_job)?;
+        if let Some(producer) = pipeline {
+            if workers == env.worker_addrs
+                && !env
+                    .stages
+                    .retain_after_input(&producer.plan, env.direct_exchange_budget())
+            {
+                return Self::run_with_overlap_producer(producer, plan, outgoing, env, sink);
+            }
+            // A completed dependency may have replayed on a survivor. The initial
+            // reservation pair is stale; dispatch both stages at normal boundaries.
+            let live = TcpExecEnv {
+                worker_addrs: &workers,
+                ..*env
+            };
+            Self::run_and_record_exchange(
+                &producer.plan,
+                producer.exchange,
+                producer.partition,
+                None,
+                None,
+                None,
+                &live,
+            )?;
+            workers = env.roster.workers(env.job_id, env.credit_job)?;
+        }
+        let env = TcpExecEnv {
+            worker_addrs: &workers,
+            ..*env
+        };
+        let keep_ring = outgoing
+            .as_ref()
+            .is_some_and(|out| out.exchange_id & SHARED_EXCHANGE != 0);
+        let inputs = plan_stage_inputs(plan, keep_ring, sink.is_some_and(|s| s.single_file), &env)?;
+        Self::dispatch_tcp(plan, &env, outgoing, inputs, None, sink)
+    }
+
+    fn dispatch_tcp(
+        stage_plan: &PhysicalPlan,
+        env: &TcpExecEnv<'_>,
+        mut outgoing: Option<OutgoingExchange>,
+        input_plan: StageInputPlan,
+        stage_scans: Option<Vec<EncodedStageScan>>,
+        sink: Option<TcpSink<'_>>,
+    ) -> Result<TcpStageResult, DistributedError> {
+        let stage_scans = match stage_scans {
+            Some(scans) => scans,
+            None => encode_stage_scans_for_plan(stage_plan, env.stages.catalog)?,
+        };
+        let _progress_stage = brisk_vector::ScanByteBudget::current().enter_stage();
+        let stage_id = input_plan
+            .reserved_stage
+            .as_ref()
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| env.stages.next_stage.fetch_add(1, Ordering::Relaxed));
+        let active_workers = input_plan.active_workers;
+        let mut split_policy = env.config.stage_split_policy(active_workers);
+        if active_workers > 1 {
+            split_policy.all_loopback = loopback_endpoints(&env.worker_addrs[..active_workers]);
+            split_policy.worker_ring = env
+                .roster
+                .affinity_ring(&env.worker_addrs[..active_workers]);
+        }
+
+        let pool = env.stages.filter_state.lock().pool().cloned();
+        let mut response_charge = MemoryReservation::new(pool, "Exchange filter responses");
+        if let Some((slot, words)) = outgoing.as_mut().and_then(|out| out.filter_key.as_mut()) {
+            if let Some(eid) = super::join_filter::key_source_exchange(stage_plan, *slot as usize) {
+                if let Some(source) = env.stages.completed_exchanges.lock().get(&eid) {
+                    *words = KeyRange::capacity(Some(source.total_rows as f64)) as u32;
+                }
+            }
+            // Each response can overlap its encoded frame. Merging two exact rings
+            // may need a scratch ring to convert the observed keys to Bloom form.
+            let copies = active_workers.saturating_mul(2).saturating_add(2);
+            while *words > 0
+                && response_charge
+                    .try_grow((*words as usize * 8).saturating_mul(copies))
+                    .is_err()
+            {
+                *words /= 2;
+            }
+        }
+        let stage_t0 = Instant::now();
+        // Inbox partitions and overlapped streams may be consumed once. Stages with such
+        // assigned input cannot be retried independently of their producers.
+        let mut inputs = input_plan.per_worker_specs.iter().flatten();
+        let retained_output = env.config.stage_execution_mode != StageExecutionMode::Interactive
+            || env.shuffle_spec.is_some()
+            || outgoing
+                .as_ref()
+                .is_some_and(|out| out.exchange_id & SHARED_EXCHANGE != 0);
+        let stream_results = sink.is_none() && outgoing.is_none() && env.output.is_some();
+        let materialized = sink.is_none()
+            && retained_output
+            && outgoing.as_ref().is_none_or(|out| {
+                !out.stream_overlap && Some(out.exchange_id) != env.direct_output
+            })
+            && (inputs.all(|spec| !spec.producer_addrs.is_empty())
+                // Keep the output of an interior live pair as immutable runs. Its
+                // consumer cannot be re-executed separately against drained input.
+                || ((input_plan.reserved_stage.is_some() || env.roster.owns_inboxes()) && outgoing.is_some()));
+        let run = |wid, addr: &str| {
+            let wt0 = Instant::now();
+            let mut out_opt = outgoing.clone();
+            if let Some(out) = &mut out_opt {
+                if out.object_store.is_some() {
+                    out.local_target_idx = None;
+                } else {
+                    out.local_target_idx = out.target_addrs.iter().position(|a| a == addr);
+                }
+            }
+            let mut incoming_exchanges: Vec<_> = input_plan
+                .per_worker_specs
+                .get(wid)
+                .cloned()
+                .unwrap_or_default();
+
+            let pinned = input_plan
+                .reserved_stage
+                .as_ref()
+                .map(|(_, instances)| instances[wid]);
+            if !materialized && pinned.is_none() {
+                env.roster.refresh_inputs(env, &mut incoming_exchanges)?;
+            }
+            // These messages have the same stage envelope and distinct output
+            // payloads. A write stage is always sent once to its assigned worker.
+            macro_rules! request {
+                ($kind:ident, $($name:ident : $value:expr),+) => { WireMessage::$kind {
+                job_id: env.job_id,
+                stage_id: if pinned.is_some() { stage_id | super::PREPARED_STAGE } else { stage_id },
+                worker_id: wid,
+                num_workers: active_workers,
+                plan: stage_plan.clone(),
+                stage_scans: stage_scans.clone(),
+                $($name: $value),+,
+                incoming_shuffle: env.shuffle_spec.cloned(),
+                incoming_exchanges,
+                split_policy: Some(split_policy.clone()),
+                deadline: env.config.query_deadline,
+                tenant: brisk_ir::TenantTag::current(),
+                max_scan_bytes: brisk_vector::ScanByteBudget::current().remaining(),
+                memory_limit_bytes: env.memory_limit_bytes,
+                } };
+            }
+            let msg = if let Some(sink) = sink {
+                request!(RunSinkStage,run_id:sink.run_id.to_owned(),sink_credentials:sink.credentials.to_vec())
+            } else {
+                request!(RunStage,outgoing:out_opt,stream_results:stream_results)
+            };
+
+            let (actual, resp) = if materialized {
+                env.roster.run_fragment(env, stage_id, addr, msg, pinned)?
+            } else {
+                (addr.to_owned(), send_tracked_stage(env, addr, &msg)?)
+            };
+
+            let (batches, stats, outcome, profile, peak) = match resp {
+                WireMessage::StageResult {
+                    batches_bytes,
+                    profile,
+                    peak_memory_bytes,
+                    bucket_stats,
+                    ..
+                } if sink.is_none() => {
+                    let batches = if stream_results {
+                        if !batches_bytes.is_empty() {
+                            return Err(DistributedError::data_corruption(
+                                "Unexpected materialized rows after result stream",
+                            ));
+                        }
+                        Vec::new()
+                    } else {
+                        decode_row_vector_chunk(&batches_bytes)
+                            .map_err(|e| DistributedError::from_vector_value(&e))?
+                    };
+                    (batches, bucket_stats, None, profile, peak_memory_bytes)
+                }
+                WireMessage::SinkStageResult {
+                    outcomes_json,
+                    profile,
+                    peak_memory_bytes,
+                    ..
+                } if sink.is_some() => (
+                    Vec::new(),
+                    Vec::new(),
+                    Some((wid, outcomes_json)),
+                    profile,
+                    peak_memory_bytes,
+                ),
+                other => {
+                    return Err(DistributedError::transport(format!(
+                        "Unexpected stage response: {other:?}"
+                    )))
+                }
+            };
+            let sample =
+                worker_stage_sample(actual, wt0.elapsed().as_secs_f64() * 1000., &profile, peak);
+            Ok((batches, stats, outcome, profile, sample))
+        };
+        let responses = run_workers(
+            &env.stages.failure,
+            env.job_id,
+            env.worker_addrs,
+            active_workers,
+            run,
+        )?;
+
+        let mut all_batches = BoundedBatchCollector::new(env.stages.coordinator_pool.clone());
+        let mut profiles = WorkerProfiles::default();
+        let mut all_bucket_stats = Vec::new();
+        let mut summary = KeyRange::default();
+        let mut outcomes = Vec::new();
+        for (bs, mut bstats, outcome, p, sample) in responses {
+            outcomes.extend(outcome);
+            for key in bstats.iter_mut().filter_map(|stat| stat.key_range.take()) {
+                summary.merge(key, None);
+            }
+            all_batches
+                .extend(bs)
+                .map_err(|e| DistributedError::from_exec_value(&e))?;
+            all_bucket_stats.extend(bstats);
+            profiles.merge(p, sample);
+        }
+        if let Some(first) = all_bucket_stats.first_mut().filter(|_| {
+            outgoing
+                .as_ref()
+                .is_some_and(|out| out.filter_key.is_some())
+        }) {
+            let bytes = summary.words.capacity() * 8;
+            let mut state = env.stages.filter_state.lock();
+            state
+                .take_charge(&mut response_charge, bytes)
+                .map_err(|e| DistributedError::from_exec_value(&e))?;
+            first.key_range = Some(summary);
+        }
+        Ok((
+            (
+                all_batches.into_batches(),
+                profiles.finish(env.stages, stage_id, stage_t0)?,
+                all_bucket_stats,
+            ),
+            outcomes,
+        ))
+    }
+
+    fn exec_tcp_sink_stage(
+        plan: &PhysicalPlan,
+        env: &TcpExecEnv<'_>,
+        sink_runtime: &Arc<dyn SinkRuntime>,
+    ) -> Result<QueryRows, DistributedError> {
+        let plan = constrain_custom_sink_stage(plan, sink_runtime.as_ref(), env.worker_addrs.len());
+        let super::stage_dag::ResolvedRoot {
+            plan: stage_plan,
+            pipeline,
+        } = super::stage_dag::StageDag::resolve_tcp(&plan, env, Self::can_overlap_pipeline(env))?;
+        run_staged_sink(&stage_plan, sink_runtime, env.stages, |spec, run_id| {
+            let credentials = sink_runtime.sink_credentials_wire(spec);
+            let ((_, profile, _), outcomes) = Self::run_tcp_fragment(
+                &stage_plan,
+                pipeline,
+                env,
+                None,
+                Some(TcpSink {
+                    run_id,
+                    credentials: &credentials,
+                    single_file: sink_runtime.is_single_file_target(spec),
+                }),
+            )?;
+            Ok((profile, StagedOutcomes::Remote(outcomes)))
+        })
+    }
+}
+
+fn loopback_endpoints(addrs: &[String]) -> bool {
+    !addrs.is_empty()
+        && addrs.iter().all(|addr| {
+            addr.parse::<std::net::SocketAddr>()
+                .is_ok_and(|socket| socket.ip().to_canonical().is_loopback())
+        })
+}
+
+fn build_outgoing_exchange(
+    eid: u64,
+    part: Partitioning,
+    target_addrs: Vec<String>,
+    env: &TcpExecEnv<'_>,
+    stream_overlap: bool,
+) -> OutgoingExchange {
+    let hash_buckets =
+        if target_addrs.len() > 1 || matches!(part, Partitioning::Hash(_, n) if n > 1) {
+            env.config.virtual_shuffle_buckets.max(target_addrs.len())
+        } else {
+            1
+        };
+    let object_store = env.shuffle_spec.cloned();
+    let compress_wire = object_store.is_some()
+        || target_addrs.len() > 1
+            && !(loopback_endpoints(env.worker_addrs) && loopback_endpoints(&target_addrs));
+    let mut out = OutgoingExchange::for_targets(
+        eid,
+        part,
+        target_addrs,
+        hash_buckets,
+        object_store,
+        compress_wire,
+    );
+    out.stream_overlap = stream_overlap;
+    out
+}
+
+fn open_consumer_stream_exchange(
+    env: &TcpExecEnv<'_>,
+    eid: u64,
+    consumer_workers: usize,
+    expected_producers: usize,
+) -> Result<(), DistributedError> {
+    let expected = u16::try_from(expected_producers).unwrap_or(u16::MAX);
+    let credit = env.config.exchange_credit_window_bytes as u64;
+    run_workers(
+        &env.stages.failure,
+        env.job_id,
+        env.worker_addrs,
+        consumer_workers,
+        |_, addr| match send_rpc_typed(
+            addr,
+            &WireMessage::OpenStreamExchange {
+                job_id: env.job_id,
+                exchange_id: eid,
+                expected_producers: expected,
+                credit_window_bytes: credit,
+            },
+        )
+        .map_err(|e| (*e).clone())?
+        {
+            WireMessage::Ack => Ok(()),
+            other => Err(DistributedError::transport(format!(
+                "Unexpected OpenStreamExchange response: {other:?}"
+            ))),
+        },
+    )?;
+    Ok(())
+}
+
+pub(super) fn run_workers<T: Send>(
+    first: &Mutex<Option<DistributedError>>,
+    job: u64,
+    addrs: &[String],
+    n: usize,
+    run: impl Fn(usize, &str) -> Result<T, DistributedError> + Sync,
+) -> Result<Vec<T>, DistributedError> {
+    run_tasks(
+        first,
+        job,
+        addrs,
+        addrs.iter().take(n).enumerate(),
+        |(i, addr)| run(i, addr),
+    )
+}
+
+impl TcpExecEnv<'_> {
+    pub(super) fn run_tasks<I: Send, T: Send>(
+        &self,
+        tasks: impl IntoIterator<Item = I>,
+        run: impl Fn(I) -> Result<T, DistributedError> + Sync,
+    ) -> Result<Vec<T>, DistributedError> {
+        run_tasks(
+            &self.stages.failure,
+            self.job_id,
+            self.worker_addrs,
+            tasks,
+            run,
+        )
+    }
+}
+
+fn map_workers<I: Send, T: Send>(
+    workers: impl IntoIterator<Item = I>,
+    run: impl Fn(I) -> T + Sync,
+) -> Vec<T> {
+    let mut workers = workers.into_iter();
+    let Some(first) = workers.next() else {
+        return Vec::new();
+    };
+    std::thread::scope(|scope| {
+        let run = &run;
+        let handles: Vec<_> = workers.map(|i| spawn_rpc(scope, move || run(i))).collect();
+        std::iter::once(run(first))
+            .chain(
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("stage worker panicked")),
+            )
+            .collect()
+    })
+}
+
+fn run_tasks<I: Send, T: Send>(
+    first: &Mutex<Option<DistributedError>>,
+    job: u64,
+    addrs: &[String],
+    tasks: impl IntoIterator<Item = I>,
+    run: impl Fn(I) -> Result<T, DistributedError> + Sync,
+) -> Result<Vec<T>, DistributedError> {
+    let results = map_workers(tasks, |i| match run(i) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            let notify = {
+                let mut guard = first.lock();
+                if guard.is_none() {
+                    *guard = Some(error);
+                    true
+                } else {
+                    false
+                }
+            };
+            if notify {
+                broadcast_job_control(addrs, &WireMessage::CancelJob { job_id: job });
+            }
+            None
+        }
+    });
+    match first.lock().clone() {
+        Some(e) => Err(e),
+        None => Ok(results.into_iter().flatten().collect()),
+    }
+}

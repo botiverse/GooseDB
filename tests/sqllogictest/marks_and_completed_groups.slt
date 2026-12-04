@@ -1,0 +1,213 @@
+# Empty, all-null and duplicate builds give different marks for NOT IN.
+statement ok
+CREATE TABLE mark_left AS SELECT * FROM (VALUES (0,CAST(NULL AS BIGINT)),(1,1),(2,2),(3,3),(4,2)) l(id,k)
+
+statement ok
+CREATE TABLE mark_right AS SELECT * FROM (VALUES (CAST(NULL AS BIGINT)),(2),(2),(7)) r(k)
+
+query I nosort
+SELECT id FROM mark_left WHERE k NOT IN (SELECT k FROM mark_right WHERE k < 0) ORDER BY id
+----
+0
+1
+2
+3
+4
+
+query I nosort
+SELECT id FROM mark_left WHERE k NOT IN (SELECT k FROM mark_right WHERE k IS NOT NULL) ORDER BY id
+----
+1
+3
+
+query I nosort
+SELECT id FROM mark_left WHERE k NOT IN (SELECT k FROM mark_right WHERE k IS NULL)
+----
+
+query I nosort
+SELECT id FROM mark_left WHERE k NOT IN (SELECT k FROM mark_right WHERE k IS NULL OR k=2)
+----
+
+query I nosort
+SELECT id FROM mark_left WHERE id=1 OR k NOT IN (SELECT k FROM mark_right) ORDER BY id
+----
+1
+
+query II nosort
+SELECT id, CASE WHEN k NOT IN (SELECT k FROM mark_right) THEN 1 WHEN k IN (SELECT k FROM mark_right) THEN 2 ELSE 3 END FROM mark_left ORDER BY id
+----
+0 3
+1 3
+2 2
+3 3
+4 2
+
+query T nosort
+WITH l(k) AS (VALUES ('a'),('two different long prefixes'),('a'),(NULL)),
+r(k) AS (VALUES ('two different long prefixes'),('z')) SELECT k FROM l WHERE k NOT IN (SELECT k FROM r) ORDER BY k
+----
+a
+a
+
+statement error
+WITH l(k) AS (VALUES ('bad'),('7')), r(k) AS (VALUES (CAST(NULL AS BIGINT)))
+SELECT k FROM l WHERE CAST(k AS BIGINT) NOT IN (SELECT k FROM r)
+
+# Negative contributions and all-null groups must survive until final HAVING.
+statement ok
+CREATE TABLE having_parts AS SELECT * FROM (VALUES (1,12),(2,-8),(NULL,4),(3,NULL),(1,-8),(2,15),(NULL,5),(3,NULL)) src(k,v)
+
+query II nosort
+SELECT COALESCE(k,-1), SUM(v) FROM having_parts GROUP BY k HAVING SUM(v)>5 ORDER BY COALESCE(k,-1)
+----
+-1 9
+2 7
+
+query II nosort
+SELECT COALESCE(k,-1), SUM(v) FROM having_parts GROUP BY k HAVING ABS(SUM(v))>5 ORDER BY COALESCE(k,-1)
+----
+-1 9
+2 7
+
+query I nosort
+SELECT k FROM having_parts GROUP BY k HAVING SUM(v) IS NULL
+----
+3
+
+query I nosort
+SELECT COUNT(*) FROM having_parts WHERE k=999 GROUP BY GROUPING SETS ((k), ()) HAVING COUNT(*)=0
+----
+0
+
+statement error Overflow
+WITH src(k,v) AS (VALUES (1,'99999999999999999999999999999999999999'),(1,'1'))
+SELECT k,SUM(CAST(v AS DECIMAL(38,0))) FROM src GROUP BY k HAVING COUNT(*)>10
+
+# The late duplicate 2 must remerge with the first batch. Unmatched NULL
+# keys on the preserved side survive the LEFT JOIN.
+query II rowsort
+WITH totals AS (SELECT k, COUNT(*) AS val FROM mark_right GROUP BY k)
+SELECT p.k, SUM(COALESCE(t.val, 0))
+FROM mark_left p LEFT JOIN totals t ON p.k=t.k GROUP BY p.k
+----
+1 0
+2 4
+3 0
+NULL 0
+
+# Removing the late duplicate leaves one row per group. Each unmatched
+# aggregate payload stays NULL, including the unmatched NULL probe key.
+query II rowsort
+WITH totals AS (SELECT k, COUNT(*) AS val FROM mark_right GROUP BY k)
+SELECT p.k, SUM(t.val)
+FROM mark_left p LEFT JOIN totals t ON p.k=t.k WHERE p.id<4 GROUP BY p.k
+----
+1 NULL
+2 2
+3 NULL
+NULL NULL
+
+statement ok
+CREATE TABLE grouped_amounts AS SELECT * FROM (VALUES (1, 9), (1, 3), (2, 2), (NULL, 4), (3, NULL)) v(k, amount)
+
+query II rowsort
+SELECT k, SUM(amount) FROM grouped_amounts GROUP BY k HAVING SUM(amount) > (SELECT SUM(amount) / 3 FROM grouped_amounts)
+----
+1 12
+
+# An independently filtered, duplicated dimension contributes a separate copy of
+# every matching row. Its multiplicity must not enter the scalar aggregate.
+query III rowsort
+SELECT t.amount, d.k, (SELECT COUNT(*) FROM grouped_amounts i WHERE i.k=d.k AND i.amount < 9)
+FROM grouped_amounts t JOIN (VALUES (1),(1),(2),(3)) d(k) ON d.k=t.k
+----
+2 2 1
+3 1 1
+3 1 1
+9 1 1
+9 1 1
+NULL 3 0
+
+query III rowsort
+SELECT t.amount, (SELECT COUNT(*) FROM grouped_amounts i WHERE i.k=t.k),
+  (SELECT MIN(i.amount) FROM grouped_amounts i WHERE i.k IS NOT DISTINCT FROM t.k)
+FROM grouped_amounts t
+----
+2 1 2
+3 2 3
+4 0 4
+9 2 3
+NULL 1 NULL
+
+# All group sums fit. The global result must survive cancellation across the signed
+# and decimal result limits, in both in-memory and distributed partial accumulation.
+query I rowsort
+WITH d(k,v) AS (VALUES (1,CAST('9223372036854775807' AS BIGINT)),(2,1),(3,-1))
+SELECT k FROM d GROUP BY k HAVING SUM(v)=(SELECT SUM(v) FROM d)
+----
+1
+
+query I rowsort
+WITH d(k,v) AS (VALUES (1,'99999999999999999999999999999999999999'),(2,'1'),(3,'-1'))
+SELECT k FROM d GROUP BY k HAVING SUM(CAST(v AS DECIMAL(38,0)))=(SELECT SUM(CAST(v AS DECIMAL(38,0))) FROM d)
+----
+1
+
+statement error Overflow
+WITH d(k,v) AS (VALUES (1,'99999999999999999999999999999999999999'),(2,'1'))
+SELECT k FROM d GROUP BY k HAVING SUM(CAST(v AS DECIMAL(38,0)))=(SELECT SUM(CAST(v AS DECIMAL(38,0))) FROM d)
+
+# A NULL-only group survives pair deduplication. Distinct values can occur
+# repeatedly in different morsels and in more than one group.
+query II rowsort
+SELECT column1, count(DISTINCT column2)
+FROM (VALUES (1, NULL), (1, NULL), (2, 7), (2, 7), (2, 9),
+             (NULL, 7), (NULL, NULL), (3, 9)) pairs
+GROUP BY column1
+----
+NULL 1
+1 0
+2 2
+3 1
+
+# Whole-partition results follow the original rows across batches. A NULL key
+# differs from zero, including when the measured column is NULL in every row.
+query III rowsort
+WITH d(id,k,j,v) AS (VALUES (1,NULL,1,3),(2,0,1,8),(3,NULL,1,5),(4,0,2,NULL),(5,0,1,NULL))
+SELECT id, CAST(MIN(CAST(v AS DECIMAL(18,2))) OVER (PARTITION BY k,j) AS BIGINT),
+       CAST(AVG(CAST(v AS DECIMAL(18,2))) OVER (PARTITION BY k,j) AS BIGINT)
+FROM d
+----
+1 3 4
+2 8 8
+3 3 4
+4 NULL NULL
+5 8 8
+
+query II rowsort
+WITH d(id,k,v) AS (VALUES (1,1,4),(2,NULL,7),(3,1,2),(4,NULL,NULL),(5,2,NULL))
+SELECT id, CAST(MIN(CAST(v AS DECIMAL(18,2))) OVER (PARTITION BY k) AS BIGINT) FROM d
+----
+1 2
+2 7
+3 2
+4 7
+5 NULL
+
+query II rowsort
+WITH d(k,v) AS (VALUES (CAST('NaN' AS DOUBLE), 1), (CAST('NaN' AS DOUBLE), 2), (CAST(1 AS DOUBLE), 3))
+SELECT t.v, (SELECT COUNT(*) FROM d i WHERE i.k=t.k) FROM d t
+----
+1 0
+2 0
+3 1
+
+query II rowsort
+SELECT t.amount, (SELECT MAX(i.amount) FROM grouped_amounts i WHERE i.k=t.k AND i.amount<3)
+FROM grouped_amounts t
+----
+2 2
+3 NULL
+4 NULL
+9 NULL
+NULL NULL

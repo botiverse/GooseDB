@@ -1,0 +1,216 @@
+# All 6 join types (INNER, LEFT, RIGHT, FULL OUTER, LEFT SEMI, LEFT ANTI) + CROSS JOIN,
+# composite keys with NULLs, non-equi residual predicates, skewed duplicate keys, and self-joins.
+
+statement ok
+CREATE TABLE jl AS
+SELECT column1 AS k1, column2 AS k2, column3 AS ltag, column4 AS lv
+FROM (VALUES
+  (1, 10, 'L1a', 100),
+  (1, 10, 'L1b', 200),
+  (1, NULL, 'L1n', 150),
+  (2, 20, 'L2', 50),
+  (3, 30, 'L3', 300),
+  (NULL, 10, 'Ln', 99)
+)
+
+statement ok
+CREATE TABLE jr AS
+SELECT column1 AS k1, column2 AS k2, column3 AS rtag, column4 AS rv
+FROM (VALUES
+  (1, 10, 'R1a', 120),
+  (1, 10, 'R1b', 250),
+  (1, NULL, 'R1n', 150),
+  (2, 20, 'R2', 10),
+  (4, 40, 'R4', 400),
+  (NULL, 10, 'Rn', 99)
+)
+
+# Composite key INNER JOIN: NULL keys must NEVER match; skewed (1,10) produces 2x2 = 4 matches
+query IITT rowsort
+SELECT l.k1, l.k2, l.ltag, r.rtag
+FROM jl l
+INNER JOIN jr r ON l.k1 = r.k1 AND l.k2 = r.k2
+----
+1 10 L1a R1a
+1 10 L1a R1b
+1 10 L1b R1a
+1 10 L1b R1b
+2 20 L2 R2
+
+# FULL OUTER JOIN with composite keys & NULL keys preserved separately on each side
+query TT rowsort
+SELECT l.ltag, r.rtag
+FROM jl l
+FULL OUTER JOIN jr r ON l.k1 = r.k1 AND l.k2 = r.k2
+----
+L1a R1a
+L1a R1b
+L1b R1a
+L1b R1b
+L1n NULL
+L2 R2
+L3 NULL
+Ln NULL
+NULL R1n
+NULL R4
+NULL Rn
+
+# LEFT OUTER JOIN with non-equi residual predicate (r.rv > l.lv)
+query TT rowsort
+SELECT l.ltag, r.rtag
+FROM jl l
+LEFT JOIN jr r ON l.k1 = r.k1 AND l.k2 = r.k2 AND r.rv > l.lv
+----
+L1a R1a
+L1a R1b
+L1b R1b
+L1n NULL
+L2 NULL
+L3 NULL
+Ln NULL
+
+# RIGHT OUTER JOIN with non-equi residual predicate (r.rv > l.lv)
+query TT rowsort
+SELECT l.ltag, r.rtag
+FROM jl l
+RIGHT JOIN jr r ON l.k1 = r.k1 AND l.k2 = r.k2 AND r.rv > l.lv
+----
+L1a R1a
+L1a R1b
+L1b R1b
+NULL R1n
+NULL R2
+NULL R4
+NULL Rn
+
+# FULL OUTER JOIN with non-equi residual predicate
+query TT rowsort
+SELECT l.ltag, r.rtag
+FROM jl l
+FULL OUTER JOIN jr r ON l.k1 = r.k1 AND l.k2 = r.k2 AND r.rv > l.lv
+----
+L1a R1a
+L1a R1b
+L1b R1b
+L1n NULL
+L2 NULL
+L3 NULL
+Ln NULL
+NULL R1n
+NULL R2
+NULL R4
+NULL Rn
+
+# LEFT SEMI JOIN with non-equi residual predicate
+query T rowsort
+SELECT l.ltag
+FROM jl l
+LEFT SEMI JOIN jr r ON l.k1 = r.k1 AND l.k2 = r.k2 AND r.rv > l.lv
+----
+L1a
+L1b
+
+# LEFT ANTI JOIN with non-equi residual predicate (unmatched NULL keys & failing residuals kept)
+query T rowsort
+SELECT l.ltag
+FROM jl l
+LEFT ANTI JOIN jr r ON l.k1 = r.k1 AND l.k2 = r.k2 AND r.rv > l.lv
+----
+L1n
+L2
+L3
+Ln
+
+# CROSS JOIN
+query I nosort
+SELECT COUNT(*)
+FROM (VALUES (1), (2), (3)) a(x)
+CROSS JOIN (VALUES (10), (20)) b(y)
+----
+6
+
+# Self-join with inequality filter (same column names without manual renames)
+query TT rowsort
+SELECT a.ltag, b.ltag
+FROM jl a
+JOIN jl b ON a.k1 = b.k1 AND a.lv < b.lv
+----
+L1a L1b
+L1a L1n
+L1n L1b
+
+# Pruning a derived self-join must preserve each alias's copy of the same field.
+query II rowsort
+SELECT a.id, b.id FROM (SELECT 1 AS id, 2 AS unused) AS a
+JOIN (SELECT 2 AS id, 3 AS unused) AS b ON a.id < b.id
+----
+1 2
+
+# An inner equijoin chain may reuse either side's key while preserving multiplicity.
+query III rowsort
+WITH a(k) AS (VALUES (1), (2)), b(k) AS (VALUES (1), (1), (2)), c(k) AS (VALUES (1), (3))
+SELECT a.k, b.k, c.k FROM a JOIN b ON a.k=b.k JOIN c ON b.k=c.k
+----
+1 1 1
+1 1 1
+
+# A two-argument LIKE reaches the scan through an equijoin. An invalid ESCAPE
+# must be evaluated only for matching rows in the original evaluation domain.
+plan_optimized
+SELECT a.ltag FROM jl a JOIN jr b ON a.k1=b.k1 WHERE a.ltag LIKE '%1a%'
+----
+filters=[LIKE(ltag, '%1a%')]
+
+query T rowsort
+SELECT a.ltag FROM jl a JOIN jr b ON a.k1=b.k1 WHERE a.ltag LIKE '%1a%'
+----
+L1a
+L1a
+L1a
+
+query I nosort
+SELECT count(*) FROM jl a JOIN jr b ON a.k1=b.k1 + 100 WHERE a.ltag LIKE '%!' ESCAPE '!'
+----
+0
+
+statement error InvalidSql Trailing LIKE escape
+SELECT a.ltag FROM jl a JOIN jr b ON a.k1=b.k1 WHERE a.ltag LIKE '%!' ESCAPE '!'
+
+query III nosort
+SELECT 'a!' LIKE 'a!!' ESCAPE '!', 'a_' LIKE 'aλ_' ESCAPE 'λ', 'a!' LIKE 'a!' ESCAPE ''
+----
+true true true
+
+statement error InvalidSql LIKE ESCAPE expects one character
+SELECT ltag FROM jl WHERE ltag LIKE '%L' ESCAPE 'ab'
+
+# Negated LIKE can feed a scan only when its two-argument literal matcher is total.
+statement ok
+CREATE TABLE like_text AS SELECT * FROM (VALUES
+  (0, 'special-one-requests'), (1, NULL), (2, 'requests-special'),
+  (3, 'special'), (4, 'a世c'), (5, ''), (6, 'special-requests')) t(id, text_value)
+
+query I rowsort
+SELECT id FROM like_text
+WHERE id > 1 AND text_value NOT LIKE '%special%requests%' AND text_value NOT LIKE 'a_c'
+----
+2
+3
+5
+
+query I rowsort
+SELECT id FROM like_text WHERE id>0 AND text_value NOT LIKE 'special!_%' ESCAPE '!'
+----
+2
+3
+4
+5
+6
+
+statement error InvalidSql Trailing LIKE escape
+SELECT id FROM like_text WHERE text_value NOT LIKE '%!' ESCAPE '!'
+
+query I nosort
+SELECT COUNT(*) FROM like_text WHERE id<0 AND text_value NOT LIKE '%!' ESCAPE '!'
+----
+0

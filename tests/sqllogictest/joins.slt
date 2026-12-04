@@ -1,0 +1,164 @@
+# Joins: INNER, LEFT, RIGHT, CROSS, SEMI, ANTI, self-join, NULL keys, residual ON filter
+
+statement ok
+CREATE TABLE left_t AS
+SELECT column1 AS id, column2 AS lval
+FROM (VALUES
+  (1, 'L1'),
+  (2, 'L2'),
+  (3, 'L3'),
+  (NULL, 'L_NULL')
+)
+
+statement ok
+CREATE TABLE right_t AS
+SELECT column1 AS id, column2 AS rval, column3 AS score
+FROM (VALUES
+  (2, 'R2a', 10),
+  (2, 'R2b', 200),
+  (3, 'R3', 50),
+  (4, 'R4', 300),
+  (NULL, 'R_NULL', 99)
+)
+
+query ITT rowsort
+SELECT l.id, l.lval, r.rval
+FROM left_t l
+INNER JOIN right_t r ON l.id = r.id
+----
+2 L2 R2a
+2 L2 R2b
+3 L3 R3
+
+query ITT rowsort
+SELECT l.id, l.lval, r.rval
+FROM left_t l
+LEFT JOIN right_t r ON l.id = r.id
+----
+1 L1 NULL
+2 L2 R2a
+2 L2 R2b
+3 L3 R3
+NULL L_NULL NULL
+
+# LEFT JOIN with non-equi ON predicate (R3 has score 50 <= 100 so row 3 pads with NULL!)
+query ITT rowsort
+SELECT l.id, l.lval, r.rval
+FROM left_t l
+LEFT JOIN right_t r ON l.id = r.id AND r.score > 100
+----
+1 L1 NULL
+2 L2 R2b
+3 L3 NULL
+NULL L_NULL NULL
+
+query ITT rowsort
+SELECT l.lval, r.id, r.rval
+FROM left_t l
+RIGHT JOIN right_t r ON l.id = r.id
+----
+L2 2 R2a
+L2 2 R2b
+L3 3 R3
+NULL 4 R4
+NULL NULL R_NULL
+
+query IT rowsort
+SELECT l.id, l.lval
+FROM left_t l
+LEFT SEMI JOIN right_t r ON l.id = r.id
+----
+2 L2
+3 L3
+
+query IT rowsort
+SELECT l.id, l.lval
+FROM left_t l
+LEFT ANTI JOIN right_t r ON l.id = r.id
+----
+1 L1
+NULL L_NULL
+
+# Self-join
+query ITT rowsort
+SELECT a.id, a.lval, b.lval
+FROM left_t a
+JOIN left_t b ON a.id = b.id
+WHERE a.id <= 2
+----
+1 L1 L1
+2 L2 L2
+
+query IIIT rowsort
+SELECT id,l.id,r.id,r.rval FROM left_t AS l FULL OUTER JOIN right_t AS r USING(id)
+----
+1 1 NULL NULL
+2 2 2 R2a
+2 2 2 R2b
+3 3 3 R3
+4 NULL 4 R4
+NULL NULL NULL NULL
+NULL NULL NULL R_NULL
+
+query ITTI rowsort
+SELECT * FROM left_t l JOIN right_t r USING(id)
+----
+2 L2 R2a 10
+2 L2 R2b 200
+3 L3 R3 50
+
+query I rowsort
+SELECT * FROM (VALUES (NULL),(NULL),(1),(1),(1),(2)) AS a(x)
+INTERSECT ALL SELECT * FROM (VALUES (NULL),(1),(1),(3)) AS b(y)
+----
+NULL
+1
+1
+
+query I rowsort
+SELECT * FROM (VALUES (NULL),(NULL),(1),(1),(1),(2)) AS a(x)
+EXCEPT ALL SELECT * FROM (VALUES (NULL),(1),(1),(3)) AS b(y)
+----
+NULL
+1
+2
+
+query I rowsort
+SELECT * FROM (VALUES (NULL),(NULL),(1),(1),(2)) AS a(x)
+INTERSECT SELECT * FROM (VALUES (NULL),(1),(3)) AS b(y)
+----
+NULL
+1
+
+query I rowsort
+SELECT * FROM (VALUES (NULL),(NULL),(1),(1),(2),(2)) AS a(x)
+EXCEPT SELECT * FROM (VALUES (NULL),(1),(3)) AS b(y)
+----
+2
+
+# Invariant: filtering the build side before joining counts each matching probe occurrence.
+query I
+SELECT COUNT(*)
+FROM (SELECT range % 50 AS k FROM range(10000)) l
+JOIN (SELECT range AS k, CASE WHEN range % 2 = 0 THEN 'BUILDING' ELSE 'AUTO' END AS seg
+      FROM range(60)) o ON l.k = o.k
+WHERE o.seg = 'BUILDING'
+----
+5000
+
+# Invariant: a self-join with identical source names preserves aliases from both sides.
+query_schema
+SELECT a.c_custkey AS k1, b.c_mktsegment AS seg FROM customer a
+LEFT JOIN customer b ON a.c_custkey = b.c_custkey
+----
+k1:Int64
+seg:Utf8
+
+# COUNT needs only row multiplicity from both projected inputs.
+query I
+SELECT COUNT(*) FROM
+  (SELECT x FROM (VALUES (1, 8), (2, 9)) AS a(x, unused)) l
+CROSS JOIN
+  (SELECT y FROM (VALUES (3, 7), (4, 8), (5, 9)) AS b(y, unused)) r
+----
+6

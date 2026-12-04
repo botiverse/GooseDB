@@ -1,0 +1,156 @@
+# CLI & REPL
+
+Run local or remote SQL (`sql`), start a coordinator (`serve`), or join as a worker (`worker`).
+
+## Subcommands & Positional Shorthands
+
+| Subcommand | Role |
+| --- | --- |
+| `sql` | Execute SQL non-interactively or open a local/remote interactive REPL (default) |
+| `serve` | Run a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and Web Console |
+| `worker` | Join a coordinator as a stateless direct-TCP worker |
+
+All subcommands (plus `brisk help [subcommand]`, exiting `0`) accept `-h`/`--help` and `-V`/`--version`. When the first argument is not a subcommand, `help`, `--help`, or `--version`, `brisk` inserts `sql` and hoists leading `--endpoint`, `--token`, and `--token-file`:
+
+```sh
+brisk "<SQL>"
+brisk [sql] <WAREHOUSE> ["<SQL>"]
+brisk --endpoint <URL> ["<SQL>"]
+```
+
+A first argument becomes `--warehouse <ARG>` when it is a `sample://...` URI (no whitespace), an existing local file/directory (non-`.brisk` files print guidance to use `SELECT * FROM '<path>'`), a `.brisk` path, or a whitespace-free remote URI (`s3://`, `s3a://`, `s3n://`, `gs://`, `gcs://`, `az://`, `azblob://`, `abfs://`, `abfss://`, `http://`, `https://`) not starting with `-`, `/*`, or a SQL keyword (`SELECT`, `WITH`, `VALUES`, `CALL`, `CREATE`, `DROP`, `INSERT`, `COPY`, `DESCRIBE`, `DESC`, `EXPLAIN`, `SHOW`, `PIVOT`, `UNPIVOT`, `SUMMARIZE`, `OPTIMIZE`).
+
+`brisk sql` connects remotely when `--endpoint` is passed, or when `BRISK_ENDPOINT` is set without a warehouse (printing a `stderr` notice so environment-selected remote runs are explicit); local runs execute in-process (`Ctrl-C` cancels directly) and remote runs submit `/api/v1/jobs` over Arrow IPC. Automatic `./Briskfile` and `~/.config/brisk/workspace.brisk` discovery applies only to local SQL; remote SQL loads `-w`/`BRISK_WORKSPACE` under remote policy.
+
+## Configuration Precedence & Sizes
+
+Resolution order: **CLI flags** → **`BRISK_*` env vars** → **TOML (`--config <FILE>` / `BRISK_SERVER_CONFIG`, `serve`/`worker` only; unknown keys fail)** → **defaults**. Byte sizes accept integers with `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB` or `Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`, `Ti`/`TiB` (no decimals or negatives).
+
+**Linux cgroup defaults (when limit `L` is set)**: `--memory-limit` = `L / 2` for `sql` and `L / 8` per slot (`4` slots) for `serve`/`worker`, worker shuffle inbox = `15%` of `L` (`2GiB` outside cgroup), `--cache-memory` = `min(256MiB, L / 4)` (`L1 = cache_memory / 8`), `--cache-disk` = `min(1GiB, L / 8)`.
+
+## Subcommand Flags
+
+`--help` groups options under **Workspace & Data**, **Network & Auth**, **Execution & Output**, and **Worker Pool**; tuning flags remain accepted on the CLI.
+
+### `brisk sql`
+
+| Flag | Short / Alias | Env Var | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `--warehouse` | `--database`, `<WAREHOUSE>` | `BRISK_WAREHOUSE` | none | `.brisk` file, directory, remote URI, or `sample://...` |
+| `--workspace` | `-w` | `BRISK_WORKSPACE` | local auto-discovers `./Briskfile` or `~/.config/brisk/workspace.brisk` | `Briskfile` path (missing explicit file fails) |
+| `--no-workspace` | — | — | `false` | Disable automatic `Briskfile` discovery |
+| `--init-workspace` | — | — | none | Write starter `Briskfile` (no overwrite) and exit |
+| `--endpoint` | — | `BRISK_ENDPOINT` | none | Remote coordinator URL |
+| `--token` / `--token-file` | — | `BRISK_TOKEN` / `BRISK_TOKEN_FILE` | none | Bearer auth (mutually exclusive) |
+| `--threads` | — | `BRISK_THREADS` | host CPUs | Worker thread count (`>= 1`) |
+| `--memory-limit` | — | `BRISK_MEMORY_LIMIT` | unbounded (`L / 2` `sql`, `L / 8` `serve`/`worker` in cgroup) | Per-query memory limit |
+| `--scratch-dir` | — | `BRISK_SCRATCH_DIR` | none | Enables `<DIR>/spill` and defaults cache to `<DIR>/cache` (except on Linux `tmpfs`/`ramfs`) |
+| `--cache-dir` | — | `BRISK_CACHE_DIR` | `<scratch-dir>/cache` | Object cache under `<DIR>/sql` |
+| `--cache-disk` / `--cache-memory` | — | `BRISK_CACHE_DISK` / `BRISK_CACHE_MEMORY` | `1GiB` / `256MiB` | Object cache disk and RAM limits (`256 KiB` blocks) |
+| `--format` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, `line` |
+| `--explain` / `--profile` | — | — | `false` | Print plans or White-Box profile to `stderr` (`json` embeds `profile`) |
+| `--command` / `--file` / `<SQL>` | `-c` / `-f` | — | interactive REPL | Non-interactive SQL input (`-f -` reads `stdin`) |
+
+### `brisk serve`
+
+Accepts shared warehouse, `-w`/`--workspace` (`BRISK_WORKSPACE`, `[server].workspace`), `--token*`, `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-*` flags plus:
+
+| Flag | Env Var | TOML Key | Default |
+| --- | --- | --- | --- |
+| `--config <FILE>` | `BRISK_SERVER_CONFIG` | — | none |
+| `--http <HOST:PORT>` (`--listen`) | `BRISK_HTTP_ADDR` | `[server].http` | `127.0.0.1:8080` (non-loopback requires auth) |
+| `--cluster-token-file <PATH>` | `BRISK_CLUSTER_TOKEN_FILE` | `[auth].cluster_token_file` | none (falls back to single static `--token*` only) |
+| `--dev-token` | — | — | `false` (prints one-time 256-bit token to `stderr`) |
+| `--insecure-no-auth` | `BRISK_INSECURE_NO_AUTH` | — | `false` (unauthenticated non-loopback with `WARN`) |
+| `--allow-local-paths` | `BRISK_ALLOW_LOCAL_PATHS` | `[server].allow_local_paths` | `false` |
+| `--cors-allow-origin <ORIGIN>` | `BRISK_CORS_ALLOW_ORIGIN` | `[server].cors_allow_origins` | `[]` |
+| `--shuffle-mode <MODE>` | — | `[server].shuffle_mode` | `auto` (`direct-tcp`, `object-store`) |
+| `--shuffle-uri <URI>` | — | `[server].shuffle_uri` | none |
+| `--default-timeout-secs <N>` | — | `[server].default_timeout_secs` | none |
+| `--default-max-scan <SIZE>` | `BRISK_DEFAULT_MAX_SCAN` | `[server].default_max_scan` | none |
+| `--auto-compact` | — | `[server].auto_compact` | `false` |
+| `--drain-timeout-secs <N>` / `--idle-exit-secs <N>` | `BRISK_DRAIN_TIMEOUT_SECS` / `BRISK_IDLE_EXIT_SECS` | `[server].*_secs` | `25` / none |
+| `--provisioner <KIND>` | `BRISK_PROVISIONER` | `[pool].provisioner` | `manual` (`webhook`) |
+| `--min-workers` / `--max-workers` / `--idle-ttl-secs` | `BRISK_MIN_WORKERS` / `BRISK_MAX_WORKERS` / `BRISK_IDLE_TTL_SECS` | `[pool].*` | `0` / `16` / `120` |
+| `--scale-out-threshold <SIZE>` | `BRISK_SCALE_OUT_THRESHOLD` | `[pool].scale_out_threshold` | `64MiB` |
+
+`brisk serve` never auto-loads `./Briskfile` (pass `-w Briskfile`). See [Security & Deployment](/cluster/security-and-deployment) and [Coordinator & Workers](/cluster/coordinator-and-workers) for `[auth]`, `[pool]`, webhook (`--provisioner-webhook*`), and `brisk worker` flags.
+
+## Catalog Discovery
+
+```sql
+SHOW CATALOGS;          -- alias of SHOW DATABASES
+SHOW SCHEMAS IN sample; -- or SHOW NAMESPACES FROM sample
+SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_catalog = 'sample' ORDER BY 1, 2;
+SELECT column_name, ordinal_position, data_type, is_nullable FROM information_schema.columns
+WHERE table_catalog = 'sample' AND table_schema = 'tpch' AND table_name = 'region' ORDER BY ordinal_position;
+```
+
+Read-only `information_schema.schemata`, `tables`, and `columns` cover all mounts (`default` schema on flat mounts; `memory.default` for session `TEMP` tables).
+
+## Output Modes & Exit Codes
+
+| Mode | Behavior |
+| --- | --- |
+| `box` | Default TTY mode: Unicode box grid, type subheaders, right-aligned numbers, width clipping (`TIOCGWINSZ`/`COLUMNS`/`120`) |
+| `table` | Default non-TTY mode: unclipped ASCII grid (`+-+`) |
+| `markdown` | GFM pipe table (`\| ... \|`) with right-aligned numeric columns (`---:`) |
+| `line` | Vertical `column = value` blocks |
+| `csv` / `tsv` | Delimited output (RFC 4180 CSV; escaped TSV); `NULL` defaults to `""` |
+| `json` | Object with `query_id`, `routing_mode`, `wall_ms`, `total_rows`, `columns`, `rows`, `sink_summary`, `encode_report`, `profile` |
+| `jsonl` (`ndjson`) | One JSON object per row (`Variant` as JSON, `NULL` as `null`) |
+
+Local scan nodes in `EXPLAIN ANALYZE` and `--profile` report sampled thread CPU
+and elapsed time for the same source-read intervals. The scan pauses both clocks
+while a batch goes to a downstream operator. Sampling rotates across morsels and
+selects about one in 32 intervals. Divide `sampled_source_cpu_ms` by
+`sampled_source_wall_ms` to estimate the CPU fraction of the sampled work.
+`cpu_samples` and `read_intervals` in JSON give the coverage. The CPU field is
+null when no selected interval has a working thread CPU clock.
+
+`claim_ms` sums time spent acquiring work from the scan dispatcher or cursor.
+A deferred source can parse input in its cursor, so this duration can overlap
+the existing scan wall time. Distributed worker profiles carry operator metrics
+without the local `scan_timing` block.
+
+CSV, TSV, JSON, line, and `--profile` runs emit `ETL Sink Commit` on `stderr`. Set `NO_COLOR=1` to disable ANSI color.
+
+| Exit Code | Meaning |
+| --- | --- |
+| `0` | Success, `--help`/`--version`, or broken pipe when piped (e.g. `head`) |
+| `1` | SQL, auth, config, or transport error (`stderr`) |
+| `2` | CLI argument parse error |
+| `130` | Non-interactive `SIGINT` / `Ctrl-C` |
+
+## Interactive REPL
+
+Prompts show `brisk (local:.../...)> ` or `brisk (remote:.../...)> ` with `   ..> ` multiline continuation, a 3-line starter guide when empty, and single-line `stderr` progress for queries over `150 ms`. Enter [Workspace DSL](/guide/workspace-dsl) statements inline or switch endpoints with `.connect <target> [--token <tok> | --token-file <path>]`.
+
+| Group | Command | Aliases | Behavior |
+| --- | --- | --- | --- |
+| **General** | `.help [command]` | `help` | Grouped command help and sample recipes |
+| **Catalog** | `.tables [pattern]` | `\dt` | List tables (`*`/`%`/`?` wildcards or substring) |
+| **Catalog** | `.databases` | `\l` | Run `SHOW DATABASES` |
+| **Catalog** | `.schema [table]` | `\d` | List tables or run `DESCRIBE <table>` |
+| **Catalog** | `.describe <table>` | — | Run `DESCRIBE <table>` |
+| **Catalog** | `.summarize <table>` | — | Run `SUMMARIZE <table>` |
+| **Workspace** | `.workspace [show\|init [path]\|load <file>\|reset]` | — | Inspect redacted workspace, scaffold `Briskfile`, load file, or reset overrides |
+| **Display** | `.mode [format]` | `.format` | Show or set output mode |
+| **Display** | `.maxrows [N\|off]` | — | Row cap in human modes (`40` TTY, unlimited piped) |
+| **Display** | `.width [cols\|auto]` | — | Override output width |
+| **Display** | `.nullvalue [text]` | — | Override `NULL` string (default `"NULL"` human, `""` CSV/TSV) |
+| **Display** | `.headers [on\|off]` | — | Toggle column headers |
+| **Display** | `.timer [on\|off]` | `\timing` | Toggle `Time: <ms> ms` line |
+| **Display** | `.profile [on\|off]` | — | Toggle operator profile |
+| **Display** | `.explain [on\|off]` | — | Toggle plan output |
+| **Display** | `.echo [on\|off]` | — | Echo SQL before execution |
+| **Session** | `.connect <target> [--token <tok> \| --token-file <path>]` | — | Switch live between `:memory:`, local `.brisk`/dir, or HTTP(S) coordinator |
+| **Session** | `.output [path\|stdout]` | — | Redirect query output |
+| **Session** | `.once <path>` | — | Redirect next statement only |
+| **Session** | `.read <path>` | `\i` | Execute SQL file |
+| **Session** | `.history [N\|clear]` | — | Print last `20` (or `N`) entries or clear history |
+| **Session** | `.cd [path]` | — | Change working directory |
+| **Session** | `.clear` | `clear` | Clear terminal screen |
+| **Session** | `.quit` | `.exit`, `\q`, `quit`, `exit` | Exit REPL |
+
+History saves to `$BRISK_HISTORY` (default `~/.brisk_history`, `2,000` entries, mode `0600`) and skips leading-space lines, `secret ...` blocks, URIs with userinfo/`?`/`#`, and credential keywords (`PASSWORD`, `ACCESS_KEY`, `SECRET_KEY`, `KEY_ID`, `CLIENT_SECRET`, `SAS_TOKEN`, `SESSION_TOKEN`, `REFRESH_TOKEN`, `API_KEY`, `PRIVATE_KEY`, `BEARER`, `AUTHORIZATION`, `X-AMZ-SIGNATURE`, `X-AMZ-CREDENTIAL`, `X-GOOG-SIGNATURE`).

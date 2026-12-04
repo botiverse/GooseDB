@@ -1,0 +1,532 @@
+# Variant type: PARSE_JSON, TRY_PARSE_JSON, ->, ->>, subscript, VARIANT_GET_*,
+# TRY_CAST, CanonicalNum cross-domain equality/grouping/joins, SQL NULL vs JSON 'null',
+# and Variant aggregations.
+
+statement ok
+CREATE TABLE v_events AS
+SELECT column1 AS id,
+       column2 AS raw_json,
+       TRY_PARSE_JSON(column2) AS doc
+FROM (VALUES
+  (1, '{"cat":"books","qty":1,"price":12.5,"tags":["a","b"],"nested":{"items":[{"name":"rust"},{"name":"sql"}]}}'),
+  (2, '{"cat":"books","qty":1.0,"price":12.50,"tags":["c"],"nested":{"items":[{"name":"arrow"}]}}'),
+  (3, '{"cat":"music","qty":2,"price":"not_a_num","tags":[],"nested":{"items":[]}}'),
+  (4, 'null'),
+  (5, NULL),
+  (6, '{bad json')
+)
+
+# SQL NULL vs JSON 'null' vs malformed TRY_PARSE_JSON
+query ITTT nosort
+SELECT id,
+       doc IS NULL AS is_sql_null,
+       IS_NULL_VALUE(doc) AS is_json_null,
+       VARIANT_TYPEOF(doc) AS vtype
+FROM v_events
+ORDER BY id
+----
+1 false false object
+2 false false object
+3 false false object
+4 false true null
+5 true NULL NULL
+6 true NULL NULL
+
+# Strict PARSE_JSON must fail on malformed input
+statement error
+SELECT PARSE_JSON('{not valid')
+
+# Arrow operators (->, ->>), nested array/object paths, VARIANT_GET_* and ARRAY_LENGTH
+query ITTTIT nosort
+SELECT id,
+       doc->>'cat' AS cat,
+       doc->'nested'->'items'->0->>'name' AS first_item,
+       VARIANT_GET_FIELD_STR(doc, 'cat') AS cat_fn,
+       ARRAY_LENGTH(doc->'tags') AS ntags,
+       VARIANT_GET_STR(doc, '$.nested.items[1].name') AS second_item
+FROM v_events
+WHERE id <= 3
+ORDER BY id
+----
+1 books rust books 2 sql
+2 books arrow books 1 NULL
+3 music NULL music 0 NULL
+
+# TRY_CAST on valid vs invalid extracted strings
+query IRII nosort
+SELECT id,
+       TRY_CAST(doc->>'price' AS DOUBLE) AS p_dbl,
+       TRY_CAST(doc->>'qty' AS BIGINT) AS q_i64,
+       TRY_CAST(doc->>'price' AS BIGINT) AS p_i64
+FROM v_events
+WHERE id <= 3
+ORDER BY id
+----
+1 12.5000 1 NULL
+2 12.5000 1 NULL
+3 NULL 2 NULL
+
+# CanonicalNum cross-domain equality (1 == 1.0) in WHERE, DISTINCT, GROUP BY, ORDER BY, JOIN
+query II nosort
+SELECT COUNT(*) AS cnt, COUNT(DISTINCT doc->'qty') AS dist_qty
+FROM v_events
+WHERE doc->'qty' = PARSE_JSON('1.0')
+----
+2 1
+
+query RI nosort
+SELECT CAST(doc->'qty' AS DOUBLE) AS qty, COUNT(*) AS cnt
+FROM v_events
+WHERE doc->'qty' IS NOT NULL
+GROUP BY doc->'qty'
+ORDER BY doc->'qty'
+----
+1.0000 2
+2.0000 1
+
+statement ok
+CREATE TABLE v_lookup AS
+SELECT PARSE_JSON(column1) AS k, column2 AS label
+FROM (VALUES
+  ('1.0', 'one'),
+  ('2', 'two')
+)
+
+query IT nosort
+SELECT e.id, l.label
+FROM v_events e
+JOIN v_lookup l ON e.doc->'qty' = l.k
+ORDER BY e.id
+----
+1 one
+2 one
+3 two
+
+# Variant aggregations: MIN / MAX / COUNT / COUNT(DISTINCT)
+query IIII nosort
+SELECT COUNT(doc->'cat') AS non_null_cats,
+       COUNT(DISTINCT doc->'cat') AS distinct_cats,
+       CAST(MIN(doc->'qty') AS BIGINT) AS min_qty,
+       CAST(MAX(doc->'qty') AS BIGINT) AS max_qty
+FROM v_events
+----
+3 2 1 2
+
+# OBJECT_KEYS on nested object
+query T nosort
+SELECT TO_JSON(OBJECT_KEYS(PARSE_JSON('{"b":1,"a":2}')))
+----
+["a","b"]
+
+statement ok
+CREATE TABLE variant_numbers AS SELECT PARSE_JSON(column1) AS v FROM (VALUES ('1'), ('2'))
+
+query TT nosort
+SELECT v, VARIANT_TYPEOF(v) FROM variant_numbers WHERE v = PARSE_JSON('1.0')
+----
+1 integer
+
+query III nosort
+SELECT user, CAST(t.doc.address.zip AS BIGINT), CAST(doc.address.zip AS BIGINT)
+FROM (SELECT 5 AS user, PARSE_JSON('{"address":{"zip":17}}') AS doc) t
+WHERE user = 5 AND CAST(t.doc.address.zip AS BIGINT) = 17
+----
+5 17 17
+
+query I nosort
+SELECT catalog.t.a FROM (VALUES (1)) t(a)
+----
+1
+
+query I nosort
+SELECT 3 AS user WHERE user = 3
+----
+3
+
+statement error ambiguous_column
+SELECT user FROM (VALUES (1)) a(user) CROSS JOIN (VALUES (2)) b(user)
+
+statement error
+SELECT doc.zip FROM (VALUES (1)) t(doc)
+
+# UNNEST expands selected rows, with NULL padding for zipped arrays.
+
+query III nosort
+SELECT id, CAST(UNNEST(PARSE_JSON(a)) AS BIGINT) AS left_value,
+       CAST(UNNEST(PARSE_JSON(b)) AS BIGINT) AS right_value
+FROM (VALUES (1,'[2,1]','[20]'),(2,'[]','[30]'),(3,'null','[]')) t(id,a,b)
+ORDER BY id,left_value DESC
+----
+1 2 20
+1 1 NULL
+2 NULL 30
+
+query II nosort
+SELECT CAST(UNNEST(PARSE_JSON('[1,2,1]')) AS BIGINT) AS k, COUNT(*) AS n
+GROUP BY k ORDER BY ALL
+----
+1 2
+2 1
+
+query II nosort
+SELECT id, CAST(u.tag AS BIGINT)
+FROM (VALUES (1,'[4,5]'),(2,'[]'),(3,'[6]')) t(id,tags),
+     UNNEST(PARSE_JSON(t.tags)) AS u(tag)
+ORDER BY id,2
+----
+1 4
+1 5
+3 6
+
+query II nosort
+SELECT CAST(a AS BIGINT), CAST(b AS BIGINT)
+FROM UNNEST(PARSE_JSON('[2]'), PARSE_JSON('[3,4]')) AS t(a,b)
+ORDER BY b
+----
+2 3
+NULL 4
+
+query II nosort
+SELECT IS_NULL_VALUE(x), y IS NULL
+FROM UNNEST(PARSE_JSON('[null]'), PARSE_JSON('[]')) AS t(x,y)
+----
+true true
+
+query I nosort
+SELECT COUNT(*) FROM UNNEST(PARSE_JSON('null'))
+----
+0
+
+query I nosort
+SELECT CAST(UNNEST(PARSE_JSON(a)) AS BIGINT)
+FROM (VALUES ('[]'),('[7]')) t(a) LIMIT 1
+----
+7
+
+query I nosort
+SELECT CAST(u.tag AS BIGINT)
+FROM (VALUES (1,'[7]'),(2,'17')) t(id,a) CROSS JOIN UNNEST(PARSE_JSON(t.a)) AS u(tag)
+WHERE id=1
+----
+7
+
+query I nosort
+SELECT CAST(UNNEST((SELECT PARSE_JSON('[7]'))) AS BIGINT)
+----
+7
+
+statement error
+SELECT UNNEST(PARSE_JSON('17'))
+
+statement error
+SELECT UNNEST(17)
+
+statement error
+SELECT COUNT(UNNEST(PARSE_JSON('[1]')))
+
+statement error
+SELECT 1 WHERE UNNEST(PARSE_JSON('[true]')) IS NOT NULL
+
+statement error
+SELECT COUNT(*) GROUP BY UNNEST(PARSE_JSON('[1]'))
+
+statement error
+SELECT COUNT(*) HAVING UNNEST(PARSE_JSON('[1]')) IS NOT NULL
+
+statement error
+SELECT a.k FROM (VALUES (1)) a(k) JOIN (VALUES (2)) b(k)
+ON UNNEST(PARSE_JSON('[true]')) IS NOT NULL
+
+statement error
+SELECT LAG(UNNEST(PARSE_JSON('[1]'))) OVER ()
+
+statement error
+SELECT UNNEST(ARRAY_AGG(1))
+
+statement error
+SELECT 1 ORDER BY UNNEST(PARSE_JSON('[1]'))
+
+query TTTTT
+SELECT TO_JSON(a[1]), TO_JSON(a[-1]), TO_JSON(a[0]), TO_JSON(a[2:3]), TO_JSON(a -> 0)
+FROM (SELECT [2,3,5] AS a)
+----
+2 5 NULL [3,5] 2
+
+query TTTT
+SELECT TO_JSON(a[i]), TO_JSON(a[:2]), TO_JSON(a[-2:]), TO_JSON(a[3:1])
+FROM (SELECT [2,3,5] AS a, CAST(2 AS SMALLINT) AS i)
+----
+3 [2,3] [3,5] []
+
+query TTI rowsort
+SELECT to_json(a), to_json(b), pos FROM unnest([1,2], [3]) WITH ORDINALITY AS u(a,b,pos)
+----
+1 3 1
+2 NULL 2
+
+query III rowsort
+SELECT id, CAST(v AS BIGINT), pos FROM (VALUES (1,[2,3]),(2,[]),(3,[5])) AS t(id,arr)
+CROSS JOIN UNNEST(arr) WITH ORDINALITY AS u(v,pos)
+----
+1 2 1
+1 3 2
+3 5 1
+
+query TTTT
+SELECT to_json(array_element([1,2,3],2)), to_json(list_extract([1,2,3],-1)), to_json(array_slice([1,2,3],1,2)), to_json(list_slice([1,2,3],2,3))
+----
+2 3 [1,2] [2,3]
+
+query TTTTT
+SELECT to_json(range(1,4)), to_json(range(4,0,-2)), to_json(range(2,2)), to_json(range(1,6,2)), to_json(range(1,0))
+----
+[1,2,3] [4,2] [] [1,3,5] []
+
+statement error Overflow STRING_SPLIT exceeds scalar array size limit
+SELECT array_length(string_split(repeat('x', 1400000), ''))
+
+query ITI
+SELECT id, to_json(v), pos FROM (VALUES (1,[7,8]),(2,[]),(3,NULL),(4,[9])) t(id,a)
+LEFT JOIN LATERAL UNNEST(a) WITH ORDINALITY AS u(v,pos) ON pos = id + 1
+ORDER BY id
+----
+1 8 2
+2 NULL NULL
+3 NULL NULL
+4 NULL NULL
+
+query ITI
+SELECT id, to_json(v), pos FROM (VALUES (1,[7,8]),(2,[]),(3,NULL)) t(id,a)
+INNER JOIN UNNEST(a) WITH ORDINALITY AS u(v,pos) ON pos > 1
+ORDER BY id
+----
+1 8 2
+
+query ITI
+SELECT id, to_json(v), pos FROM (VALUES (1,[7]),(2,[])) t(id,a)
+LEFT JOIN UNNEST(a) WITH ORDINALITY AS u(v,pos) ON TRUE ORDER BY id
+----
+1 7 1
+2 NULL NULL
+
+query III
+SELECT id, count(pos), max(pos) FROM (VALUES (1,5),(2,41),(3,NULL)) t(id,cutoff)
+LEFT JOIN LATERAL UNNEST(range(1,41)) WITH ORDINALITY u(v,pos) ON pos >= cutoff
+GROUP BY id ORDER BY id
+----
+1 36 40
+2 0 NULL
+3 0 NULL
+
+query TTTT
+SELECT to_json(map(ARRAY['k'],ARRAY[1])), to_json(map([2,1],[NULL,parse_json('{"n":3}')])),
+       to_json(map([],[])), to_json(map(NULL,[]))
+----
+{"k":1} {"1":{"n":3},"2":null} {} NULL
+
+statement error
+SELECT map([1,2], ['a'])
+
+statement error
+SELECT map([NULL], [1])
+
+statement error
+SELECT map(['a','a'], [1,2])
+
+statement error
+SELECT map([1,'1'], [1,2])
+
+statement error
+SELECT map([[1]], [1])
+
+query T
+SELECT to_json(map(['a'],[i])) FROM range(1,3) t(i) ORDER BY i
+----
+{"a":1}
+{"a":2}
+
+query IT
+SELECT k, to_json(x) FROM (VALUES(1)) t(k) RIGHT JOIN UNNEST([1,2]) u(x) ON FALSE ORDER BY to_json(x)
+----
+NULL 1
+NULL 2
+
+query I
+SELECT count(*) FROM (VALUES(1)) t(k) FULL JOIN UNNEST([1,2]) u(x) ON FALSE
+----
+3
+
+query T
+SELECT to_json(t.x) FROM (SELECT parse_json('2') AS x) t JOIN UNNEST([1,2]) u(x) USING(x)
+----
+2
+
+# JSONL inference preserves heterogeneous values, JSON null, absent keys and SQL NULL.
+query IITTIIITTT
+SELECT
+id,
+TRY_CAST(payload['user']['id'] AS BIGINT) AS uid,
+payload -> 'user' ->> 'name' AS uname,
+payload -> 'tags' ->> 0 AS tag0,
+ARRAY_LENGTH(payload['tags']) AS tag_cnt,
+IS_NULL_VALUE(payload['extra']) AS extra_is_jnull,
+payload['extra'] IS NULL AS extra_is_sqlnull,
+VARIANT_TYPEOF(mixed) AS mixed_ty,
+TO_JSON(OBJECT_KEYS(payload)) AS keys_json,
+JSON_EXTRACT_STRING(payload, '$.user.name') AS jx_name
+FROM '{fixtures}/mixed_variant.jsonl'
+ORDER BY id
+----
+1 10 alice rust 2 true false integer ["extra","tags","user"] alice
+2 20 bob sql 1 false false varchar ["extra","tags","user"] bob
+3 NULL NULL NULL 0 NULL true boolean ["tags","user"] NULL
+4 NULL NULL NULL NULL NULL true NULL NULL NULL
+
+# A bare projected root retains keys unused by the filter and the other aggregate.
+query IT
+SELECT COUNT(DISTINCT payload.user), MIN(TO_JSON(payload))
+FROM '{fixtures}/mixed_variant.jsonl' WHERE payload.user.name = 'alice'
+----
+1 {"extra":null,"tags":["rust","olap"],"user":{"id":10,"name":"alice"}}
+
+# Parsing canonicalizes key order and TRY returns NULL for malformed JSON.
+query TITTT
+SELECT
+TO_JSON(PARSE_JSON('{"b":1,"a":2}')) AS norm,
+TRY_PARSE_JSON('not-valid-json') IS NULL AS bad_is_null,
+VARIANT_GET_STR(PARSE_JSON('{"k":[10,20,30]}'), '$.k[-1]') AS last_el,
+VARIANT_TYPEOF(CAST(99 AS VARIANT)) AS cast_ty,
+JSON_EXTRACT_STRING('{"x":{"y":"ok"}}', '$.x.y') AS str_jx
+----
+{"a":2,"b":1} true 30 integer ok
+
+# Parquet struct, list and map children retain per-row nullability.
+query IITITIII
+SELECT
+id,
+CAST(profile['id'] AS BIGINT) AS pid,
+profile ->> 'name' AS pname,
+CAST(profile['active'] AS BOOLEAN) AS active,
+tags ->> 0 AS first_tag,
+ARRAY_LENGTH(tags) AS ntags,
+TRY_CAST(attrs['score'] AS BIGINT) AS score,
+CAST(attrs['tier'] AS BIGINT) AS tier
+FROM '{fixtures}/nested_variant.parquet'
+ORDER BY id
+----
+1 101 alice true rust 2 95 1
+2 102 bob false sql 1 NULL 2
+3 103 NULL true NULL NULL NULL 3
+
+# Qualified and unqualified paths resolve the same physical child.
+query TT
+SELECT CAST(payload.user.name AS VARCHAR), CAST(e.payload.user.name AS VARCHAR)
+FROM '{fixtures}/mixed_variant.jsonl' AS e ORDER BY e.id LIMIT 1
+----
+alice alice
+
+# Qualified and unqualified paths resolve the same physical child.
+query TT
+SELECT CAST(profile.name AS VARCHAR), CAST(e.profile.name AS VARCHAR)
+FROM '{fixtures}/nested_variant.parquet' AS e ORDER BY e.id LIMIT 1
+----
+alice alice
+
+# Explicit casts and extraction expose stable scalar result types.
+query_schema
+SELECT
+id,
+TRY_CAST(payload['user']['id'] AS BIGINT) AS uid,
+payload -> 'user' ->> 'name' AS uname,
+payload -> 'tags' ->> 0 AS tag0,
+ARRAY_LENGTH(payload['tags']) AS tag_cnt,
+IS_NULL_VALUE(payload['extra']) AS extra_is_jnull,
+payload['extra'] IS NULL AS extra_is_sqlnull,
+VARIANT_TYPEOF(mixed) AS mixed_ty,
+TO_JSON(OBJECT_KEYS(payload)) AS keys_json,
+JSON_EXTRACT_STRING(payload, '$.user.name') AS jx_name
+FROM '{fixtures}/mixed_variant.jsonl'
+ORDER BY id
+----
+id:Int64
+uid:Int64
+uname:Utf8
+tag0:Utf8
+tag_cnt:Int64
+extra_is_jnull:Boolean
+extra_is_sqlnull:Boolean
+mixed_ty:Utf8
+keys_json:Utf8
+jx_name:Utf8
+
+# An exclusive literal member can replace its input before a filter, projection or aggregate.
+query TI
+SELECT payload -> 'user' ->> 'name' AS n, count(*) FROM '{fixtures}/mixed_variant.jsonl'
+GROUP BY n ORDER BY n NULLS LAST
+----
+alice 1
+bob 1
+NULL 2
+
+query II
+SELECT id, IS_NULL_VALUE(payload -> 'extra') FROM '{fixtures}/mixed_variant.jsonl'
+WHERE id >= 1 ORDER BY id
+----
+1 true
+2 false
+3 NULL
+4 NULL
+
+# Row error policy applies to input decoding. A cast on an observed leaf still fails in SQL.
+statement error
+SELECT CAST(payload -> 'user' ->> 'id' AS BIGINT)
+FROM read_jsonl('{fixtures}/mixed_variant.jsonl', ignore_errors = true)
+
+query I
+SELECT CAST(payload -> 'user' ->> 'id' AS BIGINT)
+FROM read_jsonl('{fixtures}/mixed_variant.jsonl', ignore_errors = true)
+WHERE id = 1
+----
+10
+
+# Object-only path aliases select the same JSONL leaves. Array indices and a
+# text-producing intermediate retain their normal evaluation rules.
+query TII
+SELECT JSON_EXTRACT_STRING(payload, '$.user.name') AS n, COUNT(*), COUNT(id)
+FROM '{fixtures}/mixed_variant.jsonl' GROUP BY n ORDER BY n NULLS LAST
+----
+alice 1 1
+bob 1 1
+NULL 2 2
+
+query TT
+SELECT VARIANT_GET_STR(payload, '$.tags[0]'), JSON_EXTRACT_STRING(payload, '$["user"].name')
+FROM '{fixtures}/mixed_variant.jsonl' WHERE id = 1
+----
+rust alice
+
+# Sibling leaves share a root. The user ID cast runs after the name filter,
+# which excludes the malformed ID on the third record.
+query II
+SELECT CAST(JSON_EXTRACT_STRING(payload, '$.user.id') AS BIGINT) AS uid, COUNT(*)
+FROM '{fixtures}/mixed_variant.jsonl'
+WHERE JSON_EXTRACT_STRING(payload, '$.user.name') IS NOT NULL
+GROUP BY uid ORDER BY uid
+----
+10 1
+20 1
+
+# JSON null and absence stay distinct when the same leaf is also read as text.
+query IIT
+SELECT id, IS_NULL_VALUE(payload -> 'extra'), payload ->> 'extra'
+FROM '{fixtures}/mixed_variant.jsonl' ORDER BY id
+----
+1 true NULL
+2 false ok
+3 NULL NULL
+4 NULL NULL
+
+statement error
+SELECT CAST(JSON_EXTRACT_STRING(payload, '$.user.id') AS BIGINT)
+FROM read_jsonl('{fixtures}/mixed_variant.jsonl', ignore_errors = true)
+WHERE JSON_EXTRACT_STRING(payload, '$.user.name') IS NULL

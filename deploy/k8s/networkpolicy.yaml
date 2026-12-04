@@ -1,0 +1,95 @@
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Network isolation for Brisk coordinator and direct-TCP stateless workers:
+#  - Worker RPC port 9001 accepts traffic only from brisk-coordinator and peer brisk-worker pods.
+#  - Workers reach the coordinator HTTP port 8080 for registration/heartbeats and peer workers on port 9001 for direct shuffle.
+#  - Coordinator HTTP port 8080 accepts traffic from your namespace / ingress gateway
+#    (tighten podSelector/namespaceSelector to match your ingress controller).
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: brisk-worker-isolation
+  labels:
+    app: brisk-worker
+spec:
+  podSelector:
+    matchLabels:
+      app: brisk-worker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: brisk-coordinator
+        - podSelector:
+            matchLabels:
+              app: brisk-worker
+      ports:
+        - protocol: TCP
+          port: 9001
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: brisk-coordinator
+      ports:
+        - protocol: TCP
+          port: 8080
+    - to:
+        - podSelector:
+            matchLabels:
+              app: brisk-worker
+      ports:
+        - protocol: TCP
+          port: 9001
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow HTTPS egress to object stores (S3 / GCS / Azure / Iceberg REST).
+    - ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: brisk-coordinator-ingress
+  labels:
+    app: brisk-coordinator
+spec:
+  podSelector:
+    matchLabels:
+      app: brisk-coordinator
+  policyTypes:
+    - Ingress
+  ingress:
+    # Allow worker registration and heartbeat traffic to coordinator HTTP port 8080.
+    - from:
+        - podSelector:
+            matchLabels:
+              app: brisk-worker
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Client API, Web Console, probes, and Prometheus scrape on port 8080.
+    # Narrow `from` to your Ingress controller and Prometheus namespaces in production.
+    - ports:
+        - protocol: TCP
+          port: 8080

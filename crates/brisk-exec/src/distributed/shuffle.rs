@@ -1,0 +1,1678 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use brisk_ir::Partitioning;
+use brisk_vector::RowVector;
+use brisk_vector::RowVectorChunkEncoder;
+use parking_lot::Mutex;
+use parking_lot::RwLock;
+use parking_lot::RwLockWriteGuard;
+
+use super::protocol::BucketStat;
+use super::protocol::KeyRange;
+use super::protocol::OutgoingExchange;
+use super::transport::push_chunk_vectored;
+use super::DistributedError;
+use crate::error::ExecError;
+use crate::memory_pool::MemoryPool;
+use crate::memory_pool::MemoryReservation;
+
+mod outbox;
+use outbox::Outbox;
+
+const COMMITTED_CHUNK_TARGET_BYTES: usize = 512 * 1024;
+// Wire input, inflated frames and mounted rows coexist during decoding.
+const DECODE_WINDOW_BYTES: usize = 5 * COMMITTED_CHUNK_TARGET_BYTES;
+
+pub(super) fn decode_headroom(limit: usize, drivers: usize) -> usize {
+    (limit / 4).min(DECODE_WINDOW_BYTES.saturating_mul(drivers.max(1)))
+}
+
+pub(super) fn encode_headroom(limit: usize, drivers: usize) -> usize {
+    (limit / 6).min(COMMITTED_CHUNK_TARGET_BYTES.saturating_mul(drivers.max(1).saturating_mul(2)))
+}
+
+pub(super) fn decode_windows(limit: usize) -> usize {
+    (limit / 4 / DECODE_WINDOW_BYTES).max(1)
+}
+
+#[derive(Default)]
+struct Chunk {
+    encoder: RowVectorChunkEncoder,
+    rows: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct Frame {
+    pub(super) bucket: u16,
+    sequence: u64,
+    pub(super) bytes: Arc<Vec<u8>>,
+    _charge: Arc<MemoryReservation>,
+}
+
+#[cfg(test)]
+impl Frame {
+    pub(in crate::distributed) fn for_test(
+        bucket: u16,
+        bytes: Vec<u8>,
+        pool: &Arc<MemoryPool>,
+    ) -> Self {
+        let mut charge = MemoryReservation::new(Some(pool.clone()), "Test shuffle frame");
+        charge.try_grow(bytes.capacity()).unwrap();
+        Self {
+            bucket,
+            sequence: 0,
+            bytes: Arc::new(bytes),
+            _charge: Arc::new(charge),
+        }
+    }
+}
+
+pub(crate) struct StreamingShuffle<'a> {
+    codec_workspace: Option<RwLock<()>>,
+    retain_local: Option<&'a RetainLocal<'a>>,
+    inline_retained: Option<&'a RetainFrame<'a>>,
+    chunk_seq: &'a [AtomicU64],
+    key_range: Mutex<KeyRange>,
+    membership_words: usize,
+    exchange: &'a OutgoingExchange,
+    producer_worker_id: usize,
+    num_buckets: usize,
+    decode_budget: Option<usize>,
+    chunk_max_rows: usize,
+    chunk_max_bytes: usize,
+    has_shuffle_store: bool,
+    scatter_pool: Arc<MemoryPool>,
+    mux: &'a [Option<super::transport::mux_client::MuxStream>],
+    outbox: &'a Outbox,
+    pool: &'a Arc<MemoryPool>,
+    remote: Vec<usize>,
+    round_robin: AtomicUsize,
+    bucket_digest: Vec<AtomicU64>,
+    bucket_rows: Vec<AtomicU64>,
+    bucket_bytes: Vec<AtomicU64>,
+    cancelled: &'a AtomicBool,
+    failed: &'a AtomicBool,
+    error: &'a Mutex<Option<DistributedError>>,
+    deposit: &'a (dyn Fn(u16, RowVector) -> Result<(), DistributedError> + Sync),
+}
+
+pub(crate) struct DriverShuffleWriter<'a> {
+    pending: Vec<RowVector>,
+    pending_rows: usize,
+    scatter_charge: MemoryReservation,
+    key_range: KeyRange,
+    _key_charge: MemoryReservation,
+    shuffle: &'a StreamingShuffle<'a>,
+    chunks: Vec<Chunk>,
+    hash_scratch: Option<Box<[u64; 256]>>,
+    charge: MemoryReservation,
+}
+
+type RetainLocal<'a> =
+    dyn Fn(u16, &AtomicU64, &RowVector) -> Result<bool, DistributedError> + Sync + 'a;
+
+type RetainFrame<'a> = dyn Fn(u16, u64, Arc<Vec<u8>>) -> Result<(), DistributedError> + Sync + 'a;
+
+pub(super) struct ShuffleTransport<'a> {
+    pub(super) memory_only: bool,
+    pub(super) mux_producers: Option<u16>,
+    pub(super) retain_local: Option<&'a RetainLocal<'a>>,
+    pub(super) stage_limit: usize,
+    pub(super) pool: &'a Arc<MemoryPool>,
+    pub(super) retain: Option<&'a RetainFrame<'a>>,
+    pub(super) producer_worker_id: usize,
+    pub(super) shuffle_store: Option<&'a Arc<dyn brisk_vector::ShuffleStore>>,
+}
+
+impl ShuffleTransport<'_> {
+    fn send(
+        &self,
+        exchange: &OutgoingExchange,
+        job: u64,
+        target: usize,
+        frame: Frame,
+        segment: Option<&Mutex<super::packed::Publisher<'_>>>,
+    ) -> Result<Option<(Frame, Duration)>, DistributedError> {
+        let exchange_id = exchange.exchange_id;
+        let bucket = frame.bucket;
+        Ok(if let Some(segment) = segment {
+            segment
+                .lock()
+                .append(bucket, frame.sequence, Arc::unwrap_or_clone(frame.bytes))?;
+            None
+        } else if let (Some(_), Some(retain)) = (exchange.attempt, self.retain) {
+            retain(bucket, frame.sequence, frame.bytes)?;
+            None
+        } else {
+            let addr = &exchange.target_addrs[target];
+            let outcome = push_chunk_vectored(addr, job, exchange_id, bucket, &frame.bytes)
+                .map_err(|e| (*e).clone())?;
+            outcome.retry_delay().map(|delay| (frame, delay))
+        })
+    }
+}
+
+#[cfg(test)]
+pub(super) fn with_streaming_shuffle<T>(
+    exchange: &OutgoingExchange,
+    job: u64,
+    cancelled: &AtomicBool,
+    deposit: impl Fn(u16, RowVector) -> Result<(), DistributedError> + Sync,
+    produce: impl FnOnce(&StreamingShuffle<'_>) -> exn::Result<T, ExecError>,
+) -> Result<(T, Vec<BucketStat>), DistributedError> {
+    with_streaming_shuffle_with_transport(
+        exchange,
+        job,
+        cancelled,
+        ShuffleTransport {
+            memory_only: false,
+            mux_producers: None,
+            stage_limit: usize::MAX,
+            pool: &MemoryPool::unbounded(),
+            retain_local: None,
+            retain: None,
+            producer_worker_id: 0,
+            shuffle_store: None,
+        },
+        deposit,
+        produce,
+    )
+    .map(|(value, stats, _)| (value, stats))
+}
+
+pub(super) fn with_streaming_shuffle_with_transport<T>(
+    exchange: &OutgoingExchange,
+    job: u64,
+    cancelled: &AtomicBool,
+    transport: ShuffleTransport<'_>,
+    deposit: impl Fn(u16, RowVector) -> Result<(), DistributedError> + Sync,
+    produce: impl FnOnce(&StreamingShuffle<'_>) -> exn::Result<T, ExecError>,
+) -> Result<(T, Vec<BucketStat>, Option<super::packed::SealedSegment>), DistributedError> {
+    let stage_limit = transport.stage_limit;
+    let producer_worker_id = transport.producer_worker_id;
+    let n = exchange.target_addrs.len();
+    if n == 0 {
+        return Err(DistributedError::internal("Shuffle needs a destination"));
+    }
+    let num_buckets = if matches!(exchange.partitioning, Partitioning::Broadcast) {
+        1usize
+    } else {
+        usize::from(exchange.num_buckets.max(1))
+    };
+    if !matches!(exchange.partitioning, Partitioning::Broadcast)
+        && exchange.bucket_owners.len() != num_buckets
+    {
+        return Err(DistributedError::internal(
+            "OutgoingExchange bucket_owners length does not match num_buckets",
+        ));
+    }
+
+    let segment = if let Some(store) = transport.shuffle_store {
+        let attempt = exchange
+            .attempt
+            .ok_or_else(|| DistributedError::internal("Missing object shuffle attempt"))?;
+        Some(Mutex::new(super::packed::Publisher::open(
+            store,
+            job,
+            attempt,
+            producer_worker_id,
+            num_buckets,
+            transport.pool,
+        )?))
+    } else {
+        None
+    };
+    let has_shuffle_store = transport.shuffle_store.is_some() || exchange.attempt.is_some();
+    let remote: Vec<_> = if has_shuffle_store {
+        (0..num_buckets).collect()
+    } else {
+        (0..n)
+            .filter(|i| Some(*i) != exchange.local_target_idx)
+            .collect()
+    };
+    let mut mux = Vec::new();
+    if let Some(producers) = transport.mux_producers.filter(|_| !has_shuffle_store) {
+        let stream = super::protocol::ShuffleStreamId {
+            job,
+            exchange: exchange.exchange_id,
+            producer: u16::try_from(producer_worker_id)
+                .map_err(|_| DistributedError::internal("Shuffle producer ID overflow"))?,
+        };
+        for (idx, addr) in exchange.target_addrs.iter().enumerate() {
+            let endpoint = (Some(idx) != exchange.local_target_idx)
+                .then(|| {
+                    super::transport::mux_client::MuxStream::open(
+                        addr,
+                        stream,
+                        producers,
+                        (transport.pool.limit_bytes() / n.max(1) / 8).clamp(64 << 10, 4 << 20),
+                    )
+                })
+                .transpose()?;
+            mux.push(endpoint);
+        }
+    }
+    // Memory publication is a bounded map insert. Only storage-backed writes
+    // need a sender to perform blocking I/O independently of the compute driver.
+    let inline_retained = transport.retain.filter(|_| {
+        transport.memory_only && exchange.attempt.is_some() && transport.shuffle_store.is_none()
+    });
+    let count = if mux.is_empty() && inline_retained.is_none() {
+        remote.len().clamp(usize::from(has_shuffle_store), 8)
+    } else {
+        0
+    };
+    let failed = AtomicBool::new(false);
+    let error: Mutex<Option<DistributedError>> = Mutex::new(None);
+    let chunk_seq: Vec<AtomicU64> = (0..num_buckets).map(|_| AtomicU64::new(0)).collect();
+    let (chunk_max_rows, mut chunk_max_bytes) = if has_shuffle_store {
+        (16_384, COMMITTED_CHUNK_TARGET_BYTES)
+    } else if exchange.stream_overlap {
+        (4_096, 64 * 1024)
+    } else if num_buckets > 8 {
+        (16_384, 256 * 1024)
+    } else {
+        (16_384, 512 * 1024)
+    };
+    if transport.pool.limit_bytes() != usize::MAX {
+        chunk_max_bytes = chunk_max_bytes
+            .min((transport.pool.limit_bytes() / num_buckets.max(1) / 2).max(4 * 1024));
+    }
+    let bucket_rows: Vec<AtomicU64> = (0..num_buckets).map(|_| AtomicU64::new(0)).collect();
+    let bucket_bytes: Vec<AtomicU64> = (0..num_buckets).map(|_| AtomicU64::new(0)).collect();
+
+    let outbox = Outbox::new(
+        if has_shuffle_store { num_buckets } else { n },
+        num_buckets,
+        transport.pool.limit_bytes(),
+    );
+    let mut summary_charge =
+        MemoryReservation::new(Some(transport.pool.clone()), "Shuffle key summary");
+    let membership_words = exchange.filter_key.map_or(0, |(_, words)| words as usize);
+    let membership_words = if summary_charge.try_grow(membership_words * 8).is_ok() {
+        membership_words
+    } else {
+        0
+    };
+    let result = std::thread::scope(|scope| {
+        let failed = &failed;
+        let error = &error;
+        let shuffle = StreamingShuffle {
+            codec_workspace: (transport.pool.limit_bytes() != usize::MAX).then(RwLock::default),
+            retain_local: transport.retain_local,
+            inline_retained,
+            chunk_seq: &chunk_seq,
+            key_range: Mutex::default(),
+            membership_words,
+            exchange,
+            producer_worker_id,
+            num_buckets,
+            decode_budget: (stage_limit / 4 <= DECODE_WINDOW_BYTES).then_some(stage_limit / 4),
+            chunk_max_rows,
+            chunk_max_bytes,
+            has_shuffle_store,
+            // All drivers share the staging allowance, leaving room for encoders and inboxes.
+            scatter_pool: transport.pool.child(transport.pool.available_bytes() / 8),
+            remote,
+            mux: &mux,
+            outbox: &outbox,
+            pool: transport.pool,
+            cancelled,
+            failed,
+            error,
+            round_robin: 0.into(),
+            bucket_digest: (0..num_buckets).map(|_| AtomicU64::new(0)).collect(),
+            bucket_rows,
+            bucket_bytes,
+            deposit: &deposit,
+        };
+        for _ in 0..count {
+            super::transport::spawn_rpc(scope, || {
+                let run = || -> Result<(), DistributedError> {
+                    while let Some((target, frame)) =
+                        outbox.next(|| check_shuffle(cancelled, failed))?
+                    {
+                        let retry =
+                            transport.send(exchange, job, target, frame, segment.as_ref())?;
+                        outbox.complete(target, retry);
+                    }
+                    Ok(())
+                };
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => record_shuffle_error(error, failed, err),
+                    Err(panic) => {
+                        record_shuffle_error(
+                            error,
+                            failed,
+                            DistributedError::internal("Shuffle sender panicked"),
+                        );
+                        std::panic::resume_unwind(panic);
+                    }
+                }
+            });
+        }
+        let r = produce(&shuffle);
+        if let Err(e) = &r {
+            record_shuffle_error(error, failed, DistributedError::from_exec_value(e));
+        }
+        let mut stats: Vec<BucketStat> = (0..num_buckets)
+            .filter_map(|b| {
+                let rows = shuffle.bucket_rows[b].load(Ordering::Relaxed);
+                let bytes = shuffle.bucket_bytes[b].load(Ordering::Relaxed);
+                (rows > 0 || bytes > 0).then_some(BucketStat {
+                    bucket_id: b as u16,
+                    output: None,
+                    key_range: None,
+                    digest: shuffle.bucket_digest[b].load(Ordering::Relaxed),
+                    rows,
+                    bytes,
+                })
+            })
+            .collect();
+        if let Some(stat) = stats.first_mut().filter(|_| exchange.filter_key.is_some()) {
+            stat.key_range = Some(std::mem::take(&mut *shuffle.key_range.lock()));
+        }
+        r.map(|val| (val, stats))
+    });
+    if let Some(e) = error.into_inner() {
+        return Err(e);
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err(DistributedError::cancelled("Worker job cancelled"));
+    }
+    let (value, mut stats) = result.map_err(|e| DistributedError::from_exec_value(&e))?;
+    let sealed = segment
+        .map(|segment| segment.into_inner().finish())
+        .transpose()?;
+    for stream in mux.iter().flatten() {
+        stream.finish()?;
+    }
+    for stream in mux.iter().flatten() {
+        stream.wait_finished(cancelled)?;
+    }
+    if let Some(attempt) = exchange.attempt {
+        for stat in &mut stats {
+            stat.output = Some(super::protocol::ChunkRun {
+                attempt,
+                fragment: producer_worker_id as u32,
+                bucket: stat.bucket_id,
+                count: chunk_seq[usize::from(stat.bucket_id)].load(Ordering::Relaxed),
+            });
+        }
+    }
+    Ok((value, stats, sealed))
+}
+
+fn record_shuffle_error(
+    slot: &Mutex<Option<DistributedError>>,
+    failed: &AtomicBool,
+    err: DistributedError,
+) {
+    slot.lock().get_or_insert(err);
+    failed.store(true, Ordering::Release);
+}
+
+impl StreamingShuffle<'_> {
+    pub(crate) fn needs_reproducible_output(&self) -> bool {
+        self.exchange.attempt.is_some() && self.exchange.object_store.is_none()
+    }
+
+    pub(crate) fn writer(&self) -> DriverShuffleWriter<'_> {
+        let mut key_charge =
+            MemoryReservation::new(Some(self.pool.clone()), "Shuffle key membership");
+        let mut key_range = KeyRange::default();
+        if key_charge.try_grow(self.membership_words * 8).is_ok() {
+            key_range.words = vec![0; self.membership_words];
+        }
+        DriverShuffleWriter {
+            pending: Vec::new(),
+            pending_rows: 0,
+            scatter_charge: MemoryReservation::new(
+                Some(self.scatter_pool.clone()),
+                "Shuffle scatter",
+            ),
+            key_range,
+            _key_charge: key_charge,
+            shuffle: self,
+            hash_scratch: None,
+            chunks: (0..self.num_buckets).map(|_| Chunk::default()).collect(),
+            charge: MemoryReservation::new(Some(self.pool.clone()), "Shuffle writer"),
+        }
+    }
+
+    fn credit_signal(&self, target: usize) -> &Arc<crate::pool::DriverSignal> {
+        self.mux
+            .get(target)
+            .and_then(Option::as_ref)
+            .map_or(&self.outbox.credit, |stream| stream.credit_signal())
+    }
+
+    fn offer(&self, target: usize, frame: &Frame) -> Result<bool, DistributedError> {
+        if let Some(Some(stream)) = self.mux.get(target) {
+            stream.offer(frame)
+        } else {
+            Ok(self.outbox.offer(target, frame.clone()).is_ok())
+        }
+    }
+
+    fn send_frame(&self, target: usize, frame: Frame) -> Result<(), DistributedError> {
+        loop {
+            check_shuffle(self.cancelled, self.failed)?;
+            let signal = self.credit_signal(target);
+            let observed = signal.generation();
+            if self.offer(target, &frame)? {
+                return Ok(());
+            }
+            wait_for_shuffle_credit(Some(crate::pool::DriverTicket::new(signal, observed)))?;
+        }
+    }
+}
+
+impl Drop for StreamingShuffle<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.failed.store(true, Ordering::Release);
+        }
+        self.outbox.close();
+    }
+}
+
+fn check_shuffle(cancelled: &AtomicBool, failed: &AtomicBool) -> Result<(), DistributedError> {
+    if cancelled.load(Ordering::Acquire)
+        || failed.load(Ordering::Acquire)
+        || brisk_vector::QueryDeadline::current().remaining_ms() == Some(0)
+    {
+        return Err(DistributedError::cancelled(
+            "Shuffle cancelled while waiting for credit",
+        ));
+    }
+    Ok(())
+}
+
+fn wait_for_shuffle_credit(
+    ticket: Option<crate::pool::DriverTicket>,
+) -> Result<(), DistributedError> {
+    if !crate::pool::credit::wait_for_credit(ticket.clone())? {
+        crate::pool::DriverBlock::OutputCredit(ticket).wait_local();
+    }
+    Ok(())
+}
+
+impl DriverShuffleWriter<'_> {
+    fn record_rows(&mut self, bucket: usize, batch: &RowVector) {
+        let s = self.shuffle;
+        debug_assert!(batch.selection.is_none());
+        s.bucket_rows[bucket].fetch_add(batch.num_rows as u64, Ordering::Relaxed);
+        s.bucket_bytes[bucket].fetch_add(batch.logical_byte_size() as u64, Ordering::Relaxed);
+        if s.needs_reproducible_output() && !batch.columns.is_empty() {
+            // Hash bounded windows. Reuse the buffer across tiny bucket scatters.
+            let scratch = self.hash_scratch.get_or_insert_with(|| Box::new([0; 256]));
+            for start in (0..batch.num_rows).step_by(scratch.len()) {
+                let rows = (batch.num_rows - start).min(scratch.len());
+                let hashes = &mut scratch[..rows];
+                for (index, column) in batch.columns.iter().enumerate() {
+                    if rows == batch.num_rows {
+                        brisk_vector::hash_vector(column, hashes, index != 0);
+                    } else {
+                        brisk_vector::hash_vector(&column.slice(start, rows), hashes, index != 0);
+                    }
+                }
+                let sum = hashes.iter().copied().fold(0u64, u64::wrapping_add);
+                s.bucket_digest[bucket].fetch_add(sum, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn map_shuffle_err(&self, err: DistributedError) -> exn::Exn<ExecError> {
+        let exec_err = ExecError::from(err.clone());
+        record_shuffle_error(self.shuffle.error, self.shuffle.failed, err);
+        exn::Exn::new(exec_err)
+    }
+
+    pub(crate) fn push(&mut self, b: RowVector) -> exn::Result<(), ExecError> {
+        let s = self.shuffle;
+        if s.cancelled.load(Ordering::Acquire) || s.failed.load(Ordering::Acquire) {
+            return Err(exn::Exn::new(ExecError::cancelled("Shuffle cancelled")));
+        }
+        self.stage_scatter(b).map_err(|e| self.map_shuffle_err(e))
+    }
+
+    fn stage_scatter(&mut self, batch: RowVector) -> Result<(), DistributedError> {
+        let s = self.shuffle;
+        // Scatter one dense input rather than encoding a short vector per bucket
+        // per input batch. Live consumers still receive their first batch immediately.
+        let (target, byte_target) = if s.has_shuffle_store {
+            (
+                s.num_buckets.saturating_mul(s.chunk_max_rows / 4),
+                s.num_buckets
+                    .saturating_mul(s.chunk_max_bytes)
+                    .min(32 << 20),
+            )
+        } else {
+            (
+                s.num_buckets.saturating_mul(256).min(s.chunk_max_rows * 4),
+                4 * COMMITTED_CHUNK_TARGET_BYTES,
+            )
+        };
+        if s.exchange.stream_overlap
+            || s.num_buckets <= 8
+            || !matches!(s.exchange.partitioning, Partitioning::Hash(_, _))
+            || batch.active_rows() >= target
+        {
+            self.flush_scatter()?;
+            return self.push_inner(batch);
+        }
+        // Charge retained slabs plus dense concatenation, permutation and gather
+        // workspace before staging. Under pressure fall back to the original batch.
+        let rows = batch.active_rows();
+        let workspace = batch
+            .decoded_bytes()
+            .saturating_mul(3)
+            .saturating_add(rows.saturating_mul(16));
+        let mut bytes = batch.approx_memory_bytes().saturating_add(workspace);
+        let limit = (s.scatter_pool.limit_bytes() / 2).min(byte_target);
+        let mut batch = batch;
+        // A sparse view can pin a large parent arena. On a materialized exchange,
+        // pack it before deciding whether its rows fit the scatter buffer.
+        if s.exchange.attempt.is_some()
+            && bytes > limit.min(4 * COMMITTED_CHUNK_TARGET_BYTES)
+            && workspace < limit
+            && batch.columns.iter().all(|column| {
+                !matches!(column.as_ref(), brisk_vector::Vector::Dictionary(dict) if dict.values.len() > rows)
+            })
+        {
+            let packing = brisk_vector::BriskFrame::encode_workspace_bound(&batch);
+            if packing <= limit {
+                if self.scatter_charge.bytes().saturating_add(packing) > limit {
+                    self.flush_scatter()?;
+                }
+                if self.scatter_charge.try_grow(packing).is_ok() {
+                    batch = batch.into_compact();
+                    bytes = batch.approx_memory_bytes().saturating_add(workspace);
+                    self.scatter_charge.shrink(packing);
+                }
+            }
+        }
+        if self.scatter_charge.bytes().saturating_add(bytes) > limit {
+            self.flush_scatter()?;
+        }
+        if bytes > limit || self.scatter_charge.try_grow(bytes).is_err() {
+            self.flush_scatter()?;
+            return self.push_inner(batch);
+        }
+        self.pending.push(batch);
+        self.pending_rows += rows;
+        if self.pending_rows >= target {
+            self.flush_scatter()?;
+        }
+        Ok(())
+    }
+
+    fn flush_scatter(&mut self) -> Result<(), DistributedError> {
+        if let Some(first) = self.pending.first() {
+            let batch = if self.pending.len() == 1 {
+                self.pending.pop().expect("one pending input")
+            } else {
+                RowVector::concat(first.schema.clone(), &self.pending)
+                    .map_err(|e| DistributedError::from_vector_value(&e))?
+            };
+            self.pending.clear();
+            self.pending_rows = 0;
+            self.push_inner(batch)?;
+            self.scatter_charge.clear();
+        }
+        Ok(())
+    }
+
+    fn push_inner(&mut self, b: RowVector) -> Result<(), DistributedError> {
+        let s = self.shuffle;
+        if let Some((index, _)) = s.exchange.filter_key {
+            let column = b
+                .columns
+                .get(index as usize)
+                .ok_or_else(|| DistributedError::data_corruption("Invalid build key index"))?;
+            let mut add = |value| self.key_range.insert(value, Some(s.pool));
+            match (column.as_ref(), &b.selection) {
+                (
+                    brisk_vector::Vector::Flat(brisk_vector::FlatVector::Int64 {
+                        values,
+                        nulls: None,
+                    }),
+                    None,
+                ) => values.as_slice().iter().copied().for_each(&mut add),
+                (
+                    brisk_vector::Vector::Flat(brisk_vector::FlatVector::Int32 {
+                        values,
+                        nulls: None,
+                    }),
+                    None,
+                ) => values
+                    .as_slice()
+                    .iter()
+                    .map(|&v| i64::from(v))
+                    .for_each(&mut add),
+                _ => {
+                    if !matches!(
+                        column.data_type(),
+                        brisk_ir::DataType::Int32 | brisk_ir::DataType::Int64
+                    ) {
+                        return Err(DistributedError::data_corruption("Invalid build key type"));
+                    }
+                    let observe = |row| match column.get_scalar(row) {
+                        brisk_ir::ScalarValue::Int32(v) => add(i64::from(v)),
+                        brisk_ir::ScalarValue::Int64(v) => add(v),
+                        _ => {}
+                    };
+                    match &b.selection {
+                        Some(sel) => sel.iter_selected().for_each(observe),
+                        None => (0..b.num_rows).for_each(observe),
+                    }
+                }
+            }
+        }
+        if matches!(s.exchange.partitioning, Partitioning::Broadcast) {
+            let b = b.into_compact();
+            if b.num_rows == 0 {
+                return Ok(());
+            }
+            self.record_rows(0, &b);
+            if !s.has_shuffle_store && s.exchange.local_target_idx.is_some() {
+                (s.deposit)(0, b.clone())?;
+            }
+            if s.has_shuffle_store || !s.remote.is_empty() {
+                self.append(0, b)?;
+            }
+        } else if s.exchange.exchange_id & super::cluster::SHARED_EXCHANGE != 0 {
+            // A shared CTE preserves its producer partition across every reference.
+            self.push_bucket(s.producer_worker_id % s.num_buckets, b.into_compact())?;
+        } else {
+            crate::operators::exchange::scatter_batch(
+                b,
+                &s.exchange.partitioning,
+                s.num_buckets,
+                &s.round_robin,
+                |bucket, rows| {
+                    self.push_bucket(bucket, rows)
+                        .map_err(|e| ExecError::from(e).into())
+                },
+            )
+            .map_err(|e| DistributedError::from_exec_value(&e))?;
+        }
+        Ok(())
+    }
+
+    fn push_bucket(&mut self, b_idx: usize, pb: RowVector) -> Result<(), DistributedError> {
+        let s = self.shuffle;
+        if pb.num_rows > 0 {
+            self.record_rows(b_idx, &pb);
+            let owner = usize::from(s.exchange.bucket_owners[b_idx]);
+            if let Some(retain) = s.retain_local.filter(|_| {
+                s.exchange.attempt.is_some()
+                    && s.exchange.object_store.is_none()
+                    && Some(owner) == s.exchange.local_target_idx
+                    // A raw frame must not overtake this driver's pending encoded rows.
+                    && self.chunks[b_idx].rows == 0
+            }) {
+                // A remote reader of this raw frame must fit the same decode window as
+                // a normally encoded chunk. Oversized rows take the normal split path.
+                let bound = brisk_vector::BriskFrame::encoded_size_bound(&pb).saturating_add(8);
+                // The first shard can be handed off without copying. Repeated small
+                // shards in the same hash bucket share an encoded replay chunk.
+                let coalesce = s.num_buckets > 1
+                    && matches!(s.exchange.partitioning, Partitioning::Hash(..))
+                    && s.chunk_seq[b_idx].load(Ordering::Relaxed) != 0
+                    && pb.num_rows < s.chunk_max_rows / 2
+                    && bound < s.chunk_max_bytes / 8;
+                if !coalesce
+                    && bound <= COMMITTED_CHUNK_TARGET_BYTES
+                    && s.decode_budget.is_none_or(|limit| {
+                        // Lazy remote replay always writes one uncompressed frame.
+                        bound
+                            .saturating_mul(4)
+                            .saturating_add(size_of::<RowVector>())
+                            <= limit
+                    })
+                    && retain(b_idx as u16, &s.chunk_seq[b_idx], &pb)?
+                {
+                    return Ok(());
+                }
+            }
+            if !s.has_shuffle_store && Some(owner) == s.exchange.local_target_idx {
+                // Short-lived remote scatters can share the input payload. An inbox may
+                // retain its shard past this driver; repack sparse string slabs first.
+                (s.deposit)(b_idx as u16, pb.into_compact())?;
+            } else {
+                self.append(b_idx, pb)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, bucket: usize, batch: RowVector) -> Result<(), DistributedError> {
+        let s = self.shuffle;
+        let mut offset = 0;
+        let mut take = batch.num_rows.min(s.chunk_max_rows);
+        while offset < batch.num_rows {
+            check_shuffle(s.cancelled, s.failed)?;
+            let piece = if take == batch.num_rows {
+                batch.clone()
+            } else {
+                batch.slice(offset, take)
+            };
+            let previous = self.chunks[bucket].encoder.capacity_bytes();
+            let held = self.charge.bytes();
+            // A growing Vec may temporarily own a second copy of its old allocation.
+            let workspace = brisk_vector::BriskFrame::encode_workspace_bound(&piece)
+                .saturating_add(previous)
+                .saturating_add(8);
+            let mut encoding = s.codec_workspace.as_ref().map(RwLock::read);
+            if let Err(error) = self.charge.try_grow(workspace) {
+                drop(encoding);
+                if let Some(largest) = self
+                    .chunks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, chunk)| chunk.rows != 0)
+                    .max_by_key(|(_, chunk)| chunk.encoder.capacity_bytes())
+                    .map(|(i, _)| i)
+                {
+                    self.flush(largest)?;
+                    continue;
+                }
+                if take > 1 {
+                    take = take.div_ceil(2);
+                    continue;
+                }
+                // At one row there is nothing left to flush or split. Other drivers
+                // may be growing an encoder or compressing its frame. Retry once
+                // after those temporary reservations settle to retained capacity.
+                let Some(lock) = &s.codec_workspace else {
+                    return Err(DistributedError::from_exec_value(&error));
+                };
+                let exclusive = lock.write();
+                if let Err(err) = self.charge.try_grow(workspace) {
+                    drop(exclusive);
+                    let mut outstanding = s.outbox.has_outstanding();
+                    for stream in s.mux.iter().flatten() {
+                        outstanding |= stream.outstanding()?;
+                    }
+                    if workspace <= s.pool.limit_bytes() && outstanding {
+                        wait_for_shuffle_credit(None)?;
+                        continue;
+                    }
+                    return Err(DistributedError::from_exec_value(&err));
+                }
+                encoding = Some(RwLockWriteGuard::downgrade(exclusive));
+            }
+            let chunk = &mut self.chunks[bucket];
+            let accepted = if let Some(budget) = s.decode_budget {
+                if take == 1 && chunk.rows == 0 {
+                    // A row is indivisible. The reader checks its actual decode charge.
+                    chunk.encoder.try_push(&piece).map(|()| true)
+                } else {
+                    chunk.encoder.try_push_bounded(&piece, budget)
+                }
+            } else {
+                chunk.encoder.try_push(&piece).map(|()| true)
+            }
+            .map_err(|e| DistributedError::from_vector_value(&e))?;
+            if !accepted && chunk.rows == 0 {
+                // The failed trial may have grown the empty encoder.
+                chunk.encoder = RowVectorChunkEncoder::default();
+            }
+            self.charge
+                .try_resize(held - previous + chunk.encoder.capacity_bytes())
+                .map_err(|e| DistributedError::from_exec_value(&e))?;
+            drop(encoding);
+            if accepted {
+                chunk.rows += take;
+                offset += take;
+                take = take.min(batch.num_rows - offset);
+                if chunk.rows >= s.chunk_max_rows
+                    || chunk.encoder.encoded_bytes() >= s.chunk_max_bytes
+                {
+                    self.flush(bucket)?;
+                }
+            } else if chunk.rows != 0 {
+                self.flush(bucket)?;
+            } else {
+                take = take.div_ceil(2);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, bucket: usize) -> Result<(), DistributedError> {
+        let s = self.shuffle;
+        if self.chunks[bucket].rows == 0 {
+            return Ok(());
+        }
+        let encoder = std::mem::take(&mut self.chunks[bucket]).encoder;
+        let capacity = encoder.capacity_bytes();
+        let mut charge = MemoryReservation::new(Some(s.pool.clone()), "Shuffle frame");
+        charge
+            .take_charge(&mut self.charge, capacity)
+            .map_err(|e| DistributedError::from_exec_value(&e))?;
+        let encoding = s.codec_workspace.as_ref().map(RwLock::read);
+        let compress = s.exchange.compress_wire
+            && charge
+                .try_grow(encoder.encoded_bytes().saturating_mul(3))
+                .is_ok();
+        let bytes = encoder.finish_maybe_compressed(compress);
+        charge
+            .try_resize(bytes.capacity())
+            .map_err(|e| DistributedError::from_exec_value(&e))?;
+        drop(encoding);
+        check_shuffle(s.cancelled, s.failed)?;
+        let frame = Frame {
+            bucket: bucket as u16,
+            // Number before enqueue: the writer can publish a later local frame
+            // while a remote sender is still picking up this encoded frame.
+            sequence: if s.has_shuffle_store {
+                s.chunk_seq[bucket].fetch_add(1, Ordering::Relaxed)
+            } else {
+                0
+            },
+            bytes: Arc::new(bytes),
+            _charge: Arc::new(charge),
+        };
+        if let Some(retain) = s.inline_retained {
+            retain(frame.bucket, frame.sequence, frame.bytes)?;
+        } else if s.has_shuffle_store {
+            s.send_frame(bucket, frame)?;
+        } else if matches!(s.exchange.partitioning, Partitioning::Broadcast) {
+            // Offer to every writable destination before waiting on a slow peer.
+            let mut pending = s.remote.clone();
+            while !pending.is_empty() {
+                let mut blocked = None;
+                let mut i = 0;
+                while i < pending.len() {
+                    let signal = s.credit_signal(pending[i]);
+                    let observed = signal.generation();
+                    if s.offer(pending[i], &frame)? {
+                        pending.swap_remove(i);
+                    } else {
+                        blocked.get_or_insert((signal, observed));
+                        i += 1;
+                    }
+                }
+                if pending.is_empty() {
+                    break;
+                }
+                check_shuffle(s.cancelled, s.failed)?;
+                wait_for_shuffle_credit(
+                    blocked.map(|(s, n)| crate::pool::DriverTicket::new(s, n)),
+                )?;
+            }
+        } else {
+            let owner = usize::from(s.exchange.bucket_owners[bucket]);
+            s.send_frame(owner, frame)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> exn::Result<(), ExecError> {
+        self.flush_scatter().map_err(|e| self.map_shuffle_err(e))?;
+        if self.shuffle.exchange.filter_key.is_some() {
+            self.shuffle
+                .key_range
+                .lock()
+                .merge(std::mem::take(&mut self.key_range), Some(self.shuffle.pool));
+        }
+        for i in 0..self.chunks.len() {
+            if let Err(e) = self.flush(i) {
+                return Err(self.map_shuffle_err(e));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod outbox_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use brisk_ir::DataType;
+    use brisk_ir::Field;
+    use brisk_ir::ScalarValue;
+    use brisk_ir::Schema;
+    use brisk_vector::decode_row_vector_chunk;
+    use brisk_vector::Vector;
+
+    use super::super::protocol::WireMessage;
+    use super::super::transport::start_listener;
+    use super::*;
+
+    struct GatedSource {
+        inner: brisk_vector::MemoryTableSource,
+        next: Mutex<std::sync::mpsc::Receiver<()>>,
+        reads: AtomicUsize,
+    }
+
+    impl brisk_vector::TableSource for GatedSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn plan_morsels(
+            &self,
+            p: Option<&[usize]>,
+            f: &[brisk_ir::Expr],
+            size: usize,
+        ) -> exn::Result<
+            (Vec<brisk_vector::IoMorsel>, brisk_vector::ScanPlanStats),
+            brisk_vector::IoError,
+        > {
+            self.inner.plan_morsels(p, f, size)
+        }
+        fn read_morsel(
+            &self,
+            m: &brisk_vector::IoMorsel,
+            size: usize,
+        ) -> exn::Result<Vec<RowVector>, brisk_vector::IoError> {
+            if self.reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                self.next
+                    .lock()
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .map_err(|_| {
+                        brisk_vector::IoError::transport(
+                            "Second morsel reached before first shuffle chunk arrived",
+                        )
+                    })?;
+            }
+            self.inner.read_morsel(m, size)
+        }
+    }
+
+    #[test]
+    fn blocking_sort_preserves_profile_and_streams_its_ordered_output() {
+        use brisk_ir::col;
+        use brisk_ir::SortExpr;
+
+        use crate::ExecutionConfig;
+        use crate::ExecutionContext;
+        use crate::PhysicalPlan;
+        let schema = Schema::new(vec![Field::new("x", DataType::Int32, false)]);
+        let plan = PhysicalPlan::Sort {
+            input: Box::new(PhysicalPlan::Values {
+                schema,
+                rows: [5, 1, 2].map(|v| vec![ScalarValue::Int32(v)]).to_vec(),
+            }),
+            exprs: vec![SortExpr::new(col("x"), true, false)],
+        };
+        let cfg = ExecutionConfig::default();
+        let catalog = Default::default();
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+        let mut ex = OutgoingExchange::for_targets(
+            2,
+            Partitioning::Single,
+            vec!["local".into()],
+            1,
+            None,
+            true,
+        );
+        ex.local_target_idx = Some(0);
+        let rows = Mutex::new(Vec::new());
+        let (profile, stats) = with_streaming_shuffle(
+            &ex,
+            1,
+            &AtomicBool::new(false),
+            |_, b| {
+                rows.lock().extend((0..b.num_rows).map(|i| b.get_row(i)));
+                Ok(())
+            },
+            |s| crate::engine::execute_streaming_stage(&plan, &ctx, s),
+        )
+        .unwrap();
+        assert!(profile.operator.contains("Sort"));
+        assert_eq!(profile.metrics.rows_out, 3);
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].rows, 3);
+        assert_eq!(
+            rows.into_inner(),
+            [1, 2, 5].map(|x| vec![ScalarValue::Int32(x)])
+        );
+    }
+
+    #[test]
+    fn cancellation_after_a_local_deposit_stops_the_next_batch() {
+        let mut ex = OutgoingExchange::for_targets(
+            2,
+            Partitioning::Single,
+            vec!["local".into()],
+            1,
+            None,
+            true,
+        );
+        ex.local_target_idx = Some(0);
+        let cancel = AtomicBool::new(false);
+        let b = RowVector::new_with_rows(Arc::new(Schema::empty()), vec![], 1).unwrap();
+        let deposits = AtomicUsize::new(0);
+        let error = with_streaming_shuffle(
+            &ex,
+            1,
+            &cancel,
+            |_, _| {
+                deposits.fetch_add(1, Ordering::Relaxed);
+                cancel.store(true, Ordering::Release);
+                Ok(())
+            },
+            |s| {
+                let mut w = s.writer();
+                w.push(b.clone())?;
+                w.push(b)?;
+                w.finish()
+            },
+        )
+        .unwrap_err();
+        assert!(error.message.contains("cancelled"));
+        assert_eq!(deposits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_scan_pushes_before_reading_its_next_morsel() {
+        use brisk_ir::TableScanSpec;
+        use brisk_vector::MemoryTableSource;
+        use brisk_vector::TableSource;
+
+        use crate::ExecutionConfig;
+        use crate::ExecutionContext;
+        use crate::PhysicalPlan;
+        let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(Vector::new_constant(
+                ScalarValue::Int32(1),
+                16_384,
+            ))],
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = start_listener(listener, stop.clone(), false, move |msg| {
+            if let WireMessage::PushShuffleChunk { .. } = msg {
+                let _ = tx.send(());
+                WireMessage::PushShuffleAck
+            } else {
+                WireMessage::error(brisk_ir::ErrorCode::Internal, "unexpected frame")
+            }
+        })
+        .unwrap();
+        let source = Arc::new(GatedSource {
+            inner: MemoryTableSource::new("t", schema.clone(), vec![batch.clone(), batch]),
+            next: Mutex::new(rx),
+            reads: 0.into(),
+        });
+        let catalog = std::collections::HashMap::from([(
+            "t".to_owned(),
+            source.clone() as Arc<dyn TableSource>,
+        )]);
+        let cfg = ExecutionConfig {
+            num_drivers: 1,
+            morsel_size: 16_384,
+            ..Default::default()
+        };
+        let ctx = ExecutionContext::local(&cfg, &catalog);
+        let plan = PhysicalPlan::Scan {
+            spec: TableScanSpec::new("t", schema),
+        };
+        let ex = OutgoingExchange::for_targets(1, Partitioning::Single, vec![addr], 1, None, true);
+        let (profile, _) = with_streaming_shuffle(
+            &ex,
+            1,
+            &AtomicBool::new(false),
+            |_, _| unreachable!(),
+            |stream| crate::engine::execute_streaming_stage(&plan, &ctx, stream),
+        )
+        .unwrap();
+        assert_eq!(source.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(profile.metrics.rows_out, 32_768);
+        stop.store(true, Ordering::Release);
+        handle.thread().unpark();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn streaming_partial_hashagg_pushes_before_reading_the_next_morsel() {
+        use brisk_ir::col;
+        use brisk_ir::count_star;
+        use brisk_ir::TableScanSpec;
+        use brisk_vector::MemoryTableSource;
+        use brisk_vector::TableSource;
+
+        use crate::ExecutionConfig;
+        use crate::ExecutionContext;
+        use crate::HashAggMode;
+        use crate::MemoryPool;
+        use crate::PhysicalPlan;
+
+        const ROWS: usize = 16_384;
+        const LIMIT: usize = 256 * 1024;
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+        let values = (0..ROWS as i64).map(ScalarValue::Int64).collect::<Vec<_>>();
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+            )],
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let source = Arc::new(GatedSource {
+            inner: MemoryTableSource::new("t", schema.clone(), vec![batch.clone(), batch]),
+            next: Mutex::new(rx),
+            reads: 0.into(),
+        });
+        let catalog = std::collections::HashMap::from([(
+            "t".to_owned(),
+            source.clone() as Arc<dyn TableSource>,
+        )]);
+        let cfg = ExecutionConfig::default()
+            .with_num_drivers(1)
+            .with_batch_size(256)
+            .with_morsel_size(ROWS);
+        let pool = MemoryPool::new(LIMIT);
+        let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(Arc::clone(&pool));
+        let plan = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("t", schema.clone()),
+            }),
+            group_exprs: vec![col("k")],
+            aggr_exprs: vec![count_star().alias("cnt")],
+            default_groups: vec![],
+            default_key_positions: vec![],
+            mode: HashAggMode::Partial,
+            schema: Schema::new(vec![
+                schema.field(0).clone(),
+                Field::new("cnt", DataType::Int64, false),
+            ]),
+        };
+        let mut ex = OutgoingExchange::for_targets(
+            1,
+            Partitioning::Single,
+            vec!["local".into()],
+            1,
+            None,
+            true,
+        );
+        ex.local_target_idx = Some(0);
+        let sums = Mutex::new(vec![0i64; ROWS]);
+        let deposits = AtomicUsize::new(0);
+        let (profile, stats) = with_streaming_shuffle(
+            &ex,
+            1,
+            &AtomicBool::new(false),
+            |_, b| {
+                if deposits.fetch_add(1, Ordering::Relaxed) == 0 {
+                    assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+                    tx.send(()).unwrap();
+                }
+                let mut sums = sums.lock();
+                for row in 0..b.num_rows {
+                    let [ScalarValue::Int64(key), ScalarValue::Int64(count)] = b.get_row(row)[..]
+                    else {
+                        panic!("unexpected aggregate output")
+                    };
+                    sums[key as usize] += count;
+                }
+                Ok(())
+            },
+            |stream| crate::engine::execute_streaming_stage(&plan, &ctx, stream),
+        )
+        .unwrap();
+        assert!(profile.operator.contains("StreamingPartial"));
+        assert_eq!(profile.metrics.rows_in, (2 * ROWS) as u64);
+        assert_eq!(stats[0].rows, profile.metrics.rows_out);
+        assert!(sums.into_inner().iter().all(|&v| v == 2));
+        assert_eq!(source.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn local_inbox_failure_stops_other_writers_and_preserves_cause() {
+        let mut ex = OutgoingExchange::for_targets(
+            1,
+            Partitioning::Single,
+            vec!["local".into()],
+            1,
+            None,
+            true,
+        );
+        ex.local_target_idx = Some(0);
+        let b = RowVector::new_with_rows(Arc::new(Schema::empty()), vec![], 1).unwrap();
+        let deposits = AtomicUsize::new(0);
+        let error = with_streaming_shuffle(
+            &ex,
+            1,
+            &AtomicBool::new(false),
+            |_, _| {
+                deposits.fetch_add(1, Ordering::Relaxed);
+                Err(DistributedError::memory_limit("inbox full"))
+            },
+            |s| {
+                assert_eq!(
+                    s.writer().push(b.clone()).unwrap_err().message,
+                    "inbox full"
+                );
+                s.writer().push(b)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.code, brisk_ir::ErrorCode::MemoryLimitExceeded);
+        assert_eq!(error.message, "inbox full");
+        assert_eq!(deposits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn sparse_string_views_flush_on_wire_bytes() {
+        let data = [
+            ScalarValue::Utf8("y".repeat(600_000)),
+            ScalarValue::Utf8("tiny".into()),
+        ];
+        let strings = Vector::from_scalars(&DataType::Utf8, &data).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let all = RowVector::new(schema, vec![Arc::new(strings)]).unwrap();
+        let small = all.slice(1, 1);
+        assert!(small.approx_memory_bytes() > 512 * 1024);
+        let mut ex = OutgoingExchange::for_targets(
+            1,
+            Partitioning::Single,
+            vec!["retained".into()],
+            1,
+            None,
+            false,
+        );
+        ex.attempt = Some(1);
+        with_streaming_shuffle_with_transport(
+            &ex,
+            1,
+            &AtomicBool::new(false),
+            ShuffleTransport {
+                memory_only: false,
+                mux_producers: None,
+                stage_limit: usize::MAX,
+                pool: &MemoryPool::unbounded(),
+                retain_local: None,
+                retain: Some(&|_, _, _| Ok(())),
+                producer_worker_id: 0,
+                shuffle_store: None,
+            },
+            |_, _| unreachable!(),
+            |s| {
+                let mut writer = s.writer();
+                writer.push(small.clone())?;
+                writer.push(small)?;
+                assert_eq!(writer.chunks[0].rows, 2);
+                assert!(writer.charge.bytes() < 1024);
+                writer.push(all)?;
+                assert_eq!(writer.chunks[0].rows, 0);
+                writer.finish()
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sparse_hash_inputs_batch_within_budget_and_live_push_is_immediate() {
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let parent = RowVector::new(
+            schema,
+            vec![Arc::new(
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &[
+                        ScalarValue::Utf8("x".repeat(3 << 20)),
+                        ScalarValue::Utf8("a small string outside inline storage".into()),
+                    ],
+                )
+                .unwrap(),
+            )],
+        )
+        .unwrap();
+        let small = parent.slice(1, 1);
+        assert!(small.approx_memory_bytes() > 2 << 20);
+        for (overlap, attempt) in [(false, Some(0)), (false, None), (true, None)] {
+            let staged = attempt.is_some();
+            let mut exchange = OutgoingExchange::for_targets(
+                1,
+                Partitioning::Hash(vec![brisk_ir::col("s")], 1),
+                vec!["local".into()],
+                64,
+                None,
+                false,
+            );
+            exchange.local_target_idx = Some(0);
+            exchange.stream_overlap = overlap;
+            exchange.attempt = attempt;
+            let count = AtomicUsize::new(0);
+            with_streaming_shuffle_with_transport(
+                &exchange,
+                1,
+                &AtomicBool::new(false),
+                ShuffleTransport {
+                    memory_only: false,
+                    mux_producers: None,
+                    stage_limit: usize::MAX,
+                    pool: &MemoryPool::unbounded(),
+                    retain_local: Some(&|_, _, batch| {
+                        count.fetch_add(batch.num_rows, Ordering::Relaxed);
+                        Ok(true)
+                    }),
+                    retain: None,
+                    producer_worker_id: 0,
+                    shuffle_store: None,
+                },
+                |_, batch| {
+                    count.fetch_add(batch.num_rows, Ordering::Relaxed);
+                    Ok(())
+                },
+                |s| {
+                    let mut w = s.writer();
+                    w.push(small.clone())?;
+                    assert_eq!(count.load(Ordering::Relaxed), usize::from(!staged));
+                    assert_eq!(w.pending_rows, usize::from(staged));
+                    assert!(w.scatter_charge.bytes() < 16 * 1024);
+                    w.finish()
+                },
+            )
+            .unwrap();
+            assert_eq!(count.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn committed_scatter_forms_dense_decoded_batches_with_replayable_buckets() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let values: Vec<_> = (0..1024).map(ScalarValue::Int32).collect();
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int32, &values).unwrap(),
+            )],
+        )
+        .unwrap();
+        let mut exchange = OutgoingExchange::for_targets(
+            1,
+            Partitioning::Hash(vec![brisk_ir::col("v")], 1),
+            vec!["retained".into()],
+            64,
+            None,
+            false,
+        );
+        exchange.attempt = Some(1);
+        let run = |limit, memory_only| {
+            let driver = std::thread::current().id();
+            let pool = MemoryPool::new(limit);
+            let decoded = AtomicUsize::new(0);
+            let rows = AtomicUsize::new(0);
+            let sum = AtomicU64::new(0);
+            let (_, stats, _) = with_streaming_shuffle_with_transport(
+                &exchange,
+                1,
+                &AtomicBool::new(false),
+                ShuffleTransport {
+                    memory_only,
+                    mux_producers: None,
+                    stage_limit: limit,
+                    pool: &pool,
+                    retain_local: None,
+                    retain: Some(&|_, _, frame| {
+                        assert_eq!(std::thread::current().id() == driver, memory_only);
+                        for b in decode_row_vector_chunk(&frame).unwrap() {
+                            decoded.fetch_add(1, Ordering::Relaxed);
+                            rows.fetch_add(b.num_rows, Ordering::Relaxed);
+                            let mut subtotal = 0;
+                            for row in 0..b.num_rows {
+                                let ScalarValue::Int32(value) = b.columns[0].get_scalar(row) else {
+                                    panic!("expected an integer");
+                                };
+                                subtotal += value as u64;
+                            }
+                            sum.fetch_add(subtotal, Ordering::Relaxed);
+                        }
+                        Ok(())
+                    }),
+                    producer_worker_id: 0,
+                    shuffle_store: None,
+                },
+                |_, _| unreachable!(),
+                |s| {
+                    let mut writer = s.writer();
+                    for _ in 0..128 {
+                        writer.push(batch.clone())?;
+                    }
+                    writer.finish()
+                },
+            )
+            .unwrap();
+            assert_eq!(rows.into_inner(), 128 * 1024);
+            assert_eq!(sum.into_inner(), 128 * 1023 * 1024 / 2);
+            assert_eq!(pool.reserved_bytes(), 0);
+            (
+                decoded.into_inner(),
+                stats
+                    .iter()
+                    .map(|s| (s.bucket_id, s.rows, s.digest))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (dense, expected) = run(128 << 20, true);
+        let (narrow, replayed) = run(1 << 20, false);
+        assert_eq!(expected.len(), 64);
+        assert_eq!(dense, 64);
+        assert!(narrow > dense);
+        assert_eq!(expected, replayed);
+    }
+
+    #[test]
+    fn self_shard_uses_serialized_size_to_admit_zero_copy_replay() {
+        let values: Vec<_> = (0..16_384).map(ScalarValue::Int64).collect();
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+            )],
+        )
+        .unwrap();
+        assert!(
+            brisk_vector::BriskFrame::encode_workspace_bound(&batch) > COMMITTED_CHUNK_TARGET_BYTES
+        );
+        let mut out = OutgoingExchange::for_targets(
+            1,
+            Partitioning::Single,
+            vec!["self".into()],
+            1,
+            None,
+            false,
+        );
+        out.local_target_idx = Some(0);
+        out.attempt = Some(3);
+        let cancelled = AtomicBool::new(false);
+        let pool = MemoryPool::new(16 << 20);
+        let retained = crate::distributed::retained::RetainedFrames::new(pool.clone());
+        with_streaming_shuffle_with_transport(
+            &out,
+            1,
+            &cancelled,
+            ShuffleTransport {
+                memory_only: true,
+                mux_producers: None,
+                stage_limit: 4 << 20,
+                pool: &pool,
+                retain_local: Some(&|bucket, seq, batch| {
+                    retained.try_write_local(1, 3, bucket, seq, batch, &cancelled)
+                }),
+                retain: Some(&|_, _, _| unreachable!("self shard fits the decode window")),
+                producer_worker_id: 0,
+                shuffle_store: None,
+            },
+            |_, _| unreachable!(),
+            |s| {
+                let mut writer = s.writer();
+                writer.push(batch.clone())?;
+                writer.finish()
+            },
+        )
+        .unwrap();
+        let local = retained.local_batch(1, (3, 0, 0)).unwrap();
+        assert!(Arc::ptr_eq(&local.columns[0], &batch.columns[0]));
+        let remote = retained.read(1, (3, 0, 0)).unwrap().unwrap();
+        assert!(brisk_vector::row_vector_chunk_decode_reservation(&remote).unwrap() <= 1 << 20);
+        assert_eq!(
+            decode_row_vector_chunk(&remote).unwrap()[0].get_row(16_383),
+            batch.get_row(16_383)
+        );
+    }
+
+    #[test]
+    fn repeated_small_local_hash_shards_share_a_replay_chunk() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+        let batch = RowVector::new(
+            schema,
+            vec![Arc::new(Vector::new_constant(ScalarValue::Int32(7), 64))],
+        )
+        .unwrap();
+        let mut exchange = OutgoingExchange::for_targets(
+            1,
+            Partitioning::Hash(vec![brisk_ir::col("v")], 1),
+            vec!["local".into()],
+            2,
+            None,
+            false,
+        );
+        exchange.local_target_idx = Some(0);
+        exchange.attempt = Some(1);
+        let raw_rows = AtomicUsize::new(0);
+        let wire_rows = AtomicUsize::new(0);
+        let (_, stats, _) = with_streaming_shuffle_with_transport(
+            &exchange,
+            1,
+            &AtomicBool::new(false),
+            ShuffleTransport {
+                memory_only: false,
+                mux_producers: None,
+                stage_limit: usize::MAX,
+                pool: &MemoryPool::unbounded(),
+                retain_local: Some(&|_, seq, b| {
+                    assert_eq!(seq.fetch_add(1, Ordering::Relaxed), 0);
+                    raw_rows.fetch_add(b.num_rows, Ordering::Relaxed);
+                    Ok(true)
+                }),
+                retain: Some(&|_, seq, frame| {
+                    assert_eq!(seq, 1);
+                    let batches = decode_row_vector_chunk(&frame).unwrap();
+                    for b in batches {
+                        assert_eq!(b.get_row(0), vec![ScalarValue::Int32(7)]);
+                        wire_rows.fetch_add(b.num_rows, Ordering::Relaxed);
+                    }
+                    Ok(())
+                }),
+                producer_worker_id: 0,
+                shuffle_store: None,
+            },
+            |_, _| unreachable!(),
+            |s| {
+                let mut writer = s.writer();
+                for _ in 0..64 {
+                    writer.push(batch.clone())?;
+                }
+                writer.finish()
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].output.as_ref().unwrap().count, 2);
+        assert_eq!(raw_rows.load(Ordering::Relaxed), 64);
+        assert_eq!(wire_rows.load(Ordering::Relaxed), 63 * 64);
+    }
+
+    #[test]
+    fn broadcast_preserves_local_arcs_and_sends_one_shared_chunk_per_remote() {
+        let mut addrs = vec!["local-no-socket".to_owned()];
+        let mut servers = Vec::new();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            addrs.push(listener.local_addr().unwrap().to_string());
+            let stop = Arc::new(AtomicBool::new(false));
+            let out = Arc::clone(&received);
+            let handle = start_listener(listener, Arc::clone(&stop), false, move |msg| match msg {
+                WireMessage::PushShuffleChunk { chunk_bytes, .. } => {
+                    out.lock().push(chunk_bytes);
+                    WireMessage::PushShuffleAck
+                }
+                _ => WireMessage::error(brisk_ir::ErrorCode::Internal, "expected a chunk"),
+            })
+            .unwrap();
+            servers.push((stop, handle));
+        }
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
+        let col = Arc::new(Vector::new_constant(ScalarValue::Int32(3), 10));
+        let b = RowVector::new(schema, vec![col.clone()]).unwrap();
+        let mut exchange =
+            OutgoingExchange::for_targets(2, Partitioning::Broadcast, addrs, 1, None, false);
+        exchange.local_target_idx = Some(0);
+        let locals = AtomicUsize::new(0);
+        with_streaming_shuffle(
+            &exchange,
+            4,
+            &AtomicBool::new(false),
+            |_, local| {
+                locals.fetch_add(1, Ordering::Relaxed);
+                assert!(Arc::ptr_eq(&local.columns[0], &col));
+                Ok(())
+            },
+            |stream| {
+                let mut writer = stream.writer();
+                writer.push(b.clone())?;
+                writer.push(b)?;
+                writer.finish()
+            },
+        )
+        .unwrap();
+        let bytes = received.lock();
+        assert_eq!(locals.load(Ordering::Relaxed), 2);
+        assert_eq!(bytes.len(), 2);
+        assert_eq!(bytes[0], bytes[1]);
+        assert_eq!(decode_row_vector_chunk(&bytes[0]).unwrap().len(), 2);
+        for (stop, h) in servers {
+            stop.store(true, Ordering::Release);
+            h.thread().unpark();
+            h.join().unwrap();
+        }
+    }
+}

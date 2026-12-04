@@ -1,0 +1,1893 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Append-only single-file storage with checksummed catalog generations and column blocks.
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::io::Cursor;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::io::Write;
+use std::io::{self};
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use brisk_ir::ErrorCode;
+use brisk_ir::Expr;
+use brisk_ir::ParquetEncoderProfile;
+use brisk_ir::Schema;
+use brisk_ir::SinkOptions;
+use brisk_vector::BriskFrame;
+use brisk_vector::CustomMorsel;
+use brisk_vector::IoMorsel;
+use brisk_vector::RowVector;
+use brisk_vector::RuntimeFilter;
+use brisk_vector::ScanByteBudget;
+use brisk_vector::ScanPlanStats;
+use brisk_vector::TableSource;
+use brisk_vector::WireGrantEntry;
+use bytes::Bytes;
+use exn::Result;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::adaptive_encoder::EncoderProfile;
+use crate::credentials::StorageCredentials;
+use crate::is_remote_uri;
+use crate::local_path_from_location;
+use crate::object_store::block_on_io;
+use crate::object_store::ByteRange;
+use crate::object_store::CoalesceOptions;
+use crate::object_store::ObjectStore;
+use crate::parquet_decoder::EarlyPredicate;
+use crate::sink::lock_sink_target;
+use crate::sink::new_run_id;
+use crate::sink::SinkWriteMode;
+use crate::stage_scan::encode_io_stage_scan;
+use crate::stage_scan::IoStageScanPayload;
+use crate::stage_scan::WireSchema;
+use crate::stats::can_prune_with_filters;
+use crate::IoError;
+use crate::OpenDalObjectStore;
+use crate::PreadFile;
+
+mod catalog;
+mod codec;
+mod encoding;
+mod stripe;
+
+use catalog::encode_catalog;
+use catalog::read_catalog;
+use catalog::CatalogChain;
+use catalog::CatalogEdit;
+use catalog::CatalogRead;
+use codec::CodecChoice;
+use codec::ColumnCodec;
+use encoding::ColumnEncoding;
+use encoding::EncodingChoice;
+use stripe::BlockSpan;
+use stripe::ColumnChunkMeta;
+use stripe::StripeMeta;
+use stripe::StripeOptions;
+use stripe::StripeSizing;
+use stripe::StripeWriter;
+use stripe::READ_BATCH_ROWS;
+
+const MAGIC: &[u8; 8] = b"BRSKDB01";
+const VERSION: u16 = 1;
+const ROOT_BYTES: usize = 64;
+const DATA_START: u64 = 128;
+const MAX_CATALOG_BYTES: usize = 64 << 20;
+const REMOTE_TAIL_BYTES: u64 = 65_536;
+const FRAGMENT_TABLE: &str = "data";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Root {
+    generation: u64,
+    committed_len: u64,
+    catalog_offset: u64,
+    compressed_len: u64,
+    uncompressed_len: u64,
+    catalog_crc32: u32,
+}
+
+impl Root {
+    fn decode(bytes: &[u8; ROOT_BYTES], footer: bool, actual_len: u64) -> Option<Self> {
+        let crc_end = if footer { 52 } else { 60 };
+        let magic = if footer { &bytes[56..64] } else { &bytes[..8] };
+        let version = if footer { 44 } else { 8 };
+        let field = if footer { 0 } else { 16 };
+        let u64_at = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let u32_at = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        if magic != MAGIC
+            || bytes[version..version + 2] != VERSION.to_le_bytes()
+            || bytes[version + 2..version + 8].iter().any(|&b| b != 0)
+            || crc32fast::hash(&bytes[..crc_end]) != u32_at(crc_end)
+        {
+            return None;
+        }
+        let root = Self {
+            generation: u64_at(field),
+            committed_len: u64_at(field + 8),
+            catalog_offset: u64_at(field + 16),
+            compressed_len: u64_at(field + 24),
+            uncompressed_len: u64_at(field + 32),
+            catalog_crc32: u32_at(field + 40),
+        };
+        (root.generation > 0
+            && root.committed_len >= DATA_START + ROOT_BYTES as u64
+            && root.committed_len <= actual_len
+            && root.catalog_offset >= DATA_START
+            && root.uncompressed_len > 0
+            && root.uncompressed_len <= MAX_CATALOG_BYTES as u64
+            && root.compressed_len > 0
+            && root.compressed_len
+                <= lz4_flex::block::get_maximum_output_size(root.uncompressed_len as usize) as u64
+            && root
+                .catalog_offset
+                .checked_add(root.compressed_len)?
+                .checked_add(ROOT_BYTES as u64)?
+                == root.committed_len)
+            .then_some(root)
+    }
+
+    fn encode(self, footer: bool) -> [u8; ROOT_BYTES] {
+        let mut bytes = [0; ROOT_BYTES];
+        let field = if footer { 0 } else { 16 };
+        for (i, value) in [
+            self.generation,
+            self.committed_len,
+            self.catalog_offset,
+            self.compressed_len,
+            self.uncompressed_len,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bytes[field + i * 8..field + (i + 1) * 8].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[field + 40..field + 44].copy_from_slice(&self.catalog_crc32.to_le_bytes());
+        if footer {
+            bytes[44..46].copy_from_slice(&VERSION.to_le_bytes());
+            let crc = crc32fast::hash(&bytes[..52]);
+            bytes[52..56].copy_from_slice(&crc.to_le_bytes());
+            bytes[56..64].copy_from_slice(MAGIC);
+        } else {
+            bytes[..8].copy_from_slice(MAGIC);
+            bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
+            let crc = crc32fast::hash(&bytes[..60]);
+            bytes[60..64].copy_from_slice(&crc.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn slot(self) -> u64 {
+        (self.generation - 1) % 2 * ROOT_BYTES as u64
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CatalogSnapshot {
+    magic: String,
+    version: u16,
+    tables: BTreeMap<String, BriskTableEntry>,
+}
+
+impl Default for CatalogSnapshot {
+    fn default() -> Self {
+        Self {
+            magic: "BRSKDB01".into(),
+            version: VERSION,
+            tables: BTreeMap::new(),
+        }
+    }
+}
+
+impl CatalogSnapshot {
+    fn validate(&self, end: u64) -> Result<(), IoError> {
+        if self.magic.as_bytes() != MAGIC || self.version != VERSION {
+            exn::bail!(IoError::data_corruption(
+                "Invalid Brisk catalog magic or version"
+            ));
+        }
+        for (name, table) in &self.tables {
+            table.validate(name, end)?;
+        }
+        Ok(())
+    }
+
+    fn table_mut(
+        &mut self,
+        name: &str,
+        schema: &Schema,
+        mode: SinkWriteMode,
+        options: Option<&BriskWriteOptions>,
+    ) -> Result<&mut BriskTableEntry, IoError> {
+        if name.is_empty() {
+            exn::bail!(IoError::invalid_sql("Brisk table name cannot be empty"));
+        }
+        use std::collections::btree_map::Entry;
+        match self.tables.entry(name.to_owned()) {
+            Entry::Vacant(entry) => Ok(entry.insert(BriskTableEntry::new(
+                name,
+                schema,
+                options.cloned().unwrap_or_default(),
+            ))),
+            Entry::Occupied(mut entry) => {
+                match mode {
+                    SinkWriteMode::ErrorIfExists => exn::bail!(IoError::cas_conflict(format!(
+                        "Brisk table '{name}' already exists"
+                    ))),
+                    SinkWriteMode::Overwrite => {
+                        let options = options.unwrap_or(&entry.get().options).clone();
+                        *entry.get_mut() = BriskTableEntry::new(name, schema, options);
+                    }
+                    SinkWriteMode::Append => {
+                        if !entry.get().schema.clone().into_ir()?.same_layout(schema) {
+                            exn::bail!(IoError::type_mismatch(format!(
+                                "Schema of append does not match Brisk table '{name}'"
+                            )));
+                        }
+                    }
+                }
+                Ok(entry.into_mut())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BriskColumnWriteOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
+}
+
+/// Write settings stored with each table in a Brisk container.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BriskWriteOptions {
+    pub profile: EncoderProfile,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_options: BTreeMap<String, BriskColumnWriteOptions>,
+    pub compression: Option<String>,
+    pub target_stripe_bytes: Option<u64>,
+    pub target_column_chunk_bytes: Option<u64>,
+    pub stripe_rows: Option<usize>,
+}
+
+impl BriskWriteOptions {
+    pub fn from_sink_options(options: &SinkOptions) -> Self {
+        Self {
+            profile: match options.profile {
+                ParquetEncoderProfile::FastQuery => EncoderProfile::FastQuery,
+                ParquetEncoderProfile::Balanced => EncoderProfile::Balanced,
+                ParquetEncoderProfile::CompactArchive => EncoderProfile::CompactArchive,
+            },
+            column_options: options
+                .column_options
+                .iter()
+                .map(|(name, o)| {
+                    (
+                        name.clone(),
+                        BriskColumnWriteOptions {
+                            encoding: o.encoding.clone(),
+                            compression: o.compression.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            compression: options.compression.clone(),
+            target_stripe_bytes: options.target_row_group_bytes,
+            target_column_chunk_bytes: options.target_column_chunk_bytes,
+            stripe_rows: options.row_group_rows,
+        }
+    }
+
+    pub fn to_sink_options(&self) -> SinkOptions {
+        SinkOptions {
+            profile: match self.profile {
+                EncoderProfile::FastQuery => ParquetEncoderProfile::FastQuery,
+                EncoderProfile::Balanced => ParquetEncoderProfile::Balanced,
+                EncoderProfile::CompactArchive => ParquetEncoderProfile::CompactArchive,
+            },
+            column_options: self
+                .column_options
+                .iter()
+                .map(|(name, o)| {
+                    (
+                        name.clone(),
+                        brisk_ir::ColumnWriteOptions {
+                            encoding: o.encoding.clone(),
+                            compression: o.compression.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            compression: self.compression.clone(),
+            target_row_group_bytes: self.target_stripe_bytes,
+            target_column_chunk_bytes: self.target_column_chunk_bytes,
+            row_group_rows: self.stripe_rows,
+            ..SinkOptions::default()
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate_for_schema(&self, schema: &Schema) -> Result<(), IoError> {
+        self.prepare(schema).map(|_| ())
+    }
+
+    fn prepare(&self, schema: &Schema) -> Result<StripeOptions, IoError> {
+        fn dimension(value: u64, key: &str) -> Result<usize, IoError> {
+            usize::try_from(value)
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    IoError::invalid_sql(format!("Brisk {key} must be a positive addressable size"))
+                        .into()
+                })
+        }
+        let mut sizing = StripeSizing::default().with_exact_rows(self.stripe_rows)?;
+        if let Some(value) = self.target_stripe_bytes {
+            sizing.target_stripe_bytes = dimension(value, "target_stripe_bytes")?;
+        }
+        if let Some(value) = self.target_column_chunk_bytes {
+            sizing.target_column_chunk_bytes = dimension(value, "target_column_chunk_bytes")?;
+        }
+        let codec = CodecChoice::parse(self.profile, self.compression.as_deref())?;
+        let mut column_options = BTreeMap::new();
+        for (name, opts) in &self.column_options {
+            if opts.encoding.is_none() && opts.compression.is_none() {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Brisk column '{name}' requires an encoding or compression option"
+                )));
+            }
+            let field = schema
+                .fields
+                .iter()
+                .find(|field| &field.name == name)
+                .ok_or_else(|| IoError::invalid_sql(format!("Unknown Brisk column '{name}'")))?;
+            let encoding = EncodingChoice::parse(opts.encoding.as_deref())?;
+            if !encoding.compatible(&field.data_type) {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Brisk encoding {encoding:?} is incompatible with column '{name}' ({})",
+                    field.data_type
+                )));
+            }
+            let compression = match &opts.compression {
+                Some(value) => CodecChoice::parse(self.profile, Some(value))?,
+                None => codec,
+            };
+            column_options.insert(name.clone(), (encoding, compression));
+        }
+        Ok(StripeOptions {
+            profile: self.profile,
+            codec,
+            column_options,
+            sizing,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BriskTableEntry {
+    name: String,
+    schema: WireSchema,
+    next_stripe_id: u64,
+    stripes: Vec<StripeMeta>,
+    #[serde(default, skip_serializing_if = "BriskWriteOptions::is_default")]
+    options: BriskWriteOptions,
+}
+
+impl BriskTableEntry {
+    fn new(name: &str, schema: &Schema, options: BriskWriteOptions) -> Self {
+        Self {
+            name: name.to_owned(),
+            schema: WireSchema::from(schema),
+            next_stripe_id: 0,
+            stripes: Vec::new(),
+            options,
+        }
+    }
+
+    fn validate(&self, name: &str, end: u64) -> Result<(), IoError> {
+        if name.is_empty() || name != self.name {
+            exn::bail!(IoError::data_corruption("Invalid Brisk table name"));
+        }
+        let schema = self.schema.clone().into_ir()?;
+        self.options.validate_for_schema(&schema).map_err(|err| {
+            IoError::data_corruption(format!("Invalid Brisk table write options: {err}"))
+        })?;
+        let mut next_id = 0;
+        for stripe in &self.stripes {
+            if stripe.stripe_id < next_id || stripe.stripe_id >= self.next_stripe_id {
+                exn::bail!(IoError::data_corruption("Invalid Brisk stripe ID"));
+            }
+            next_id = stripe.stripe_id + 1;
+            stripe.validate(&schema, end)?;
+        }
+        Ok(())
+    }
+
+    fn push_stripe(&mut self, mut stripe: StripeMeta) -> Result<(), IoError> {
+        stripe.stripe_id = self.next_stripe_id;
+        self.next_stripe_id = self
+            .next_stripe_id
+            .checked_add(1)
+            .ok_or_else(|| IoError::overflow("Brisk stripe ID overflow"))?;
+        self.stripes.push(stripe);
+        Ok(())
+    }
+}
+
+fn io_error(e: io::Error) -> IoError {
+    if let Some(cause) = e.get_ref().and_then(|e| e.downcast_ref::<IoError>()) {
+        return cause.clone();
+    }
+    match e.kind() {
+        io::ErrorKind::NotFound => IoError::table_not_found(format!("Brisk file: {e}")),
+        io::ErrorKind::PermissionDenied => IoError::auth_required(format!("Brisk file: {e}")),
+        _ => IoError::transport(format!("Brisk file: {e}")),
+    }
+}
+
+fn decompress(compressed: &[u8], len: usize) -> Result<Vec<u8>, IoError> {
+    let mut dst = vec![0; len];
+    ColumnCodec::Lz4.decompress(compressed, &mut dst)?;
+    Ok(dst)
+}
+
+fn read_local_root(file: &PreadFile, len: u64) -> Result<CatalogRead, IoError> {
+    read_committed_catalog(len, None, |offset, len| {
+        let mut bytes = vec![0; len];
+        file.read_exact_at(offset, &mut bytes)?;
+        Ok(Bytes::from(bytes))
+    })
+}
+
+fn read_remote_root(store: &dyn ObjectStore, key: &str) -> Result<CatalogRead, IoError> {
+    let len = block_on_io(store.file_len(key))?;
+    let start = len.saturating_sub(REMOTE_TAIL_BYTES);
+    let tail = block_on_io(store.get_with_hint(
+        key,
+        start,
+        (len - start) as usize,
+        crate::CacheHint::HotMetadata,
+    ))?;
+    if tail.len() as u64 != len - start {
+        exn::bail!(IoError::data_corruption("Short Brisk object tail"));
+    }
+    read_committed_catalog(len, root_from_tail(&tail, len), |offset, size| {
+        if let Some(relative) = offset.checked_sub(start) {
+            if let Ok(relative) = usize::try_from(relative) {
+                if relative
+                    .checked_add(size)
+                    .is_some_and(|end| end <= tail.len())
+                {
+                    return Ok(tail.slice(relative..relative + size));
+                }
+            }
+        }
+        block_on_io(store.get_with_hint(key, offset, size, crate::CacheHint::HotMetadata))
+    })
+}
+
+fn root_from_tail(tail: &[u8], len: u64) -> Option<Root> {
+    let footer_start = tail.len().checked_sub(ROOT_BYTES)?;
+    let footer = tail[footer_start..].try_into().ok()?;
+    Root::decode(footer, true, len).filter(|root| root.committed_len == len)
+}
+
+fn read_committed_catalog(
+    len: u64,
+    latest: Option<Root>,
+    mut read: impl FnMut(u64, usize) -> Result<Bytes, IoError>,
+) -> Result<CatalogRead, IoError> {
+    fn read_checked(
+        root: Root,
+        len: u64,
+        read: &mut impl FnMut(u64, usize) -> Result<Bytes, IoError>,
+    ) -> Result<CatalogRead, IoError> {
+        let footer = read(root.committed_len - ROOT_BYTES as u64, ROOT_BYTES)?;
+        let decoded = footer
+            .as_ref()
+            .try_into()
+            .ok()
+            .and_then(|bytes| Root::decode(bytes, true, len));
+        if decoded != Some(root) {
+            exn::bail!(IoError::data_corruption("Invalid Brisk committed footer"));
+        }
+        read_catalog(root, len, |segment| {
+            read(segment.offset, segment.compressed_len as usize)
+        })
+    }
+
+    if let Some(root) = latest {
+        match read_checked(root, len, &mut read) {
+            Ok(catalog) => return Ok(catalog),
+            Err(error) if error.code == ErrorCode::DataCorruption => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    let mut candidates = Vec::new();
+    for offset in [0, ROOT_BYTES as u64] {
+        if offset + ROOT_BYTES as u64 > len {
+            continue;
+        }
+        let bytes = read(offset, ROOT_BYTES)?;
+        let root = bytes
+            .as_ref()
+            .try_into()
+            .ok()
+            .and_then(|raw| Root::decode(raw, false, len));
+        if let Some(root) = root.filter(|root| root.slot() == offset && Some(*root) != latest) {
+            candidates.push(root);
+        }
+    }
+    candidates.sort_by_key(|root| std::cmp::Reverse(root.generation));
+    for root in candidates {
+        match read_checked(root, len, &mut read) {
+            Ok(catalog) => return Ok(catalog),
+            Err(error) if error.code == ErrorCode::DataCorruption => {}
+            Err(error) => return Err(error),
+        }
+    }
+    exn::bail!(IoError::data_corruption(
+        "No valid committed Brisk superblock"
+    ))
+}
+
+fn write_footer(
+    out: &mut (impl Seek + Write),
+    generation: u64,
+    json: &[u8],
+) -> Result<Root, IoError> {
+    let catalog_offset = out.stream_position().map_err(io_error)?;
+    if json.len() > MAX_CATALOG_BYTES {
+        exn::bail!(IoError::overflow("Brisk catalog exceeds 64 MiB"));
+    }
+    let compressed = lz4_flex::block::compress(json);
+    let committed_len = catalog_offset
+        .checked_add(compressed.len() as u64 + ROOT_BYTES as u64)
+        .ok_or_else(|| IoError::overflow("Brisk file length overflow"))?;
+    let root = Root {
+        generation,
+        committed_len,
+        catalog_offset,
+        compressed_len: compressed.len() as u64,
+        uncompressed_len: json.len() as u64,
+        catalog_crc32: crc32fast::hash(&compressed),
+    };
+    out.write_all(&compressed).map_err(io_error)?;
+    out.write_all(&root.encode(true)).map_err(io_error)?;
+    Ok(root)
+}
+
+fn write_slot(out: &mut (impl Seek + Write), root: Root) -> Result<(), IoError> {
+    out.seek(SeekFrom::Start(root.slot())).map_err(io_error)?;
+    out.write_all(&root.encode(false)).map_err(io_error)?;
+    Ok(())
+}
+
+#[derive(Clone)]
+enum LocationReader {
+    Local(Arc<PreadFile>),
+    Remote(Arc<dyn ObjectStore>),
+}
+
+impl LocationReader {
+    fn open(
+        location: &str,
+        credentials: StorageCredentials,
+    ) -> Result<(Self, Option<u64>), IoError> {
+        if crate::is_stdin_location(location) || crate::contains_glob(location) {
+            exn::bail!(IoError::invalid_sql(
+                "Expected a single Brisk database file"
+            ));
+        }
+        credentials.location_policy().check_read_path(location)?;
+        if is_remote_uri(location) {
+            let store = crate::open_store_for_location(location, credentials)?;
+            Ok((Self::Remote(store), None))
+        } else {
+            let path = local_path_from_location(location)?;
+            Self::open_local(&path)
+        }
+    }
+
+    fn open_local(path: &Path) -> Result<(Self, Option<u64>), IoError> {
+        if !std::fs::metadata(path).map_err(io_error)?.is_file() {
+            exn::bail!(IoError::invalid_sql(
+                "Brisk database must be a regular file"
+            ));
+        }
+        let file = File::open(path).map_err(io_error)?;
+        let meta = file.metadata().map_err(io_error)?;
+        if !meta.is_file() {
+            exn::bail!(IoError::invalid_sql(
+                "Brisk database must be a regular file"
+            ));
+        }
+        Ok((
+            Self::Local(Arc::new(PreadFile::from_file(Arc::new(file))?)),
+            Some(meta.len()),
+        ))
+    }
+
+    fn root(&self, key: &str, len: Option<u64>) -> Result<CatalogRead, IoError> {
+        match self {
+            Self::Local(file) => read_local_root(
+                file,
+                len.ok_or_else(|| IoError::internal("Missing Brisk file size"))?,
+            ),
+            Self::Remote(store) => read_remote_root(store.as_ref(), key),
+        }
+    }
+
+    fn blocks(&self, key: &str, spans: &[BlockSpan]) -> Result<Vec<Bytes>, IoError> {
+        match self {
+            Self::Local(file) => spans
+                .iter()
+                .map(|block| {
+                    let mut bytes = vec![0; block.compressed_len as usize];
+                    file.read_exact_at(block.offset, &mut bytes)?;
+                    Ok(Bytes::from(bytes))
+                })
+                .collect(),
+            Self::Remote(store) => {
+                let ranges: Vec<_> = spans
+                    .iter()
+                    .map(|b| ByteRange::new(b.offset, b.compressed_len as usize))
+                    .collect();
+                let opts = CoalesceOptions {
+                    max_gap_bytes: 0,
+                    ..Default::default()
+                };
+                block_on_io(store.get_ranges_coalesced(key, &ranges, opts))
+            }
+        }
+    }
+}
+
+/// Whether a path or object URI names a Brisk database.
+pub fn is_brisk_location(location: &str) -> bool {
+    let clean = location.split(['?', '#']).next().unwrap_or(location);
+    clean
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("brisk"))
+}
+
+#[derive(Clone)]
+struct ParsedCatalog {
+    root: Root,
+    catalog: Arc<CatalogSnapshot>,
+    chain: CatalogChain,
+    file_len: u64,
+}
+
+impl From<CatalogRead> for ParsedCatalog {
+    fn from(read: CatalogRead) -> Self {
+        Self {
+            root: read.root,
+            catalog: Arc::new(read.catalog),
+            chain: read.chain,
+            file_len: read.file_len,
+        }
+    }
+}
+
+struct CachedCatalog {
+    path: String,
+    version: (u64, u64),
+    parsed: ParsedCatalog,
+}
+
+#[derive(Default)]
+struct CatalogCache(std::sync::Mutex<Option<CachedCatalog>>);
+
+impl CatalogCache {
+    fn inspect(
+        location: &str,
+        reader: &LocationReader,
+        len: Option<u64>,
+    ) -> Result<ParsedCatalog, IoError> {
+        let version = || match reader {
+            LocationReader::Local(file) => file
+                .metadata()
+                .ok()
+                .and_then(|meta| crate::caching::metadata_version(&meta).ok()),
+            LocationReader::Remote(_) => None,
+        };
+        let Some(key) = version().filter(|k| Some(k.0) == len) else {
+            return reader.root(location, len).map(Into::into);
+        };
+        let cache = brisk_ir::GlobalContext::current().extension_or_init(|_| Self::default());
+        if let Some(entry) = cache
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .filter(|entry| entry.path == location && entry.version == key)
+        {
+            return Ok(entry.parsed.clone());
+        }
+        let parsed = ParsedCatalog::from(reader.root(location, len)?);
+        if parsed.chain.uncompressed_bytes <= 1024 * 1024
+            && version() == Some(key)
+            && brisk_vector::ContainerMemory::current().is_none()
+        {
+            *cache.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(CachedCatalog {
+                path: location.into(),
+                version: key,
+                parsed: parsed.clone(),
+            });
+        }
+        Ok(parsed)
+    }
+}
+
+/// A snapshot of a native Brisk database. Local snapshots pin the open file across compaction.
+pub struct BriskDb {
+    location: String,
+    reader: LocationReader,
+    credentials: StorageCredentials,
+    root: Root,
+    catalog: Arc<CatalogSnapshot>,
+    chain: CatalogChain,
+    file_len: u64,
+}
+
+impl BriskDb {
+    /// Opens an existing database and reads its committed table catalog.
+    pub fn inspect_location(
+        location: &str,
+        credentials: StorageCredentials,
+    ) -> Result<Self, IoError> {
+        let (reader, len) = LocationReader::open(location, credentials.clone())?;
+        let location = if len.is_some() {
+            std::fs::canonicalize(local_path_from_location(location)?)
+                .map_err(io_error)?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            location.to_owned()
+        };
+        Self::inspect_reader(location, reader, len, credentials)
+    }
+
+    fn inspect_reader(
+        location: String,
+        reader: LocationReader,
+        len: Option<u64>,
+        credentials: StorageCredentials,
+    ) -> Result<Self, IoError> {
+        let ParsedCatalog {
+            root,
+            catalog,
+            chain,
+            file_len,
+        } = CatalogCache::inspect(&location, &reader, len)?;
+        Ok(Self {
+            location,
+            reader,
+            credentials,
+            root,
+            catalog,
+            chain,
+            file_len,
+        })
+    }
+
+    /// Opens a local database, creating and publishing an empty catalog if needed.
+    pub fn open_or_create_local(path: impl AsRef<Path>) -> Result<Self, IoError> {
+        let path = path.as_ref();
+        if !path.try_exists().map_err(io_error)? {
+            let _lock = lock_sink_target(path)?;
+            if !path.try_exists().map_err(io_error)? {
+                edit_local_locked(path, CatalogEdit::Create, |_, _| Ok(()))?;
+            }
+        }
+        Self::inspect_location(&path.to_string_lossy(), StorageCredentials::default())
+    }
+
+    /// Estimates how much of this snapshot the next rewrite could reclaim.
+    pub fn storage_stats(&self) -> BriskStorageStats {
+        let mut live_data_bytes = 0_u64;
+        let mut stripes = 0_usize;
+        for table in self.catalog.tables.values() {
+            stripes += table.stripes.len();
+            for stripe in &table.stripes {
+                for column in &stripe.columns {
+                    for block in &column.blocks {
+                        live_data_bytes =
+                            live_data_bytes.saturating_add(u64::from(block.compressed_len));
+                    }
+                }
+            }
+        }
+        let catalog_bytes =
+            self.chain.compressed_bytes + (self.chain.depth as u64 + 1) * ROOT_BYTES as u64;
+        let retained = DATA_START
+            .saturating_add(live_data_bytes)
+            .saturating_add(catalog_bytes);
+        BriskStorageStats {
+            generation: self.root.generation,
+            file_bytes: self.file_len,
+            committed_bytes: self.root.committed_len,
+            live_data_bytes,
+            catalog_bytes,
+            reclaimable_bytes: self.file_len.saturating_sub(retained),
+            catalog_delta_depth: self.chain.depth,
+            tables: self.catalog.tables.len(),
+            stripes,
+        }
+    }
+
+    /// Lists the live tables and their schemas, ordered by table name.
+    pub fn tables(&self) -> Result<Vec<(String, Schema)>, IoError> {
+        self.catalog
+            .tables
+            .values()
+            .map(|entry| Ok((entry.name.clone(), entry.schema.clone().into_ir()?)))
+            .collect()
+    }
+
+    /// Opens a named table or infers its name when the database contains one table.
+    pub fn open_table(
+        &self,
+        name: impl Into<String>,
+        table: Option<&str>,
+    ) -> Result<BriskTableSource, IoError> {
+        let entry = match table {
+            Some(table) => self.catalog.tables.get(table).ok_or_else(|| {
+                IoError::table_not_found(format!("Brisk table '{table}' does not exist"))
+            })?,
+            None if self.catalog.tables.len() == 1 => self.catalog.tables.values().next().unwrap(),
+            None => {
+                let names = self
+                    .catalog
+                    .tables
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                exn::bail!(IoError::invalid_sql(if names.is_empty() {
+                    "Brisk database has no tables".into()
+                } else {
+                    format!("Select a Brisk table explicitly. Available tables: {names}")
+                }));
+            }
+        };
+        Ok(BriskTableSource {
+            name: name.into(),
+            schema: entry.schema.clone().into_ir()?,
+            write_options: entry.options.clone(),
+            reader: self.reader.clone(),
+            credentials: self.credentials.clone(),
+            scan: BriskStageScan {
+                location: self.location.clone(),
+                data_end: self.root.catalog_offset,
+                stripes: entry.stripes.clone(),
+                pre_pruned: 0,
+            },
+        })
+    }
+
+    /// Creates an empty table in a local database.
+    pub fn create_table(
+        path: impl AsRef<Path>,
+        name: &str,
+        schema: &Schema,
+    ) -> Result<(), IoError> {
+        Self::write_batches(path, name, schema, &[], SinkWriteMode::ErrorIfExists)
+    }
+
+    /// Drops a local table by publishing a new catalog.
+    pub fn drop_table(path: impl AsRef<Path>, name: &str) -> Result<(), IoError> {
+        let path = path.as_ref();
+        let _lock = lock_sink_target(path)?;
+        edit_local_locked(path, CatalogEdit::Drop { table: name }, |_, catalog| {
+            remove_table(catalog, name)
+        })
+    }
+
+    /// Creates or replaces an empty table with persistent write settings.
+    pub fn create_table_at_with_options(
+        location: &str,
+        name: &str,
+        schema: &Schema,
+        replace: bool,
+        credentials: StorageCredentials,
+        options: BriskWriteOptions,
+    ) -> Result<(), IoError> {
+        options.validate_for_schema(schema)?;
+        credentials.location_policy().check_write_path(location)?;
+        let mut config = crate::sink::SinkConfig::new(location).with_credentials(credentials);
+        config.brisk_options = Some(options);
+        config.format = crate::sink::SinkFormat::Brisk;
+        config.table_name = Some(name.to_owned());
+        config.write_mode = if replace {
+            SinkWriteMode::Overwrite
+        } else {
+            SinkWriteMode::ErrorIfExists
+        };
+        crate::sink::commit_sink(&config, schema, Vec::new())?;
+        Ok(())
+    }
+
+    /// Drops a table while preserving all other tables in the same database.
+    pub fn drop_table_at(
+        location: &str,
+        name: &str,
+        credentials: StorageCredentials,
+    ) -> Result<(), IoError> {
+        credentials.location_policy().check_write_path(location)?;
+        if is_remote_uri(location) {
+            let store = OpenDalObjectStore::from_uri(location, credentials)?;
+            publish_remote_edit(
+                &store,
+                location,
+                CatalogEdit::Drop { table: name },
+                |_, catalog| remove_table(catalog, name),
+            )
+        } else {
+            Self::drop_table(local_path_from_location(location)?, name)
+        }
+    }
+
+    /// Appends batches to a local table, creating it if absent.
+    pub fn append_batches(
+        path: impl AsRef<Path>,
+        name: &str,
+        schema: &Schema,
+        batches: &[RowVector],
+    ) -> Result<(), IoError> {
+        Self::write_batches(path, name, schema, batches, SinkWriteMode::Append)
+    }
+
+    fn write_batches(
+        path: impl AsRef<Path>,
+        name: &str,
+        schema: &Schema,
+        batches: &[RowVector],
+        mode: SinkWriteMode,
+    ) -> Result<(), IoError> {
+        let path = path.as_ref();
+        let _lock = lock_sink_target(path)?;
+        edit_local_locked(
+            path,
+            CatalogEdit::Write { table: name, mode },
+            |file, catalog| {
+                let table = catalog.table_mut(name, schema, mode, None)?;
+                let mut writer = StripeWriter::new(schema, table.options.prepare(schema)?);
+                for batch in batches {
+                    writer.push(file, table, batch)?;
+                }
+                writer.flush(file, table)
+            },
+        )
+    }
+}
+
+fn remove_table(catalog: &mut CatalogSnapshot, name: &str) -> Result<(), IoError> {
+    if catalog.tables.remove(name).is_none() {
+        exn::bail!(IoError::table_not_found(format!(
+            "Brisk table '{name}' does not exist"
+        )));
+    }
+    Ok(())
+}
+
+fn edit_local_locked<T>(
+    path: &Path,
+    change: CatalogEdit<'_>,
+    edit: impl FnOnce(&mut crate::local_io::AdmittedFile, &mut CatalogSnapshot) -> Result<T, IoError>,
+) -> Result<T, IoError> {
+    let opened = OpenOptions::new().read(true).write(true).open(path);
+    let (file, mut catalog, base, generation, end, staging) = match opened {
+        Ok(file) => {
+            let len = file.metadata().map_err(io_error)?.len();
+            let reader = PreadFile::from_file(Arc::new(file.try_clone().map_err(io_error)?))?;
+            let CatalogRead {
+                root,
+                catalog,
+                chain,
+                ..
+            } = read_local_root(&reader, len)?;
+            let generation = root
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| IoError::overflow("Brisk generation overflow"))?;
+            if len != root.committed_len {
+                let device = crate::local_io::Device::for_file(&file.metadata().map_err(io_error)?);
+                let _truncate = device.acquire(0).map_err(|e| (*e).clone())?;
+                file.set_len(root.committed_len).map_err(io_error)?;
+                file.sync_data().map_err(io_error)?;
+            }
+            (
+                file,
+                catalog,
+                Some((root, chain)),
+                generation,
+                root.committed_len,
+                None,
+            )
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let (file, staging) = TemporaryDb::create(path)?;
+            (
+                file,
+                CatalogSnapshot::default(),
+                None,
+                1,
+                DATA_START,
+                Some(staging),
+            )
+        }
+        Err(e) => return Err(io_error(e).into()),
+    };
+    let mut file = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
+    file.seek(SeekFrom::Start(end)).map_err(io_error)?;
+    let base_stripes = change.base_stripes(&catalog);
+    let result = edit(&mut file, &mut catalog)?;
+    let payload = encode_catalog(&catalog, base, change, base_stripes)?;
+    publish_local(&mut file, generation, &payload)?;
+    if let Some(staging) = staging {
+        drop(file);
+        staging.publish(path)?;
+    }
+    crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
+    Ok(result)
+}
+
+fn publish_local(
+    file: &mut crate::local_io::AdmittedFile,
+    generation: u64,
+    payload: &[u8],
+) -> Result<Root, IoError> {
+    let root = write_footer(file, generation, payload)?;
+    file.with_device(0, |raw| {
+        raw.sync_data().map_err(io_error)?;
+        write_slot(raw, root).map_err(|e| (*e).clone())?;
+        raw.sync_data().map_err(io_error)
+    })?;
+    Ok(root)
+}
+
+struct TemporaryDb(PathBuf);
+
+impl TemporaryDb {
+    fn create(path: &Path) -> Result<(File, Self), IoError> {
+        let staging = path.with_file_name(format!(".brisk-tmp-{}.brisk", new_run_id()));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+            .map_err(io_error)?;
+        Ok((file, Self(staging)))
+    }
+
+    fn publish(self, path: &Path) -> Result<(), IoError> {
+        let device = crate::local_io::Device::for_parent(path).map_err(io_error)?;
+        let _publish = device.acquire(0).map_err(|e| (*e).clone())?;
+        std::fs::rename(&self.0, path).map_err(io_error)?;
+        #[cfg(unix)]
+        {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            File::open(parent)
+                .and_then(|dir| dir.sync_all())
+                .map_err(io_error)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TemporaryDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Physical storage and live catalog statistics for a committed snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BriskStorageStats {
+    pub generation: u64,
+    pub file_bytes: u64,
+    pub committed_bytes: u64,
+    pub live_data_bytes: u64,
+    pub catalog_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub catalog_delta_depth: usize,
+    pub tables: usize,
+    pub stripes: usize,
+}
+
+/// Thresholds for opting in to a local compaction rewrite.
+#[derive(Debug, Clone, Copy)]
+pub struct BriskAutoCompactPolicy {
+    pub min_file_bytes: u64,
+    pub min_reclaimable_bytes: u64,
+    pub min_reclaimable_fraction: f64,
+}
+
+impl Default for BriskAutoCompactPolicy {
+    fn default() -> Self {
+        Self {
+            min_file_bytes: 64 << 20,
+            min_reclaimable_bytes: 16 << 20,
+            min_reclaimable_fraction: 0.25,
+        }
+    }
+}
+
+/// Result of rewriting the live tables into a new local Brisk database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BriskCompactionReport {
+    pub tables: usize,
+    pub stripes_before: usize,
+    pub stripes_after: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub bytes_reclaimed: u64,
+    pub dry_run: bool,
+}
+
+/// Rewrites a local database into a sibling file and publishes it with a single rename.
+pub fn compact_brisk_db(
+    path: impl AsRef<Path>,
+    dry_run: bool,
+) -> Result<BriskCompactionReport, IoError> {
+    let path = path.as_ref();
+    let _lock = lock_sink_target(path)?;
+    let db = BriskDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())?;
+    compact_brisk_db_locked(path, &db, dry_run)
+}
+
+/// Compacts a local file when its obsolete bytes meet all configured thresholds.
+pub fn compact_brisk_db_if_needed(
+    path: impl AsRef<Path>,
+    policy: &BriskAutoCompactPolicy,
+) -> Result<Option<BriskCompactionReport>, IoError> {
+    if !(0.0..=1.0).contains(&policy.min_reclaimable_fraction) {
+        exn::bail!(IoError::invalid_sql(
+            "Brisk compaction fraction must be between zero and one"
+        ));
+    }
+    let path = path.as_ref();
+    let _lock = lock_sink_target(path)?;
+    let db = BriskDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())?;
+    let stats = db.storage_stats();
+    if stats.file_bytes < policy.min_file_bytes
+        || stats.reclaimable_bytes == 0
+        || stats.reclaimable_bytes < policy.min_reclaimable_bytes
+        || (stats.reclaimable_bytes as f64)
+            < (stats.file_bytes as f64) * policy.min_reclaimable_fraction
+    {
+        return Ok(None);
+    }
+    compact_brisk_db_locked(path, &db, false).map(Some)
+}
+
+fn compact_brisk_db_locked(
+    path: &Path,
+    db: &BriskDb,
+    dry_run: bool,
+) -> Result<BriskCompactionReport, IoError> {
+    let bytes_before = db.file_len;
+    let (file, staging) = TemporaryDb::create(path)?;
+    file.set_permissions(std::fs::metadata(path).map_err(io_error)?.permissions())
+        .map_err(io_error)?;
+    let mut file = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
+    file.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
+    let mut catalog = CatalogSnapshot::default();
+    let mut stripes_before = 0;
+    let mut stripes_after = 0;
+    for (name, schema) in db.tables()? {
+        let src = db.open_table(&name, Some(&name))?;
+        let table = catalog.table_mut(
+            &name,
+            &schema,
+            SinkWriteMode::ErrorIfExists,
+            Some(src.write_options()),
+        )?;
+        let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS)?;
+        stripes_before += morsels.len();
+        let mut writer = StripeWriter::new(&schema, table.options.prepare(&schema)?);
+        for morsel in &morsels {
+            let batch = src.read_stripe(morsel, usize::MAX)?;
+            writer.push(&mut file, table, &batch)?;
+        }
+        writer.flush(&mut file, table)?;
+        stripes_after += table.stripes.len();
+    }
+    let generation = db
+        .root
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| IoError::overflow("Brisk generation overflow"))?;
+    let payload = encode_catalog(&catalog, None, CatalogEdit::Create, None)?;
+    let root = publish_local(&mut file, generation, &payload)?;
+    file.with_device(0, |raw| raw.sync_all().map_err(io_error))?;
+    drop(file);
+    let bytes_after = root.committed_len;
+    if !dry_run {
+        staging.publish(path)?;
+        crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
+    }
+    Ok(BriskCompactionReport {
+        tables: catalog.tables.len(),
+        stripes_before,
+        stripes_after,
+        bytes_before,
+        bytes_after,
+        bytes_reclaimed: bytes_before.saturating_sub(bytes_after),
+        dry_run,
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct BriskStageScan {
+    location: String,
+    data_end: u64,
+    stripes: Vec<StripeMeta>,
+    pre_pruned: usize,
+}
+
+/// Native table scan over a committed local or remote catalog snapshot.
+pub struct BriskTableSource {
+    name: String,
+    schema: Schema,
+    scan: BriskStageScan,
+    write_options: BriskWriteOptions,
+    reader: LocationReader,
+    credentials: StorageCredentials,
+}
+
+#[derive(Debug)]
+struct BriskMorsel {
+    location: String,
+    stripe_id: u64,
+    num_rows: usize,
+    schema: Arc<Schema>,
+    columns: Vec<ColumnChunkMeta>,
+    predicates: Vec<(usize, Vec<EarlyPredicate>)>,
+    projection: Vec<usize>,
+    output_schema: Arc<Schema>,
+}
+
+impl CustomMorsel for BriskMorsel {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn estimated_rows(&self) -> usize {
+        self.num_rows
+    }
+    fn estimated_storage_bytes(&self) -> Option<u64> {
+        Some(
+            self.columns
+                .iter()
+                .flat_map(|c| &c.blocks)
+                .map(|block| u64::from(block.compressed_len))
+                .sum(),
+        )
+    }
+
+    fn locality_key(&self) -> Option<&str> {
+        Some(&self.location)
+    }
+    fn locality_sub_id(&self) -> u64 {
+        self.stripe_id
+    }
+}
+
+impl BriskTableSource {
+    /// The settings persisted for future appends and compaction.
+    pub fn write_options(&self) -> &BriskWriteOptions {
+        &self.write_options
+    }
+
+    pub(crate) fn from_stage(
+        name: &str,
+        schema: &Schema,
+        scan: BriskStageScan,
+        credentials: StorageCredentials,
+    ) -> Result<Self, IoError> {
+        let (reader, len) = LocationReader::open(&scan.location, credentials.clone())?;
+        if len.is_some_and(|len| scan.data_end > len) {
+            exn::bail!(IoError::data_corruption(
+                "Brisk stage exceeds database length"
+            ));
+        }
+        for stripe in &scan.stripes {
+            stripe.validate(schema, scan.data_end)?;
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            schema: schema.clone(),
+            write_options: BriskWriteOptions::default(),
+            scan,
+            reader,
+            credentials,
+        })
+    }
+
+    fn prune(&self, stripe: &StripeMeta, filters: &[Expr]) -> Result<bool, IoError> {
+        if filters.is_empty() {
+            return Ok(false);
+        }
+        let stats = stripe
+            .columns
+            .iter()
+            .map(|col| col.stats().map(Some))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(can_prune_with_filters(filters, &self.schema, &stats))
+    }
+
+    fn read_stripe(
+        &self,
+        morsel: &IoMorsel,
+        max_window_bytes: usize,
+    ) -> Result<RowVector, IoError> {
+        let morsel = morsel
+            .downcast_custom::<BriskMorsel>()
+            .ok_or_else(|| IoError::data_corruption("Expected a Brisk morsel"))?;
+        if morsel.location != self.scan.location {
+            exn::bail!(IoError::data_corruption(
+                "Brisk morsel belongs to another database"
+            ));
+        }
+        let mut selection = None;
+        let count = morsel.columns.len();
+        let mut decoded = vec![None; count];
+        let mut charged = 0;
+        for (index, predicates) in &morsel.predicates {
+            let mut part =
+                self.decode_columns(morsel, &[*index], max_window_bytes, &mut charged)?;
+            let vector = part.pop().expect("one requested column");
+            let active = crate::parquet_decoder::eval_early_predicates(
+                predicates,
+                &vector,
+                selection.as_ref(),
+            )?;
+            if active.active_count() == 0 {
+                return Ok(RowVector::empty(morsel.output_schema.clone()));
+            }
+            selection = Some(active);
+            decoded[*index] = Some(vector);
+        }
+        let rest: Vec<_> = (0..count).filter(|&i| decoded[i].is_none()).collect();
+        let vectors = self.decode_columns(morsel, &rest, max_window_bytes, &mut charged)?;
+        for (idx, value) in rest.into_iter().zip(vectors) {
+            decoded[idx] = Some(value);
+        }
+        let cols = morsel
+            .projection
+            .iter()
+            .map(|&i| decoded[i].as_ref().expect("decoded column").clone())
+            .collect();
+        let mut batch =
+            RowVector::new_with_rows(morsel.output_schema.clone(), cols, morsel.num_rows)
+                .map_err(IoError::from_vector)?;
+        batch.selection = selection;
+        Ok(batch)
+    }
+
+    fn decode_columns(
+        &self,
+        morsel: &BriskMorsel,
+        indices: &[usize],
+        max_window_bytes: usize,
+        charged: &mut usize,
+    ) -> Result<Vec<Arc<brisk_vector::Vector>>, IoError> {
+        let total = indices
+            .iter()
+            .map(|&i| &morsel.columns[i])
+            .try_fold(0usize, |total, chunk| {
+                usize::try_from(chunk.effective_bytes())
+                    .ok()
+                    .and_then(|len| total.checked_add(len))
+            })
+            .ok_or_else(|| IoError::overflow("Brisk stripe exceeds addressable size"))?;
+        if total > max_window_bytes.saturating_sub(*charged) {
+            exn::bail!(IoError::new(
+                brisk_ir::ErrorCode::MemoryLimitExceeded,
+                "Brisk stripe exceeds scan memory window"
+            ));
+        }
+        let budget = ScanByteBudget::current();
+        budget.charge(total)?;
+        *charged += total;
+        let pread = match &self.reader {
+            LocationReader::Local(file) => Some(file.as_ref()),
+            LocationReader::Remote(_) => None,
+        };
+        let direct = |chunk: &ColumnChunkMeta| {
+            pread.filter(|_| {
+                chunk.codec == ColumnCodec::Uncompressed && chunk.encoding == ColumnEncoding::Frame
+            })
+        };
+        let spans: Vec<_> = indices
+            .iter()
+            .map(|&i| &morsel.columns[i])
+            .filter(|chunk| direct(chunk).is_none())
+            .flat_map(|chunk| chunk.blocks.iter().cloned())
+            .collect();
+        let mut compressed = self.reader.blocks(&self.scan.location, &spans)?.into_iter();
+        let mut cols = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let field = morsel.schema.field(idx);
+            let chunk = &morsel.columns[idx];
+            let slab = chunk.read_payload(direct(chunk), &mut compressed)?;
+            let vector = if chunk.encoding == ColumnEncoding::Frame {
+                // Validate external frame structure and values after verifying block checksums.
+                let mut one =
+                    BriskFrame::mount_slab(slab.freeze()).map_err(IoError::from_vector)?;
+                if one.num_rows != morsel.num_rows
+                    || one.selection.is_some()
+                    || one.schema.len() != 1
+                    || one.schema.field(0).name != field.name
+                    || one.schema.field(0).data_type != field.data_type
+                    || one.schema.field(0).nullable != field.nullable
+                {
+                    exn::bail!(IoError::data_corruption(
+                        "Brisk column frame does not match its catalog"
+                    ));
+                }
+                // Old catalogs omit logical_bytes. Validate the actual Frame value footprint
+                // before passing constant and dictionary-backed vectors to their consumers.
+                let extra = one
+                    .decoded_bytes()
+                    .saturating_sub(chunk.effective_bytes() as usize);
+                *charged = charged
+                    .checked_add(extra)
+                    .filter(|&bytes| bytes <= max_window_bytes)
+                    .ok_or_else(|| {
+                        IoError::invalid_sql("Brisk stripe exceeds scan memory window")
+                    })?;
+                budget.charge(extra)?;
+                one.columns.remove(0)
+            } else {
+                Arc::new(chunk.encoding.decode_physical(
+                    slab.as_slice(),
+                    &field.data_type,
+                    morsel.num_rows,
+                    chunk.logical_bytes as usize,
+                )?)
+            };
+            if !field.nullable
+                && vector.may_have_nulls()
+                && (0..morsel.num_rows).any(|row| vector.is_null(row))
+            {
+                exn::bail!(IoError::data_corruption(
+                    "Invalid null in a nonnullable Brisk column"
+                ));
+            }
+            cols.push(vector);
+        }
+        Ok(cols)
+    }
+}
+
+impl TableSource for BriskTableSource {
+    fn prefers_cache_affinity(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    fn estimated_decoded_column_bytes(&self, index: usize) -> Option<u64> {
+        self.schema.fields.get(index)?;
+        self.scan.stripes.iter().try_fold(0u64, |bytes, stripe| {
+            let logical = stripe.columns.get(index)?.logical_bytes;
+            // Older footers omitted the logical size.
+            (logical > 0).then(|| bytes.saturating_add(logical))
+        })
+    }
+
+    fn column_stats(&self, name: &str) -> Option<brisk_ir::ColumnStatistics> {
+        let index = self.schema.index_of(name)?;
+        crate::stats::planning_stats(
+            self.scan
+                .stripes
+                .iter()
+                .map(|stripe| Some((stripe.num_rows, stripe.columns.get(index)?.stats().ok()?))),
+        )
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        Some(
+            self.scan
+                .stripes
+                .iter()
+                .flat_map(|s| &s.columns)
+                .flat_map(|c| &c.blocks)
+                .fold(0u64, |total, block| {
+                    total.saturating_add(u64::from(block.compressed_len))
+                }),
+        )
+    }
+
+    fn estimated_row_count(&self) -> Option<u64> {
+        Some(
+            self.scan
+                .stripes
+                .iter()
+                .fold(0u64, |total, stripe| total.saturating_add(stripe.num_rows)),
+        )
+    }
+
+    fn supports_distributed_scan(&self) -> bool {
+        true
+    }
+
+    fn storage_credentials_wire(&self) -> Vec<WireGrantEntry> {
+        self.credentials.to_wire_entries()
+    }
+
+    fn encode_stage_source(&self, filters: &[Expr]) -> Result<Option<Vec<u8>>, IoError> {
+        let mut scan = self.scan.clone();
+        scan.stripes.clear();
+        for stripe in &self.scan.stripes {
+            if self.prune(stripe, filters)? {
+                scan.pre_pruned += 1;
+            } else {
+                scan.stripes.push(stripe.clone());
+            }
+        }
+        let payload = IoStageScanPayload::Brisk(scan);
+        Ok(Some(encode_io_stage_scan(
+            &payload,
+            &[],
+            self.credentials.location_policy().http,
+        )?))
+    }
+
+    fn plan_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        _morsel_size: usize,
+    ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.plan_morsels_with_runtime_filters(projection, filters, &[], _morsel_size)
+    }
+
+    fn supports_exact_filter(&self, expr: &Expr) -> bool {
+        crate::parquet_reader::parquet_supports_exact_filter(&self.schema, expr)
+    }
+    fn supports_exact_runtime_filter(&self, filter: &RuntimeFilter) -> bool {
+        crate::parquet_reader::parquet_supports_exact_runtime_filter(&self.schema, filter)
+    }
+    fn supports_unprojected_filters(&self) -> bool {
+        true
+    }
+
+    fn plan_morsels_with_runtime_filters(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        _morsel_size: usize,
+    ) -> Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        let mut combined = filters.to_vec();
+        combined.extend(
+            runtime_filters
+                .iter()
+                .map(|rf| rf.to_zone_map_expr_for_schema(&self.schema)),
+        );
+        let eligible: Vec<_> = filters
+            .iter()
+            .filter(|expr| self.supports_exact_filter(expr))
+            .cloned()
+            .collect();
+        let mut predicates = crate::parquet_reader::collect_table_early_predicates(
+            &self.schema,
+            runtime_filters,
+            &eligible,
+        );
+        let projection = projection
+            .map(<[usize]>::to_vec)
+            .unwrap_or_else(|| (0..self.schema.len()).collect());
+        let fields = projection
+            .iter()
+            .map(|&i| {
+                self.schema
+                    .fields
+                    .get(i)
+                    .cloned()
+                    .ok_or_else(|| IoError::invalid_sql("Invalid Brisk scan projection"))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let output_schema = Arc::new(Schema::new(fields));
+        let mut needed = projection.clone();
+        needed.extend(predicates.iter().map(|(idx, _)| *idx));
+        needed.sort_unstable();
+        needed.dedup();
+        let local = |i: &usize| needed.binary_search(i).expect("planned column");
+        let projection = projection.iter().map(local).collect::<Vec<_>>();
+        for (i, _) in &mut predicates {
+            *i = local(i);
+        }
+        let schema = Arc::new(Schema::new(
+            needed
+                .iter()
+                .map(|&i| self.schema.field(i).clone())
+                .collect(),
+        ));
+        let mut morsels = Vec::new();
+        let mut stats = ScanPlanStats {
+            total_files: self.scan.stripes.len().saturating_add(self.scan.pre_pruned),
+            pruned_files: self.scan.pre_pruned,
+            ..Default::default()
+        };
+        for stripe in &self.scan.stripes {
+            if self.prune(stripe, &combined)? {
+                stats.pruned_files += 1;
+                continue;
+            }
+            let columns: Vec<_> = needed.iter().map(|&i| stripe.columns[i].clone()).collect();
+            for block in columns.iter().flat_map(|c| &c.blocks) {
+                stats.bytes_scanned = stats
+                    .bytes_scanned
+                    .saturating_add(u64::from(block.compressed_len));
+            }
+            morsels.push(IoMorsel::custom(BriskMorsel {
+                location: self.scan.location.clone(),
+                stripe_id: stripe.stripe_id,
+                num_rows: stripe.num_rows as usize,
+                schema: schema.clone(),
+                columns,
+                predicates: predicates.clone(),
+                projection: projection.clone(),
+                output_schema: output_schema.clone(),
+            }));
+        }
+        stats.total_row_groups = stats.total_files;
+        stats.pruned_row_groups = stats.pruned_files;
+        Ok((morsels, stats))
+    }
+
+    fn read_morsel(&self, morsel: &IoMorsel, batch_size: usize) -> Result<Vec<RowVector>, IoError> {
+        crate::table_source::collect_morsel(self, morsel, batch_size)
+    }
+
+    fn read_morsel_streaming(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> Result<bool, IoError>,
+    ) -> Result<(), IoError> {
+        let batch = self.read_stripe(morsel, max_window_bytes)?;
+        if batch.num_rows > 0 {
+            crate::table_source::emit_window(batch, batch_size.max(1), on_batch)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct BriskFragment<W> {
+    out: W,
+    table: BriskTableEntry,
+    stripes: StripeWriter,
+    rows: u64,
+}
+
+impl<W: Seek + Write> BriskFragment<W> {
+    pub(crate) fn new(
+        mut out: W,
+        schema: &Schema,
+        options: &BriskWriteOptions,
+    ) -> Result<Self, IoError> {
+        let stripe_options = options.prepare(schema)?;
+        out.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
+        Ok(Self {
+            out,
+            table: BriskTableEntry::new(FRAGMENT_TABLE, schema, options.clone()),
+            stripes: StripeWriter::new(schema, stripe_options),
+            rows: 0,
+        })
+    }
+
+    pub(crate) fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
+        self.stripes.push(&mut self.out, &mut self.table, batch)?;
+        self.rows += batch.active_rows() as u64;
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Result<(W, u64, u64), IoError> {
+        self.stripes.flush(&mut self.out, &mut self.table)?;
+        let mut catalog = CatalogSnapshot::default();
+        catalog.tables.insert(FRAGMENT_TABLE.into(), self.table);
+        let payload = encode_catalog(&catalog, None, CatalogEdit::Create, None)?;
+        let root = write_footer(&mut self.out, 1, &payload)?;
+        write_slot(&mut self.out, root)?;
+        self.out.flush().map_err(io_error)?;
+        Ok((self.out, self.rows, root.committed_len))
+    }
+}
+
+fn append_fragment(
+    out: &mut (impl Seek + Write),
+    table: &mut BriskTableEntry,
+    schema: &Schema,
+    reader: &LocationReader,
+    key: &str,
+    len: Option<u64>,
+) -> Result<(), IoError> {
+    let CatalogRead { mut catalog, .. } = reader.root(key, len)?;
+    let fragment = catalog
+        .tables
+        .remove(FRAGMENT_TABLE)
+        .filter(|_| catalog.tables.is_empty())
+        .ok_or_else(|| IoError::data_corruption("Expected one table in Brisk fragment"))?;
+    if !fragment.schema.into_ir()?.same_layout(schema) {
+        exn::bail!(IoError::type_mismatch(
+            "Brisk fragment schema does not match target"
+        ));
+    }
+    for mut stripe in fragment.stripes {
+        for col in &mut stripe.columns {
+            let chunks = reader.blocks(key, &col.blocks)?;
+            for (block, bytes) in col.blocks.iter_mut().zip(chunks) {
+                block.verify(&bytes)?;
+                block.offset = out.stream_position().map_err(io_error)?;
+                out.write_all(&bytes).map_err(io_error)?;
+            }
+        }
+        table.push_stripe(stripe)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn commit_brisk_local(
+    path: &Path,
+    name: &str,
+    schema: &Schema,
+    mode: SinkWriteMode,
+    options: &BriskWriteOptions,
+    fragments: &[crate::sink::StagedDataFile],
+) -> Result<(), IoError> {
+    // The sink dispatcher already holds the target lock.
+    edit_local_locked(
+        path,
+        CatalogEdit::Write { table: name, mode },
+        |out, catalog| {
+            let table = catalog.table_mut(name, schema, mode, Some(options))?;
+            for fragment in fragments {
+                let (reader, len) = LocationReader::open_local(&fragment.staged_path)?;
+                append_fragment(out, table, schema, &reader, "", len)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+fn edit_remote(
+    existing: Option<Bytes>,
+    change: CatalogEdit<'_>,
+    edit: impl FnOnce(&mut Cursor<Vec<u8>>, &mut CatalogSnapshot) -> Result<(), IoError>,
+) -> Result<Vec<u8>, IoError> {
+    let (mut out, mut catalog, base, generation) = if let Some(data) = existing {
+        let len = data.len() as u64;
+        let CatalogRead {
+            root,
+            catalog,
+            chain,
+            ..
+        } = read_committed_catalog(len, root_from_tail(&data, len), |offset, size| {
+            let start = usize::try_from(offset)
+                .map_err(|_| IoError::data_corruption("Brisk catalog offset is too large"))?;
+            let end = start
+                .checked_add(size)
+                .filter(|&end| end <= data.len())
+                .ok_or_else(|| IoError::data_corruption("Brisk catalog range is outside object"))?;
+            Ok(data.slice(start..end))
+        })?;
+        let mut out = Cursor::new(data[..root.committed_len as usize].to_vec());
+        out.set_position(root.committed_len);
+        let generation = root
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| IoError::overflow("Brisk generation overflow"))?;
+        (out, catalog, Some((root, chain)), generation)
+    } else {
+        let mut out = Cursor::new(Vec::new());
+        out.set_position(DATA_START);
+        (out, CatalogSnapshot::default(), None, 1)
+    };
+    let base_stripes = change.base_stripes(&catalog);
+    edit(&mut out, &mut catalog)?;
+    let payload = encode_catalog(&catalog, base, change, base_stripes)?;
+    let root = write_footer(&mut out, generation, &payload)?;
+    write_slot(&mut out, root)?;
+    Ok(out.into_inner())
+}
+
+fn publish_remote_edit(
+    store: &OpenDalObjectStore,
+    key: &str,
+    change: CatalogEdit<'_>,
+    edit: impl FnOnce(&mut Cursor<Vec<u8>>, &mut CatalogSnapshot) -> Result<(), IoError>,
+) -> Result<(), IoError> {
+    let etag = block_on_io(store.write_etag(key))?;
+    let old = etag
+        .as_ref()
+        .map(|tag| block_on_io(store.read_if_match(key, tag)))
+        .transpose()?;
+    let data = edit_remote(old, change, edit)?;
+    match etag {
+        Some(tag) => block_on_io(store.write_if_match(key, &tag, data)),
+        None => block_on_io(store.write_if_not_exists(key, data)),
+    }
+}
+
+pub(crate) fn commit_brisk_remote(
+    key: &str,
+    name: &str,
+    schema: &Schema,
+    mode: SinkWriteMode,
+    options: &BriskWriteOptions,
+    credentials: StorageCredentials,
+    fragments: &[crate::sink::StagedDataFile],
+) -> Result<(), IoError> {
+    let store = Arc::new(OpenDalObjectStore::from_uri(key, credentials)?);
+    let reader = LocationReader::Remote(store.clone());
+    let result = publish_remote_edit(
+        &store,
+        key,
+        CatalogEdit::Write { table: name, mode },
+        |out, catalog| {
+            let table = catalog.table_mut(name, schema, mode, Some(options))?;
+            for fragment in fragments {
+                let uri = fragment.remote_uri.as_deref().ok_or_else(|| {
+                    IoError::data_corruption("Missing remote Brisk fragment location")
+                })?;
+                append_fragment(out, table, schema, &reader, uri, None)?;
+            }
+            Ok(())
+        },
+    );
+    for uri in fragments
+        .iter()
+        .filter_map(|part| part.remote_uri.as_deref())
+    {
+        let _ = crate::object_store::block_on_cleanup_io(store.delete_object(uri));
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests;

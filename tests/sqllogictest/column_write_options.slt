@@ -1,0 +1,82 @@
+# The runner supplies a private storage root for every execution mode.
+statement ok
+CREATE ICEBERG TABLE settings(id BIGINT NOT NULL ENCODING 'delta' COMPRESSION 'snappy', label VARCHAR ENCODING 'dictionary') LOCATION '{root}/settings'
+
+statement ok
+INSERT INTO settings VALUES (1, 'one'), (2, NULL)
+
+statement ok
+INSERT INTO settings VALUES (3, 'three')
+
+statement ok
+OPTIMIZE TABLE settings (FORCE true, PROFILE compact_archive)
+
+query IT nosort
+SELECT id, label FROM settings ORDER BY id
+----
+1 one
+2 NULL
+3 three
+
+statement ok
+CREATE TABLE typed (renamed INT ENCODING 'delta', empty_value VARCHAR) LOCATION '{root}/typed' AS SELECT 7 AS old_name, NULL
+
+query IT nosort
+SELECT renamed, empty_value FROM typed
+----
+7 NULL
+
+statement ok
+COPY (SELECT id, label FROM settings) TO '{root}/copied.parquet' ('encoding.id' = 'delta_binary_packed', compression.label = 'gzip')
+
+query I nosort
+SELECT SUM(id) FROM read_parquet('{root}/copied.parquet')
+----
+6
+
+statement error InvalidSql Table-level 'encoding' is not supported
+COPY (SELECT 1 AS x) TO '{root}/bad.parquet' (encoding = 'plain')
+
+statement error InvalidSql
+CREATE ICEBERG TABLE wrong (x VARCHAR ENCODING 'delta') LOCATION '{root}/bad'
+
+statement error InvalidSql
+CREATE TABLE dup (x INT ENCODING 'delta') LOCATION '{root}/bad' WITH ('ENCODING.X' = 'plain') AS SELECT 1
+
+statement error InvalidSql
+COPY (SELECT 1 AS x) TO '{root}/bad.parquet' ('compression.z' = 'auto')
+
+statement error InvalidSql
+COPY (SELECT 1 AS x) TO '{root}/bad.csv' ('encoding.x' = 'plain')
+
+statement error InvalidSql
+COPY (SELECT 1 AS x) TO '{root}/bad.jsonl' ('compression.x' = 'auto')
+
+statement error InvalidSql TEMP tables do not support ENCODING/COMPRESSION
+CREATE TEMP TABLE bad (x INT COMPRESSION 'snappy') AS SELECT 1
+
+statement error
+CREATE TABLE bad (x INT NOT NULL) LOCATION '{root}/bad.csv' USING CSV AS SELECT NULL
+
+statement error
+CREATE TABLE bad (x INT NOT NULL) LOCATION '{root}/bad.jsonl' USING JSONL AS SELECT NULL
+
+statement ok
+COPY (SELECT CASE WHEN id % 4 = 0 THEN NULL WHEN id % 2 = 0 THEN 'long_group_key_B' ELSE 'long_group_key_A' END AS a, CASE WHEN id % 8 < 4 THEN 'x' ELSE 'y' END AS b FROM range(8192) t(id)) TO '{root}/dictionary_groups.parquet' ('encoding.a' = 'dictionary', 'encoding.b' = 'dictionary')
+
+query TTI nosort
+SELECT a, b, COUNT(*) FROM read_parquet('{root}/dictionary_groups.parquet') GROUP BY a, b ORDER BY a NULLS FIRST, b
+----
+NULL x 1024
+NULL y 1024
+long_group_key_A x 2048
+long_group_key_A y 2048
+long_group_key_B x 1024
+long_group_key_B y 1024
+
+query TI nosort
+SELECT a, COUNT(*) FROM read_parquet('{root}/dictionary_groups.parquet') WHERE b = 'x' GROUP BY a ORDER BY a NULLS FIRST
+----
+NULL 1024
+long_group_key_A 2048
+long_group_key_B 1024

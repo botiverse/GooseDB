@@ -1,0 +1,344 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use brisk_ir::DataType;
+use brisk_ir::Field;
+use brisk_ir::ScalarValue;
+use brisk_ir::Schema;
+use brisk_vector::RowVector;
+use brisk_vector::Vector;
+
+use super::*;
+use crate::sql_fixture::SqlFixture;
+
+#[test]
+fn attached_brisk_database_persists_catalog_and_data() {
+    let dir = std::env::temp_dir().join(brisk_io::new_run_id());
+    let path = dir.join("app.brisk");
+    let mut ctx = SessionContext::open_brisk(&path).unwrap();
+    ctx.execute_etl_sql(
+        "CREATE TABLE events(id BIGINT NOT NULL, label VARCHAR);
+         INSERT INTO events(label, id) VALUES (upper('one'), 1), ('two', 2);
+         CREATE TABLE totals AS SELECT count(*) AS n FROM events;",
+    )
+    .unwrap();
+    let SqlOutput::Rows {
+        schema, batches, ..
+    } = ctx
+        .fixture_output(&format!("DESCRIBE '{}'", path.display()))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(schema.field(0).name, "table_name");
+    assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 3);
+    ctx.execute_etl_sql("INSERT OVERWRITE events VALUES (9, 'new'); DROP TABLE totals;")
+        .unwrap();
+    let SqlOutput::Rows { schema, .. } = ctx
+        .fixture_output(&format!("DESCRIBE '{}'", path.display()))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(schema.field(0).name, "column_name");
+    let dst = dir.join("export.brisk");
+    ctx.fixture_output(&format!(
+        "COPY (SELECT id FROM events) TO '{}' (TABLE 'exported')",
+        dst.display()
+    ))
+    .unwrap();
+    ctx.fixture_output(&format!(
+        "COPY (SELECT 10::BIGINT AS id) TO '{}' (TABLE 'exported', MODE 'append')",
+        dst.display()
+    ))
+    .unwrap();
+    let ext = format!(
+        "SELECT sum(id) FROM read_brisk(path='{}', table='exported')",
+        dst.display()
+    );
+    assert_eq!(
+        ctx.fixture_query(&ext).unwrap().collect().unwrap()[0].get_row(0),
+        [ScalarValue::Int64(19)]
+    );
+    assert!(ctx
+        .execute_etl_sql(&format!(
+            "COPY (SELECT 0) TO '{}' (FORMAT PARQUET)",
+            path.display()
+        ))
+        .is_err());
+    ctx.execute_etl_sql(&format!(
+        "COPY (SELECT 11 AS value) TO '{}' (TABLE 'copied')",
+        path.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        ctx.fixture_query("SELECT value FROM copied")
+            .unwrap()
+            .collect()
+            .unwrap()[0]
+            .get_row(0),
+        [ScalarValue::Int64(11)]
+    );
+    drop(ctx);
+    let ctx = SessionContext::open_brisk(&path).unwrap();
+    assert_eq!(
+        ctx.fixture_query("SELECT id FROM events")
+            .unwrap()
+            .collect()
+            .unwrap()[0]
+            .get_row(0),
+        [ScalarValue::Int64(9)]
+    );
+    assert!(ctx.fixture_query("SELECT * FROM totals").is_err());
+    drop(ctx);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn generated_ranges_and_scalar_values() {
+    let ctx = SessionContext::new();
+    let rows = |sql| {
+        ctx.fixture_query(sql)
+            .unwrap()
+            .collect()
+            .unwrap()
+            .into_iter()
+            .flat_map(|b| (0..b.num_rows).map(move |i| b.get_row(i)))
+            .collect::<Vec<_>>()
+    };
+    let numbers = |values: &[i64]| {
+        values
+            .iter()
+            .map(|&v| vec![ScalarValue::Int64(v)])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows("SELECT id FROM range(5, -2, -2) AS t(id) ORDER BY id"),
+        numbers(&[-1, 1, 3, 5])
+    );
+    assert_eq!(
+        rows("SELECT generate_series FROM generate_series(2) ORDER BY 1"),
+        numbers(&[0, 1, 2])
+    );
+    assert!(rows("SELECT * FROM range(8, 0)").is_empty());
+    assert_eq!(
+        rows("SELECT count(*) FROM range(100000)"),
+        numbers(&[100000])
+    );
+    assert_eq!(rows("SELECT EXTRACT(DAY FROM t) FROM generate_series(TIMESTAMP '2024-01-31 07:30:00', TIMESTAMP '2024-04-30 07:30:00', INTERVAL '1 month') AS series(t) ORDER BY t"),
+        [31, 29, 31, 30].map(|d| vec![ScalarValue::Int32(d)]));
+    assert_eq!(rows("SELECT EXTRACT(HOUR FROM t) FROM range(TIMESTAMP '2024-01-01 01:00:00', TIMESTAMP '2024-01-01 06:00:00', INTERVAL 2 HOUR) r(t) ORDER BY t"),
+        numbers(&[1, 3, 5]));
+    assert_eq!(rows("SELECT column1 FROM (VALUES (4 + 5), (4::BIGINT), (CASE WHEN true THEN 2 ELSE 5 END)) v ORDER BY 1"),
+        numbers(&[2, 4, 9]));
+    assert_eq!(
+        rows("SELECT column1['answer']::BIGINT FROM (VALUES (PARSE_JSON('{\"answer\":42}'))) v"),
+        numbers(&[42])
+    );
+    assert_eq!(rows("SELECT EXTRACT(HOUR FROM t) FROM generate_series(TIMESTAMP '2024-01-01 05:00:00', TIMESTAMP '2024-01-01 01:00:00', -INTERVAL 2 HOUR) r(t) ORDER BY t"), numbers(&[1, 3, 5]));
+    assert!(ctx.fixture_query("SELECT * FROM range(1, 4, 0)").is_err());
+    assert!(ctx
+        .fixture_query(
+            "SELECT * FROM generate_series(-9223372036854775808::BIGINT, 9223372036854775807)"
+        )
+        .is_err());
+}
+
+#[test]
+fn arrow_import_counts_existing_memory_tables_before_registering() {
+    let config = ExecutionConfig::default().with_memory_limit_bytes(Some(12 << 10));
+    let mut session = SessionContext::with_config(config);
+    let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+    let values = (0..1024).map(ScalarValue::Int64).collect::<Vec<_>>();
+    let batch = || {
+        RowVector::new(
+            schema.clone(),
+            vec![Arc::new(
+                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
+            )],
+        )
+        .unwrap()
+    };
+    session.register_memory("existing", (*schema).clone(), vec![batch()]);
+    let mut stream = brisk_io::export_arrow_stream((*schema).clone(), vec![batch()]);
+    // SAFETY: The stream is initialized by the exporter and ownership is transferred here.
+    let error = unsafe { session.register_arrow_c_stream("over_limit", &mut stream) }.unwrap_err();
+    assert_eq!(error.code, brisk_ir::ErrorCode::MemoryLimitExceeded);
+    assert!(stream.is_released());
+    assert!(session.fixture_query("SELECT n FROM existing").is_ok());
+    assert!(session.fixture_query("SELECT n FROM over_limit").is_err());
+}
+
+#[test]
+fn temp_table_lifecycle_reorders_values_and_respects_memory_limit() {
+    let mut ctx = SessionContext::with_config(
+        ExecutionConfig::default().with_memory_limit_bytes(Some(64 << 10)),
+    );
+    ctx.execute_etl_sql(
+        "CREATE TEMP TABLE t(a BIGINT NOT NULL, b VARCHAR);
+         CREATE TEMPORARY TABLE IF NOT EXISTS t(a INT);
+         INSERT INTO t(b, a) VALUES (upper('brisk'), 20 + 22), ('second', 3);",
+    )
+    .unwrap();
+    let out = ctx
+        .fixture_query("SELECT * FROM t ORDER BY a")
+        .unwrap()
+        .collect()
+        .unwrap();
+    assert_eq!(
+        out[0].get_row(1),
+        vec![ScalarValue::Int64(42), ScalarValue::Utf8("BRISK".into())]
+    );
+    assert!(ctx
+        .execute_etl_sql("INSERT INTO t VALUES (NULL, 'bad')")
+        .is_err());
+    assert!(ctx
+        .execute_etl_sql("INSERT INTO t SELECT id, 'large' FROM range(20000) r(id)")
+        .is_err());
+    assert!(ctx
+        .execute_etl_sql("CREATE TEMP TABLE invalid(a INT) LOCATION '/tmp/x'")
+        .is_err());
+    assert!(ctx
+        .execute_etl_sql("CREATE TEMP TABLE invalid(a INT) USING parquet")
+        .is_err());
+    assert!(ctx
+        .execute_etl_sql("CREATE TEMP TABLE invalid(a INT) PARTITIONED BY (a)")
+        .is_err());
+    ctx.execute_etl_sql(
+        "INSERT OVERWRITE t SELECT 7, 'small'; CREATE OR REPLACE TEMP TABLE t AS SELECT a FROM t;",
+    )
+    .unwrap();
+    let out = ctx
+        .fixture_query("SELECT * FROM t")
+        .unwrap()
+        .collect()
+        .unwrap();
+    assert_eq!(out[0].get_row(0), vec![ScalarValue::Int64(7)]);
+    let SqlOutput::Rows { batches, .. } = ctx.fixture_output("SHOW TABLES").unwrap() else {
+        panic!()
+    };
+    assert_eq!(batches[0].get_row(0)[1], ScalarValue::Utf8("temp".into()));
+    ctx.execute_etl_sql("DROP TEMP TABLE t; DROP TEMPORARY TABLE IF EXISTS t;")
+        .unwrap();
+    assert!(ctx.fixture_query("SELECT * FROM t").is_err());
+}
+
+#[test]
+fn corrupt_text_directory_preserves_open_error() {
+    let dir = std::env::temp_dir().join(brisk_io::new_run_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("broken.csv"), "id\n\"unfinished").unwrap();
+    let ctx = SessionContext::new();
+    let name = dir.to_str().unwrap();
+    let errors = [
+        ctx.fixture_table(name).err().unwrap(),
+        ctx.fixture_query(&format!("SELECT * FROM \"{name}\""))
+            .err()
+            .unwrap(),
+    ];
+    for error in errors {
+        assert_eq!(error.code, brisk_ir::ErrorCode::DataCorruption);
+        assert!(error.message.contains("CSV"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn session_context_drop_table_purge_deletes_owned_files_preserves_siblings_and_rejects_opaque() {
+    let dir = std::env::temp_dir().join(format!("brisk_ctx_purge_{}", brisk_io::new_run_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv_a = dir.join("a.csv");
+    let csv_b = dir.join("b.csv");
+    let sibling = dir.join("keep_me.txt");
+    std::fs::write(&csv_a, "id\n1\n").unwrap();
+    std::fs::write(&csv_b, "id\n2\n").unwrap();
+    std::fs::write(&sibling, "precious").unwrap();
+
+    let mut ctx = SessionContext::new();
+    let text_src = Arc::new(
+        brisk_io::TextTableSource::open_paths("multi_csv", vec![csv_a.clone(), csv_b.clone()])
+            .unwrap(),
+    );
+    // Registered as read-only TableSource (no sink_target): PURGE must still delete ONLY its
+    // two files and keep the shared parent directory & sibling intact.
+    ctx.register_table("multi_csv", text_src);
+    ctx.execute_etl_sql("DROP TABLE multi_csv PURGE").unwrap();
+    assert!(!csv_a.exists());
+    assert!(!csv_b.exists());
+    assert!(sibling.exists());
+
+    // An opaque custom TableSource must reject PURGE instead of falsely succeeding.
+    struct DummySource(Schema);
+    impl TableSource for DummySource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            "opaque"
+        }
+        fn schema(&self) -> &Schema {
+            &self.0
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            None
+        }
+        fn plan_morsels(
+            &self,
+            _projection: Option<&[usize]>,
+            _filters: &[brisk_ir::Expr],
+            _morsel_size: usize,
+        ) -> exn::Result<
+            (Vec<brisk_vector::IoMorsel>, brisk_vector::ScanPlanStats),
+            brisk_io::IoError,
+        > {
+            Ok((vec![], Default::default()))
+        }
+        fn read_morsel(
+            &self,
+            _morsel: &brisk_vector::IoMorsel,
+            _batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, brisk_io::IoError> {
+            Ok(vec![])
+        }
+    }
+    ctx.register_table("opaque", Arc::new(DummySource(Schema::empty())));
+    let err = ctx.execute_etl_sql("DROP TABLE opaque PURGE").unwrap_err();
+    assert_eq!(err.code, brisk_ir::ErrorCode::InvalidSql);
+    assert!(ctx.fixture_table("opaque").is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_and_fork_use_their_configured_sql_clock() {
+    let fixed = brisk_ir::GlobalContext::isolated()
+        .unix_micros(3_600_123_456)
+        .build();
+    let ctx = SessionContext::new().with_global_context(fixed);
+    for session in [&ctx, &ctx.fork()] {
+        let rows = session
+            .fixture_query("SELECT NOW() AS clock, CURRENT_TIMESTAMP AS instant")
+            .unwrap()
+            .collect()
+            .unwrap();
+        assert_eq!(rows[0].columns.len(), 2);
+        for column in &rows[0].columns {
+            assert_eq!(
+                column.get_scalar(0),
+                brisk_ir::ScalarValue::TimestampMicros(3_600_123_456)
+            );
+        }
+    }
+}

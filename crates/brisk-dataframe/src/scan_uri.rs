@@ -1,0 +1,614 @@
+// Copyright 2026 Brisk Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use brisk_io::BuiltinFileFormat;
+use brisk_io::IcebergTableSource;
+use brisk_io::TableSource;
+
+use super::SessionContext;
+use crate::error::DataFrameError;
+
+const MAX_ADHOC_SOURCES: usize = 64;
+
+fn cache_adhoc_source(
+    cache: &mut HashMap<String, Arc<dyn TableSource>>,
+    name: &str,
+    source: Arc<dyn TableSource>,
+) -> Arc<dyn TableSource> {
+    if cache.len() >= MAX_ADHOC_SOURCES && !cache.contains_key(name) {
+        cache.clear();
+    }
+    Arc::clone(cache.entry(name.to_owned()).or_insert(source))
+}
+
+impl SessionContext {
+    fn open_stdin(
+        &self,
+        name: &str,
+        format: Option<brisk_io::TextFormat>,
+        options: brisk_io::TextScanOptions,
+    ) -> exn::Result<Arc<dyn TableSource>, brisk_io::IoError> {
+        let buffer = self.stdin_buffer.as_deref().ok_or_else(|| {
+            brisk_io::IoError::invalid_sql(
+                "Stdin data input is available to local SQL commands and scripts",
+            )
+        })?;
+        Ok(Arc::new(
+            brisk_io::TextTableSource::open_stdin_with_options(
+                name,
+                buffer,
+                self.config.memory_limit_bytes,
+                format,
+                options,
+            )?,
+        ))
+    }
+
+    /// Inspects an ad-hoc local path, glob, or cloud URI via `open_any_location` without
+    /// mutating the registered catalog or ad-hoc source cache (used by zero-catalog `DESCRIBE`).
+    pub fn inspect_adhoc_location(
+        &self,
+        name: &str,
+    ) -> exn::Result<Option<Arc<dyn TableSource>>, brisk_io::IoError> {
+        let _context = self.enter_context();
+        if super::is_information_schema_table(name) {
+            return Ok(None);
+        }
+        let is_scan_fn = name.starts_with("brisk_scan://");
+        if !is_scan_fn {
+            if let Some(source) = self.mounted_table(name)? {
+                return Ok(Some(source));
+            }
+            if !brisk_io::looks_like_data_location_with_registry(name, &self.format_registry) {
+                return Ok(None);
+            }
+        }
+        let arc: Arc<dyn TableSource> = if is_scan_fn {
+            self.open_brisk_scan_uri(name)?
+        } else if brisk_io::is_stdin_location(name) {
+            self.open_stdin(name, None, Default::default())?
+        } else {
+            self.open_data_location(name, name)?
+        };
+        Ok(Some(arc))
+    }
+
+    fn open_data_location(
+        &self,
+        name: &str,
+        location: &str,
+    ) -> exn::Result<Arc<dyn TableSource>, brisk_io::IoError> {
+        let _context = self.enter_context();
+        let location = location.trim();
+        if brisk_io::is_stdin_location(location) {
+            exn::bail!(brisk_io::IoError::invalid_sql(
+                "Path reads do not accept stdin"
+            ));
+        }
+        self.location_policy().check_read_path(location)?;
+        brisk_io::open_any_location_with_registry(
+            name,
+            location,
+            self.credentials_for_location(location)?,
+            &self.format_registry,
+        )
+    }
+
+    fn open_data_format(
+        &self,
+        name: &str,
+        format: &str,
+        location: &str,
+        options: &BTreeMap<String, String>,
+    ) -> exn::Result<Arc<dyn TableSource>, brisk_io::IoError> {
+        let _context = self.enter_context();
+        let location = location.trim();
+        self.location_policy().check_read_path(location)?;
+        brisk_io::open_with_format(
+            name,
+            location,
+            format,
+            options,
+            self.credentials_for_location(location)?,
+            &self.format_registry,
+        )
+    }
+
+    /// Registers an auto-detected location without assigning storage ownership to the catalog.
+    pub fn register_location(
+        &mut self,
+        name: impl Into<String>,
+        location: &str,
+    ) -> exn::Result<(), DataFrameError> {
+        let name = name.into();
+        let source = self
+            .open_data_location(&name, location)
+            .map_err(DataFrameError::from_io)?;
+        self.register_table(name, source);
+        Ok(())
+    }
+
+    pub fn register_format(
+        &mut self,
+        name: impl Into<String>,
+        format: &str,
+        location: &str,
+    ) -> exn::Result<(), DataFrameError> {
+        self.register_format_with_options(name, format, location, &BTreeMap::new())
+    }
+
+    pub fn register_format_with_options(
+        &mut self,
+        name: impl Into<String>,
+        format: &str,
+        location: &str,
+        options: &BTreeMap<String, String>,
+    ) -> exn::Result<(), DataFrameError> {
+        let name = name.into();
+        let source = self
+            .open_data_format(&name, format, location, options)
+            .map_err(DataFrameError::from_io)?;
+        self.register_table(name, source);
+        Ok(())
+    }
+
+    pub(super) fn resolve_adhoc_uri_source_checked(
+        &self,
+        name: &str,
+    ) -> exn::Result<Option<Arc<dyn TableSource>>, brisk_io::IoError> {
+        {
+            let guard = self.adhoc_sources.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(src) = guard.get(name) {
+                return Ok(Some(Arc::clone(src)));
+            }
+        }
+        let Some(arc) = self.inspect_adhoc_location(name)? else {
+            return Ok(None);
+        };
+        let mut guard = self
+            .adhoc_sources
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(Some(cache_adhoc_source(&mut guard, name, arc)))
+    }
+
+    pub(super) fn resolve_adhoc_uri_source(&self, name: &str) -> Option<Arc<dyn TableSource>> {
+        self.resolve_adhoc_uri_source_checked(name).ok().flatten()
+    }
+
+    /// Clears cached ad-hoc URI/table-function sources so subsequent scans observe freshly
+    /// committed files or Iceberg snapshots.
+    pub fn clear_adhoc_sources(&self) {
+        self.adhoc_sources
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Returns the registered catalog merged with any ad-hoc URI table sources opened during
+    /// SQL binding (e.g. `SELECT * FROM 's3://bucket/file.parquet'`).
+    pub fn effective_catalog(&self) -> HashMap<String, Arc<dyn TableSource>> {
+        let adhoc = self.adhoc_sources.read().unwrap_or_else(|e| e.into_inner());
+        if adhoc.is_empty() {
+            return self.catalog.clone();
+        }
+        let mut merged = self.catalog.clone();
+        for (k, v) in adhoc.iter() {
+            merged.entry(k.clone()).or_insert_with(|| Arc::clone(v));
+        }
+        merged
+    }
+}
+
+pub(crate) fn scan_uri_key(
+    format: &str,
+    location: &str,
+    options: &BTreeMap<String, String>,
+) -> exn::Result<String, brisk_io::IoError> {
+    if location.trim().is_empty() || options.keys().any(|key| key.is_empty()) {
+        exn::bail!(brisk_io::IoError::invalid_sql(
+            "Scan location and option keys must not be empty"
+        ));
+    }
+    if options.contains_key("uri") {
+        exn::bail!(brisk_io::IoError::invalid_sql(
+            "The uri scan option is reserved"
+        ));
+    }
+    let mut uri = format!("brisk_scan://{format}?uri=");
+    push_scan_param(&mut uri, location.trim());
+    for (key, value) in options {
+        uri.push('&');
+        push_scan_param(&mut uri, key);
+        uri.push('=');
+        push_scan_param(&mut uri, value);
+    }
+    Ok(uri)
+}
+
+fn push_scan_param(out: &mut String, value: &str) {
+    use std::fmt::Write;
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            write!(out, "%{byte:02X}").expect("writing a string succeeds");
+        }
+    }
+}
+
+fn parse_custom_scan_query(
+    query: &str,
+) -> exn::Result<(String, BTreeMap<String, String>), brisk_io::IoError> {
+    let mut options = BTreeMap::new();
+    for pair in query.split('&') {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| brisk_io::IoError::invalid_sql("Invalid custom scan option"))?;
+        let key = percent_decode_scan_param(key)?;
+        if key.is_empty()
+            || options
+                .insert(key, percent_decode_scan_param(value)?)
+                .is_some()
+        {
+            exn::bail!(brisk_io::IoError::invalid_sql(
+                "Empty or duplicate custom scan option"
+            ));
+        }
+    }
+    let location = options
+        .remove("uri")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| brisk_io::IoError::invalid_sql("Missing location for custom scan"))?;
+    Ok((location, options))
+}
+
+fn percent_decode_scan_param(raw: &str) -> exn::Result<String, brisk_io::IoError> {
+    let mut bytes = raw.bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let hex = |byte: u8| char::from(byte).to_digit(16).map(|value| value as u8);
+    while let Some(byte) = bytes.next() {
+        if byte != b'%' {
+            out.push(byte);
+            continue;
+        }
+        let (hi, lo) = bytes
+            .next()
+            .and_then(hex)
+            .zip(bytes.next().and_then(hex))
+            .ok_or_else(|| {
+                brisk_io::IoError::invalid_sql("Invalid percent escape in scan parameter")
+            })?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(String::from_utf8(out)
+        .map_err(|_| brisk_io::IoError::invalid_sql("Scan parameter is not UTF-8"))?)
+}
+
+struct ScanUriOptions {
+    uri: String,
+    table: Option<String>,
+    snapshot_id: Option<i64>,
+    text_options: brisk_io::TextScanOptions,
+}
+
+fn parse_scan_uri_options(
+    kind: &str,
+    query: &str,
+    canonical_name: &str,
+) -> exn::Result<ScanUriOptions, brisk_io::IoError> {
+    let mut uri: Option<String> = None;
+    let mut table = None;
+    let mut snapshot_id: Option<i64> = None;
+    let mut text_options = brisk_io::TextScanOptions::default();
+
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "uri" => uri = Some(percent_decode_scan_param(v)?),
+            "table" if kind == "brisk" => table = Some(percent_decode_scan_param(v)?),
+            "snapshot_id" => {
+                snapshot_id = Some(v.parse::<i64>().map_err(|e| {
+                    brisk_io::IoError::invalid_sql(format!(
+                        "Invalid Iceberg snapshot_id '{v}': {e}"
+                    ))
+                })?);
+            }
+            "delim" | "quote" | "escape" if matches!(kind, "csv" | "tsv") => {
+                let decoded = percent_decode_scan_param(v)?;
+                let [byte] = decoded.as_bytes() else {
+                    exn::bail!(brisk_io::IoError::invalid_sql(format!(
+                        "'{k}' requires a single byte"
+                    )));
+                };
+                match k {
+                    "delim" => text_options.delimiter = Some(*byte),
+                    "escape" => text_options.escape = Some(*byte),
+                    _ => text_options.quote = *byte,
+                }
+            }
+            "filename" if matches!(kind, "parquet" | "csv" | "tsv" | "jsonl" | "ndjson") => {
+                text_options.filename = v
+                    .parse()
+                    .map_err(|_| brisk_io::IoError::invalid_sql("Invalid filename boolean"))?;
+            }
+            "sample_size" if matches!(kind, "csv" | "tsv") => {
+                text_options.sample_size =
+                    v.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                        brisk_io::IoError::invalid_sql("sample_size requires a positive integer")
+                    })?;
+            }
+            "all_varchar" | "null_padding" if matches!(kind, "csv" | "tsv") => {
+                let value = v
+                    .parse()
+                    .map_err(|_| brisk_io::IoError::invalid_sql(format!("Invalid {k} boolean")))?;
+                if k == "all_varchar" {
+                    text_options.all_varchar = value;
+                } else {
+                    text_options.null_padding = value;
+                }
+            }
+            "header" if matches!(kind, "csv" | "tsv") => {
+                text_options.has_header = Some(
+                    v.parse()
+                        .map_err(|_| brisk_io::IoError::invalid_sql("Invalid header boolean"))?,
+                );
+            }
+            "ignore_errors" if matches!(kind, "csv" | "tsv" | "jsonl" | "ndjson") => {
+                text_options.ignore_errors = v
+                    .parse()
+                    .map_err(|_| brisk_io::IoError::invalid_sql("Invalid ignore_errors boolean"))?;
+            }
+            "nullstr" if matches!(kind, "csv" | "tsv") => text_options
+                .null_strings
+                .get_or_insert_with(Vec::new)
+                .push(percent_decode_scan_param(v)?),
+            _ => exn::bail!(brisk_io::IoError::invalid_sql(format!(
+                "Unknown '{kind}' scan option '{k}'"
+            ))),
+        }
+    }
+
+    let uri = uri.filter(|u| !u.is_empty()).ok_or_else(|| {
+        brisk_io::IoError::invalid_sql(format!("Missing uri parameter in '{canonical_name}'"))
+    })?;
+    Ok(ScanUriOptions {
+        uri,
+        table,
+        snapshot_id,
+        text_options,
+    })
+}
+
+impl SessionContext {
+    fn open_brisk_scan_uri(
+        &self,
+        canonical_name: &str,
+    ) -> exn::Result<Arc<dyn TableSource>, brisk_io::IoError> {
+        let rest = canonical_name
+            .strip_prefix("brisk_scan://")
+            .ok_or_else(|| {
+                brisk_io::IoError::invalid_sql(format!("Invalid brisk_scan URI '{canonical_name}'"))
+            })?;
+        let (kind, query) = rest.split_once('?').ok_or_else(|| {
+            brisk_io::IoError::invalid_sql(format!("Missing query params in '{canonical_name}'"))
+        })?;
+        if matches!(kind, "range" | "generate_series") {
+            return Ok(Arc::new(brisk_io::RangeTableSource::from_scan_query(
+                canonical_name,
+                kind,
+                query,
+            )?));
+        }
+        if matches!(
+            kind,
+            "sample" | "tpch_queries" | "sample_datasets" | "sample_queries"
+        ) && !query.split('&').any(|segment| segment.starts_with("uri="))
+        {
+            return open_sample_scan(canonical_name, kind, query);
+        }
+        if self.format_driver(kind).is_some() {
+            let (location, options) = parse_custom_scan_query(query)?;
+            return self.open_data_format(canonical_name, kind, &location, &options);
+        }
+        let params = parse_scan_uri_options(kind, query, canonical_name)?;
+        let stdin = brisk_io::is_stdin_location(&params.uri);
+        if stdin && !matches!(kind, "csv" | "tsv" | "jsonl" | "ndjson") {
+            exn::bail!(brisk_io::IoError::invalid_sql(
+                "Stdin only supports text scans"
+            ));
+        }
+        if kind == "iceberg_snapshot" {
+            let id = params
+                .snapshot_id
+                .ok_or_else(|| brisk_io::IoError::invalid_sql("Missing snapshot ID"))?;
+            let table = match self.catalog.get(&params.uri) {
+                Some(source) => source.clone(),
+                None => self.mounted_table(&params.uri)?.ok_or_else(|| {
+                    brisk_io::IoError::table_not_found(format!("Unknown table '{}'", params.uri))
+                })?,
+            };
+            let source = table
+                .as_any()
+                .downcast_ref::<IcebergTableSource>()
+                .ok_or_else(|| {
+                    brisk_io::IoError::invalid_sql("VERSION AS OF requires an Iceberg table")
+                })?;
+            return Ok(Arc::new(source.at_snapshot(canonical_name, id)?));
+        }
+        let credentials = self.credentials_for_location(&params.uri)?;
+        let format = BuiltinFileFormat::named(kind).ok_or_else(|| {
+            brisk_io::IoError::invalid_sql(format!("Unsupported brisk_scan kind '{kind}'"))
+        })?;
+        if let BuiltinFileFormat::Text(text) = format {
+            if stdin {
+                return self.open_stdin(canonical_name, text, params.text_options);
+            }
+        }
+        format.open(
+            canonical_name,
+            &params.uri,
+            credentials,
+            params.table.as_deref(),
+            params.snapshot_id,
+            params.text_options,
+        )
+    }
+}
+
+fn open_sample_scan(
+    name: &str,
+    kind: &str,
+    query: &str,
+) -> exn::Result<Arc<dyn TableSource>, brisk_io::IoError> {
+    use brisk_io::sample::SampleDataset;
+    use brisk_io::sample::DEFAULT_SAMPLE_SEED;
+    use brisk_io::IoError;
+    use brisk_io::SampleMetadataSource;
+    use brisk_io::SampleTableSource;
+
+    let mut args = BTreeMap::new();
+    if !query.is_empty() {
+        for segment in query.split('&') {
+            let (key, value) = segment
+                .split_once('=')
+                .ok_or_else(|| IoError::invalid_sql("Invalid sample scan argument"))?;
+            if args
+                .insert(key, percent_decode_scan_param(value)?)
+                .is_some()
+            {
+                exn::bail!(IoError::invalid_sql("Duplicate sample scan argument"));
+            }
+        }
+    }
+    let dataset = args
+        .remove("dataset")
+        .as_deref()
+        .map(SampleDataset::parse)
+        .transpose()?;
+    let source: Arc<dyn TableSource> = match kind {
+        "sample" => {
+            let dataset = dataset.ok_or_else(|| IoError::invalid_sql("Missing sample dataset"))?;
+            let table = args
+                .remove("table")
+                .ok_or_else(|| IoError::invalid_sql("Missing sample table"))?;
+            let sf: f64 = args
+                .remove("sf")
+                .map(|sf| sf.parse())
+                .transpose()
+                .map_err(|_| IoError::invalid_sql("Invalid sample scale factor"))?
+                .unwrap_or_else(|| dataset.default_sf());
+            let seed: u64 = args
+                .remove("seed")
+                .map(|seed| seed.parse())
+                .transpose()
+                .map_err(|_| IoError::invalid_sql("Invalid sample seed"))?
+                .unwrap_or(DEFAULT_SAMPLE_SEED);
+            Arc::new(SampleTableSource::new(name, dataset, &table, sf, seed)?)
+        }
+        "tpch_queries" if dataset.is_none() => Arc::new(SampleMetadataSource::tpch_queries(name)),
+        "sample_datasets" if dataset.is_none() => Arc::new(SampleMetadataSource::datasets(name)),
+        "sample_queries" => Arc::new(SampleMetadataSource::queries(name, dataset)),
+        _ => exn::bail!(IoError::invalid_sql("Unexpected sample scan arguments")),
+    };
+    if !args.is_empty() {
+        exn::bail!(IoError::invalid_sql("Unexpected sample scan arguments"));
+    }
+    Ok(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql_fixture::SqlFixture;
+
+    #[test]
+    fn ndjson_scan_uri_supports_filename_and_error_options() {
+        let path = std::env::temp_dir().join(format!("{}.ndjson", brisk_io::new_run_id()));
+        std::fs::write(&path, b"{\"value\":7}\ninvalid\n").unwrap();
+        let location = path.to_str().unwrap();
+        let options = BTreeMap::from([
+            ("filename".into(), "true".into()),
+            ("ignore_errors".into(), "true".into()),
+        ]);
+        let uri = scan_uri_key("ndjson", location, &options).unwrap();
+        let session = SessionContext::new();
+        let batches = session.fixture_table(&uri).unwrap().collect().unwrap();
+        assert_eq!(batches.iter().map(|batch| batch.num_rows).sum::<usize>(), 1);
+        assert_eq!(
+            batches[0].get_row(0),
+            [
+                brisk_ir::ScalarValue::Int64(7),
+                brisk_ir::ScalarValue::Utf8(location.to_owned())
+            ]
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn csv_sql_options_preserve_codes_and_pad_short_rows() {
+        let path = std::env::temp_dir().join(format!("{}.csv", brisk_io::new_run_id()));
+        std::fs::write(&path, b"code,label\n001,\"a\\\"b\"\n002\n").unwrap();
+        let sql = format!(
+            r"SELECT code, label FROM read_csv('{}', header=true, all_varchar=true, sample_size=1, escape='\\', null_padding=true) ORDER BY code",
+            path.display()
+        );
+        let ctx = SessionContext::new();
+        let batches = ctx.fixture_query(&sql).unwrap().collect().unwrap();
+        let rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
+            .collect();
+        use brisk_ir::ScalarValue;
+        assert_eq!(
+            rows,
+            [
+                vec![
+                    ScalarValue::Utf8("001".into()),
+                    ScalarValue::Utf8("a\"b".into())
+                ],
+                vec![
+                    ScalarValue::Utf8("002".into()),
+                    ScalarValue::Null(brisk_ir::DataType::Utf8)
+                ],
+            ]
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bare_names_do_not_probe_the_current_directory() {
+        let existing = "Cargo.toml";
+        assert!(std::path::Path::new(existing).is_file());
+        for session in [
+            SessionContext::new(),
+            SessionContext::new()
+                .with_location_policy(brisk_io::LocationPolicy::confined(Vec::new())),
+        ] {
+            for name in [existing, "events", "missing-fixture-name"] {
+                assert!(
+                    session.inspect_adhoc_location(name).unwrap().is_none(),
+                    "{name}"
+                );
+            }
+            assert!(session.inspect_adhoc_location("./Cargo.toml").is_err());
+        }
+    }
+}

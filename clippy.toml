@@ -1,0 +1,66 @@
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+disallowed-methods = [
+  { path = "std::env::var", reason = "use GlobalContext for host dependencies" },
+  { path = "std::env::var_os", reason = "use GlobalContext for host dependencies" },
+  { path = "std::env::vars", reason = "use GlobalContext for host dependencies" },
+  { path = "std::env::vars_os", reason = "use GlobalContext for host dependencies" },
+  { path = "std::time::SystemTime::now", reason = "use GlobalContext for host dependencies" },
+  { path = "std::thread::available_parallelism", reason = "use GlobalContext for host dependencies" },
+  { path = "tokio::sync::broadcast::channel", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::mpsc::channel", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::mpsc::unbounded_channel", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::oneshot::channel", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::watch::channel", reason = "use asyncband primitives instead of tokio::sync" },
+]
+disallowed-types = [
+  { path = "std::time::Instant", reason = "use fastant::Instant for monotonic timing" },
+  { path = "tokio::sync::Barrier", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::MappedMutexGuard", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::Mutex", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::MutexGuard", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::Notify", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::OnceCell", reason = "use asyncband or std::sync::OnceLock instead of tokio::sync" },
+  { path = "tokio::sync::OwnedMappedMutexGuard", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::OwnedMutexGuard", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::OwnedRwLockMappedWriteGuard", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::OwnedRwLockReadGuard", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::OwnedRwLockWriteGuard", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::OwnedSemaphorePermit", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::RwLock", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::RwLockMappedWriteGuard", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::RwLockReadGuard", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::RwLockWriteGuard", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::Semaphore", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::SemaphorePermit", reason = "use asyncband synchronization primitives instead of tokio::sync" },
+  { path = "tokio::sync::SetOnce", reason = "use asyncband or std::sync::OnceLock instead of tokio::sync" },
+  { path = "tokio::sync::broadcast::Receiver", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::broadcast::Sender", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::broadcast::WeakSender", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::mpsc::OwnedPermit", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::mpsc::Permit", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::mpsc::PermitIterator", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::mpsc::Receiver", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::mpsc::Sender", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::mpsc::UnboundedReceiver", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::mpsc::UnboundedSender", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::mpsc::WeakSender", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::mpsc::WeakUnboundedSender", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::oneshot::Receiver", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::oneshot::Sender", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::watch::Receiver", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::watch::Ref", reason = "use asyncband primitives instead of tokio::sync" },
+  { path = "tokio::sync::watch::Sender", reason = "use asyncband primitives instead of tokio::sync" },
+]
