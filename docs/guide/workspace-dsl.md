@@ -128,3 +128,16 @@ Omit `token_exchange_uri` to forward the caller JWT directly; see [Security & De
 ```
 
 Per-request overlays stay in memory for one job only (zero secret persistence) and mix a canonical `blake3` digest into `idempotency_key` hashes.
+
+## Remote read concurrency
+
+Set `max_inflight_reads` to a positive integer to cap outstanding remote reads for one query on each worker. A mount can also set a limit for its storage authority. Multiple mounts on the same bucket or HTTP origin share the smallest configured limit.
+
+```text
+set max_inflight_reads = 64
+mount events directory "s3://analytics/events" { max_inflight_reads = 16 }
+```
+
+HTTP jobs can supply `limits.max_inflight_reads` for a single submission. The worker applies the lower of the workspace and submission limits together with each applicable storage limit. All of a query's Parquet scans, files and retry attempts share the permits on that worker. Each attempt holds its permit until the response body completes or drops. The host scheduler still admits all transfers and defaults to 128. An unset cap uses existing host admission. With N participating workers and a cap of K, the combined upper bound is N × K.
+
+On the coordinator's metrics endpoint, `brisk_object_read_inflight` and `brisk_object_read_inflight_bytes` report outstanding physical GET attempts and known requested range bytes on this host. Unbounded GETs are counted in `brisk_object_read_inflight_unknown_size`. `brisk_object_read_attempt_p99_microseconds` appears after the first attempt retires and covers the most recent 256 attempts, including errors and cancellations. The timer covers dispatch through body release.

@@ -169,6 +169,7 @@ pub struct JobLimits {
     pub memory_limit: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub max_scan_bytes: Option<u64>,
+    pub max_inflight_reads: Option<std::num::NonZeroU32>,
 }
 
 fn invalid_job_syntax(statement: &str, message: &str) -> ControlError {
@@ -660,6 +661,10 @@ impl JobManager {
             if let Some(mode) = req.stage_execution_mode {
                 h.update(mode.as_str().as_bytes());
             }
+            if let Some(limit) = req.limits.max_inflight_reads {
+                h.update(b"max_inflight_reads");
+                h.update(&limit.get().to_le_bytes());
+            }
             hash = Some(h.finalize().to_hex().to_string());
         }
         let mut active = self.active.lock();
@@ -715,6 +720,27 @@ impl JobManager {
         job.payload_hash = hash;
         job.coordinator_id = self.coordinator_id.clone();
         let flag = Arc::<AtomicBool>::default();
+        let mut read_limits = req
+            .workspace
+            .as_ref()
+            .map(|ws| ws.read_limits())
+            .transpose()
+            .map_err(ControlError::from_io)?
+            .unwrap_or_default();
+        if let Some(requested) = req.limits.max_inflight_reads {
+            read_limits.max_inflight = Some(
+                read_limits
+                    .max_inflight
+                    .map_or(requested, |n| n.min(requested)),
+            );
+        }
+        let budget = brisk_vector::ScanByteBudget::tracked_with_cancellation(
+            ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes),
+            Some(flag.clone()),
+        );
+        budget
+            .set_read_limits(read_limits)
+            .map_err(ControlError::from_io)?;
         active.insert(
             job.job_id,
             Active {
@@ -725,10 +751,7 @@ impl JobManager {
                 attempt: None,
                 live: (req.result_mode.as_deref() == Some("stream_arrow"))
                     .then(|| Arc::new(live::LiveArrow::new(flag.clone()))),
-                budget: brisk_vector::ScanByteBudget::tracked_with_cancellation(
-                    ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes),
-                    Some(flag.clone()),
-                ),
+                budget,
                 flag,
                 reason: None,
                 done: Arc::default(),

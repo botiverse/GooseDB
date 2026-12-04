@@ -66,6 +66,7 @@ pub(super) struct ScheduledTransport {
     tenant: TenantTag,
     metrics: Arc<crate::ObjectStoreMetrics>,
     wire_reads: Arc<crate::object_store::WireReads>,
+    read_limits: [Option<Arc<WeightedIoLimiter>>; 2],
     expiry: Option<i64>,
     inherited: Option<Arc<AdmittedRead>>,
     wait: Mutex<Option<RetryWindow>>,
@@ -83,6 +84,7 @@ impl ScheduledTransport {
     pub(super) fn new(
         inner: HttpTransporter,
         store: &super::OpenDalObjectStore,
+        store_scope: &str,
         probe_allowed: Option<Arc<std::sync::atomic::AtomicBool>>,
         expiry: Option<i64>,
     ) -> Self {
@@ -92,6 +94,7 @@ impl ScheduledTransport {
             tenant: TenantTag::current(),
             metrics: store.metrics.clone(),
             wire_reads: store.wire_reads.clone(),
+            read_limits: crate::object_store::query_scan().read_limiters(store_scope),
             inherited: inherited_read(&store.queue),
             queue: store.queue.clone(),
             slots: store.slots.clone(),
@@ -126,6 +129,7 @@ impl ScheduledTransport {
     async fn reserve(
         &self,
         estimate: u64,
+        is_read: bool,
         wait: &Mutex<Option<RetryWindow>>,
     ) -> opendal::Result<ObjectIoPermit> {
         loop {
@@ -139,6 +143,11 @@ impl ScheduledTransport {
                 &self.tenant,
                 estimate,
                 self.inherited.as_deref(),
+                if is_read {
+                    &self.read_limits
+                } else {
+                    &[None, None]
+                },
             )
             .await;
             if Self::retry_at(wait)?.is_none() {
@@ -238,7 +247,7 @@ impl HttpTransport for ScheduledTransport {
         let mut permit = tokio::select! {
             biased;
             e = stopped(&mut stop) => return Err(e),
-            p = self.reserve(sent.max(estimated),wait) => p?,
+            p = self.reserve(sent.max(estimated), is_get || req.method() == http::Method::HEAD, wait) => p?,
         };
         // Once multipart initiation is dispatched, obtain its upload ID before reporting
         // cancellation so the writer can abort it. The normal transfer timeout still applies.

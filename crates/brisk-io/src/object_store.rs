@@ -62,7 +62,9 @@ pub(crate) fn spawn_blocking_io<T: Send + 'static>(
     let host = brisk_ir::GlobalContext::current();
     let tenant = brisk_ir::TenantTag::current();
     let deadline = io_deadline();
+    let budget = query_scan();
     tokio::task::spawn_blocking(move || {
+        let _scan = budget.enter();
         let _host = host.enter();
         let _tenant = tenant.enter();
         let _deadline = deadline.replace();
@@ -77,14 +79,24 @@ where
     io_runtime().spawn(scope_io(io_deadline(), future))
 }
 
+tokio::task_local! { static QUERY_SCAN: brisk_vector::ScanByteBudget; }
+
+pub(crate) fn query_scan() -> brisk_vector::ScanByteBudget {
+    QUERY_SCAN
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| brisk_vector::ScanByteBudget::current())
+}
+
 tokio::task_local! { static IO_DEADLINE: brisk_vector::QueryDeadline; }
 
 pub(crate) fn scope_io<F: Future>(
     deadline: brisk_vector::QueryDeadline,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    brisk_ir::GlobalContext::current()
-        .scope(brisk_ir::TenantTag::current().scope(IO_DEADLINE.scope(deadline, future)))
+    brisk_ir::GlobalContext::current().scope(
+        brisk_ir::TenantTag::current()
+            .scope(IO_DEADLINE.scope(deadline, QUERY_SCAN.scope(query_scan(), future))),
+    )
 }
 
 pub(crate) fn io_deadline() -> brisk_vector::QueryDeadline {
@@ -105,6 +117,7 @@ pub(crate) async fn query_read<T>(
     deadline: brisk_vector::QueryDeadline,
     future: impl Future<Output = exn::Result<T, IoError>>,
 ) -> exn::Result<T, IoError> {
+    let future = QUERY_SCAN.scope(budget.clone(), future);
     let Some(flag) = budget.read_cancellation() else {
         return before_deadline(deadline, future).await;
     };

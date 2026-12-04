@@ -97,6 +97,16 @@ impl Drop for InvalidateCacheLease<'_> {
     }
 }
 
+pub(crate) fn read_limit_scope(uri: &str) -> exn::Result<String, IoError> {
+    let scope = parse_location(uri)?.base_uri;
+    if scope.is_empty() {
+        exn::bail!(IoError::invalid_sql(
+            "A per-store read limit requires a remote storage location"
+        ));
+    }
+    Ok(scope)
+}
+
 enum ResolvedTarget {
     OpenDal(
         Operator,
@@ -610,6 +620,7 @@ impl OpenDalObjectStore {
         let transport = transport::ScheduledTransport::new(
             op.context().http_transport().clone(),
             self,
+            &parsed.base_uri,
             probe_allowed.clone(),
             expiry,
         );
@@ -636,12 +647,19 @@ impl OpenDalObjectStore {
         url: &str,
         bytes: u64,
     ) -> exn::Result<crate::io_scheduler::ObjectIoPermit, IoError> {
+        let budget = crate::object_store::query_scan();
+        let limits = if budget.read_limits().is_some() {
+            budget.read_limiters(&read_limit_scope(url)?)
+        } else {
+            Default::default()
+        };
         let mut permit = crate::io_scheduler::acquire_wire(
             &self.queue,
             &self.slots,
             &brisk_ir::TenantTag::current(),
             bytes,
             crate::io_scheduler::inherited_read(&self.queue).as_deref(),
+            &limits,
         )
         .await;
         self.credentials.lookup_location_now(url)?;

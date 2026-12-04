@@ -21,6 +21,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+mod read_limits;
+use read_limits::ReadAdmission;
+pub use read_limits::ReadLimits;
+
 use crate::IoError;
 
 /// Shared charge for decompressed bytes produced by all drivers in one query.
@@ -60,6 +64,7 @@ pub struct FragmentAttempt {
 #[derive(Debug, Default)]
 struct ScanProgress {
     cancelled: Option<Arc<AtomicBool>>,
+    read_admission: std::sync::OnceLock<ReadAdmission>,
     attempts: Mutex<VecDeque<FragmentAttempt>>,
     distributed_execution_id: AtomicU64,
     stages: AtomicU64,
@@ -283,6 +288,40 @@ impl ScanByteBudget {
             ..ScanProgress::default()
         }));
         budget
+    }
+
+    pub fn set_read_limits(&self, limits: ReadLimits) -> exn::Result<(), IoError> {
+        if limits.is_empty() {
+            return Ok(());
+        }
+        let progress = self
+            .1
+            .as_ref()
+            .ok_or_else(|| IoError::invalid_sql("Read limits require a tracked query"))?;
+        // A repeated OpenJob must reuse active permits, including during stage recovery.
+        let current = progress
+            .read_admission
+            .get_or_init(|| ReadAdmission::new(limits.clone()));
+        if current.limits != limits {
+            exn::bail!(IoError::invalid_sql(
+                "Conflicting limits for an active query"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn read_limits(&self) -> Option<&ReadLimits> {
+        Some(&self.1.as_ref()?.read_admission.get()?.limits)
+    }
+
+    pub fn read_limiters(
+        &self,
+        store: &str,
+    ) -> [Option<Arc<crate::io_scheduler::WeightedIoLimiter>>; 2] {
+        self.1
+            .as_ref()
+            .and_then(|p| p.read_admission.get())
+            .map_or_else(Default::default, |a| a.for_store(store))
     }
 
     pub fn read_cancellation(&self) -> Option<&AtomicBool> {

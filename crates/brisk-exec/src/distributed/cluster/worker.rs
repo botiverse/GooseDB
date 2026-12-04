@@ -462,6 +462,7 @@ fn dispatch_worker_request(
             job_id,
             worker,
             endpoint,
+            read_limits,
         } => {
             let spill = match open_worker_spill_runtime(state.storage.as_ref()) {
                 Ok(rt) => rt,
@@ -488,16 +489,21 @@ fn dispatch_worker_request(
             });
             state
                 .inbox
-                .open_with_scan_charge(job_id, spill, Some(charge));
-            WireMessage::Ack
+                .open_with_read_limits(job_id, spill, Some(charge), read_limits)
+                .map_or_else(io_err, |()| WireMessage::Ack)
         }
-        WireMessage::OpenJob { job_id } => {
+        WireMessage::OpenJob {
+            job_id,
+            read_limits,
+        } => {
             let spill_rt = match open_worker_spill_runtime(state.storage.as_ref()) {
                 Ok(rt) => rt,
                 Err(e) => return wire_err(e),
             };
-            state.inbox.open_with_spill(job_id, spill_rt);
-            WireMessage::Ack
+            state
+                .inbox
+                .open_with_read_limits(job_id, spill_rt, None, read_limits)
+                .map_or_else(io_err, |()| WireMessage::Ack)
         }
         WireMessage::ClearJob { job_id } | WireMessage::CancelJob { job_id } => {
             let drained = state.inbox.clear(job_id);

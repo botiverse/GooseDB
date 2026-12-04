@@ -85,7 +85,10 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
     let addr = original.addr();
     let rpc = |msg: &WireMessage| send_rpc(&addr, msg);
     let stage = super::PREPARED_STAGE | 1;
-    let open_job = WireMessage::OpenJob { job_id: 81 };
+    let open_job = WireMessage::OpenJob {
+        job_id: 81,
+        read_limits: Default::default(),
+    };
     let prepare = WireMessage::PreparePipelineStage {
         job_id: 81,
         stage_id: stage,
@@ -169,7 +172,10 @@ fn draining_one_job_reports_other_worker_reservations() {
     let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
     let rpc = |msg| send_rpc(&worker.addr(), &msg).unwrap();
     for job_id in [71, 72] {
-        rpc(WireMessage::OpenJob { job_id });
+        rpc(WireMessage::OpenJob {
+            job_id,
+            read_limits: Default::default(),
+        });
     }
     assert!(matches!(
         rpc(WireMessage::PreparePipelineStage {
@@ -444,7 +450,14 @@ fn single_worker_stage_uses_the_callers_context() {
 fn first_worker_error_cancels_sibling_before_its_stage_returns() {
     let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
     let addr = worker.addr();
-    send_rpc(&addr, &WireMessage::OpenJob { job_id: 77 }).unwrap();
+    send_rpc(
+        &addr,
+        &WireMessage::OpenJob {
+            job_id: 77,
+            read_limits: Default::default(),
+        },
+    )
+    .unwrap();
     let flag = worker.state.inbox.flag(77).unwrap();
     let start = Instant::now();
     let result = run_workers(&Mutex::new(None), 77, &[addr.clone(), addr], 2, |i, _| {
@@ -469,7 +482,14 @@ fn over_limit_wire_push_keeps_worker_reachable_and_late_chunks_are_rejected() {
     };
     let worker = WorkerNode::start("127.0.0.1:0", config).unwrap();
     let addr = worker.addr();
-    send_rpc(&addr, &WireMessage::OpenJob { job_id: 5 }).unwrap();
+    send_rpc(
+        &addr,
+        &WireMessage::OpenJob {
+            job_id: 5,
+            read_limits: Default::default(),
+        },
+    )
+    .unwrap();
     let batch =
         RowVector::new_with_rows(Arc::new(brisk_ir::Schema::empty()), Vec::new(), 3).unwrap();
     let push = WireMessage::PushShuffleChunk {
@@ -800,4 +820,38 @@ fn published_direct_exchange_never_replays_the_root_output() {
         .unwrap_err();
     assert_eq!(error.code, brisk_ir::ErrorCode::Transport);
     assert_eq!(delivered.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_repeated_job_open_keeps_one_read_limit_per_worker() {
+    let first = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let second = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
+    let limits = brisk_vector::ReadLimits {
+        max_inflight: std::num::NonZeroU32::new(2),
+        stores: [("s3://logs".to_owned(), 1u32.try_into().unwrap())].into(),
+    };
+    let open = WireMessage::OpenJob {
+        job_id: 91,
+        read_limits: limits.clone(),
+    };
+    for worker in [&first, &second] {
+        assert!(matches!(
+            send_rpc(&worker.addr(), &open).unwrap(),
+            WireMessage::Ack
+        ));
+    }
+    let gates = |worker: &WorkerNode| {
+        let budget = worker.state.inbox.static_progress(91).unwrap();
+        assert_eq!(budget.read_limits(), Some(&limits));
+        let [store, query] = budget.read_limiters("s3://logs");
+        (store.unwrap(), query.unwrap())
+    };
+    let (store, query) = gates(&first);
+    assert_eq!((store.available(), query.available()), (1, 2));
+    assert!(matches!(
+        send_rpc(&first.addr(), &open).unwrap(),
+        WireMessage::Ack
+    ));
+    assert!(Arc::ptr_eq(&query, &gates(&first).1));
+    assert!(!Arc::ptr_eq(&store, &gates(&second).0));
 }
