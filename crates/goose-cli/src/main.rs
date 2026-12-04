@@ -14,6 +14,7 @@
 
 //! Command line entry points for SQL, coordination, and workers.
 
+mod allocator;
 mod cli;
 mod client;
 mod config;

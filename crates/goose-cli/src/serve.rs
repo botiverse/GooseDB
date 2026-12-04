@@ -259,8 +259,7 @@ async fn drain_coordinator(control: &ControlPlane, drain_timeout: Duration) {
 }
 
 async fn wait_for_coordinator_idle(idle_exit_secs: Option<u64>, control: ControlPlane) {
-    let reclaim = cfg!(all(target_os = "linux", target_env = "gnu"))
-        && crate::platform::detect_cgroup_memory_limit_bytes().is_some();
+    let reclaim = cfg!(all(target_os = "linux", target_env = "gnu"));
     let exit_after = idle_exit_secs.map(Duration::from_secs);
     if exit_after.is_none() && !reclaim {
         return std::future::pending().await;
@@ -290,15 +289,7 @@ async fn wait_for_coordinator_idle(idle_exit_secs: Option<u64>, control: Control
         if !is_idle || elapsed < Duration::from_secs(2) {
             reclaimed = false;
         } else if reclaim && !reclaimed {
-            // Once per burst, outside request threads. Only glibc free pages can
-            // be released; live buffers and mmap-backed cache data remain owned.
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            let _ = tokio::task::spawn_blocking(|| {
-                // SAFETY: malloc_trim takes a size hint and operates on glibc's
-                // synchronized allocator state without borrowing any Rust allocation.
-                unsafe { libc::malloc_trim(0) }
-            })
-            .await;
+            crate::allocator::after_query();
             reclaimed = true;
         }
     }

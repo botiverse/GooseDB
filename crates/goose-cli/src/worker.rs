@@ -198,6 +198,9 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
                         break;
                     }
                 }
+                if active == 0 {
+                    crate::allocator::after_query();
+                }
                 let heartbeat = json!({
                     "worker_id": wid,
                     "generation": generation.to_string(),

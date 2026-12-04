@@ -202,6 +202,8 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 )
                 .map_err(repl::output_error)?;
                 out.flush().map_err(repl::output_error)?;
+                drop(result);
+                crate::allocator::after_query();
             }
             Ok(())
         } else {
@@ -524,7 +526,11 @@ impl Connection {
                     &mut io::stderr().lock(),
                 )
                 .map_err(repl::output_error)?;
-                Ok(Some(result.wall_ms))
+                out.flush().map_err(repl::output_error)?;
+                let wall_ms = result.wall_ms;
+                drop(result);
+                crate::allocator::after_query();
+                Ok(Some(wall_ms))
             }
             Self::Remote(catalog) => {
                 let sql = &mut catalog.remote;
