@@ -65,6 +65,7 @@ pub(super) struct ScheduledTransport {
     slots: Arc<Semaphore>,
     tenant: TenantTag,
     metrics: Arc<crate::ObjectStoreMetrics>,
+    wire_reads: Arc<crate::object_store::WireReads>,
     expiry: Option<i64>,
     inherited: Option<Arc<AdmittedRead>>,
     wait: Mutex<Option<RetryWindow>>,
@@ -81,9 +82,7 @@ enum RetryWindow {
 impl ScheduledTransport {
     pub(super) fn new(
         inner: HttpTransporter,
-        queue: Arc<WeightedIoLimiter>,
-        slots: Arc<Semaphore>,
-        metrics: Arc<crate::ObjectStoreMetrics>,
+        store: &super::OpenDalObjectStore,
         probe_allowed: Option<Arc<std::sync::atomic::AtomicBool>>,
         expiry: Option<i64>,
     ) -> Self {
@@ -91,10 +90,11 @@ impl ScheduledTransport {
             inner,
             deadline: crate::object_store::io_deadline(),
             tenant: TenantTag::current(),
-            metrics,
-            inherited: inherited_read(&queue),
-            queue,
-            slots,
+            metrics: store.metrics.clone(),
+            wire_reads: store.wire_reads.clone(),
+            inherited: inherited_read(&store.queue),
+            queue: store.queue.clone(),
+            slots: store.slots.clone(),
             wait: Mutex::new(None),
             cleanup_wait: Mutex::new(None),
             upload: crate::shuffle_store::UPLOAD_CANCEL
@@ -267,8 +267,13 @@ impl HttpTransport for ScheduledTransport {
         }
         permit.transferred(sent);
         let is_head = req.method() == http::Method::HEAD;
-        let inflight = (req.method() == http::Method::GET)
-            .then(|| crate::object_store::InflightGuard::new(self.metrics.clone()));
+        let inflight = (req.method() == http::Method::GET).then(|| {
+            crate::object_store::InflightGuard::wire(
+                self.metrics.clone(),
+                &self.wire_reads,
+                (estimated > 0).then_some(estimated),
+            )
+        });
         let retry_safe = is_head || is_get;
         let timeout = if is_get {
             super::DEFAULT_IO_TIMEOUT

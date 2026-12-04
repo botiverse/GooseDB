@@ -301,6 +301,7 @@ pub struct OpenDalObjectStore {
     client: Client,
     operators: Mutex<HashMap<OperatorCacheKey, Operator>>,
     metrics: Arc<ObjectStoreMetrics>,
+    wire_reads: Arc<crate::object_store::WireReads>,
 }
 
 impl std::fmt::Debug for OpenDalObjectStore {
@@ -336,6 +337,7 @@ impl OpenDalObjectStore {
             client: io.http_client(crate::HttpUrlPolicy::default(), true),
             operators: Mutex::new(HashMap::new()),
             metrics: Arc::new(ObjectStoreMetrics::new()),
+            wire_reads: io.wire_reads.clone(),
         }
     }
 
@@ -607,9 +609,7 @@ impl OpenDalObjectStore {
             .then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let transport = transport::ScheduledTransport::new(
             op.context().http_transport().clone(),
-            self.queue.clone(),
-            self.slots.clone(),
-            self.metrics.clone(),
+            self,
             probe_allowed.clone(),
             expiry,
         );
@@ -656,7 +656,11 @@ impl OpenDalObjectStore {
     ) -> exn::Result<DirectReadPermit<'_>, IoError> {
         let permit = self.direct_permit(url, bytes).await?;
         Ok(DirectReadPermit {
-            _inflight: self.metrics.enter_inflight(),
+            _inflight: crate::object_store::InflightGuard::wire(
+                self.metrics.as_ref(),
+                &self.wire_reads,
+                (bytes != 0).then_some(bytes),
+            ),
             permit,
         })
     }
@@ -725,7 +729,7 @@ impl OpenDalObjectStore {
         let context = format!("HTTP size probe failed for '{}'", redact_uri(url));
         let (response, _permit) =
             send_admitted(req, &context, true, transient_direct_status, || {
-                self.direct_permit(url, 1)
+                self.direct_read_permit(url, 1)
             })
             .await?;
         let range = response

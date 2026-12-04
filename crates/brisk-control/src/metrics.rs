@@ -260,6 +260,39 @@ impl ControlPlane {
             metric_header(&mut out, name, "counter", help);
             let _ = writeln!(out, "{name} {value}");
         }
+        let reads = brisk_io::IoGlobalContext::current().wire_reads.snapshot();
+        for (name, help, value) in [
+            (
+                "brisk_object_read_inflight",
+                "Physical HTTP GET attempts from dispatch until release.",
+                u128::from(reads.active),
+            ),
+            (
+                "brisk_object_read_peak_inflight",
+                "Peak concurrent physical GET attempts on this host.",
+                u128::from(reads.peak_active),
+            ),
+            (
+                "brisk_object_read_inflight_bytes",
+                "Requested range bytes held by physical GET attempts with a known size.",
+                reads.requested_bytes,
+            ),
+            (
+                "brisk_object_read_peak_inflight_bytes",
+                "Peak outstanding requested range bytes on this host.",
+                reads.peak_requested_bytes,
+            ),
+            (
+                "brisk_object_read_inflight_unknown_size",
+                "Outstanding GET attempts without a bounded range.",
+                u128::from(reads.active_unknown_size),
+            ),
+        ] {
+            metric(&mut out, name, "gauge", help, value);
+        }
+        if let Some(p99) = reads.attempt_p99_us {
+            metric(&mut out, "brisk_object_read_attempt_p99_microseconds", "gauge", "Nearest-rank p99 of the last 256 retired GET attempts, including errors and cancellations, excluding admission wait.", p99);
+        }
         let queues = brisk_io::IoGlobalContext::queue_snapshots();
         type QueueValue = fn(&brisk_vector::io_scheduler::IoQueueSnapshot) -> u64;
         let queue_metrics: &[(&str, &str, QueueValue)] = &[

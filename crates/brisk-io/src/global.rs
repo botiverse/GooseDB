@@ -91,6 +91,7 @@ impl UncertainPublishes {
 pub struct IoGlobalContext {
     io_runtime: OnceLock<Arc<IoRuntime>>,
     pub shuffle_metrics: Arc<crate::ObjectStoreMetrics>,
+    pub wire_reads: Arc<crate::object_store::WireReads>,
     pub(crate) shuffle_hedge: Arc<Semaphore>,
     pub weighted_io: Arc<crate::io_scheduler::WeightedIoLimiter>,
     pub(crate) devices: Arc<brisk_vector::io_scheduler::DeviceQueues>,
@@ -123,6 +124,7 @@ impl IoGlobalContext {
         Self {
             io_runtime: OnceLock::new(),
             shuffle_metrics: Default::default(),
+            wire_reads: Default::default(),
             shuffle_hedge: Arc::new(Semaphore::new(1)),
             weighted_io: scheduler.objects.clone(),
             io_semaphore: Arc::new(Semaphore::new(scheduler.object_capacity())),

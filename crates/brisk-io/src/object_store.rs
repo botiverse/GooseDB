@@ -41,9 +41,11 @@ use crate::pread::ColumnChunkSlice;
 mod sim;
 #[cfg(test)]
 mod tests;
-
+mod wire_reads;
 pub use sim::SimulatedObjectStore;
 pub use sim::SimulatedObjectStoreConfig;
+pub use wire_reads::WireReadSnapshot;
+pub use wire_reads::WireReads;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -344,13 +346,23 @@ impl ObjectStoreMetrics {
 
 pub(crate) struct InflightGuard<M: std::borrow::Borrow<ObjectStoreMetrics>> {
     metrics: M,
+    _wire: Option<wire_reads::WireRead>,
 }
 impl<M: std::borrow::Borrow<ObjectStoreMetrics>> InflightGuard<M> {
     pub(crate) fn new(metrics: M) -> Self {
         let m = metrics.borrow();
         let current = m.inflight_current.fetch_add(1, Ordering::AcqRel) + 1;
         m.max_inflight.fetch_max(current, Ordering::AcqRel);
-        Self { metrics }
+        Self {
+            metrics,
+            _wire: None,
+        }
+    }
+
+    pub(crate) fn wire(metrics: M, reads: &Arc<WireReads>, bytes: Option<u64>) -> Self {
+        let mut guard = Self::new(metrics);
+        guard._wire = Some(reads.start(bytes));
+        guard
     }
 }
 impl<M: std::borrow::Borrow<ObjectStoreMetrics>> Drop for InflightGuard<M> {
