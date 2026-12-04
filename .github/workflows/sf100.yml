@@ -1,0 +1,55 @@
+# Copyright 2026 Brisk Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Nightly SF100 queries
+
+on:
+  schedule:
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-sf100
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    if: github.ref == 'refs/heads/main' && vars.GOOSE_SF100_MANIFEST != ''
+    runs-on: [self-hosted, linux, sf100]
+    timeout-minutes: 360
+    env:
+      MANIFEST: ${{ vars.GOOSE_SF100_MANIFEST }}
+      BASELINE: ${{ vars.GOOSE_SF100_BASELINE }}
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compare the pinned suite to its previous baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -r "$MANIFEST"
+          test -r "$BASELINE"
+          cargo x bench --query-suite "$MANIFEST" --threads 8 --warmup 1 --iterations 5 \
+            --save-baseline "$RUNNER_TEMP/sf100-current.json" --compare-baseline "$BASELINE"
+      - name: Archive benchmark reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sf100-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sf100-current.json*
+          retention-days: 30
+          if-no-files-found: warn
