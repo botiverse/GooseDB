@@ -461,7 +461,7 @@ pub trait TableSource: Send + Sync {
                 self.estimated_distinct_count(column).map(|value| {
                     goose_ir::stats::Estimate::Point {
                         value,
-                        source: goose_ir::stats::Provenance::Catalog,
+                        source: goose_ir::stats::Provenance::Unspecified,
                     }
                 })
             })

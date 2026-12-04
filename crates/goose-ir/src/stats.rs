@@ -59,7 +59,7 @@ pub trait StatisticsProvider: Send + Sync {
                 self.column_distinct_count(table, column)
                     .map(|value| Estimate::Point {
                         value,
-                        source: Provenance::Catalog,
+                        source: Provenance::Unspecified,
                     })
             })
     }

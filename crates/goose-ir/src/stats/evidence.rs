@@ -18,6 +18,7 @@ use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provenance {
+    Unspecified,
     Catalog,
     ColumnRange,
     ParquetFooter,
@@ -28,6 +29,7 @@ pub enum Provenance {
 impl fmt::Display for Provenance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Unspecified => f.write_str("unspecified"),
             Self::Catalog => f.write_str("catalog"),
             Self::ColumnRange => f.write_str("column-range"),
             Self::ParquetFooter => f.write_str("parquet-footer"),
@@ -54,8 +56,9 @@ pub enum Estimate<T> {
     /// A model of a filtered domain with an independently proven cap.
     Capped {
         point: T,
+        point_source: Provenance,
         limit: T,
-        source: Provenance,
+        limit_source: Provenance,
     },
     Sketch {
         point: T,
@@ -65,6 +68,8 @@ pub enum Estimate<T> {
 }
 
 impl<T: Copy> Estimate<T> {
+    /// Legacy scalar used by existing cost formulas. An upper bound on NDV in
+    /// the denominator of a join formula can underestimate the output rows.
     pub fn costing_value(self) -> T {
         match self {
             Self::Exact { value, .. } | Self::Point { value, .. } => value,
@@ -85,16 +90,42 @@ impl<T: Copy> Estimate<T> {
 
 impl<T: Copy + Ord> Estimate<T> {
     pub fn restricted_to(self, limit: T, source: Provenance) -> Self {
-        let limit = self.upper_bound().map_or(limit, |old| old.min(limit));
-        let point = self.costing_value();
-        if point < limit {
+        let (point, point_source) = match self {
+            Self::Upper {
+                limit: old,
+                source: old_source,
+            }
+            | Self::Exact {
+                value: old,
+                source: old_source,
+            } => {
+                return if old < limit {
+                    Self::Upper {
+                        limit: old,
+                        source: old_source,
+                    }
+                } else {
+                    Self::Upper { limit, source }
+                };
+            }
+            Self::Capped { limit: old, .. } if old <= limit => return self,
             Self::Capped {
                 point,
-                limit,
+                point_source,
+                ..
+            } => (point, point_source),
+            Self::Point { value, source }
+            | Self::Sketch {
+                point: value,
                 source,
-            }
-        } else {
-            Self::Upper { limit, source }
+                ..
+            } => (value, source),
+        };
+        Self::Capped {
+            point: point.min(limit),
+            point_source,
+            limit,
+            limit_source: source,
         }
     }
 }
@@ -108,8 +139,12 @@ impl<T: fmt::Display> fmt::Display for Estimate<T> {
             Self::Capped {
                 point,
                 limit,
-                source,
-            } => write!(f, "derived({source}):point={point}:hi={limit}"),
+                point_source,
+                limit_source,
+            } => write!(
+                f,
+                "derived:point={point}({point_source}):hi={limit}({limit_source})"
+            ),
             Self::Sketch {
                 point,
                 interval,
@@ -140,6 +175,11 @@ mod tests {
         let filtered = sketch.restricted_to(20, Provenance::LiteralDomain);
         assert_eq!(filtered.costing_value(), 8);
         assert_eq!(filtered.upper_bound(), Some(20));
+        assert_eq!(
+            filtered.to_string(),
+            "derived:point=8(iceberg-theta,snapshot=17):hi=20(literal-domain)"
+        );
+        assert_eq!(filtered.restricted_to(100, Provenance::Catalog), filtered);
         let smaller = filtered.restricted_to(3, Provenance::LiteralDomain);
         assert_eq!(smaller.costing_value(), 3);
         assert_eq!(smaller.upper_bound(), Some(3));
