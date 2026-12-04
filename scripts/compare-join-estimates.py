@@ -26,17 +26,21 @@ import goose
 
 
 def bind(sql, tables, mode):
-    if mode == "mounted":
-        return sql
     bindings = []
     for name, table in sorted(tables.items()):
         if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name):
             raise ValueError(f"Invalid table identifier {name!r}")
         path = table["data" if mode == "parquet" else "metadata"].replace("'", "''")
-        source = f"read_parquet('{path}')" if mode == "parquet" else f"iceberg_scan('{path}')"
+        if mode == "mounted":
+            source = f'data."{name}"'
+        elif mode == "parquet":
+            source = f"read_parquet('{path}')"
+        else:
+            source = f"iceberg_scan('{path}', snapshot_id = {int(table['snapshot'])})"
         bindings.append(f"{name} AS (SELECT * FROM {source})")
-    existing = re.match(r"WITH\s+", sql, re.IGNORECASE)
-    return "WITH " + ", ".join(bindings) + (", " + sql[existing.end():] if existing else " " + sql)
+    # The fixture and the user's query have separate CTE scopes. This also
+    # preserves leading comments, recursive WITH, and aliases shadowing a table.
+    return "WITH " + ", ".join(bindings) + " SELECT * FROM (\n" + sql + "\n) AS fixture_result"
 
 
 def estimates(plan):
@@ -100,6 +104,8 @@ def main():
                 raise ValueError(f"{mode}: expected {expected['subset_count']} subsets, got {len(trace)}")
         for obs in expected["observations"]:
             estimate, source = traces[obs["mode"]][obs["component"], obs["mask"]]
+            if source.startswith("unreachable:"):
+                raise ValueError(f"Observation names a disconnected subset: {obs}")
             actual = obs["actual"]
             error = 1 if estimate == actual else (float("inf") if min(estimate, actual) == 0 else max(estimate, actual) / min(estimate, actual))
             print(f"{obs['mode']} mask={obs['mask']} estimate={estimate} actual={actual} q_error={error:.6g} source={source}")

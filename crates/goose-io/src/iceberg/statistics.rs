@@ -155,12 +155,27 @@ pub(super) fn snapshot_ndvs(
     dir: &Path,
     store: Option<&Arc<dyn ObjectStore>>,
     credentials: &crate::credentials::StorageCredentials,
-) -> Fields {
+) -> exn::Result<Fields, crate::IoError> {
+    let budget = goose_vector::ScanByteBudget::current();
+    let check = || {
+        if budget
+            .read_cancellation()
+            .is_some_and(|v| v.load(std::sync::atomic::Ordering::Acquire))
+            || crate::object_store::io_deadline().remaining_ms() == Some(0)
+        {
+            return Err(exn::Exn::new(crate::IoError::new(
+                goose_ir::ErrorCode::Cancelled,
+                "Statistics read cancelled",
+            )));
+        }
+        Ok(())
+    };
     let mut output = Fields::new();
     let Some(files) = metadata.extra.get("statistics").and_then(Value::as_array) else {
-        return output;
+        return Ok(output);
     };
     for file in files {
+        check()?;
         if file.get("snapshot-id").and_then(Value::as_i64) != Some(snapshot)
             || file.get("key-metadata").is_some_and(|v| !v.is_null())
         {
@@ -208,5 +223,6 @@ pub(super) fn snapshot_ndvs(
             }
         }
     }
-    output
+    check()?;
+    Ok(output)
 }

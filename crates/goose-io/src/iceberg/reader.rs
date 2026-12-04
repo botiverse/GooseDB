@@ -383,6 +383,7 @@ impl IcebergTableSource {
         table_dir: PathBuf,
         metadata: IcebergTableMetadata,
         snapshot_id: Option<i64>,
+        storage_credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
         let store = crate::caching::process_cache().map(|c| c as Arc<dyn ObjectStore>);
         Self::from_metadata_filtered(IcebergOpenContext {
@@ -393,7 +394,7 @@ impl IcebergTableSource {
             allowed_keys: None,
             for_compaction: false,
             store,
-            storage_credentials: Default::default(),
+            storage_credentials,
         })
     }
 
@@ -404,22 +405,35 @@ impl IcebergTableSource {
         table_dir: impl AsRef<Path>,
         snapshot_id: Option<i64>,
     ) -> exn::Result<Self, IoError> {
-        let p = table_dir.as_ref();
+        Self::open_local(
+            name.into(),
+            table_dir.as_ref(),
+            snapshot_id,
+            Default::default(),
+        )
+    }
+
+    fn open_local(
+        name: String,
+        path: &Path,
+        snapshot_id: Option<i64>,
+        credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         let p = goose_ir::GlobalContext::current()
-            .absolute_path(p)
-            .map_err(|e| crate::local_access_error(p, e))?;
-        if p.is_file()
+            .absolute_path(path)
+            .map_err(|e| crate::local_access_error(path, e))?;
+        let meta_path = if p.is_file()
             && p.extension()
-                .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         {
-            return Self::open_metadata_file(name, p, snapshot_id);
-        }
-        let table_dir = p;
-        let (_, meta_path) =
-            super::metadata::find_latest_metadata_file_with_version(&table_dir.join("metadata"))?;
+            p
+        } else {
+            super::metadata::find_latest_metadata_file_with_version(&p.join("metadata"))?.1
+        };
         let metadata = IcebergTableMetadata::load_from_file(&meta_path)?;
-        let mut table = Self::open_local_metadata(name.into(), table_dir, metadata, snapshot_id)?;
+        let table_dir = derive_local_table_dir(&meta_path, &metadata.location);
+        let mut table =
+            Self::open_local_metadata(name, table_dir, metadata, snapshot_id, credentials)?;
         table.metadata_location = Some(meta_path.to_string_lossy().into_owned());
         Ok(table)
     }
@@ -435,7 +449,13 @@ impl IcebergTableSource {
             .map_err(|e| crate::local_access_error(meta_path, e))?;
         let metadata = IcebergTableMetadata::load_from_file(&meta_path)?;
         let table_dir = derive_local_table_dir(&meta_path, &metadata.location);
-        let mut table = Self::open_local_metadata(name.into(), table_dir, metadata, snapshot_id)?;
+        let mut table = Self::open_local_metadata(
+            name.into(),
+            table_dir,
+            metadata,
+            snapshot_id,
+            Default::default(),
+        )?;
         table.metadata_location = Some(meta_path.to_string_lossy().into_owned());
         Ok(table)
     }
@@ -487,9 +507,7 @@ impl IcebergTableSource {
         let local_path = crate::absolute_local_path(location)?;
         policy.local.check_path(&local_path)?;
         if policy.local == crate::LocalPathPolicy::Unrestricted {
-            return Ok(
-                Self::open(name, &local_path, snapshot_id)?.with_storage_credentials(credentials)
-            );
+            return Self::open_local(name.into(), &local_path, snapshot_id, credentials);
         }
         let metadata_path = if local_path.is_file() {
             local_path
@@ -726,8 +744,9 @@ impl IcebergTableSource {
                     &storage_credentials,
                 )
             })
+            .transpose()?
             .unwrap_or_default();
-        let table = Self {
+        Ok(Self {
             sketch_ndvs,
             metadata_location: None,
             properties: metadata.properties,
@@ -761,13 +780,7 @@ impl IcebergTableSource {
             delete_files_loaded: AtomicUsize::new(0),
             footer_reads: AtomicUsize::new(0),
             pre_pruned_files: 0,
-        };
-        // A snapshot carrying column sketches opts in to loading its complementary
-        // manifest ranges at open. Ordinary table opens retain lazy manifest pruning.
-        if !table.sketch_ndvs.is_empty() {
-            table.try_data_files()?;
-        }
-        Ok(table)
+        })
     }
 
     /// Reopen a snapshot through the same metadata and storage grant that resolved this table.
@@ -1439,6 +1452,10 @@ impl TableSource for IcebergTableSource {
         })
     }
 
+    fn estimated_distinct_count(&self, name: &str) -> Option<u64> {
+        self.distinct_estimate(name)?.costing_value()
+    }
+
     fn column_stats(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
         let index = self.schema.index_of(name)?;
         let field = self.ice_fields.get(index)?;
@@ -1452,7 +1469,7 @@ impl TableSource for IcebergTableSource {
             .all_data_files
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        let mut stats = crate::stats::planning_stats(files.as_ref()?.iter().map(|file| {
+        let summarize = |file: &DataFileEntry| {
             Some((
                 u64::try_from(file.record_count).ok()?,
                 ColumnStats {
@@ -1470,7 +1487,33 @@ impl TableSource for IcebergTableSource {
                         .and_then(|n| u64::try_from(*n).ok()),
                 },
             ))
-        }))?;
+        };
+        let mut stats = if let Some(files) = files.as_ref() {
+            crate::stats::planning_stats(files.iter().map(summarize))?
+        } else {
+            drop(files);
+            // Read bounds on demand only for one small, unpartitioned manifest.
+            // Large lists and partitioned scans keep normal execution-time pruning.
+            const PLANNING_MANIFEST_BYTES: i64 = 256 * 1024;
+            let &[index] = self.data_manifest_indices.as_slice() else {
+                return None;
+            };
+            let entry = &self.manifest_list[index];
+            if self.sketch_ndvs.is_empty()
+                || !(1..=PLANNING_MANIFEST_BYTES).contains(&entry.manifest_length)
+                || !self
+                    .partition_specs
+                    .get(&entry.partition_spec_id)?
+                    .fields
+                    .is_empty()
+            {
+                return None;
+            }
+            let manifest = self.load_manifest_cached(index).ok()?;
+            crate::stats::planning_stats(
+                manifest.data.iter().map(|(file, _)| summarize(&file.file)),
+            )?
+        };
         if let Some(estimate) = self.sketch_ndvs.get(&field.id) {
             stats.distinct_count = estimate.point;
         }

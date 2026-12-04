@@ -350,38 +350,12 @@ fn leaf_sources<'a>(
     if filters.is_empty() {
         return (table, base_source, base_source);
     }
-    let default = std::cell::Cell::new(false);
-    let used_ndv = std::cell::Cell::new(false);
-    let range = goose_ir::stats::estimate_filter_selectivity(
+    let (_, rows) = goose_ir::stats::filter_domains(
         &filters,
-        &scan.schema,
-        |f| Some((stats?.column_stats(&scan.table_name, &f.name)?, base)),
-        |term| {
-            let mut cols = HashSet::new();
-            term.referenced_columns(&mut cols);
-            let domain = cols
-                .iter()
-                .next()
-                .filter(|_| cols.len() == 1)
-                .and_then(|col| {
-                    goose_ir::stats::literal_domain(term, col)?;
-                    stats?.column_distinct_count(&scan.table_name, col)
-                });
-            if domain.is_some() {
-                used_ndv.set(true);
-            } else {
-                default.set(true);
-            }
-            1.
-        },
+        Some((scan, base)),
+        |name| stats?.column_stats(&scan.table_name, name),
+        |name| stats?.column_distinct_count(&scan.table_name, name),
     );
-    let rows = match (range.is_some(), default.get(), used_ndv.get()) {
-        (true, false, false) => "stats:column-distribution",
-        (true, _, _) => "derived:mixed-predicates",
-        (false, false, true) => "derived:literal-domain-over-ndv",
-        (false, true, true) => "derived:mixed-predicates",
-        _ => "default:predicate-selectivity",
-    };
     (table, base_source, rows)
 }
 
@@ -596,7 +570,10 @@ fn reorder_component(
                 let rule = if mask.is_power_of_two() {
                     let i = mask.trailing_zeros() as usize;
                     leaf_sources(&leaves[i], stats, ests[i].base_rows).2
-                } else if *estimate == 0.0 {
+                } else if !graphs
+                    .iter()
+                    .any(|(_, neighbors, _)| equivalent::reachable(mask, neighbors))
+                {
                     "unreachable:disconnected"
                 } else if mask.count_ones() == 2 {
                     let mut sides = (0..leaves.len()).filter(|i| mask & (1 << i) != 0);
@@ -610,7 +587,12 @@ fn reorder_component(
                 } else {
                     "derived:subset-model"
                 };
-                writeln!(out, "subset mask={mask} rows={estimate} source={rule}").unwrap();
+                let rows = if rule == "unreachable:disconnected" {
+                    0.0
+                } else {
+                    *estimate
+                };
+                writeln!(out, "subset mask={mask} rows={rows} source={rule}").unwrap();
             }
         });
         let layouts = (cx.pool.workers > 1 && (3..=7).contains(&leaves.len()))
@@ -868,10 +850,22 @@ fn fk_or_mn_pair_factor(
                 goose_ir::stats::Provenance::Exact(_) | goose_ir::stats::Provenance::Sketch { .. }
             )
         };
-        let mn = if measured(left_domain) && measured(right_domain) {
+        let bounds = |plan, key| {
+            let (table, col) = goose_ir::stats::cardinality::source_column(plan, key)?;
+            let s = stats.column_stats(table, &col)?;
+            Some((s.min_value?, s.max_value?))
+        };
+        let overlap = bounds(left, l)
+            .zip(bounds(right, r))
+            .is_some_and(|((a, b), (c, d))| {
+                a.sql_partial_cmp(&d).is_some_and(|o| o.is_le())
+                    && c.sql_partial_cmp(&b).is_some_and(|o| o.is_le())
+            });
+        const UNVERIFIED_FANOUT_CAP: f64 = 1000.;
+        let mn = if measured(left_domain) && measured(right_domain) && overlap {
             fanout
         } else {
-            fanout.min(1000.)
+            fanout.min(UNVERIFIED_FANOUT_CAP)
         };
         return (mn > 1.05).then_some(PairFactor {
             pair: (1usize << i) | (1usize << j),

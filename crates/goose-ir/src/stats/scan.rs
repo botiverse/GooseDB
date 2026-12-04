@@ -75,16 +75,17 @@ pub fn filter_selectivity(
         |name| stats?.column_stats(&scan?.0.table_name, name),
         ndv,
     )
+    .0
 }
 
-fn filter_domains(
+pub fn filter_domains(
     filters: &[Expr],
     scan: Option<(&TableScanSpec, f64)>,
     column: impl Fn(&str) -> Option<crate::ColumnStatistics>,
     ndv: impl Fn(&str) -> Option<u64>,
-) -> f64 {
+) -> (f64, &'static str) {
     if filters.is_empty() {
-        return 1.0;
+        return (1.0, "unfiltered");
     }
     let terms: Vec<_> = filters
         .iter()
@@ -99,16 +100,33 @@ fn filter_domains(
         .into_iter()
         .filter(|f| seen.insert(f.clone()))
         .collect();
+    // The same callbacks that price a predicate record the evidence they used.
+    let used_default = std::cell::Cell::new(false);
+    let used_ndv = std::cell::Cell::new(false);
+    let label = |range| match (range, used_default.get(), used_ndv.get()) {
+        (true, false, false) => "stats:column-distribution",
+        (false, false, true) => "derived:literal-domain-over-ndv",
+        (false, _, false) => "default:predicate-selectivity",
+        _ => "derived:mixed-predicates",
+    };
     let fallback = |e: &Expr| {
         let mut columns = HashSet::new();
         e.referenced_columns(&mut columns);
-        let heuristic = || estimate_predicate_selectivity(e);
+        let heuristic = || {
+            used_default.set(true);
+            estimate_predicate_selectivity(e)
+        };
         if columns.len() != 1 {
             return (None, heuristic());
         }
         let name = columns.into_iter().next().unwrap();
         let fraction = literal_domain(e, &name)
-            .and_then(|n| ndv(&name).map(|d| (n as f64 / d.max(1) as f64).min(1.0)))
+            .and_then(|n| {
+                ndv(&name).map(|d| {
+                    used_ndv.set(true);
+                    (n as f64 / d.max(1) as f64).min(1.0)
+                })
+            })
             .unwrap_or_else(heuristic);
         (Some(name), fraction)
     };
@@ -119,9 +137,11 @@ fn filter_domains(
             |field| Some((column(&field.name)?, base)),
             |e| fallback(e).1,
         ) {
-            return sel;
+            return (sel, label(true));
         }
     }
+    used_default.set(false);
+    used_ndv.set(false);
     let mut rates = HashMap::<String, f64>::new();
     let mut other = 1.0;
     for term in &terms {
@@ -135,7 +155,10 @@ fn filter_domains(
             other *= rate;
         }
     }
-    (other * rates.values().product::<f64>()).clamp(1e-5, 1.0)
+    (
+        (other * rates.values().product::<f64>()).clamp(1e-5, 1.0),
+        label(false),
+    )
 }
 
 /// Estimates the scan fraction using static column statistics and predicate domains.
@@ -189,6 +212,7 @@ pub fn scan_cardinality(
                 },
                 |name| ndv(name).or_else(|| stats?.column_distinct_count(table, name)),
             )
+            .0
     });
     Some(super::CardinalityEstimate {
         est_rows: rows.min(spec.limit.map_or(f64::INFINITY, |limit| limit as f64)),

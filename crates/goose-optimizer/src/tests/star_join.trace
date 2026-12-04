@@ -11,15 +11,15 @@ subset mask=2 rows=2557 source=catalog
 subset mask=3 rows=6000000 source=default:uniform-join
 subset mask=4 rows=10000 source=default:predicate-selectivity
 subset mask=5 rows=300000 source=default:uniform-join
-subset mask=6 rows=10000 source=default:uniform-join
+subset mask=6 rows=0 source=unreachable:disconnected
 subset mask=7 rows=300000 source=derived:subset-model
 subset mask=8 rows=100 source=default:predicate-selectivity
 subset mask=9 rows=300000 source=default:uniform-join
-subset mask=10 rows=127.85000000000001 source=default:uniform-join
+subset mask=10 rows=0 source=unreachable:disconnected
 subset mask=11 rows=300000 source=derived:subset-model
-subset mask=12 rows=500.0000000000001 source=default:uniform-join
+subset mask=12 rows=0 source=unreachable:disconnected
 subset mask=13 rows=15000.000000000004 source=derived:subset-model
-subset mask=14 rows=500.0000000000001 source=derived:subset-model
+subset mask=14 rows=0 source=unreachable:disconnected
 subset mask=15 rows=15000.000000000004 source=derived:subset-model
 candidate basis=0 tree=(((0,2),3),1) cost=6679806.75
 chosen tree=(((0,2),3),1)

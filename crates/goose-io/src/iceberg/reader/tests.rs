@@ -168,18 +168,28 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
     metadata.extra.insert("statistics".into(),serde_json::json!([{"snapshot-id":id,"blob-metadata":[
         {"type":"apache-datasketches-theta-v1","snapshot-id":id,"fields":[field],"properties":{"ndv":"6"}}
     ]}]));
-    let current =
-        IcebergTableSource::open_local_metadata("t".into(), dir.clone(), metadata.clone(), None)
-            .unwrap();
+    let current = IcebergTableSource::open_local_metadata(
+        "t".into(),
+        dir.clone(),
+        metadata.clone(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
     let loaded = current.loaded_manifest_count();
     assert!(loaded > 0);
     assert_eq!(current.distinct_estimate("id").unwrap().point, Some(6));
     assert!(current.column_stats("id").unwrap().min_value.is_some());
     assert_eq!(current.loaded_manifest_count(), loaded);
     assert_eq!(current.parquet_footer_reads(), 0);
-    let previous =
-        IcebergTableSource::open_local_metadata("t".into(), dir.clone(), metadata, Some(earlier))
-            .unwrap();
+    let previous = IcebergTableSource::open_local_metadata(
+        "t".into(),
+        dir.clone(),
+        metadata,
+        Some(earlier),
+        Default::default(),
+    )
+    .unwrap();
     assert!(previous.distinct_estimate("id").is_none());
     assert_eq!(previous.loaded_manifest_count(), 0);
     assert_eq!(previous.parquet_footer_reads(), 0);

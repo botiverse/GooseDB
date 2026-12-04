@@ -15,6 +15,7 @@
 mod bounds;
 pub mod cardinality;
 mod scan;
+pub use scan::filter_domains;
 pub use scan::filter_selectivity;
 pub use scan::literal_domain;
 pub use scan::scan_cardinality;

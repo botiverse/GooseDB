@@ -1243,7 +1243,8 @@ pub(crate) fn admitted_range(
     start: u64,
     length: usize,
 ) -> exn::Result<Bytes, IoError> {
-    block_on_io(before_deadline(io_deadline(), async {
+    let budget = goose_vector::ScanByteBudget::current();
+    block_on_io(query_read(&budget, io_deadline(), async {
         let io = crate::IoGlobalContext::current();
         let mut lease = io.admit_read(store, length as u64).await?;
         let bytes = crate::io_scheduler::scope_read(

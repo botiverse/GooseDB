@@ -15,7 +15,8 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use goose_ir::stats::cardinality::estimate_cardinality;
+use goose_ir::stats::cardinality::profile_cardinalities;
+use goose_ir::stats::CardinalityEstimate;
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
 
@@ -52,19 +53,24 @@ fn output_domain(domains: &mut HashMap<Key, usize>, key: &Key) -> usize {
 impl CardinalityProfile {
     pub fn new(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> Self {
         let mut result = Self::default();
-        result.result_rows = estimate_cardinality(plan, Some(stats)).est_rows;
-        result.collect(plan, stats);
+        let rows = profile_cardinalities(plan, stats);
+        result.result_rows = rows[&std::ptr::from_ref(plan)].est_rows;
+        result.collect(plan, &rows);
         result
     }
 
     #[stacksafe::stacksafe]
-    fn collect(&mut self, p: &LogicalPlan, stats: &dyn StatisticsProvider) -> usize {
+    fn collect(
+        &mut self,
+        p: &LogicalPlan,
+        rows: &HashMap<*const LogicalPlan, CardinalityEstimate>,
+    ) -> usize {
         use LogicalPlan as L;
         use ProfileOperatorKind as K;
         let mut sources: Vec<_> = p
             .children()
             .into_iter()
-            .map(|c| self.collect(c, stats))
+            .map(|c| self.collect(c, rows))
             .collect();
 
         let kind = match p {
@@ -90,7 +96,7 @@ impl CardinalityProfile {
                 goose_ir::SetOp::Intersect => K::Intersect,
                 goose_ir::SetOp::Except => K::Except,
             },
-            L::CteRef { .. } => return 0,
+            L::CteRef { id, .. } => K::CteScan { id: Some(*id) },
             L::SubqueryAlias { .. } => return sources[0],
             L::WithCtes { .. } => return *sources.last().expect("CTE body"),
             L::Sink { .. } => K::Sink,
@@ -103,7 +109,14 @@ impl CardinalityProfile {
         self.estimates
             .entry(key)
             .and_modify(|v| *v = None)
-            .or_insert_with(|| Some(estimate_cardinality(p, Some(stats)).est_rows));
+            .or_insert_with(|| {
+                // The source may emit a full batch before its parent enforces LIMIT.
+                if matches!(p, L::TableScan(spec) if spec.limit.is_some()) {
+                    None
+                } else {
+                    Some(rows[&std::ptr::from_ref(p)].est_rows)
+                }
+            });
         domain
     }
 
@@ -188,6 +201,10 @@ fn observed<'a>(
         }
     }
     let kind = match &node.kind {
+        K::MaterializeCte { id } | K::CteScan { id } => {
+            children.clear();
+            K::CteScan { id: *id }
+        }
         K::HashAgg(ProfileHashAggMode::Final) => K::HashAgg(ProfileHashAggMode::Single),
         k => k.clone(),
     };
