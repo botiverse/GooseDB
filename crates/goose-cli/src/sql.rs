@@ -187,11 +187,26 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             };
             let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
             let mut interrupt = repl::Interrupt::new()?;
-            for sql in split_sql_statements(&script) {
+            let statements = split_sql_statements(&script);
+            let capture = crate::profile::capture_path();
+            if capture.is_some() && statements.len() != 1 {
+                exn::bail!(CliError::invalid_arg(
+                    "profiling requires one SQL statement"
+                ));
+            }
+            for sql in statements {
                 if local.edit_workspace(&sql, &mut out)? {
                     continue;
                 }
-                let result = local.execute_interruptible(&sql, cfg.explain, &mut interrupt)?;
+                if capture.is_some() {
+                    crate::profile::start().map_err(CliError::internal)?;
+                }
+                let result = local.execute_interruptible(&sql, cfg.explain, &mut interrupt);
+                if let Some(path) = &capture {
+                    crate::profile::finish(path)
+                        .map_err(|error| CliError::internal(error.to_string()))?;
+                }
+                let result = result?;
                 render_sql_output(
                     &result,
                     &options,
@@ -242,6 +257,7 @@ impl LocalSql {
         explain: bool,
         interrupted: &AtomicBool,
     ) -> exn::Result<QueryOutput, CliError> {
+        let _query = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Query);
         let check_interrupt = || -> exn::Result<(), CliError> {
             if interrupted.load(Ordering::Acquire) {
                 exn::bail!(CliError::interrupted());

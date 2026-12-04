@@ -2320,6 +2320,12 @@ fn run_table_source<'a>(
             .unwrap_or_else(|| MemoryReservation::new(ctx.memory_pool.clone(), "MorselScanExec"));
         let mut failure = None;
         let sequence = scan_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _morsel =
+            goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel { id: sequence });
+        let _scan = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+            operator: "Scan",
+            rows: 0,
+        });
         let mut timer = ScanReadTimer::new(sequence);
         // Reserve room for width variation between a row-group average and the next
         // decoded batch. Charge any overshoot before downstream operators see it.
@@ -2351,6 +2357,7 @@ fn run_table_source<'a>(
                 let bytes = batch.decoded_bytes();
                 budget.observe_scan(batch.active_rows(), bytes);
                 charge.try_resize(bytes.saturating_sub(decoder_slot))?;
+                goose_ir::timeline::output(batch.active_rows(), bytes);
                 source_metrics.add_output_bytes(bytes as u64);
                 source_metrics.add_rows_out(batch.active_rows() as u64);
                 source_metrics.add_batches_out(1);

@@ -345,6 +345,23 @@ pub(super) fn apply_steps_and_feed(
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(), ExecError> {
     for (idx, step) in steps.iter().enumerate() {
+        let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+            operator: match step {
+                StreamStep::UniqueGroup { .. } => "UniqueGroup",
+                StreamStep::Expand(_) => "Expand",
+                StreamStep::Unnest(_) => "Unnest",
+                StreamStep::RuntimeFilter { .. } => "RuntimeFilter",
+                StreamStep::Filter { .. } => "Filter",
+                StreamStep::Project { .. } => "Project",
+                StreamStep::HashJoinProbe { .. } => "HashJoinProbe",
+                StreamStep::NotIn(_) => "NotIn",
+                StreamStep::CandidateJoin(_) => "CandidateJoin",
+                StreamStep::ElidedJoinProject { .. } => "ElidedJoinProject",
+                StreamStep::RowNumbers { .. } => "RowNumbers",
+                StreamStep::Limit { .. } => "Limit",
+            },
+            rows: batch.active_rows(),
+        });
         match step {
             StreamStep::UniqueGroup { agg, project, .. } => {
                 let started = Instant::now();
@@ -554,6 +571,25 @@ pub(super) fn feed_sink(
     donor: Option<&mut MemoryReservation>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(), ExecError> {
+    let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+        operator: match sink {
+            DriverSink::Branch(..) => "Branch",
+            DriverSink::Stream(_) => "ExchangeSend",
+            DriverSink::Pull(_) | DriverSink::GracePull(..) => "Result",
+            DriverSink::Witness(_) => "JoinWitness",
+            DriverSink::Collect(_) => "Collect",
+            DriverSink::WindowInput(..) => "WindowInput",
+            DriverSink::HashAgg(_) | DriverSink::HashAggStreamingPartial(_) => "HashAggregate",
+            DriverSink::GroupedTopK(_) => "GroupedTopK",
+            DriverSink::TopN(..) => "TopN",
+            DriverSink::Sort(_) => "Sort",
+            DriverSink::SetInput(..) => "SetInput",
+            DriverSink::GraceBuild(_) => "HashJoinBuild",
+            DriverSink::GracePartition(_) => "GracePartition",
+            DriverSink::TableSink(..) | DriverSink::SharedTableSink(..) => "TableSink",
+        },
+        rows: batch.active_rows(),
+    });
     match sink {
         DriverSink::Branch(push, driver) => push(*driver, batch, donor)?,
         DriverSink::Stream(w) => w.push(batch)?,

@@ -7,6 +7,7 @@ Run local or remote SQL (`sql`), start a coordinator (`serve`), or join as a wor
 | Subcommand | Role |
 | --- | --- |
 | `sql` | Execute SQL non-interactively or open a local/remote interactive REPL (default) |
+| `profile` | Run one local SQL statement in a dedicated process and capture thread intervals and CPU stack samples |
 | `serve` | Run a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and Web Console |
 | `worker` | Join a coordinator as a stateless direct-TCP worker |
 
@@ -21,6 +22,26 @@ goose --endpoint <URL> ["<SQL>"]
 A first argument becomes `--warehouse <ARG>` when it is a `sample://...` URI (no whitespace), an existing local file/directory (non-`.goose` files print guidance to use `SELECT * FROM '<path>'`), a `.goose` path, or a whitespace-free remote URI (`s3://`, `s3a://`, `s3n://`, `gs://`, `gcs://`, `az://`, `azblob://`, `abfs://`, `abfss://`, `http://`, `https://`) not starting with `-`, `/*`, or a SQL keyword (`SELECT`, `WITH`, `VALUES`, `CALL`, `CREATE`, `DROP`, `INSERT`, `COPY`, `DESCRIBE`, `DESC`, `EXPLAIN`, `SHOW`, `PIVOT`, `UNPIVOT`, `SUMMARIZE`, `OPTIMIZE`).
 
 `goose sql` connects remotely when `--endpoint` is passed, or when `GOOSE_ENDPOINT` is set without a warehouse (printing a `stderr` notice so environment-selected remote runs are explicit); local runs execute in-process (`Ctrl-C` cancels directly) and remote runs submit `/api/v1/jobs` over Arrow IPC. Automatic `./Goosefile` and `~/.config/goose/workspace.goose` discovery applies only to local SQL; remote SQL loads `-w`/`GOOSE_WORKSPACE` under remote policy.
+
+## Capture a local query
+
+Install samply 0.13.1. Linux also requires `perf` with permission to sample a
+child process. For function names in the flame graph, build with symbols:
+
+```sh
+cargo rustc --release --locked -p goose-cli --bin goose -- -C strip=none
+target/release/goose profile --file query.sql --threads 4 --out capture
+samply load capture/cpu.json.gz
+```
+
+Pass SQL directly or use `--file`. The output directory must be new. The
+child writes the query result to `result.json`; when sharing a capture,
+this file contains the returned rows. Open `trace.json` in Perfetto to see
+exclusive intervals on each recorded thread. The summary in `profile.json`
+uses thread CPU nanoseconds when the host provides them. A scan's cost per row
+uses emitted rows. CPU sampling covers the child process, including setup
+and output, at 199 Hz. Keep the symbol sidecar next to the compressed profile
+when sharing it.
 
 ## Configuration Precedence & Sizes
 

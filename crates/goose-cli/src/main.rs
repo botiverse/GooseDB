@@ -20,6 +20,7 @@ mod config;
 mod error;
 mod output;
 mod platform;
+mod profile;
 mod repl;
 mod serve;
 mod sql;
@@ -36,6 +37,13 @@ fn main() {
 
     let _ = logforth::starter_log::stderr().try_apply();
 
+    if let Command::Profile(args) = &cli.command {
+        if let Err(error) = profile::run(args) {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if matches!(&cli.command, Command::Serve(_)) {
@@ -64,6 +72,7 @@ fn main() {
 
     let exit_code = rt.block_on(async {
         let res = match cli.command {
+            Command::Profile(_) => unreachable!("handled before runtime startup"),
             Command::Sql(args) => sql::run(args).await,
             Command::Serve(args) => serve::run(*args).await,
             Command::Worker(args) => worker::run(args).await,

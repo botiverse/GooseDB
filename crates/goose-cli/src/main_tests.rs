@@ -49,7 +49,7 @@ fn automatic_query_limits_share_memory_across_server_slots() {
 }
 
 #[test]
-fn clap_command_tree_is_valid_and_strictly_three_subcommands() {
+fn clap_command_tree_exposes_the_supported_subcommands() {
     assert!(super::cli::parse_cli_from(["goose", "mcp"]).is_err());
     for kind in ["ecs", "k8s"] {
         assert!(super::cli::parse_cli_from(["goose", "serve", "--provisioner", kind]).is_err());
@@ -57,7 +57,7 @@ fn clap_command_tree_is_valid_and_strictly_three_subcommands() {
     let cmd = Cli::command();
     cmd.clone().debug_assert();
     let names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
-    assert_eq!(names, vec!["sql", "serve", "worker"]);
+    assert_eq!(names, vec!["sql", "profile", "serve", "worker"]);
 }
 
 #[test]

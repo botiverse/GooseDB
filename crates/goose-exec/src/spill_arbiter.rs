@@ -138,7 +138,12 @@ impl SpillArbiter {
             Err(e) if e.code == ErrorCode::MemoryLimitExceeded => {}
             result => return result,
         }
-        let mut usage = self.arbitration.lock();
+        let mut usage = self.arbitration.try_lock().unwrap_or_else(|| {
+            let _wait = goose_ir::timeline::enter(|| {
+                goose_ir::timeline::Activity::Wait("memory arbitration")
+            });
+            self.arbitration.lock()
+        });
         check_cancelled()?;
         let consumers: Vec<_> = self
             .consumers
@@ -167,7 +172,10 @@ impl SpillArbiter {
                 )));
             }
             let mut work = SpillWork::new(self.byte_limit - usage.written, &check_cancelled);
-            let result = consumer.spill(&mut work);
+            let result = {
+                let _spill = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Spill);
+                consumer.spill(&mut work)
+            };
             usage.written = usage.written.saturating_add(work.written);
             // An error may follow a partial write; the owner is now failed as well.
             let released = result?;
