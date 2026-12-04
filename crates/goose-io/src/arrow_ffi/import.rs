@@ -906,7 +906,7 @@ impl ByteColumnSink for VariantJsonSink {
             IoError::data_corruption(format!("Invalid UTF-8 in Variant Arrow column: {e}"))
         })?;
         parse_json_into(s, &mut self.scratch).map_err(|e| {
-            IoError::data_corruption(format!("Invalid JSON in brisk.variant_json column: {e}"))
+            IoError::data_corruption(format!("Invalid JSON in goose.variant_json column: {e}"))
         })?;
         self.builder
             .try_append_builder(&mut self.scratch)
@@ -1174,7 +1174,7 @@ pub unsafe fn import_query_arguments(
     mut check_batch: impl FnMut(&RowVector) -> exn::Result<(), IoError>,
 ) -> exn::Result<(RowVector, Vec<ArrowTableArgument>), IoError> {
     if schema.name.is_null()
-        || unsafe { CStr::from_ptr(schema.name) }.to_bytes() != b"brisk.query_bindings.v1"
+        || unsafe { CStr::from_ptr(schema.name) }.to_bytes() != b"goose.query_bindings.v1"
     {
         return unsafe { import_arrow_parameter_row(schema, row) }
             .map(|params| (params, Vec::new()));

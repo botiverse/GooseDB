@@ -47,7 +47,7 @@ impl MountKind {
 
     fn read(value: Option<&str>, source: &str) -> exn::Result<Self, IoError> {
         Ok(match value.map(str::to_ascii_lowercase).as_deref() {
-            Some("goose" | "brisk") => Self::Goose,
+            Some("goose") => Self::Goose,
             Some("directory") => Self::Directory,
             Some("iceberg" | "iceberg_rest" | "rest") => Self::IcebergRest,
             Some("sample") => Self::Sample,

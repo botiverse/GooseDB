@@ -296,7 +296,7 @@ pub enum BuiltinFileFormat {
 impl BuiltinFileFormat {
     pub fn named(name: &str) -> Option<Self> {
         match name {
-            "goose" | "brisk" => Some(Self::Goose),
+            "goose" => Some(Self::Goose),
             "parquet" => Some(Self::Parquet),
             "csv" => Some(Self::Text(Some(TextFormat::Csv))),
             "tsv" => Some(Self::Text(Some(TextFormat::Tsv))),

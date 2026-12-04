@@ -119,9 +119,9 @@ export class Client {
     headers.set("Accept", opts.accept ?? "application/json");
     if (opts.body !== undefined) headers.set("Content-Type", "application/json");
     const affinity = opts.coordinator ?? this.coordinator;
-    if (affinity) headers.set("X-Brisk-Coordinator-Id", affinity);
+    if (affinity) headers.set("X-Goose-Coordinator-Id", affinity);
     const res = await fetch(this.base + path, {method, headers, body: opts.body, signal: opts.signal, redirect: "error"});
-    const id = res.headers.get("X-Brisk-Coordinator-Id");
+    const id = res.headers.get("X-Goose-Coordinator-Id");
     if (id && opts.coordinator && id !== opts.coordinator) {
       await res.body?.cancel();
       throw new Error("Job coordinator changed");
@@ -140,7 +140,7 @@ export class Client {
       });
     // Keep the short acknowledgement request alive to recover the job ID on an abort.
     const response = await this.request("POST", "", {body, signal: AbortSignal.timeout(30000)});
-    const job = new JobHandle(this, await response.json(), opts.signal, response.headers.get("X-Brisk-Coordinator-Id"));
+    const job = new JobHandle(this, await response.json(), opts.signal, response.headers.get("X-Goose-Coordinator-Id"));
     if (opts.signal?.aborted) {
       await job.cancel();
       opts.signal.throwIfAborted();

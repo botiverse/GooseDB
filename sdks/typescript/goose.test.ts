@@ -21,11 +21,11 @@ import {connect} from "./goose.ts";
 test("negotiates typed NDJSON, preserves affinity and cancels a submitted job", async t => {
   let cancelled = false;
   const server = http.createServer(async (req, res) => {
-    res.setHeader("X-Brisk-Coordinator-Id", "coord-a");
+    res.setHeader("X-Goose-Coordinator-Id", "coord-a");
     assert.equal(req.headers.authorization, "Bearer fixture");
     if (req.url!.endsWith("/results")) {
       assert.equal(req.headers.accept, "application/x-ndjson");
-      assert.equal(req.headers["x-brisk-coordinator-id"], "coord-a");
+      assert.equal(req.headers["x-goose-coordinator-id"], "coord-a");
       res.setHeader("Content-Type", "application/x-ndjson");
       res.end('{"v":9223372036854775807,"v_2":"2","d":1.2300,"json":{"v":9,"a":[9007199254740993]}}\n');
       return;

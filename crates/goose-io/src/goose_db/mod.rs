@@ -88,7 +88,7 @@ use stripe::StripeSizing;
 use stripe::StripeWriter;
 use stripe::READ_BATCH_ROWS;
 
-const MAGIC: &[u8; 8] = b"BRSKDB01";
+const MAGIC: &[u8; 8] = b"GOOSEDB1";
 const VERSION: u16 = 1;
 const ROOT_BYTES: usize = 64;
 const DATA_START: u64 = 128;
@@ -191,7 +191,7 @@ struct CatalogSnapshot {
 impl Default for CatalogSnapshot {
     fn default() -> Self {
         Self {
-            magic: "BRSKDB01".into(),
+            magic: "GOOSEDB1".into(),
             version: VERSION,
             tables: BTreeMap::new(),
         }
@@ -686,9 +686,8 @@ pub fn is_goose_location(location: &str) -> bool {
 }
 
 pub(crate) fn has_native_extension(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, ext)| {
-        ext.eq_ignore_ascii_case("goose") || ext.eq_ignore_ascii_case("brisk")
-    })
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("goose"))
 }
 
 #[derive(Clone)]
@@ -1098,7 +1097,7 @@ struct TemporaryDb(PathBuf);
 
 impl TemporaryDb {
     fn create(path: &Path) -> Result<(File, Self), IoError> {
-        let staging = path.with_file_name(format!(".brisk-tmp-{}.goose", new_run_id()));
+        let staging = path.with_file_name(format!(".goose-tmp-{}.goose", new_run_id()));
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1477,8 +1476,7 @@ impl GooseTableSource {
                         "Goose column frame does not match its catalog"
                     ));
                 }
-                // Old catalogs omit logical_bytes. Validate the actual Frame value footprint
-                // before passing constant and dictionary-backed vectors to their consumers.
+                // Limit the actual decoded footprint, including constant and dictionary vectors.
                 let extra = one
                     .decoded_bytes()
                     .saturating_sub(chunk.effective_bytes() as usize);
@@ -1531,8 +1529,7 @@ impl TableSource for GooseTableSource {
         self.schema.fields.get(index)?;
         self.scan.stripes.iter().try_fold(0u64, |bytes, stripe| {
             let logical = stripe.columns.get(index)?.logical_bytes;
-            // Older footers omitted the logical size.
-            (logical > 0).then(|| bytes.saturating_add(logical))
+            Some(bytes.saturating_add(logical))
         })
     }
 

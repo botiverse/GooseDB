@@ -913,13 +913,11 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
             exprs,
             fields,
         } => {
-            w.u8(if outer_on.is_some() { 26 } else { 23 });
+            w.u8(23);
             encode_physical_plan(w, input);
             encode_schema(w, &Schema::new(fields.clone()));
             w.write_slice(exprs, encode_expr);
-            if let Some(on) = outer_on {
-                encode_expr(w, on);
-            }
+            w.write_opt(outer_on.as_ref(), encode_expr);
         }
         PhysicalPlan::Expand {
             input,
@@ -940,19 +938,9 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
             mode,
             schema,
         } => {
-            w.u8(if !default_key_positions.is_empty() {
-                21
-            } else if default_groups.is_empty() {
-                5
-            } else {
-                19
-            });
-            if !default_key_positions.is_empty() {
-                w.write_slice(default_key_positions, |w, &i| w.u32(i as u32));
-            }
-            if !default_groups.is_empty() || !default_key_positions.is_empty() {
-                w.write_slice(default_groups, |w, key| w.write_slice(key, encode_scalar));
-            }
+            w.u8(5);
+            w.write_slice(default_key_positions, |w, &i| w.u32(i as u32));
+            w.write_slice(default_groups, |w, key| w.write_slice(key, encode_scalar));
             encode_physical_plan(w, input);
             w.write_slice(group_exprs, encode_expr);
             w.write_slice(aggr_exprs, encode_expr);
@@ -979,8 +967,7 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
             output_projection,
             ..
         } => {
-            let has_null_safe_key = null_equals_null.iter().any(|&flag| flag);
-            w.u8(if has_null_safe_key { 25 } else { 6 });
+            w.u8(6);
             encode_physical_plan(w, left);
             encode_physical_plan(w, right);
             w.u8(encode_join_type(join_type));
@@ -994,9 +981,7 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
                 w.write_slice(l_idxs, |w, &idx| w.u32(idx as u32));
                 w.write_slice(r_idxs, |w, &idx| w.u32(idx as u32));
             });
-            if has_null_safe_key {
-                w.write_slice(null_equals_null, |w, &flag| w.bool(flag));
-            }
+            w.write_slice(null_equals_null, |w, &flag| w.bool(flag));
         }
         PhysicalPlan::AsofJoin {
             left,
@@ -1421,15 +1406,11 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
             exprs: r.read_vec(decode_expr)?,
             schema: decode_schema(r)?,
         }),
-        tag @ (23 | 26) => {
+        23 => {
             let input = Box::new(decode_physical_plan(r)?);
             let fields = decode_schema(r)?.fields;
             let exprs = r.read_vec(decode_expr)?;
-            let outer_on = if tag == 26 {
-                Some(decode_expr(r)?)
-            } else {
-                None
-            };
+            let outer_on = r.read_opt(decode_expr)?;
             goose_ir::plan::validate_unnest(&input.schema(), &exprs, &fields, outer_on.as_ref())
                 .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
             Ok(PhysicalPlan::Unnest {
@@ -1451,17 +1432,9 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                 schema,
             })
         }
-        tag @ (5 | 19 | 21) => {
-            let default_key_positions = if tag == 21 {
-                r.read_vec(|r| Ok(r.u32()? as usize))?
-            } else {
-                Vec::new()
-            };
-            let default_groups = if tag != 5 {
-                r.read_vec(|r| r.read_vec(decode_scalar))?
-            } else {
-                Vec::new()
-            };
+        5 => {
+            let default_key_positions = r.read_vec(|r| Ok(r.u32()? as usize))?;
+            let default_groups = r.read_vec(|r| r.read_vec(decode_scalar))?;
             let input = Box::new(decode_physical_plan(r)?);
             let group_exprs = r.read_vec(decode_expr)?;
             let aggr_exprs = r.read_vec(decode_expr)?;
@@ -1533,7 +1506,7 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                 schema,
             })
         }
-        tag @ (6 | 25) => {
+        6 => {
             let left = Box::new(decode_physical_plan(r)?);
             let right = Box::new(decode_physical_plan(r)?);
             let join_type = decode_join_type(r.u8()?)?;
@@ -1545,17 +1518,12 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                 let r_idxs = r.read_vec(|r| Ok(r.u32()? as usize))?;
                 Ok((l_idxs, r_idxs))
             })?;
-            let null_equals_null = if tag == 25 {
-                let flags = r.read_vec(BufReader::bool)?;
-                if flags.len() != on.len() || !flags.iter().any(|&flag| flag) {
-                    exn::bail!(DistributedError::data_corruption(
-                        "Invalid null-safe hash join keys"
-                    ));
-                }
-                flags
-            } else {
-                Vec::new()
-            };
+            let null_equals_null = r.read_vec(BufReader::bool)?;
+            if !null_equals_null.is_empty() && null_equals_null.len() != on.len() {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid null-safe hash join keys"
+                ));
+            }
             Ok(PhysicalPlan::HashJoin {
                 build_side: Default::default(),
                 left,
@@ -1853,7 +1821,7 @@ fn decode_profile_node_body(
     };
 
     let metrics = MetricsSnapshot {
-        // Version 8 worker profiles contain no sampled scan clocks.
+        // Sampled scan clocks are local to a worker.
         scan_timing: Default::default(),
         wall_time_ns: r.u64()?,
         rows_in: r.u64()?,

@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use crate::IoError;
 
 /// Recursively discovers all `.parquet` files under `path` (or returns `[path]` if it is a
-/// single `.parquet` file), skipping hidden/staging directories (`.brisk-tmp-*`, etc.),
+/// single `.parquet` file), skipping hidden/staging directories (`.goose-tmp-*`, etc.),
 /// in deterministic sorted order.
 pub fn discover_parquet_files(path: &Path) -> exn::Result<Vec<PathBuf>, IoError> {
     if !path.exists() {

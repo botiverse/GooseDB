@@ -53,12 +53,12 @@ JWT-authenticated jobs can delegate verified identity to mounts (static/dev/clus
 | --- | --- |
 | `query:read` | Read SQL (`SELECT`, `WITH`, `VALUES`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `CALL tpch`/`sample_query`), `GET /api/v1/tables`, caller's own jobs |
 | `query:write` | Write SQL (`CREATE`, `DROP`, `ALTER`, `INSERT`, `COPY`, `DELETE`, `UPDATE`, `MERGE`, `OPTIMIZE`, `CALL dbgen`/`load_sample`) and per-job `workspace` overrides |
-| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/cluster/worker-slots`, `/api/v1/tables/{name}/maintenance`, `/api/v1/queries*`, `/api/v1/cache`, `/api/v1/cache/stats`, `/api/v1/autoscaler/metrics`, worker drain, cross-caller jobs, `X-Brisk-Tenant*` headers |
+| `cluster:admin` | `/metrics`, `/api/v1/cluster`, `/api/v1/cluster/worker-slots`, `/api/v1/tables/{name}/maintenance`, `/api/v1/queries*`, `/api/v1/cache`, `/api/v1/cache/stats`, `/api/v1/autoscaler/metrics`, worker drain, cross-caller jobs, `X-Goose-Tenant*` headers |
 
 Scopes are independent (`cluster:admin` does not grant `query:read`/`query:write`; missing scopes return `403`).
 
-- **Isolation & quotas**: Non-admin callers see only their own jobs (`404` on others), `idempotency_key` isolates per caller/workspace, `X-Brisk-Tenant*` requires `cluster:admin` when AuthN is active (`403`), per-job `memory_limit`/`timeout_ms`/`max_scan_bytes` clamp to `min(server, caller, request)`, and `max_concurrency` returns `429` (`Retry-After: 1`).
-- **HTTP, worker TCP & TLS**: Enforces missing/duplicate `Host`/`Origin`/`Authorization`/`Content-Type`/`Content-Length`/`X-Brisk-Tenant*` (`400`), `Origin`/`Origin: null`/loopback `Host` checks (`403`), `Content-Type: application/json` (`415`), `64 KiB` pre-auth worker handshakes (`256` max connections), exact `--cors-allow-origin` origins (rejects `*`; allows `Authorization`, `Content-Type`, `X-Brisk-Tenant*`, `X-Brisk-Timeout-Ms`; exposes `X-Brisk-Coordinator-Id`), and HTTPS termination at a reverse proxy/Ingress.
+- **Isolation & quotas**: Non-admin callers see only their own jobs (`404` on others), `idempotency_key` isolates per caller/workspace, `X-Goose-Tenant*` requires `cluster:admin` when AuthN is active (`403`), per-job `memory_limit`/`timeout_ms`/`max_scan_bytes` clamp to `min(server, caller, request)`, and `max_concurrency` returns `429` (`Retry-After: 1`).
+- **HTTP, worker TCP & TLS**: Enforces missing/duplicate `Host`/`Origin`/`Authorization`/`Content-Type`/`Content-Length`/`X-Goose-Tenant*` (`400`), `Origin`/`Origin: null`/loopback `Host` checks (`403`), `Content-Type: application/json` (`415`), `64 KiB` pre-auth worker handshakes (`256` max connections), exact `--cors-allow-origin` origins (rejects `*`; allows `Authorization`, `Content-Type`, `X-Goose-Tenant*`, `X-Goose-Timeout-Ms`; exposes `X-Goose-Coordinator-Id`), and HTTPS termination at a reverse proxy/Ingress.
 
 ## Container Image & Kubernetes (`deploy/k8s/`)
 

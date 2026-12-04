@@ -100,7 +100,7 @@ pub struct JobRequest {
     #[serde(skip)]
     pub tenant: goose_ir::TenantTag,
     pub sql: String,
-    #[serde(default, alias = "memory_limit_bytes")]
+    #[serde(default)]
     pub memory_limit: Option<u64>,
     #[serde(default)]
     pub params: BTreeMap<String, Value>,
@@ -165,7 +165,6 @@ impl JobRequest {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct JobLimits {
-    #[serde(alias = "memory_limit_bytes")]
     pub memory_limit: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub max_scan_bytes: Option<u64>,
@@ -298,7 +297,7 @@ pub struct JobRecord {
     pub bytes_scanned: u64,
     pub pruned_row_groups: u64,
     pub pruned_files: u64,
-    #[serde(rename = "schema", alias = "columns")]
+    #[serde(rename = "schema")]
     pub columns: Vec<FieldDto>,
     #[serde(default)]
     pub coordinator_id: String,

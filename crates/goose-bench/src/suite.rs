@@ -116,8 +116,7 @@ pub struct WorkloadResult {
     pub name: String,
     pub rows_out: usize,
     pub checksum: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exact_checksum: Option<String>,
+    pub exact_checksum: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub float_values: Option<Vec<FloatCell>>,
     pub min_ms: f64,
@@ -133,6 +132,7 @@ pub struct WorkloadResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchReport {
+    pub version: u32,
     pub git_sha: String,
     pub os: String,
     pub arch: String,
@@ -748,24 +748,20 @@ impl ResultSignature {
 
 #[derive(Default)]
 struct EncodedResultRow {
-    legacy: Vec<String>,
+    text: String,
     exact: Vec<u8>,
     floats: Vec<FloatCell>,
 }
 
 impl EncodedResultRow {
     fn encode(&mut self, batch: &RowVector, row: usize, keep_floats: bool) {
-        self.legacy.resize_with(batch.columns.len(), String::new);
         self.exact.clear();
         self.floats.clear();
-        for (column, text) in batch.columns.iter().zip(&mut self.legacy) {
+        for column in &batch.columns {
             let value = column.get_scalar(row);
-            text.clear();
             match value {
-                // Preserve existing benchmark checksum formatting.
                 ScalarValue::Float64(value) => {
                     let value = if value == 0.0 { 0.0 } else { value };
-                    write!(text, "{value:.6}").expect("write to String");
                     self.exact.push(1);
                     Self::encode_float(
                         &mut self.exact,
@@ -776,7 +772,6 @@ impl EncodedResultRow {
                 }
                 ScalarValue::Float32(value) => {
                     let value = if value == 0.0 { 0.0 } else { value };
-                    write!(text, "{value:.4}").expect("write to String");
                     self.exact.push(2);
                     Self::encode_float(
                         &mut self.exact,
@@ -786,15 +781,17 @@ impl EncodedResultRow {
                     );
                 }
                 ScalarValue::Null(_) => {
-                    text.push_str("NULL");
                     self.exact.push(3);
                 }
                 value => {
-                    write!(text, "{value}").expect("write to String");
                     let exact = match &value {
                         ScalarValue::Variant(value) => value.as_bytes(),
                         ScalarValue::Binary(value) => value.as_slice(),
-                        _ => text.as_bytes(),
+                        _ => {
+                            self.text.clear();
+                            write!(&mut self.text, "{value}").expect("write to String");
+                            self.text.as_bytes()
+                        }
                     };
                     self.exact.push(4);
                     self.exact
@@ -821,14 +818,6 @@ impl EncodedResultRow {
         }
     }
 
-    fn hash_legacy(&self, hash: &mut ResultHash) {
-        for text in &self.legacy {
-            hash.push(text.as_bytes());
-            hash.push(&[0x1f]);
-        }
-        hash.push(&[0x1e]);
-    }
-
     fn hash_exact(&self, hash: &mut ResultHash, floats: &mut Option<Vec<FloatCell>>) {
         hash.push(&(self.exact.len() as u64).to_le_bytes());
         hash.push(&self.exact);
@@ -851,7 +840,6 @@ fn hash_result_schema(schema: &Schema) -> ResultHash {
 struct OrderedResultSignature {
     rows_out: usize,
     float_columns: usize,
-    legacy: ResultHash,
     exact_values: ResultHash,
     exact_markers: ResultHash,
     float_cells: Option<Vec<FloatCell>>,
@@ -868,7 +856,6 @@ impl OrderedResultSignature {
                 .iter()
                 .filter(|field| field.data_type.is_float())
                 .count(),
-            legacy: ResultHash::new(),
             exact_values: exact,
             exact_markers: exact,
             float_cells: Some(Vec::new()),
@@ -890,7 +877,6 @@ impl OrderedResultSignature {
                 continue;
             }
             self.scratch.encode(batch, row, false);
-            self.scratch.hash_legacy(&mut self.legacy);
             self.scratch.hash_exact(&mut self.exact_values, &mut None);
             if self.float_columns != 0 && self.float_cells.is_some() {
                 self.scratch.encode(batch, row, true);
@@ -908,7 +894,7 @@ impl OrderedResultSignature {
         };
         ResultSignature {
             rows_out: self.rows_out,
-            checksum: self.legacy.0,
+            checksum: self.exact_values.0,
             exact_checksum: exact.0,
             float_cells: self.float_cells,
             report_floats: self.rows_out.saturating_mul(self.float_columns) <= MAX_REPORT_FLOATS,
@@ -952,6 +938,13 @@ fn compute_result_signature(
     schema: &Schema,
     batches: &[RowVector],
 ) -> ResultSignature {
+    if plan_is_ordered(plan) {
+        let mut signature = OrderedResultSignature::new(schema);
+        for batch in batches {
+            signature.push(batch);
+        }
+        return signature.finish();
+    }
     let rows_out = batches.iter().map(RowVector::active_rows).sum::<usize>();
     let float_columns = schema
         .fields
@@ -962,51 +955,44 @@ fn compute_result_signature(
     let mut float_cells =
         (float_count <= MAX_RESULT_FLOATS).then(|| Vec::with_capacity(float_count));
     let keep = float_cells.is_some();
-    let mut legacy = ResultHash::new();
+    let mut full = hash_result_schema(schema);
     let mut exact = hash_result_schema(schema);
     let rows = batches.iter().flat_map(|batch| {
         (0..batch.num_rows)
             .filter(move |&row| batch.selection.as_ref().is_none_or(|s| s.is_selected(row)))
             .map(move |row| (batch, row))
     });
-    if plan_is_ordered(plan) {
-        let mut scratch = EncodedResultRow::default();
-        for (batch, i) in rows {
-            scratch.encode(batch, i, keep);
-            scratch.hash_legacy(&mut legacy);
-            scratch.hash_exact(&mut exact, &mut float_cells);
+    let mut encoded: Vec<_> = rows
+        .map(|(batch, i)| {
+            let mut result = EncodedResultRow::default();
+            result.encode(batch, i, keep);
+            (result, batch, i)
+        })
+        .collect();
+    encoded.sort_unstable_by(|(a, _, _), (b, _, _)| {
+        a.exact.cmp(&b.exact).then_with(|| {
+            a.floats
+                .iter()
+                .zip(&b.floats)
+                .map(|(a, b)| a.value().total_cmp(&b.value()))
+                .find(|order| order.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    let mut scratch = EncodedResultRow::default();
+    for (row, batch, i) in encoded {
+        row.hash_exact(&mut exact, &mut float_cells);
+        if keep && float_columns != 0 {
+            scratch.encode(batch, i, false);
+            scratch.hash_exact(&mut full, &mut None);
         }
-    } else {
-        let mut encoded: Vec<_> = rows
-            .map(|(batch, i)| {
-                let mut result = EncodedResultRow::default();
-                result.encode(batch, i, keep);
-                result
-            })
-            .collect();
-        encoded.sort_unstable_by(|a, b| a.legacy.cmp(&b.legacy));
-        for row in &encoded {
-            row.hash_legacy(&mut legacy);
-        }
-        // Put the exact columns and marker positions first. Rows with identical exact cells
-        // use the full finite values as tie-breakers, independent of legacy text rounding.
-        encoded.sort_unstable_by(|a, b| {
-            a.exact.cmp(&b.exact).then_with(|| {
-                a.floats
-                    .iter()
-                    .zip(&b.floats)
-                    .map(|(a, b)| a.value().total_cmp(&b.value()))
-                    .find(|order| order.is_ne())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-        });
-        for row in &encoded {
-            row.hash_exact(&mut exact, &mut float_cells);
-        }
+    }
+    if !keep || float_columns == 0 {
+        full = exact;
     }
     ResultSignature {
         rows_out,
-        checksum: legacy.0,
+        checksum: full.0,
         exact_checksum: exact.0,
         float_cells,
         report_floats: float_count <= MAX_REPORT_FLOATS,
@@ -1209,7 +1195,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
             name: wl.name.to_owned(),
             rows_out: signature.rows_out,
             checksum: format!("{:#018x}", signature.checksum),
-            exact_checksum: Some(format!("{:#018x}", signature.exact_checksum)),
+            exact_checksum: format!("{:#018x}", signature.exact_checksum),
             float_values: signature.float_cells.filter(|_| signature.report_floats),
             min_ms,
             median_ms,
@@ -1224,6 +1210,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
     }
 
     let report = BenchReport {
+        version: MANIFEST_VERSION,
         git_sha: detect_git_sha(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
@@ -1258,9 +1245,16 @@ pub fn save_baseline(path: &Path, report: &BenchReport) -> exn::Result<(), Bench
 pub fn load_baseline(path: &Path) -> exn::Result<BenchReport, BenchError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| BenchError::internal(format!("Failed to read {}: {e}", path.display())))?;
-    serde_json::from_str(&raw).map_err(|e| {
-        BenchError::internal(format!("Invalid baseline JSON {}: {e}", path.display())).into()
-    })
+    let report: BenchReport = serde_json::from_str(&raw).map_err(|e| {
+        BenchError::internal(format!("Invalid baseline JSON {}: {e}", path.display()))
+    })?;
+    if report.version != MANIFEST_VERSION {
+        exn::bail!(BenchError::internal(format!(
+            "Unsupported benchmark report version {}",
+            report.version
+        )));
+    }
+    Ok(report)
 }
 
 pub fn compare_reports(
@@ -1275,14 +1269,11 @@ fn reports_agree(base: &WorkloadResult, current: &WorkloadResult) -> bool {
     if base.rows_out != current.rows_out {
         return false;
     }
-    match (&base.exact_checksum, &current.exact_checksum) {
-        (Some(a), Some(b)) if a != b => false,
-        (Some(_), Some(_)) => match (&base.float_values, &current.float_values) {
+    base.exact_checksum == current.exact_checksum
+        && match (&base.float_values, &current.float_values) {
             (Some(a), Some(b)) => float_cells_agree(a, b),
             _ => base.checksum == current.checksum,
-        },
-        _ => base.checksum == current.checksum,
-    }
+        }
 }
 
 pub fn compare_reports_with_options(
@@ -1484,31 +1475,5 @@ mod signature_tests {
         assert!(!base.agrees(&signature(7, &[320_000_000.0, f64::NAN, f64::INFINITY])));
         assert!(FloatCell::Float32 { f32: 100.0 }.agrees(FloatCell::Float32 { f32: 100.0005 }));
         assert!(!FloatCell::Float32 { f32: 100.0 }.agrees(FloatCell::Float32 { f32: 100.005 }));
-    }
-
-    #[test]
-    fn legacy_workload_json_uses_its_old_checksum() {
-        let json = r#"{
-            "name":"example","rows_out":1,"checksum":"original","min_ms":2.0,"median_ms":2.0,
-            "p95_ms":2.0,"mad_ms":0.0,"rows_per_sec":500.0,"mib_per_sec":1.0,
-            "spilled_bytes":0,"pruned_row_groups":0,"samples_ms":[2.0]
-        }"#;
-        let old: WorkloadResult = serde_json::from_str(json).unwrap();
-        assert!(old.exact_checksum.is_none());
-        assert!(old.float_values.is_none());
-        let mut new = old.clone();
-        new.exact_checksum = Some("exact".into());
-        new.float_values = Some(vec![FloatCell::Float64 { f64: 320_000_000.0 }]);
-        assert!(reports_agree(&old, &new));
-        let mut newer: WorkloadResult =
-            serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
-        newer.checksum = "drift".into();
-        newer.float_values = Some(vec![FloatCell::Float64 {
-            f64: 320_000_000.000_01,
-        }]);
-        assert!(reports_agree(&new, &newer));
-        assert!(!reports_agree(&old, &newer));
-        newer.exact_checksum = Some("different".into());
-        assert!(!reports_agree(&new, &newer));
     }
 }

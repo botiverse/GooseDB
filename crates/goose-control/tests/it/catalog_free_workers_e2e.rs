@@ -795,7 +795,7 @@ async fn multihost_remote_s3_sinks_and_compaction_per_table_creds() {
     assert_eq!(
         snapshot_dir_entries(&remote_stage_root),
         stage_before_ins,
-        "Zero local .brisk-tmp-* staging entries may remain after remote INSERT"
+        "Zero local .goose-tmp-* staging entries may remain after remote INSERT"
     );
 
     // 2. Distributed CREATE OR REPLACE TABLE orders_sink ... AS SELECT across 2 zero-credential
@@ -847,7 +847,7 @@ async fn multihost_remote_s3_sinks_and_compaction_per_table_creds() {
     assert_eq!(
         snapshot_dir_entries(&remote_stage_root),
         stage_before_ctas,
-        "Zero local .brisk-tmp-* staging entries may remain after remote CTAS"
+        "Zero local .goose-tmp-* staging entries may remain after remote CTAS"
     );
 
     // 3. Distributed fresh-location CTAS (Iceberg + Parquet) with Coordinator default credentials

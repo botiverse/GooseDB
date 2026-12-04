@@ -41,7 +41,7 @@ use crate::pread::PreadFile;
 const SPILL_LZ4_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const SPILL_BUF_WRITER_BYTES: usize = 256 * 1024;
 
-const SPILL_DIR_PREFIX: &str = ".brisk-spill-";
+const SPILL_DIR_PREFIX: &str = ".goose-spill-";
 
 struct SpillQueryDir {
     dir: PathBuf,
@@ -128,7 +128,7 @@ impl BatchIndex {
     }
 }
 
-/// Concrete local-disk [`SpillRuntime`] rooted at `<spill_root>/.brisk-spill-<run-id>/`.
+/// Concrete local-disk [`SpillRuntime`] rooted at `<spill_root>/.goose-spill-<run-id>/`.
 ///
 /// The query subdirectory is created lazily on the first spilled file and recursively deleted
 /// when the last reference to the runtime and its spill files drops (covering normal completion,
@@ -232,7 +232,7 @@ impl DiskSpillRuntime {
                 }
             })
             .collect();
-        let path = self.inner.dir.join(format!("{safe_tag}_{file_seq}.brkf"));
+        let path = self.inner.dir.join(format!("{safe_tag}_{file_seq}.gsf"));
         let file = File::create(&path).map_err(|e| {
             exn::Exn::new(IoError::internal(format!(
                 "Failed to create spill file {}: {e}",
@@ -621,12 +621,12 @@ mod tests {
         let file = live.create_disk_spill_file("live").unwrap();
         let abandoned = root.join(format!("{SPILL_DIR_PREFIX}{}", crate::new_run_id()));
         std::fs::create_dir(&abandoned).unwrap();
-        std::fs::write(abandoned.join("run_1.brkf"), b"orphan").unwrap();
-        std::fs::create_dir(root.join(".brisk-spill-backup")).unwrap();
+        std::fs::write(abandoned.join("run_1.gsf"), b"orphan").unwrap();
+        std::fs::create_dir(root.join(".goose-spill-backup")).unwrap();
         DiskSpillRuntime::reclaim_orphans(&root).unwrap();
         assert!(file.file_path().is_file());
         assert!(!abandoned.exists());
-        assert!(root.join(".brisk-spill-backup").is_dir());
+        assert!(root.join(".goose-spill-backup").is_dir());
         drop(file);
         drop(live);
         std::fs::remove_dir_all(root).unwrap();

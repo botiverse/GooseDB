@@ -131,13 +131,13 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 	}
 	c.mu.Unlock()
 	if affinity != "" {
-		req.Header.Set("X-Brisk-Coordinator-Id", affinity)
+		req.Header.Set("X-Goose-Coordinator-Id", affinity)
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	id := res.Header.Get("X-Brisk-Coordinator-Id")
+	id := res.Header.Get("X-Goose-Coordinator-Id")
 	if coord != "" && id != "" && id != coord {
 		res.Body.Close()
 		return nil, errors.New("job coordinator changed")
@@ -180,7 +180,7 @@ func (c *Client) record(ctx context.Context, method, path string, body []byte, c
 		err = errors.New("missing job state")
 	}
 	if r.Coordinator == "" {
-		r.Coordinator = res.Header.Get("X-Brisk-Coordinator-Id")
+		r.Coordinator = res.Header.Get("X-Goose-Coordinator-Id")
 	}
 	return r, err
 }

@@ -74,11 +74,8 @@ pub fn location(
             }
             [
                 Some(PathBuf::from("Goosefile")),
-                Some(PathBuf::from("Briskfile")),
                 host.home_dir()
                     .map(|p| p.join(".config/goose/workspace.goose")),
-                host.home_dir()
-                    .map(|p| p.join(".config/brisk/workspace.brisk")),
             ]
             .into_iter()
             .flatten()

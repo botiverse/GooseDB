@@ -957,7 +957,7 @@ fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedE
 }
 
 /// Packed attempt replay requires readers that understand its durable index.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 1;
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

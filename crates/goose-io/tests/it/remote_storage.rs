@@ -302,7 +302,7 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
                 .remote_uri
                 .as_ref()
                 .unwrap()
-                .contains(".brisk-staged-"));
+                .contains(".goose-staged-"));
             cleanup_aborted_remote_sink(&config, &format!("aborted-{ext}"));
             assert_eq!(state.objects.read().unwrap()[&key], b"prior object");
             assert!(!state
@@ -310,7 +310,7 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
                 .read()
                 .unwrap()
                 .keys()
-                .any(|key| key.contains(".brisk-staged-")));
+                .any(|key| key.contains(".goose-staged-")));
             let outcome = stage(&format!("commit-{ext}"));
             let summary = commit_sink(&config, &schema, vec![outcome]).unwrap();
             assert_eq!(summary.rows_written, 1);
@@ -320,7 +320,7 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
                 .read()
                 .unwrap()
                 .keys()
-                .any(|key| key.contains(".brisk-staged-")));
+                .any(|key| key.contains(".goose-staged-")));
 
             let dir = format!("s3://{BUCKET}/lake/dataset-{ext}");
             let old = format!("lake/dataset-{ext}/old.{ext}");

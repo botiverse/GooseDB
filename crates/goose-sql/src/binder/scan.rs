@@ -946,7 +946,7 @@ fn build_table_function_scan_uri(
     let mut custom = false;
     let kind = match func_name {
         "read_parquet" => "parquet",
-        "read_goose" | "read_brisk" => "goose",
+        "read_goose" => "goose",
         "read_json" | "read_ndjson" | "read_jsonl" => "jsonl",
         "read_csv" => "csv",
         "read_tsv" => "tsv",

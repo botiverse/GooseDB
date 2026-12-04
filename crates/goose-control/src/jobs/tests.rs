@@ -44,7 +44,7 @@ fn history_and_catalog_display_redact_embedded_credentials() {
 }
 
 #[test]
-fn failed_jobs_publish_the_original_error_code_and_read_old_records() {
+fn failed_jobs_publish_the_original_error_code() {
     let control = ControlPlane::new(Default::default());
     let mut request = JobRequest::sql("SELECT CAST('invalid' AS INT)");
     request.idempotency_key = Some("typed-failure-fixture".into());
@@ -63,11 +63,6 @@ fn failed_jobs_publish_the_original_error_code_and_read_old_records() {
     let replay = control.jobs.submit(control.clone(), request).unwrap();
     assert_eq!(replay.job_id, record.job_id);
     assert_eq!(replay.error_code, record.error_code);
-    let mut legacy = serde_json::to_value(&record).unwrap();
-    legacy.as_object_mut().unwrap().remove("error_code");
-    let decoded: JobRecord = serde_json::from_value(legacy).unwrap();
-    assert_eq!(decoded.error_code, None);
-    assert_eq!(decoded.error, record.error);
 }
 
 #[test]

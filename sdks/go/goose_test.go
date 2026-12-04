@@ -36,9 +36,9 @@ func TestExactRowsAndCancellation(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer fixture" {
 			t.Error("missing bearer")
 		}
-		w.Header().Set("X-Brisk-Coordinator-Id", "one")
+		w.Header().Set("X-Goose-Coordinator-Id", "one")
 		if strings.HasSuffix(r.URL.Path, "/results") {
-			if r.Header.Get("X-Brisk-Coordinator-Id") != "one" || r.Header.Get("Accept") != "application/x-ndjson" {
+			if r.Header.Get("X-Goose-Coordinator-Id") != "one" || r.Header.Get("Accept") != "application/x-ndjson" {
 				t.Error("missing affinity or Accept")
 			}
 			w.Header().Set("Content-Type", "application/x-ndjson")

@@ -68,6 +68,7 @@ pub struct GooseProgress {
     pub rows_scanned: u64,
     pub bytes_scanned: u64,
     pub spilled_bytes: u64,
+    pub remaining_table_bytes: u64,
 }
 
 thread_local! {static ERROR: RefCell<Option<CString>> = const {RefCell::new(None)};}
@@ -391,9 +392,6 @@ pub unsafe extern "C" fn goose_session_progress(
                 {
                     return -1;
                 }
-                // Old C clients receive precisely their original progress prefix. A caller
-                // requesting the extended snapshot also receives headroom for Arrow input.
-                let supplied = (*out).struct_size as usize;
                 let p = s.session.progress_with(u32::from);
                 out.write(GooseProgress {
                     struct_size: std::mem::size_of::<GooseProgress>() as u32,
@@ -405,16 +403,11 @@ pub unsafe extern "C" fn goose_session_progress(
                     rows_scanned: p.rows_scanned,
                     bytes_scanned: p.bytes_scanned,
                     spilled_bytes: p.spilled_bytes,
+                    remaining_table_bytes: s
+                        .session
+                        .remaining_table_bytes()
+                        .map_or(u64::MAX, |v| v as u64),
                 });
-                let extended = std::mem::size_of::<GooseProgress>() + std::mem::size_of::<u64>();
-                if supplied >= extended {
-                    out.add(1).cast::<u64>().write(
-                        s.session
-                            .remaining_table_bytes()
-                            .map_or(u64::MAX, |v| v as u64),
-                    );
-                    (*out).struct_size = extended as u32;
-                }
             }
             0
         },

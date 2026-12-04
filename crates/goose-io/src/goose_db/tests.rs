@@ -78,7 +78,7 @@ fn opening_an_existing_database_needs_no_sibling_write_lock() {
     let dir = TestDir::new();
     let path = dir.0.join("existing.goose");
     GooseDb::open_or_create_local(&path).unwrap();
-    std::fs::create_dir(dir.0.join(".brisk-lock-existing.goose")).unwrap();
+    std::fs::create_dir(dir.0.join(".goose-lock-existing.goose")).unwrap();
     let db = GooseDb::open_or_create_local(&path).unwrap();
     assert!(db.tables().unwrap().is_empty());
 }
@@ -290,33 +290,6 @@ fn nan_is_not_a_zone_map_bound() {
     let stripe = write_stripe(&mut out, &schema, &values, &StripeOptions::default()).unwrap();
     assert!(stripe.columns[0].stats().unwrap().min.is_none());
     assert!(stripe.columns[0].stats().unwrap().max.is_none());
-}
-
-#[test]
-fn reads_original_catalog_without_codec_field() {
-    let dir = TestDir::new();
-    let path = dir.0.join("legacy.goose");
-    std::fs::write(&path, include_bytes!("fixtures/legacy_v1.bin")).unwrap();
-    let db = inspect(&path);
-    assert!(db.catalog.tables["legacy"]
-        .stripes
-        .iter()
-        .flat_map(|s| &s.columns)
-        .all(|col| col.codec == ColumnCodec::Lz4));
-    let source = db.open_table("legacy", None).unwrap();
-    let mut rows: Vec<_> = scan(&source)
-        .iter()
-        .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
-        .collect();
-    rows.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap());
-    assert_eq!(
-        rows,
-        [
-            vec![ScalarValue::Int64(0), ScalarValue::Utf8("storage".into())],
-            vec![ScalarValue::Int64(1), ScalarValue::Null(DataType::Utf8)],
-            vec![ScalarValue::Int64(2), ScalarValue::Utf8("storage".into())],
-        ]
-    );
 }
 
 #[test]
@@ -1088,7 +1061,7 @@ fn catalog_rejects_a_checked_self_reference_and_uses_alternate_root() {
         .unwrap();
     let offset = out.seek(SeekFrom::End(0)).unwrap();
     let payload = serde_json::to_vec(&serde_json::json!({
-        "magic": "BRSKDB01",
+        "magic": "GOOSEDB1",
         "version": VERSION,
         "base": {
             "offset": offset,
@@ -1145,11 +1118,7 @@ fn auto_compaction_uses_thresholds_and_preserves_pinned_readers() {
 }
 
 #[test]
-fn native_column_options_validate_schema_and_legacy_catalog_json() {
-    let old: GooseWriteOptions =
-        serde_json::from_str(r#"{"encoding":"for","compression":"lz4","stripe_rows":8}"#).unwrap();
-    assert!(old.column_options.is_empty());
-    assert_eq!(old.stripe_rows, Some(8));
+fn native_column_options_validate_schema() {
     let schema = Schema::new(vec![
         Field::new("text", DataType::Utf8, true),
         Field::new("n", DataType::Null, true),

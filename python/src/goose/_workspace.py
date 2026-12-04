@@ -58,7 +58,7 @@ def _anchor_paths(text, parent):
     secret_properties = False
     for match in workspace_tokens(text, strict=False):
         token = match.group()
-        mount = len(previous) == 3 and previous[0] == "mount" and previous[2] in ("goose", "brisk", "directory")
+        mount = len(previous) == 3 and previous[0] == "mount" and previous[2] in ("goose", "directory")
         if token in ("{", "}"):
             secret_properties = token == "{" and len(previous) == 3 and previous[0] == "secret"
         path_property = secret_properties and previous[-2:] in (("token_file", "="), ("credential_path", "="))

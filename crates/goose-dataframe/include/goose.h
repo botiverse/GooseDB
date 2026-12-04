@@ -119,6 +119,7 @@ typedef struct GooseProgress {
   uint32_t phase;
   uint64_t current_stage, total_stages, splits_done, splits_total;
   uint64_t rows_scanned, bytes_scanned, spilled_bytes;
+  uint64_t remaining_table_bytes; /* UINT64_MAX for an unlimited query. */
 } GooseProgress;
 
 GOOSE_API const char* goose_version(void);

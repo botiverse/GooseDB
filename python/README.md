@@ -13,8 +13,6 @@ cargo build --release --locked -p goose-dataframe && pip install -e ./python   #
 
 Lookup order: `GOOSE_LIB_PATH` → bundled `goose/_lib/libgoose_dataframe.{dylib,so,dll}` → `target/release/` → `target/debug/`.
 
-If you previously set `BRISK_LIB_PATH`, replace it with `GOOSE_LIB_PATH` and point it to a Goose build.
-
 ## Local Database, `Goosefile` & Sessions
 
 ```python

@@ -44,7 +44,7 @@ async fn request(
         headers.push(("Authorization", &auth));
     }
     if let Some(t) = tenant {
-        headers.push(("X-Brisk-Tenant", t));
+        headers.push(("X-Goose-Tenant", t));
     }
     let data = body.map(|b| b.to_string());
     let response = http_request(
@@ -94,8 +94,8 @@ fn control(auth: Authenticator) -> ControlPlane {
 fn policy() -> JwtClaimsPolicy {
     JwtClaimsPolicy {
         // The pre-signed test vectors carry this issuer and audience.
-        issuer: "urn:brisk:test".into(),
-        audience: "brisk".into(),
+        issuer: "urn:goose:test".into(),
+        audience: "goose".into(),
         tenant_claim: "tenant".into(),
     }
 }
@@ -211,7 +211,7 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
         None,
         &[
             ("Authorization", "Bearer first"),
-            ("X-Brisk-Tenant-Weight", "2"),
+            ("X-Goose-Tenant-Weight", "2"),
         ],
     )
     .await

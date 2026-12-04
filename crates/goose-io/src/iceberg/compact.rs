@@ -299,7 +299,7 @@ pub fn remote_compaction_staging_dir(run_id: &str) -> PathBuf {
     PathBuf::from("remote-compaction").join(run_id)
 }
 
-const COMPACTION_STAGING: &str = ".brisk-compaction";
+const COMPACTION_STAGING: &str = ".goose-compaction";
 const RUN_LOCK: &str = ".run-lock";
 
 /// Coordinates staging ownership across the coordinator and workers on the shared filesystem.

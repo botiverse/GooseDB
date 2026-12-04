@@ -1433,7 +1433,7 @@ impl DriverSinkWriter {
 /// Atomically commits staged files from all driver shards to `config.target_path`.
 ///
 /// Guarantees staging directories referenced by `outcomes` are cleaned up on both
-/// success and error so no `.brisk-tmp-*` directories leak on failure.
+/// success and error so no `.goose-tmp-*` directories leak on failure.
 pub fn commit_sink(
     config: &SinkConfig,
     schema: &Schema,

@@ -576,7 +576,7 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
             .unwrap()
             .file_name()
             .to_string_lossy()
-            .starts_with(".brisk-tmp-")
+            .starts_with(".goose-tmp-")
     }));
     missing.stop();
     w1.stop();

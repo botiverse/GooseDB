@@ -255,7 +255,7 @@ impl SessionContext {
         let basename = path.split(['?', '#']).next()?.rsplit('/').next()?;
         let extension = basename.rsplit_once('.')?.1.to_ascii_lowercase();
         match extension.as_str() {
-            "goose" | "brisk" => Some(SinkFormat::Goose),
+            "goose" => Some(SinkFormat::Goose),
             "parquet" => Some(SinkFormat::Parquet),
             _ => requested
                 .and_then(SinkFormat::custom_driver)

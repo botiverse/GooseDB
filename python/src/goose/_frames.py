@@ -209,7 +209,7 @@ class Arguments:
                 array._offsets = offsets
                 schemas.append(C.pointer(schema))
                 arrays.append(C.pointer(array))
-        self.schema = ArrowSchema(format=b"+s", name=b"brisk.query_bindings.v1",
+        self.schema = ArrowSchema(format=b"+s", name=b"goose.query_bindings.v1",
                                   n_children=len(schemas), children=(SchemaPointer * len(schemas))(*schemas))
         self.row = ArrowArray(length=1, n_buffers=1, buffers=(C.c_void_p * 1)(),
                               n_children=len(arrays), children=(ArrayPointer * len(arrays))(*arrays))

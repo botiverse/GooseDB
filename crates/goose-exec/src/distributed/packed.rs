@@ -30,7 +30,7 @@ use crate::ExecError;
 use crate::MemoryPool;
 use crate::MemoryReservation;
 
-const MAGIC: &[u8; 8] = b"BRKSEGM1";
+const MAGIC: &[u8; 8] = b"GOOSSEG1";
 const HEADER: usize = 24;
 const ENTRY: usize = 12;
 pub(super) const WINDOW: usize = 8 << 20;

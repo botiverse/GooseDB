@@ -57,7 +57,7 @@ Pass options via `WITH (...)`, `OPTIONS (...)`, `TBLPROPERTIES (...)`, or `COPY 
 | `compression` | — | Parquet/Iceberg: `auto`, `UNCOMPRESSED`/`NONE`, `SNAPPY`, `ZSTD[(1..=22)]`, `GZIP`, `LZ4`/`LZ4_RAW`; `.goose`: `auto`, `uncompressed`/`none`, `lz4`, `snappy`, `zstd[(1..=22)]` |
 | `format_version` | `iceberg_format_version`, `iceberg_version` | Iceberg version: `2` or `3` (default `3`) |
 
-Quote mixed-case columns as `'encoding."MixedCol"'`. Duplicate column + dotted overrides fail; per-column options persist in `.goose` metadata and Iceberg `brisk.write.*` properties across `INSERT` and `OPTIMIZE`. Custom plugins accept up to 128 key-value options (`<= 1 KiB` key, `<= 64 KiB` value, `<= 1 MiB` total).
+Quote mixed-case columns as `'encoding."MixedCol"'`. Duplicate column + dotted overrides fail; per-column options persist in `.goose` metadata and Iceberg `goose.write.*` properties across `INSERT` and `OPTIMIZE`. Custom plugins accept up to 128 key-value options (`<= 1 KiB` key, `<= 64 KiB` value, `<= 1 MiB` total).
 
 ## `DROP TABLE` & `OPTIMIZE`
 

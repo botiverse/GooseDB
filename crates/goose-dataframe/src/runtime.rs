@@ -511,7 +511,7 @@ impl SessionContext {
                         let extension = extension.to_ascii_lowercase();
                         (matches!(
                             extension.as_str(),
-                            "parquet" | "csv" | "tsv" | "jsonl" | "ndjson" | "goose" | "brisk"
+                            "parquet" | "csv" | "tsv" | "jsonl" | "ndjson" | "goose"
                         ) || extensions.contains(&extension))
                         .then_some(stem)
                     } else {

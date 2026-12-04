@@ -132,7 +132,7 @@ fn deterministic_dataset_manifest_caching_and_eight_workloads_verify_checksums()
     // A changed exact fingerprint fails even when the current run is faster.
     let mut bad_hash = r1.clone();
     bad_hash.workloads[1].median_ms = loaded.workloads[1].median_ms * 0.5;
-    bad_hash.workloads[1].exact_checksum = Some("0xdeadbeef00000000".to_owned());
+    bad_hash.workloads[1].exact_checksum = "0xdeadbeef00000000".to_owned();
     let hash_cmp = compare_reports(&loaded, &bad_hash, 15.0);
     assert!(!hash_cmp.passed);
     assert_eq!(

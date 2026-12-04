@@ -177,7 +177,7 @@ def _timestamp_zone(name):
 def _bytes_decoder(field):
     if field.format in ("z", "Z", "vz"):
         return bytes
-    return json.loads if field.metadata.get("ARROW:extension:name") == "brisk.variant_json" else bytes.decode
+    return json.loads if field.metadata.get("ARROW:extension:name") == "goose.variant_json" else bytes.decode
 
 
 def _value_reader(field: SchemaField, array: ArrowArray):
@@ -286,7 +286,7 @@ _TYPE_NAMES = {
 
 
 def _type_name(field: SchemaField) -> str:
-    if field.metadata.get("ARROW:extension:name") == "brisk.variant_json":
+    if field.metadata.get("ARROW:extension:name") == "goose.variant_json":
         return "variant"
     fmt = field.format
     if fmt.startswith("d:"):

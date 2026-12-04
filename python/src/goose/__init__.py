@@ -161,7 +161,6 @@ class Session(_Handle):
         if not isinstance(database, Database):
             raise TypeError("Session requires a Database")
         self._read_only = read_only or database._read_only
-        self._table_limit = min((v for v in (database._memory_limit_bytes, memory_limit_bytes) if v), default=None)
         self._job_gate = _RLock()
         self._active_job = None
         self._tenant_id = "default" if tenant_id is None else tenant_id
@@ -237,9 +236,9 @@ class Session(_Handle):
                         raise
                     if not bindings:
                         with self._borrow() as handle:
-                            data = _ffi.BindingProgress(struct_size=_C.sizeof(_ffi.BindingProgress))
+                            data = _ffi.Progress(struct_size=_C.sizeof(_ffi.Progress))
                             self._check(self._lib.goose_session_progress(handle, _C.byref(data)), handle)
-                        remaining = data.remaining_table_bytes if data.struct_size == _C.sizeof(data) else self._table_limit
+                        remaining = data.remaining_table_bytes
                         if remaining == (1 << 64) - 1:
                             remaining = None
                     binding = _TableBinding(_frame_producer(obj), remaining)

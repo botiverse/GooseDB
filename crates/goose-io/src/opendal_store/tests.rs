@@ -174,7 +174,7 @@ fn mutable_goose_objects_and_signed_urls_do_not_use_version_leases() {
         "s3://bucket/table.GOOSE",
         "s3a://bucket/table%2eGOOSE",
         "s3://bucket/escaped%3Fname%2eGOOSE",
-        "https://sample.example/table%2ebRiSK",
+        "https://sample.example/table%2egOoSE",
         "https://sample.example/data?sig=fixture",
         "file:///tmp/table.goose",
     ] {

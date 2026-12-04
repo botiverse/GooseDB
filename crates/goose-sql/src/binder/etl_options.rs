@@ -224,7 +224,7 @@ pub(super) fn infer_copy_format_from_target(target_path: &str) -> SinkFormat {
     let ext = clean.rsplit('.').next().unwrap_or("");
     if ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson") {
         SinkFormat::Jsonl
-    } else if ext.eq_ignore_ascii_case("goose") || ext.eq_ignore_ascii_case("brisk") {
+    } else if ext.eq_ignore_ascii_case("goose") {
         SinkFormat::Goose
     } else if ext.eq_ignore_ascii_case("csv") {
         SinkFormat::Csv

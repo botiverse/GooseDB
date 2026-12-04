@@ -49,7 +49,7 @@ use crate::vector::StringView;
 use crate::vector::VariantSlice;
 use crate::vector::Vector;
 
-pub const GOOSE_FRAME_MAGIC: [u8; 4] = *b"BRKF";
+pub const GOOSE_FRAME_MAGIC: [u8; 4] = *b"GSF1";
 pub const GOOSE_FRAME_VERSION: u16 = 1;
 pub const GOOSE_FRAME_HEADER_LEN: usize = 64;
 

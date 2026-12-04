@@ -83,7 +83,7 @@ Both local and remote sessions support `submit(...)` returning a `Job` (`job_id`
 | `Job` (`.job_id`, `.state`, `.progress()`, `.wait(timeout=None)`, `.result()`, `.cancel()`) | Observes progress, waits/cancels local or remote jobs, and fetches `QueryResult` |
 | `apply_workspace(workspace)` / `cancel()` / `progress()` / `close()` | Apply [Workspace DSL](/guide/workspace-dsl), cancel lock-free, read progress (`phase`, `current_stage`, `total_stages`, `splits_done`, `splits_total`, `rows_scanned`, `bytes_scanned`, `spilled_bytes`), or close |
 | `import_arrow_stream(name, obj)` / `register(name, obj)` | Register Arrow stream producer on `Database` or `Session` |
-| `QueryResult` | `.schema` (`SchemaField(name, format, nullable, metadata)`), `.columns`, `.__arrow_c_stream__(requested_schema=None)`, `.format_table()`, `.show()`, `.fetchall()`, `.to_pylist()`, `.to_pydict()`, iteration (decodes `Null`, `Boolean`, `Int8..64`, `UInt8..64`, `Float32/64`, `Decimal`, `Utf8`, `Binary`, `Date32`, `TimestampMicros`, `brisk.variant_json`) |
+| `QueryResult` | `.schema` (`SchemaField(name, format, nullable, metadata)`), `.columns`, `.__arrow_c_stream__(requested_schema=None)`, `.format_table()`, `.show()`, `.fetchall()`, `.to_pylist()`, `.to_pydict()`, iteration (decodes `Null`, `Boolean`, `Int8..64`, `UInt8..64`, `Float32/64`, `Decimal`, `Utf8`, `Binary`, `Date32`, `TimestampMicros`, `goose.variant_json`) |
 | `GooseError` | `RuntimeError` subclass raised on engine, stream, closed-handle, or library errors |
 
 ## Testing

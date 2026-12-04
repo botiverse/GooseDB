@@ -120,18 +120,16 @@ impl StripeMeta {
                     "Invalid Goose encoding or column nullability"
                 ));
             }
-            if col.encoding != ColumnEncoding::Frame {
-                let minimum = fixed_bytes(&field.data_type, self.num_rows as usize)
-                    + if col.null_count > 0 {
-                        (self.num_rows as usize).div_ceil(8)
-                    } else {
-                        0
-                    };
-                if col.logical_bytes < minimum as u64 {
-                    exn::bail!(IoError::data_corruption(
-                        "Invalid Goose logical column length"
-                    ));
-                }
+            let minimum = fixed_bytes(&field.data_type, self.num_rows as usize)
+                + if col.null_count > 0 {
+                    (self.num_rows as usize).div_ceil(8)
+                } else {
+                    0
+                };
+            if col.logical_bytes < minimum as u64 {
+                exn::bail!(IoError::data_corruption(
+                    "Invalid Goose logical column length"
+                ));
             }
             let stats = col.stats()?;
             if let (Some(min), Some(max)) = (&stats.min, &stats.max) {
@@ -155,11 +153,8 @@ impl StripeMeta {
 pub(super) struct ColumnChunkMeta {
     pub(super) uncompressed_len: u64,
     pub(super) blocks: Vec<BlockSpan>,
-    #[serde(default)]
     pub(super) codec: ColumnCodec,
-    #[serde(default)]
     pub(super) encoding: ColumnEncoding,
-    #[serde(default)]
     pub(super) logical_bytes: u64,
     null_count: u64,
     min: Option<WireScalar>,

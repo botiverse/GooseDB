@@ -2509,7 +2509,7 @@ mod tests {
         let cache = CachingObjectStore::open(&dir, &test_cache_settings(), inner.clone())
             .await
             .unwrap();
-        let key = "s3://fixture/db.BriSK?tag=fixture";
+        let key = "s3://fixture/db.GooSE?tag=fixture";
         for version in [1, 2] {
             inner.version.store(version, Ordering::Relaxed);
             assert_eq!(

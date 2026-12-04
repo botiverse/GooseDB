@@ -88,7 +88,7 @@ impl SinkFormat {
             "iceberg" => Self::Iceberg,
             "jsonl" | "ndjson" | "json" => Self::Jsonl,
             "csv" => Self::Csv,
-            "goose" | "brisk" => Self::Goose,
+            "goose" => Self::Goose,
             "memory" => Self::Memory,
             _ => return None,
         })

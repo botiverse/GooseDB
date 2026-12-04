@@ -588,7 +588,7 @@ mod tests {
             .unwrap()
             .path()
             .extension()
-            .is_some_and(|ext| ext == "brkf")));
+            .is_some_and(|ext| ext == "gsf")));
         inbox.clear(1).unwrap();
         retained.clear(1);
         assert_eq!(pool.reserved_bytes(), 0);

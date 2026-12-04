@@ -305,7 +305,9 @@ impl SecretSpec {
             ) {
                 return None;
             }
-            goose_ir::GlobalContext::current().non_empty_env_with_legacy(variable)
+            goose_ir::GlobalContext::current()
+                .env_var(variable)
+                .filter(|s| !s.is_empty())
         })
     }
 
@@ -610,28 +612,6 @@ mod tests {
 
     fn entries<const N: usize>(opts: [(&str, &str); N]) -> [(String, String); N] {
         opts.map(|(k, v)| (k.to_owned(), v.to_owned()))
-    }
-
-    #[test]
-    fn catalog_env_credentials_fall_back_to_legacy_names() {
-        let context = goose_ir::GlobalContext::isolated()
-            .env("BRISK_CATALOG_TOKEN", "legacy-token")
-            .env("GOOSE_CATALOG_TOKEN", "")
-            .env("BRISK_OAUTH2_CLIENT_ID", "legacy-id")
-            .env("GOOSE_OAUTH2_CLIENT_ID", "current-id")
-            .env("BRISK_OAUTH2_CLIENT_SECRET", "legacy-secret")
-            .build();
-        let _guard = context.enter();
-        let uri = "https://catalog.example";
-        let spec = |kind| {
-            SecretSpec::new("catalog", entries([("type", kind), ("provider", "env")])).unwrap()
-        };
-        assert!(
-            matches!(spec("bearer").rest_auth(uri).unwrap(), RestCatalogAuth::Bearer(t) if t == "legacy-token")
-        );
-        assert!(
-            matches!(spec("iceberg").rest_auth(uri).unwrap(), RestCatalogAuth::OAuth2(c) if c.client_id == "current-id" && c.client_secret == "legacy-secret")
-        );
     }
 
     #[test]

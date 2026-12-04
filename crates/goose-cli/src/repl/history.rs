@@ -35,7 +35,7 @@ use rustyline::Config;
 
 use crate::error::CliError;
 
-const FILE_VERSION_V2: &str = "#V2";
+const FILE_VERSION: &str = "#GOOSE_HISTORY_1";
 
 #[derive(Default)]
 pub(super) struct ReplHistory {
@@ -292,7 +292,7 @@ fn open_private() -> OpenOptions {
     opts
 }
 
-fn unescape_v2_line(line: &str) -> String {
+fn unescape_line(line: &str) -> String {
     if !line.contains('\\') {
         return line.to_owned();
     }
@@ -321,25 +321,27 @@ fn load_into(mem: &mut MemHistory, file: &File) -> rustyline::Result<()> {
     let Some(first) = lines.next() else {
         return Ok(());
     };
-    let first = first?;
-    let v2 = first == FILE_VERSION_V2;
-    if !v2 && !first.is_empty() {
-        mem.add_owned(first)?;
+    if first? != FILE_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unsupported Goose history format",
+        )
+        .into());
     }
     for line in lines {
         let line = line?;
         if line.is_empty() {
             continue;
         }
-        let decoded = if v2 { unescape_v2_line(&line) } else { line };
+        let decoded = unescape_line(&line);
         mem.add_owned(decoded)?;
     }
     Ok(())
 }
 
-fn write_v2(file: &File, entries: impl Iterator<Item = impl AsRef<str>>) -> io::Result<()> {
+fn write_entries(file: &File, entries: impl Iterator<Item = impl AsRef<str>>) -> io::Result<()> {
     let mut writer = BufWriter::new(file);
-    writer.write_all(FILE_VERSION_V2.as_bytes())?;
+    writer.write_all(FILE_VERSION.as_bytes())?;
     writer.write_all(b"\n")?;
     for entry in entries {
         for ch in entry.as_ref().chars() {
@@ -393,7 +395,7 @@ pub(super) fn save(history: &mut ReplHistory, path: &Path) -> rustyline::Result<
     }
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
-    write_v2(&file, (&merged).into_iter())?;
+    write_entries(&file, (&merged).into_iter())?;
     history.new_entries = 0;
     Ok(())
 }
@@ -404,7 +406,7 @@ pub(super) fn clear(history: &mut ReplHistory, path: Option<&Path>) -> rustyline
             Ok(mut file) => {
                 file.lock()?;
                 restrict_permissions(&file)?;
-                let header = b"#V2\n";
+                let header = b"#GOOSE_HISTORY_1\n";
                 file.set_len(0)?;
                 file.seek(SeekFrom::Start(0))?;
                 file.write_all(header)?;
@@ -514,7 +516,7 @@ mod tests {
         assert_eq!(reopened.iter().collect::<Vec<_>>(), [entry]);
         clear(&mut reopened, Some(&explicit)).unwrap();
         assert!(reopened.is_empty());
-        assert_eq!(std::fs::read(&explicit).unwrap(), b"#V2\n");
+        assert_eq!(std::fs::read(&explicit).unwrap(), b"#GOOSE_HISTORY_1\n");
         let after_clear = "SELECT\n  'back\\slash';";
         assert!(reopened.add(after_clear).unwrap());
         save(&mut reopened, &explicit).unwrap();

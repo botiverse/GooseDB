@@ -34,7 +34,7 @@ fn owned_committed_response_keeps_its_socket_buffer_through_forwarding() {
 }
 
 #[test]
-fn builtin_sink_formats_keep_the_legacy_wire_layout() {
+fn builtin_sink_formats_roundtrip_the_version_one_wire_layout() {
     use goose_ir::SinkFormat;
     use goose_ir::SinkSpec;
     use goose_ir::SinkWriteMode;
@@ -443,7 +443,7 @@ mod scan_projection_tests {
     }
 
     #[test]
-    fn null_safe_join_wire_preserves_legacy_and_extended_tags() {
+    fn hash_join_uses_one_tag_for_all_null_equality_modes() {
         use goose_ir::binary;
         use goose_ir::lit;
         use goose_ir::BinaryOp;
@@ -456,7 +456,7 @@ mod scan_projection_tests {
                 schema: Schema::empty(),
             })
         };
-        for (flags, tag) in [(Vec::new(), 6), (vec![false], 6), (vec![true], 25)] {
+        for flags in [Vec::new(), vec![false], vec![true]] {
             let plan = PhysicalPlan::HashJoin {
                 build_side: Default::default(),
                 left: empty(),
@@ -470,11 +470,11 @@ mod scan_projection_tests {
                 )))),
                 schema: Schema::empty(),
                 output_projection: None,
-                null_equals_null: flags,
+                null_equals_null: flags.clone(),
             };
             let mut w = BufWriter::new();
             encode_physical_plan(&mut w, &plan);
-            assert_eq!(w.buf[0], tag);
+            assert_eq!(w.buf[0], 6);
             let decoded = decode_physical_plan(&mut BufReader::new(&w.buf)).unwrap();
             let PhysicalPlan::HashJoin {
                 null_equals_null,
@@ -484,18 +484,15 @@ mod scan_projection_tests {
             else {
                 panic!("expected decoded HashJoin");
             };
-            assert_eq!(
-                null_equals_null,
-                if tag == 25 { vec![true] } else { Vec::new() }
-            );
+            assert_eq!(null_equals_null, flags);
             assert!(
                 matches!(filter, Some(Expr::Try(ref inner)) if matches!(inner.as_ref(),
                     Expr::BinaryExpr { op: BinaryOp::IsDistinctFrom, .. }
                 ))
             );
-            if tag == 25 {
+            if !flags.is_empty() {
                 let last = w.buf.len() - 1;
-                w.buf[last] = 0;
+                w.buf[last - 4] = 2;
                 assert!(decode_physical_plan(&mut BufReader::new(&w.buf)).is_err());
             }
         }

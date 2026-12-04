@@ -263,14 +263,6 @@ impl GlobalContext {
         self.env_var(key).filter(|value| !value.trim().is_empty())
     }
 
-    /// Resolves a renamed Goose setting, giving a non-empty current value precedence.
-    pub fn non_empty_env_with_legacy(&self, key: &str) -> Option<String> {
-        self.non_empty_env(key).or_else(|| {
-            let suffix = key.strip_prefix("GOOSE_")?;
-            self.non_empty_env(format!("BRISK_{suffix}"))
-        })
-    }
-
     pub fn home_dir(&self) -> Option<PathBuf> {
         self.home.clone().or_else(|| {
             let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
