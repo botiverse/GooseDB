@@ -183,9 +183,16 @@ export const api = {
   cacheStats(signal?: AbortSignal): Promise<CacheStatsResponse> {
     return requestJson("/api/v1/cache/stats", { signal });
   },
-  drainWorker(workerId: string): Promise<WorkerEntry> {
-    return requestJson(`/api/v1/admin/workers/${encodeURIComponent(workerId)}/drain`, {
+  drainWorker({ worker_id, generation_text }: Pick<WorkerEntry, "worker_id" | "generation_text">): Promise<WorkerEntry> {
+    // The API accepts an unsigned JSON integer. Serialize its exact decimal spelling without
+    // passing it through Number, which rounds most 64-bit registration IDs.
+    if (!generation_text || !/^\d+$/.test(generation_text)) {
+      throw new Error("Refresh the worker list to get its current registration.");
+    }
+    return requestJson(`/api/v1/admin/workers/${encodeURIComponent(worker_id)}/drain`, {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: `{"generation":${generation_text}}`,
     });
   },
   workerSlots(workerId: string, after?: number, signal?: AbortSignal): Promise<WorkerSlotsResponse> {

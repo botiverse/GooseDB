@@ -100,7 +100,7 @@ export function WorkerSlotsDrawer({ worker, authEpoch, onClose }: WorkerSlotsDra
               {worker.worker_id} · Live Slot Arbitration
             </div>
             <div className="mono text-[11px]" style={{ color: "var(--ink-3)" }}>
-              gen={worker.generation} · inst={worker.instance_id}
+              gen={worker.generation_text ?? worker.generation} · inst={worker.instance_id}
               {agoSec != null ? ` · updated ${agoSec === 0 ? "just now" : `${agoSec}s ago`}` : ""}
             </div>
           </div>

@@ -45,6 +45,7 @@ export interface WorkerEntry {
   registered_at_ms: number;
   state: string;
   generation: number;
+  generation_text?: string;
   instance_id: number;
   cache?: CacheStats | null;
 }
