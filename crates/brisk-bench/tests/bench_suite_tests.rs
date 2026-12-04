@@ -122,10 +122,13 @@ fn deterministic_dataset_manifest_caching_and_eight_workloads_verify_checksums()
     assert!(!compare_reports(&partial, &r1, 15.0).passed);
     assert!(allowed(&partial, &r1));
 
-    // Simulated 50% slower current median triggers REGRESSION failure
-    let mut regressed = r1.clone();
-    regressed.workloads[0].median_ms = loaded.workloads[0].median_ms * 1.50 + 1.0;
-    let reg_cmp = compare_reports(&loaded, &regressed, 15.0);
+    // The simulated timing and noise are independent of CI runner load.
+    let mut quiet = loaded.clone();
+    quiet.workloads[0].median_ms = 100.0;
+    quiet.workloads[0].mad_ms = 1.0;
+    let mut regressed = quiet.clone();
+    regressed.workloads[0].median_ms = 150.0;
+    let reg_cmp = compare_reports(&quiet, &regressed, 15.0);
     assert!(!reg_cmp.passed);
     assert_eq!(reg_cmp.rows[0].verdict, ComparisonVerdict::Regression);
 

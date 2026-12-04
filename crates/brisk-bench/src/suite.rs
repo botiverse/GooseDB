@@ -183,6 +183,8 @@ pub struct ComparisonRow {
     pub curr_median_ms: f64,
     pub delta_pct: Option<f64>,
     pub verdict: ComparisonVerdict,
+    /// MAD divided by median for the two reports, when a slowdown falls within the noise band.
+    pub noise_pct: Option<(f64, f64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1406,6 +1408,7 @@ pub fn compare_reports_with_options(
                     curr_median_ms: curr.median_ms,
                     delta_pct: None,
                     verdict: ComparisonVerdict::MissingInBaseline,
+                    noise_pct: None,
                 });
             }
             Some(base) => {
@@ -1434,6 +1437,12 @@ pub fn compare_reports_with_options(
                     base_median_ms: Some(base.median_ms),
                     curr_median_ms: curr.median_ms,
                     delta_pct: Some(delta_pct),
+                    noise_pct: (verdict == ComparisonVerdict::WithinNoise).then(|| {
+                        (
+                            100.0 * base.mad_ms / base.median_ms,
+                            100.0 * curr.mad_ms / curr.median_ms,
+                        )
+                    }),
                     verdict,
                 });
             }
@@ -1529,6 +1538,25 @@ pub fn print_comparison_table(summary: &ComparisonSummary) {
             delta_s,
             row.verdict.as_str()
         );
+    }
+    let noisy: Vec<_> = summary
+        .rows
+        .iter()
+        .filter_map(|r| r.noise_pct.map(|pct| (&r.workload, pct)))
+        .collect();
+    if !noisy.is_empty() {
+        println!(
+            "{} workloads within the timing noise band (baseline/current MAD as % of median):",
+            noisy.len()
+        );
+        for (name, (base, current)) in noisy {
+            let warning = if base.max(current) > 5.0 {
+                " (high noise; timing gate inconclusive)"
+            } else {
+                ""
+            };
+            println!("  {name}: {base:.2}% / {current:.2}%{warning}");
+        }
     }
 }
 
