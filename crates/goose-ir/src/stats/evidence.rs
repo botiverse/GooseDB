@@ -170,7 +170,15 @@ impl Estimate<u64> {
                 source,
             } => Estimate::Sketch {
                 point: point as f64,
-                interval: interval.map(|(lo, hi)| (lo as f64, upper(hi))),
+                interval: interval.map(|(lo, hi)| {
+                    let x = lo as f64;
+                    let lower = if x as u128 > u128::from(lo) {
+                        x.next_down()
+                    } else {
+                        x
+                    };
+                    (lower, upper(hi))
+                }),
                 source,
             },
         }
@@ -199,10 +207,21 @@ impl<T: Copy> Estimate<T> {
     }
 
     pub fn upper_bound(self) -> Option<T> {
+        self.certificate().map(|(limit, _)| limit)
+    }
+
+    pub fn certificate(self) -> Option<(T, Provenance)> {
         match self {
-            Self::Exact { value, .. }
-            | Self::Upper { limit: value, .. }
-            | Self::Capped { limit: value, .. } => Some(value),
+            Self::Exact { value, source }
+            | Self::Upper {
+                limit: value,
+                source,
+            } => Some((value, source)),
+            Self::Capped {
+                limit,
+                limit_source,
+                ..
+            } => Some((limit, limit_source)),
             Self::Point { .. } | Self::Sketch { .. } => None,
         }
     }
@@ -301,6 +320,17 @@ mod tests {
         .as_rows();
         assert_eq!(estimate.costing_value() as u64, n - 1);
         assert_eq!(estimate.upper_bound().unwrap() as u64, n + 1);
+        let lo = (1_u64 << 53) + 3;
+        let sketch = Estimate::Sketch {
+            point: lo,
+            interval: Some((lo, lo + 2)),
+            source: Provenance::Catalog,
+        }
+        .as_rows();
+        assert!(
+            matches!(sketch, Estimate::Sketch { interval: Some((lower, upper)), .. }
+            if lower as u64 == lo - 1 && upper as u64 == lo + 3)
+        );
     }
     #[test]
     fn confidence_intervals_do_not_prove_cardinality_bounds() {
