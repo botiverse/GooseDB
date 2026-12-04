@@ -129,6 +129,10 @@ Describe observable results, errors, and resource ownership at the API boundary.
 
 Maintain the Unreleased section against the last published version. Group related changes by their effect on callers. A performance entry names the workload and data scale; a breaking change describes what the caller must update. Fold fixes made during development into the final description of that feature. Internal tooling changes belong in the PR description.
 
-## Pull requests
+## Commits and pull requests
 
-Use a semantic PR title matching [the configured types](.github/semantic.yml), such as `fix(io): preserve null rows in dictionary scans`. Summarize the observable change, its motivation, and the checks you ran. Include the input and expected result for a query fix. For performance changes, report the comparison method, scale, thread count, and mechanism measured. Include design notes when a reviewer needs to understand a tradeoff.
+Give each commit and pull request a subject of the form `type: imperative summary` or `type(scope): imperative summary`. Choose a [configured type](.github/semantic.yml) and use the scope to name the affected subsystem when it helps. For example, `fix(io): preserve null rows in dictionary scans`. Use the commit body to explain why when the subject alone leaves the reason unclear.
+
+The title check covers pull requests. When squash-merging, verify that the resulting commit subject follows the same convention.
+
+In the PR description, summarize the observable change, its motivation, and the checks you ran. Include the input and expected result for a query fix. For performance changes, report the comparison method, scale, thread count, and mechanism measured. Include design notes when a reviewer needs to understand a tradeoff.
