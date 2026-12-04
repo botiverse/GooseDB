@@ -33,6 +33,8 @@ BUNDLE = os.environ.get("GOOSE_NO_BUNDLE_LIB") != "1"
 
 
 def find_library():
+    if "GOOSE_LIB_PATH" not in os.environ and os.environ.get("BRISK_LIB_PATH"):
+        raise SetupError("Replace BRISK_LIB_PATH with GOOSE_LIB_PATH pointing to the new Goose shared library")
     if "GOOSE_LIB_PATH" in os.environ:
         override = os.environ["GOOSE_LIB_PATH"]
         if not override:

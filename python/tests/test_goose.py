@@ -127,6 +127,14 @@ class DatabaseTest(unittest.TestCase):
             self.assertIsNotNone(getattr(goose, name))
         self.assertIs(goose.SchemaField, _stream.SchemaField)
 
+    def test_legacy_library_override_reports_migration(self):
+        with tempfile.NamedTemporaryFile() as library:
+            with patch.dict("os.environ", {"BRISK_LIB_PATH": library.name}, clear=True):
+                with self.assertRaisesRegex(goose.GooseError, "BRISK_LIB_PATH with GOOSE_LIB_PATH"):
+                    _ffi._library_path()
+                os.environ["GOOSE_LIB_PATH"] = library.name
+                self.assertEqual(_ffi._library_path(), Path(library.name).resolve())
+
     def test_version_and_library_override_errors(self):
         self.assertRegex(goose.version(), r"^\d+\.\d+\.\d+")
         with tempfile.TemporaryDirectory() as tmp:
