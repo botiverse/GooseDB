@@ -222,7 +222,7 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
                 }
                 let heartbeat = json!({
                     "worker_id": wid,
-                    "generation": generation,
+                    "generation": generation.to_string(),
                     "active_tasks": active,
                     "cache": goose_io::caching::process_stats(),
                     "cpu_cores": cpu_cores
@@ -263,7 +263,7 @@ pub(crate) async fn run(args: WorkerArgs) -> exn::Result<(), CliError> {
         "{}/api/v1/internal/worker/{wid}/drain",
         coord_url.trim_end_matches('/')
     );
-    let drain_body = json!({"generation": generation});
+    let drain_body = json!({"generation": generation.to_string()});
     let drain_request = async {
         if !matches!(
             tokio::time::timeout(
@@ -371,6 +371,7 @@ async fn register_worker_session(
     let registered: serde_json::Value = serde_json::from_slice(&response.body)
         .map_err(|e| CliError::transport(format!("Invalid worker registration response: {e}")))?;
     registered["generation"]
-        .as_u64()
+        .as_str()
+        .and_then(|value| value.parse().ok())
         .ok_or_else(|| CliError::transport("Worker registration response lacks generation").into())
 }

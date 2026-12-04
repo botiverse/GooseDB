@@ -224,7 +224,7 @@ export function ClusterPage({
                             {w.rpc_addr}
                           </div>
                           <div className="mono text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                            direct_tcp · gen={w.generation_text ?? w.generation} · inst={w.instance_id}
+                            direct_tcp · gen={w.generation} · inst={w.instance_id}
                           </div>
                         </td>
                         <td className="mono num">{w.cpu_cores}</td>
@@ -253,7 +253,7 @@ export function ClusterPage({
                           </button>
                           <button
                             className="nb-btn nb-btn-sm nb-btn-danger ml-1.5"
-                            disabled={w.state.toUpperCase() === "DRAINING" || !w.generation_text}
+                            disabled={w.state.toUpperCase() === "DRAINING"}
                             onClick={() => void handleDrain(w)}
                           >
                             Drain

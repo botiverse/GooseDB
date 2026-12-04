@@ -208,8 +208,8 @@ fn default_cores() -> usize {
 struct HeartbeatRequest {
     cache: Option<goose_io::caching::CacheStats>,
     worker_id: String,
-    #[serde(default)]
-    generation: Option<u64>,
+    #[serde(deserialize_with = "crate::cluster::generation_json::deserialize")]
+    generation: u64,
     #[serde(default)]
     active_tasks: usize,
     #[serde(default)]
@@ -574,7 +574,7 @@ async fn route_authorized_request(req: ParsedHttpRequest, control: &ControlPlane
             };
             match control.cluster.heartbeat_with_cache(
                 &parsed.worker_id,
-                parsed.generation,
+                Some(parsed.generation),
                 parsed.active_tasks,
                 parsed.cpu_cores,
                 parsed.cache,
@@ -643,6 +643,10 @@ async fn route_dynamic_path(
                 if !worker_id.is_empty() && !worker_id.contains('/') {
                     #[derive(Default, Deserialize)]
                     struct DrainRequest {
+                        #[serde(
+                            default,
+                            deserialize_with = "crate::cluster::generation_json::optional"
+                        )]
                         generation: Option<u64>,
                     }
                     let request: DrainRequest = if body.is_empty() {

@@ -64,7 +64,7 @@ pub struct WorkerEntry {
     pub last_heartbeat_ms: u64,
     pub registered_at_ms: u64,
     pub state: WorkerLifecycleState,
-    #[serde(default)]
+    #[serde(with = "generation_json")]
     pub generation: u64,
     #[serde(default)]
     pub instance_id: u64,
@@ -115,26 +115,31 @@ pub struct AutoscalerMetrics {
 pub struct ClusterSnapshot {
     pub mode: String,
     pub scale_out_threshold_bytes: u64,
-    #[serde(serialize_with = "serialize_worker_list")]
     pub workers: Vec<WorkerEntry>,
     pub autoscaler: AutoscalerMetrics,
 }
 
-/// Keep the numeric API field and expose an exact registration identifier to browser clients.
-fn serialize_worker_list<S: serde::Serializer>(
-    workers: &[WorkerEntry],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    #[derive(Serialize)]
-    struct WorkerView<'a> {
-        #[serde(flatten)]
-        worker: &'a WorkerEntry,
-        generation_text: String,
+/// Registration IDs are opaque decimal strings on the HTTP API so every u64 survives JSON.
+pub(crate) mod generation_json {
+    use serde::de::Error;
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+
+    pub fn serialize<S: Serializer>(generation: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(generation)
     }
-    serializer.collect_seq(workers.iter().map(|worker| WorkerView {
-        worker,
-        generation_text: worker.generation.to_string(),
-    }))
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
+        let value = String::deserialize(input)?;
+        value.parse().map_err(D::Error::custom)
+    }
+
+    pub fn optional<'de, D: Deserializer<'de>>(input: D) -> Result<Option<u64>, D::Error> {
+        Option::<String>::deserialize(input)?
+            .map(|value| value.parse().map_err(D::Error::custom))
+            .transpose()
+    }
 }
 
 /// Manages registered workers, heartbeats, graceful drain, stale eviction,
@@ -1105,8 +1110,9 @@ mod tests {
         assert_eq!(state.healthy_workers()[0].generation, next.generation);
         let response = serde_json::to_value(state.snapshot("coordinator")).unwrap();
         let current = &response["workers"][0];
-        assert_eq!(current["generation"].as_u64(), Some((1 << 53) + 1));
-        assert_eq!(current["generation_text"], "9007199254740993");
+        assert_eq!(current["generation"], "9007199254740993");
+        let decoded: ClusterSnapshot = serde_json::from_value(response).unwrap();
+        assert_eq!(decoded.workers[0].generation, next.generation);
     }
 
     #[test]
