@@ -60,6 +60,7 @@ impl ScanTiming {
 #[derive(Debug, Default)]
 pub struct OperatorMetrics {
     pub(crate) join_id: u64,
+    profile_id: std::sync::OnceLock<u64>,
     scan_timing: parking_lot::Mutex<ScanTiming>,
     pub wall_time_ns: AtomicU64,
     pub rows_in: AtomicU64,
@@ -76,6 +77,14 @@ pub struct OperatorMetrics {
 }
 
 impl OperatorMetrics {
+    /// Identifies this operator across drivers without exposing an address or reusing an ID.
+    pub(crate) fn profile_id(&self) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self
+            .profile_id
+            .get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
     pub(crate) fn new_join() -> Arc<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
@@ -158,6 +167,7 @@ impl OperatorMetrics {
 
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
+            local_operator_ids: self.profile_id.get().copied().into_iter().collect(),
             scan_timing: *self.scan_timing.lock(),
             wall_time_ns: self.wall_time_ns.load(Ordering::Relaxed),
             rows_in: self.rows_in.load(Ordering::Relaxed),
@@ -177,6 +187,8 @@ impl OperatorMetrics {
 
 #[derive(Debug, Clone, Default)]
 pub struct MetricsSnapshot {
+    /// Locally observed physical instances contributing to this execution node.
+    pub local_operator_ids: Vec<u64>,
     pub scan_timing: ScanTiming,
     pub wall_time_ns: u64,
     pub rows_in: u64,
@@ -199,6 +211,11 @@ impl MetricsSnapshot {
     }
 
     pub fn merge_from(&mut self, other: &MetricsSnapshot) {
+        for id in &other.local_operator_ids {
+            if !self.local_operator_ids.contains(id) {
+                self.local_operator_ids.push(*id);
+            }
+        }
         self.scan_timing.merge(&other.scan_timing);
         self.wall_time_ns += other.wall_time_ns;
         self.rows_in += other.rows_in;

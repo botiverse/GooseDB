@@ -93,7 +93,7 @@ pub(super) struct CandidateIndex {
     spec: Spec,
     groups: WitnessGroups,
     charge: MemoryReservation,
-    metrics: Arc<OperatorMetrics>,
+    pub(super) metrics: Arc<OperatorMetrics>,
 }
 
 /// Keys and extrema share one probe slot. Zero has a separate slot so every
@@ -396,7 +396,7 @@ pub(super) struct CandidateJoin {
     semi: bool,
     output: Arc<Schema>,
     projection: Option<Vec<usize>>,
-    metrics: Arc<OperatorMetrics>,
+    pub(super) metrics: Arc<OperatorMetrics>,
     witness: ExecutionProfileNode,
     name: String,
 }

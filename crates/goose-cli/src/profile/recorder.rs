@@ -79,6 +79,7 @@ impl Data {
                     frame: Frame {
                         label,
                         morsel: None,
+                        ..Frame::default()
                     },
                     start,
                     duration,
@@ -97,11 +98,15 @@ impl Data {
 struct Label {
     state: &'static str,
     operator: &'static str,
+    instance: Option<u64>,
     pipeline: usize,
     driver: usize,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Frame {
+    rows_in: usize,
+    rows_out: usize,
+    bytes: Option<usize>,
     label: Label,
     morsel: Option<u64>,
 }
@@ -152,6 +157,7 @@ pub(crate) fn start() -> Result<(), &'static str> {
     {
         goose_ir::timeline::install(Observer {
             event: record,
+            operator_cost,
             timestamp: || {
                 CAPTURE
                     .get()
@@ -186,10 +192,14 @@ fn record(event: Event) {
     }
     LANE.with_borrow_mut(|lane| {
         if let Event::Output { rows, bytes } = event {
-            if let Some(frame) = lane.stack.last() {
+            if let Some(frame) = lane.stack.last_mut() {
+                frame.rows_out += rows;
+                if let Some(n) = bytes {
+                    *frame.bytes.get_or_insert(0) += n;
+                }
                 let total = lane.totals.entry(frame.label).or_default();
                 total.output_rows += rows as u64;
-                total.output_bytes += bytes as u64;
+                total.output_bytes += bytes.unwrap_or(0) as u64;
             }
             return;
         }
@@ -217,7 +227,7 @@ fn record(event: Event) {
             wall: capture.origin.elapsed().as_nanos() as u64,
             cpu: goose_ir::GlobalContext::current().thread_cpu_time_ns(),
         };
-        if let (Some(&frame), Some(last)) = (lane.stack.last(), lane.previous) {
+        if let (Some(frame), Some(last)) = (lane.stack.last_mut(), lane.previous) {
             let duration = tick.wall.saturating_sub(last.wall);
             let total = lane.totals.entry(frame.label).or_default();
             total.wall_ns += duration;
@@ -231,10 +241,13 @@ fn record(event: Event) {
                 total.missing_cpu = true;
             }
             lane.intervals.push(Interval {
-                frame,
+                frame: *frame,
                 start: last.wall,
                 duration,
             });
+            frame.rows_in = 0;
+            frame.rows_out = 0;
+            frame.bytes = None;
         }
         match event {
             Event::Output { .. } | Event::WorkerPark { .. } | Event::DriverInterval(_) => {
@@ -250,7 +263,7 @@ fn record(event: Event) {
                         operator: "execution",
                         ..Default::default()
                     },
-                    morsel: None,
+                    ..Frame::default()
                 });
                 match action {
                     Activity::Query => frame.label.operator = "query",
@@ -259,10 +272,17 @@ fn record(event: Event) {
                         frame.label.pipeline = pipeline;
                         frame.label.driver = driver;
                         frame.label.operator = "driver";
+                        frame.label.instance = None;
                         frame.label.state = "unattributed";
                     }
-                    Activity::Compute { operator, rows } => {
+                    Activity::Compute {
+                        operator,
+                        instance,
+                        rows,
+                    } => {
+                        frame.rows_in = rows;
                         frame.label.operator = operator;
+                        frame.label.instance = instance;
                         frame.label.state = "compute";
                         lane.totals.entry(frame.label).or_default().input_rows += rows as u64;
                     }
@@ -296,6 +316,39 @@ fn record(event: Event) {
             }
         }
     });
+}
+
+fn operator_cost(id: u64) -> Option<goose_ir::timeline::OperatorCost> {
+    let capture = CAPTURE.get()?;
+    let mut cost = goose_ir::timeline::OperatorCost::default();
+    let mut seen = false;
+    let mut missing = false;
+    let mut add = |label: &Label, total: &Total| {
+        if label.instance != Some(id) {
+            return;
+        }
+        seen = true;
+        if matches!(label.state, "compute" | "spill") {
+            missing |= total.missing_cpu;
+            if let Some(ns) = total.cpu_ns {
+                *cost.self_cpu_ns.get_or_insert(0) += ns;
+            }
+        } else {
+            *cost.waits_ns.entry(label.state).or_default() += total.wall_ns;
+        }
+    };
+    for ((_, label), total) in &capture.data.lock().unwrap().totals {
+        add(label, total);
+    }
+    LANE.with_borrow(|lane| {
+        for (label, total) in &lane.totals {
+            add(label, total);
+        }
+    });
+    if missing {
+        cost.self_cpu_ns = None;
+    }
+    seen.then_some(cost)
 }
 
 pub(crate) fn finish(dir: &Path) -> io::Result<()> {
@@ -354,7 +407,7 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
         event(
             json!({"ph":"X","name":label.operator,"cat":label.state,"pid":pid,"tid":thread_id(*tid),
             "ts":interval.start as f64 / 1000.0,"dur":interval.duration as f64 / 1000.0,
-            "args":{"state":label.state,"pipeline":label.pipeline,"driver":label.driver,"morsel":interval.frame.morsel}}),
+            "args":{"state":label.state,"operator_id":label.instance,"pipeline":label.pipeline,"driver":label.driver,"morsel":interval.frame.morsel,"input_rows":interval.frame.rows_in,"output_rows":interval.frame.rows_out,"output_bytes":interval.frame.bytes}}),
         )?;
     }
     let mut driver_tracks = BTreeMap::new();
@@ -386,10 +439,11 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
     trace.flush()?;
     let groups = data.totals.iter().map(|((tid, label), t)| {
         let cpu = t.cpu_ns.filter(|_| !t.missing_cpu);
+        let reports_output = label.state == "compute" && matches!(label.operator, "Scan" | "UniqueGroup" | "Expand" | "Unnest" | "RuntimeFilter" | "Filter" | "Project" | "HashJoinProbe" | "NotIn" | "CandidateJoin" | "ElidedJoinProject" | "RowNumbers" | "Limit");
         let denominator = if label.operator == "Scan" { t.output_rows } else { t.input_rows };
-        json!({"tid":thread_id(*tid),"pipeline":label.pipeline,"driver":label.driver,"operator":label.operator,
+        json!({"tid":thread_id(*tid),"pipeline":label.pipeline,"driver":label.driver,"operator":label.operator,"operator_id":label.instance,
                "state":label.state,"wall_ns":t.wall_ns,"thread_cpu_ns":cpu,"input_rows":t.input_rows,
-               "output_rows":(label.operator == "Scan" && label.state == "compute").then_some(t.output_rows),
+               "output_rows":reports_output.then_some(t.output_rows),
                "output_bytes":(label.operator == "Scan" && label.state == "compute").then_some(t.output_bytes),
                "cpu_ns_per_row":cpu.filter(|_| denominator != 0).map(|ns| ns as f64 / denominator as f64)})
     }).collect::<Vec<_>>();

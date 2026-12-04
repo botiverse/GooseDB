@@ -23,9 +23,18 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, Debug)]
 pub enum Activity {
     Query,
-    Driver { pipeline: usize, driver: usize },
-    Morsel { id: u64 },
-    Compute { operator: &'static str, rows: usize },
+    Driver {
+        pipeline: usize,
+        driver: usize,
+    },
+    Morsel {
+        id: u64,
+    },
+    Compute {
+        operator: &'static str,
+        instance: Option<u64>,
+        rows: usize,
+    },
     Wait(&'static str),
     Spill,
 }
@@ -36,7 +45,7 @@ pub enum Event {
     WorkerPark { at: u64, entering: bool },
     Enter(Activity),
     Leave,
-    Output { rows: usize, bytes: usize },
+    Output { rows: usize, bytes: Option<usize> },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +61,19 @@ pub struct DriverInterval {
 pub struct Observer {
     pub event: fn(Event),
     pub timestamp: fn() -> u64,
+    pub operator_cost: fn(u64) -> Option<OperatorCost>,
+}
+
+/// Exclusive observed CPU across threads and elapsed time in each instrumented wait.
+#[derive(Debug, Default)]
+pub struct OperatorCost {
+    pub self_cpu_ns: Option<u64>,
+    pub waits_ns: std::collections::BTreeMap<&'static str, u64>,
+}
+
+/// Available only in the local capture which allocated the operator instance.
+pub fn operator_cost(instance: u64) -> Option<OperatorCost> {
+    (OBSERVER.get()?.operator_cost)(instance)
 }
 
 pub fn timestamp() -> Option<u64> {
@@ -87,8 +109,9 @@ pub fn pipeline_id() -> usize {
 }
 
 #[inline]
-pub fn output(rows: usize, bytes: usize) {
+pub fn output(counts: impl FnOnce() -> (usize, Option<usize>)) {
     if let Some(observer) = OBSERVER.get() {
+        let (rows, bytes) = counts();
         (observer.event)(Event::Output { rows, bytes });
     }
 }

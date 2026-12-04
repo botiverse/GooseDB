@@ -135,7 +135,7 @@ pub(super) struct Membership {
     state: State,
     probe: usize,
     schema: Arc<Schema>,
-    metrics: Arc<OperatorMetrics>,
+    pub(super) metrics: Arc<OperatorMetrics>,
     right_profile: ExecutionProfileNode,
 }
 

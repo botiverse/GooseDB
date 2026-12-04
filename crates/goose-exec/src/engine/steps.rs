@@ -164,6 +164,25 @@ pub(super) enum StreamStep {
     },
 }
 
+impl StreamStep {
+    fn profile_label(&self) -> (&'static str, &OperatorMetrics) {
+        match self {
+            Self::UniqueGroup { agg, .. } => ("UniqueGroup", &agg.metrics),
+            Self::Expand(op) => ("Expand", &op.metrics),
+            Self::Unnest(op) => ("Unnest", &op.metrics),
+            Self::RuntimeFilter { metrics, .. } => ("RuntimeFilter", metrics),
+            Self::Filter { op, .. } => ("Filter", &op.metrics),
+            Self::Project { op, .. } => ("Project", &op.metrics),
+            Self::HashJoinProbe { table, .. } => ("HashJoinProbe", &table.metrics),
+            Self::NotIn(join) => ("NotIn", &join.metrics),
+            Self::CandidateJoin(join) => ("CandidateJoin", &join.metrics),
+            Self::ElidedJoinProject { metrics, .. } => ("ElidedJoinProject", metrics),
+            Self::RowNumbers { metrics, .. } => ("RowNumbers", metrics),
+            Self::Limit { op, .. } => ("Limit", &op.metrics),
+        }
+    }
+}
+
 pub(super) type ForwardBatch<'a> = dyn Fn(usize, RowVector, Option<&mut MemoryReservation>) -> exn::Result<(), ExecError>
     + Sync
     + 'a;
@@ -345,22 +364,13 @@ pub(super) fn apply_steps_and_feed(
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(), ExecError> {
     for (idx, step) in steps.iter().enumerate() {
-        let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
-            operator: match step {
-                StreamStep::UniqueGroup { .. } => "UniqueGroup",
-                StreamStep::Expand(_) => "Expand",
-                StreamStep::Unnest(_) => "Unnest",
-                StreamStep::RuntimeFilter { .. } => "RuntimeFilter",
-                StreamStep::Filter { .. } => "Filter",
-                StreamStep::Project { .. } => "Project",
-                StreamStep::HashJoinProbe { .. } => "HashJoinProbe",
-                StreamStep::NotIn(_) => "NotIn",
-                StreamStep::CandidateJoin(_) => "CandidateJoin",
-                StreamStep::ElidedJoinProject { .. } => "ElidedJoinProject",
-                StreamStep::RowNumbers { .. } => "RowNumbers",
-                StreamStep::Limit { .. } => "Limit",
-            },
-            rows: batch.active_rows(),
+        let _span = goose_ir::timeline::enter(|| {
+            let (operator, metrics) = step.profile_label();
+            goose_ir::timeline::Activity::Compute {
+                operator,
+                instance: Some(metrics.profile_id()),
+                rows: batch.active_rows(),
+            }
         });
         match step {
             StreamStep::UniqueGroup { agg, project, .. } => {
@@ -378,6 +388,7 @@ pub(super) fn apply_steps_and_feed(
             StreamStep::Unnest(op) => {
                 return op.process(batch, |out| {
                     ctx.check_cancelled()?;
+                    goose_ir::timeline::output(|| (out.active_rows(), None));
                     apply_steps_and_feed(
                         out,
                         &steps[idx + 1..],
@@ -390,6 +401,7 @@ pub(super) fn apply_steps_and_feed(
             StreamStep::Expand(op) => {
                 return op.process(batch, |out| {
                     ctx.check_cancelled()?;
+                    goose_ir::timeline::output(|| (out.active_rows(), None));
                     apply_steps_and_feed(
                         out,
                         &steps[idx + 1..],
@@ -453,6 +465,7 @@ pub(super) fn apply_steps_and_feed(
                 };
                 return table.probe_with_scratch(&batch, &spec, &mut cur_slice[0], |chunk| {
                     ctx.check_cancelled()?;
+                    goose_ir::timeline::output(|| (chunk.active_rows(), None));
                     apply_steps_and_feed(chunk, &steps[idx + 1..], rest_scratches, sink, ctx)
                 });
             }
@@ -462,6 +475,7 @@ pub(super) fn apply_steps_and_feed(
                     let mut scratch =
                         MemoryReservation::new(ctx.memory_pool.clone(), "NOT IN probe");
                     if let Some(out) = join.filter(input, &mut scratch)? {
+                        goose_ir::timeline::output(|| (out.active_rows(), None));
                         apply_steps_and_feed(
                             out,
                             &steps[idx + 1..],
@@ -488,6 +502,7 @@ pub(super) fn apply_steps_and_feed(
                 let Some(batch) = join.filter(batch) else {
                     return Ok(());
                 };
+                goose_ir::timeline::output(|| (batch.active_rows(), None));
                 return apply_steps_and_feed(
                     batch,
                     &steps[idx + 1..],
@@ -561,6 +576,7 @@ pub(super) fn apply_steps_and_feed(
                 None => return Ok(()),
             },
         }
+        goose_ir::timeline::output(|| (batch.active_rows(), None));
     }
     feed_sink(sink, batch, None, ctx)
 }
@@ -572,6 +588,16 @@ pub(super) fn feed_sink(
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(), ExecError> {
     let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+        instance: match sink {
+            DriverSink::TopN(_, m)
+            | DriverSink::TableSink(_, m)
+            | DriverSink::SharedTableSink(_, m)
+            | DriverSink::WindowInput(_, m, _) => Some(m.profile_id()),
+            DriverSink::HashAggStreamingPartial(agg) => Some(agg.exec.metrics.profile_id()),
+            DriverSink::Sort(sort) => Some(sort.metrics.profile_id()),
+            DriverSink::Witness(index) => Some(index.metrics.profile_id()),
+            _ => None,
+        },
         operator: match sink {
             DriverSink::Branch(..) => "Branch",
             DriverSink::Stream(_) => "ExchangeSend",
@@ -579,7 +605,8 @@ pub(super) fn feed_sink(
             DriverSink::Witness(_) => "JoinWitness",
             DriverSink::Collect(_) => "Collect",
             DriverSink::WindowInput(..) => "WindowInput",
-            DriverSink::HashAgg(_) | DriverSink::HashAggStreamingPartial(_) => "HashAggregate",
+            DriverSink::HashAgg(_) => "AggregateDispatch",
+            DriverSink::HashAggStreamingPartial(_) => "HashAggregate",
             DriverSink::GroupedTopK(_) => "GroupedTopK",
             DriverSink::TopN(..) => "TopN",
             DriverSink::Sort(_) => "Sort",

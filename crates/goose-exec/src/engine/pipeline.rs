@@ -1013,18 +1013,26 @@ fn build_one_join(
         }
     }
 
-    let ht = match HashJoinTable::build_with_input_charge(
-        build_batches.clone(),
-        Arc::new(right_schema),
-        &build_keys,
-        *join_type,
-        right_output_indices,
-        Arc::clone(&join_metrics),
-        ctx.config.num_drivers,
-        build_pool,
-        input_charge.as_mut(),
-        null_equals_null,
-    ) {
+    let build_result = {
+        let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+            operator: "HashJoinBuild",
+            instance: Some(join_metrics.profile_id()),
+            rows: build_batches.iter().map(RowVector::active_rows).sum(),
+        });
+        HashJoinTable::build_with_input_charge(
+            build_batches.clone(),
+            Arc::new(right_schema),
+            &build_keys,
+            *join_type,
+            right_output_indices,
+            Arc::clone(&join_metrics),
+            ctx.config.num_drivers,
+            build_pool,
+            input_charge.as_mut(),
+            null_equals_null,
+        )
+    };
+    let ht = match build_result {
         Ok(table) => {
             drop(build_batches);
             drop(input_charge);
@@ -2324,6 +2332,7 @@ fn run_table_source<'a>(
             goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel { id: sequence });
         let _scan = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
             operator: "Scan",
+            instance: Some(source_metrics.profile_id()),
             rows: 0,
         });
         let mut timer = ScanReadTimer::new(sequence);
@@ -2357,7 +2366,7 @@ fn run_table_source<'a>(
                 let bytes = batch.decoded_bytes();
                 budget.observe_scan(batch.active_rows(), bytes);
                 charge.try_resize(bytes.saturating_sub(decoder_slot))?;
-                goose_ir::timeline::output(batch.active_rows(), bytes);
+                goose_ir::timeline::output(|| (batch.active_rows(), Some(bytes)));
                 source_metrics.add_output_bytes(bytes as u64);
                 source_metrics.add_rows_out(batch.active_rows() as u64);
                 source_metrics.add_batches_out(1);

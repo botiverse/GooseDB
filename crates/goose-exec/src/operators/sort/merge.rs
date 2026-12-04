@@ -471,7 +471,7 @@ pub struct LocalSortState {
     reservation: MemoryReservation,
     memory_pool: Option<Arc<MemoryPool>>,
     spill_runtime: Option<Arc<dyn SpillRuntime>>,
-    metrics: Arc<OperatorMetrics>,
+    pub(crate) metrics: Arc<OperatorMetrics>,
 }
 
 impl LocalSortState {

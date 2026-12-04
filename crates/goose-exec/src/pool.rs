@@ -1025,6 +1025,7 @@ mod tests {
         assert!(
             timeline::install(Observer {
                 timestamp: now,
+                operator_cost: |_| None,
                 event: |e| {
                     if let Event::DriverInterval(span) = e {
                         WAITS.lock().push(span);
@@ -1049,6 +1050,7 @@ mod tests {
             if driver == 1 {
                 let _compute = timeline::enter(|| Activity::Compute {
                     operator: "peer",
+                    instance: None,
                     rows: 1,
                 });
                 BEGUN.store(now(), Ordering::Relaxed);
