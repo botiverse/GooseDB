@@ -25,7 +25,9 @@ use std::sync::OnceLock;
 
 use fastant::Instant;
 use goose_ir::timeline::Activity;
+use goose_ir::timeline::DriverInterval;
 use goose_ir::timeline::Event;
+use goose_ir::timeline::Observer;
 use serde::Serialize;
 use serde_json::json;
 
@@ -39,17 +41,57 @@ thread_local! {
 }
 
 struct Capture {
+    clock_start: super::clocks::Clock,
+    scheduler_start: Option<super::clocks::Snapshot>,
     origin: Instant,
     counters: Option<super::counters::Counts>,
     data: Mutex<Data>,
 }
 #[derive(Default)]
 struct Data {
-    threads: Vec<String>,
+    threads: Vec<(String, Option<u64>)>,
     intervals: Vec<(usize, Interval)>,
     totals: BTreeMap<(usize, Label), Total>,
+    drivers: Vec<DriverInterval>,
+    parked: BTreeMap<usize, u64>,
+    stopped: bool,
+    driver_totals: BTreeMap<(usize, usize, &'static str), u64>,
     dropped: u64,
     first_dropped_ns: Option<u64>,
+}
+impl Data {
+    fn end_park(&mut self, tid: usize, end: u64) {
+        // No begin event means the worker was already waiting when capture began.
+        let start = self.parked.remove(&tid).unwrap_or(0);
+        let duration = end.saturating_sub(start);
+        let label = Label {
+            state: "scheduler idle",
+            operator: "worker",
+            ..Default::default()
+        };
+        let total = self.totals.entry((tid, label)).or_default();
+        total.wall_ns += duration;
+        total.missing_cpu = true;
+        if self.drivers.len() + self.intervals.len() < MAX_INTERVALS {
+            self.intervals.push((
+                tid,
+                Interval {
+                    frame: Frame {
+                        label,
+                        morsel: None,
+                    },
+                    start,
+                    duration,
+                },
+            ));
+        } else {
+            self.note_drop(start);
+        }
+    }
+    fn note_drop(&mut self, at: u64) {
+        self.first_dropped_ns = Some(self.first_dropped_ns.map_or(at, |old| at.min(old)));
+        self.dropped += 1;
+    }
 }
 #[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct Label {
@@ -92,8 +134,11 @@ struct Lane {
 }
 
 pub(crate) fn start() -> Result<(), &'static str> {
+    let scheduler_start = super::clocks::scheduler();
     CAPTURE
         .set(Capture {
+            scheduler_start,
+            clock_start: super::clocks::Clock::now(),
             origin: Instant::now(),
             counters: super::counters::read(),
             data: Mutex::default(),
@@ -105,13 +150,40 @@ pub(crate) fn start() -> Result<(), &'static str> {
         .env_var_os("GOOSE_PROFILE_COUNTERS_ONLY")
         .is_none()
     {
-        goose_ir::timeline::install(record).map_err(|_| "a trace observer is already installed")?;
+        goose_ir::timeline::install(Observer {
+            event: record,
+            timestamp: || {
+                CAPTURE
+                    .get()
+                    .expect("capture installed")
+                    .origin
+                    .elapsed()
+                    .as_nanos() as u64
+            },
+        })
+        .map_err(|_| "a trace observer is already installed")?;
     }
     Ok(())
 }
 
 fn record(event: Event) {
     let capture = CAPTURE.get().expect("observer installed after capture");
+    if let Event::DriverInterval(span) = event {
+        if span.from_ns >= span.to_ns {
+            return;
+        }
+        let mut data = capture.data.lock().unwrap();
+        *data
+            .driver_totals
+            .entry((span.pipeline, span.driver, span.state))
+            .or_default() += span.to_ns - span.from_ns;
+        if data.drivers.len() + data.intervals.len() < MAX_INTERVALS {
+            data.drivers.push(span);
+        } else {
+            data.note_drop(span.from_ns);
+        }
+        return;
+    }
     LANE.with_borrow_mut(|lane| {
         if let Event::Output { rows, bytes } = event {
             if let Some(frame) = lane.stack.last() {
@@ -121,17 +193,30 @@ fn record(event: Event) {
             }
             return;
         }
+        let tid = *lane.tid.get_or_insert_with(|| {
+            let mut d = capture.data.lock().unwrap();
+            let id = d.threads.len();
+            d.threads.push((
+                std::thread::current().name().unwrap_or("worker").to_owned(),
+                super::clocks::tid(),
+            ));
+            id
+        });
+        if let Event::WorkerPark { at, entering } = event {
+            let mut data = capture.data.lock().unwrap();
+            if !data.stopped {
+                if entering {
+                    data.parked.insert(tid, at);
+                } else {
+                    data.end_park(tid, at);
+                }
+            }
+            return;
+        }
         let tick = Tick {
             wall: capture.origin.elapsed().as_nanos() as u64,
             cpu: goose_ir::GlobalContext::current().thread_cpu_time_ns(),
         };
-        let tid = *lane.tid.get_or_insert_with(|| {
-            let mut d = capture.data.lock().unwrap();
-            let id = d.threads.len();
-            d.threads
-                .push(std::thread::current().name().unwrap_or("worker").to_owned());
-            id
-        });
         if let (Some(&frame), Some(last)) = (lane.stack.last(), lane.previous) {
             let duration = tick.wall.saturating_sub(last.wall);
             let total = lane.totals.entry(frame.label).or_default();
@@ -152,7 +237,9 @@ fn record(event: Event) {
             });
         }
         match event {
-            Event::Output { .. } => unreachable!(),
+            Event::Output { .. } | Event::WorkerPark { .. } | Event::DriverInterval(_) => {
+                unreachable!()
+            }
             Event::Leave => {
                 lane.stack.pop().expect("trace span on its original thread");
             }
@@ -188,16 +275,12 @@ fn record(event: Event) {
         lane.previous = Some(tick);
         if lane.stack.is_empty() || lane.intervals.len() >= FLUSH_AT {
             let mut d = capture.data.lock().unwrap();
-            let room = MAX_INTERVALS.saturating_sub(d.intervals.len());
+            let room = MAX_INTERVALS.saturating_sub(d.intervals.len() + d.drivers.len());
             for (i, interval) in lane.intervals.drain(..).enumerate() {
                 if i < room {
                     d.intervals.push((tid, interval));
                 } else {
-                    d.first_dropped_ns = Some(
-                        d.first_dropped_ns
-                            .map_or(interval.start, |t| t.min(interval.start)),
-                    );
-                    d.dropped += 1;
+                    d.note_drop(interval.start);
                 }
             }
             for (label, value) in std::mem::take(&mut lane.totals) {
@@ -217,13 +300,37 @@ fn record(event: Event) {
 
 pub(crate) fn finish(dir: &Path) -> io::Result<()> {
     let capture = CAPTURE.get().expect("capture started");
+    let clock_end = super::clocks::Clock::now();
     let counters = super::counters::read()
         .zip(capture.counters)
         .and_then(|(end, start)| end.since(start));
     let query_wall_ns = capture.origin.elapsed().as_nanos() as u64;
-    let data = capture.data.lock().unwrap();
+    let scheduler_end = super::clocks::scheduler();
+    let pid = std::process::id();
+    let driver_pid = pid ^ (1 << 30);
+    let mut data = capture.data.lock().unwrap();
+    data.stopped = true;
+    let parked: Vec<_> = data.parked.keys().copied().collect();
+    for tid in parked {
+        data.end_park(tid, query_wall_ns);
+    }
+    let thread_id = |index: usize| data.threads[index].1.unwrap_or(index as u64);
+    let threads: Vec<_> = data
+        .threads
+        .iter()
+        .enumerate()
+        .map(|(index, (name, tid))| {
+            let scheduler = super::clocks::delta(
+                capture.scheduler_start.as_ref(),
+                scheduler_end.as_ref(),
+                *tid,
+            );
+            json!({"tid":thread_id(index),"os_tid":tid,"name":name,"scheduler":scheduler})
+        })
+        .collect();
     let mut trace = BufWriter::new(File::create(dir.join("trace.json"))?);
     write!(trace, "{{\"displayTimeUnit\":\"ns\",\"traceEvents\":[")?;
+    let query_id = format!("{}-{}", pid, capture.clock_start.unix_ns);
     let mut first = true;
     let mut event = |value| -> io::Result<()> {
         if !std::mem::take(&mut first) {
@@ -232,17 +339,44 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
         serde_json::to_writer(&mut trace, &value)?;
         Ok(())
     };
-    for (tid, name) in data.threads.iter().enumerate() {
-        event(json!({"ph":"M","name":"thread_name","pid":1,"tid":tid,"args":{"name":name}}))?;
+    event(
+        json!({"ph":"M","name":"process_name","pid":pid,"tid":0,"args":{"name":format!("SQL {query_id}")}}),
+    )?;
+    event(
+        json!({"ph":"M","name":"process_name","pid":driver_pid,"tid":0,"args":{"name":"Logical drivers"}}),
+    )?;
+    for (index, (name, _)) in data.threads.iter().enumerate() {
+        let tid = thread_id(index);
+        event(json!({"ph":"M","name":"thread_name","pid":pid,"tid":tid,"args":{"name":name}}))?;
     }
     for (tid, interval) in &data.intervals {
         let label = interval.frame.label;
         event(
-            json!({"ph":"X","name":label.operator,"cat":label.state,"pid":1,"tid":tid,
+            json!({"ph":"X","name":label.operator,"cat":label.state,"pid":pid,"tid":thread_id(*tid),
             "ts":interval.start as f64 / 1000.0,"dur":interval.duration as f64 / 1000.0,
             "args":{"state":label.state,"pipeline":label.pipeline,"driver":label.driver,"morsel":interval.frame.morsel}}),
         )?;
     }
+    let mut driver_tracks = BTreeMap::new();
+    for span in &data.drivers {
+        let next = driver_tracks.len();
+        let id = *driver_tracks
+            .entry((span.pipeline, span.driver))
+            .or_insert(next);
+        event(
+            json!({"ph":"X","name":span.state,"cat":"driver","pid":driver_pid,"tid":id,
+            "ts":span.from_ns as f64 / 1000.0,"dur":(span.to_ns-span.from_ns) as f64 / 1000.0,
+            "args":{"pipeline":span.pipeline,"driver":span.driver}}),
+        )?;
+    }
+    for ((pipeline, driver), tid) in driver_tracks {
+        event(
+            json!({"ph":"M","name":"thread_name","pid":driver_pid,"tid":tid,
+            "args":{"name":format!("Pipeline {pipeline} / driver {driver}")}}),
+        )?;
+    }
+    let driver_totals: Vec<_> = data.driver_totals.iter().map(|((pipeline, driver, state), ns)|
+        json!({"pipeline":pipeline,"driver":driver,"state":state,"wall_ns":ns})).collect();
     write!(
         trace,
         "],\"dropped\":{},\"firstDroppedNs\":{}}}",
@@ -253,7 +387,7 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
     let groups = data.totals.iter().map(|((tid, label), t)| {
         let cpu = t.cpu_ns.filter(|_| !t.missing_cpu);
         let denominator = if label.operator == "Scan" { t.output_rows } else { t.input_rows };
-        json!({"tid":tid,"pipeline":label.pipeline,"driver":label.driver,"operator":label.operator,
+        json!({"tid":thread_id(*tid),"pipeline":label.pipeline,"driver":label.driver,"operator":label.operator,
                "state":label.state,"wall_ns":t.wall_ns,"thread_cpu_ns":cpu,"input_rows":t.input_rows,
                "output_rows":(label.operator == "Scan" && label.state == "compute").then_some(t.output_rows),
                "output_bytes":(label.operator == "Scan" && label.state == "compute").then_some(t.output_bytes),
@@ -262,8 +396,8 @@ pub(crate) fn finish(dir: &Path) -> io::Result<()> {
     let mut out = BufWriter::new(File::create(dir.join("profile.json"))?);
     serde_json::to_writer(
         &mut out,
-        &json!({"query_wall_ns":query_wall_ns,"process_counters":counters,
-        "groups":groups,"dropped_intervals":data.dropped,
+        &json!({"pid":pid,"query_id":query_id,"clock_start":capture.clock_start,"clock_end":clock_end,"threads":threads,"query_wall_ns":query_wall_ns,"process_counters":counters,
+        "groups":groups,"driver_intervals":driver_totals,"dropped_intervals":data.dropped,
         "first_dropped_ns":data.first_dropped_ns}),
     )?;
     out.flush()

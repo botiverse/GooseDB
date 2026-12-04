@@ -47,7 +47,7 @@ child process. For function names in the flame graph, build with symbols:
 ```sh
 cargo rustc --release --locked -p goose-cli --bin goose -- -C strip=none
 target/release/goose profile --file query.sql --threads 4 --out capture
-samply load capture/cpu.json.gz
+samply load capture/cpu.json
 ```
 
 Pass SQL directly or use `--file`. The output directory must be new. The

@@ -32,12 +32,49 @@ pub enum Activity {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
+    DriverInterval(DriverInterval),
+    WorkerPark { at: u64, entering: bool },
     Enter(Activity),
     Leave,
     Output { rows: usize, bytes: usize },
 }
 
-type Observer = fn(Event);
+#[derive(Clone, Copy, Debug)]
+pub struct DriverInterval {
+    pub pipeline: usize,
+    pub driver: usize,
+    pub state: &'static str,
+    pub from_ns: u64,
+    pub to_ns: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Observer {
+    pub event: fn(Event),
+    pub timestamp: fn() -> u64,
+}
+
+pub fn timestamp() -> Option<u64> {
+    OBSERVER.get().map(|observer| (observer.timestamp)())
+}
+
+/// A dedicated scheduler worker has no runnable driver. Track this outside
+/// the RAII stack: a condvar wait can cross either end of the query window.
+#[inline]
+pub fn worker_park(entering: bool) {
+    if let Some(observer) = OBSERVER.get() {
+        (observer.event)(Event::WorkerPark {
+            at: (observer.timestamp)(),
+            entering,
+        });
+    }
+}
+
+pub fn driver_interval(interval: DriverInterval) {
+    if let Some(observer) = OBSERVER.get() {
+        (observer.event)(Event::DriverInterval(interval));
+    }
+}
 
 /// A capture-local identity, allocated once per physical pipeline. Zero is unassigned.
 pub fn pipeline_id() -> usize {
@@ -51,8 +88,8 @@ pub fn pipeline_id() -> usize {
 
 #[inline]
 pub fn output(rows: usize, bytes: usize) {
-    if let Some(record) = OBSERVER.get() {
-        record(Event::Output { rows, bytes });
+    if let Some(observer) = OBSERVER.get() {
+        (observer.event)(Event::Output { rows, bytes });
     }
 }
 static OBSERVER: OnceLock<Observer> = OnceLock::new();
@@ -62,13 +99,13 @@ pub fn install(observer: Observer) -> Result<(), Observer> {
 }
 
 #[must_use]
-pub struct Span(Option<Observer>, PhantomData<Rc<()>>);
+pub struct Span(Option<fn(Event)>, PhantomData<Rc<()>>);
 
 /// Build labels and take timestamps only when a recorder is attached. Spans
 /// cannot move between threads; asynchronous driver waits use separate tracks.
 #[inline]
 pub fn enter(activity: impl FnOnce() -> Activity) -> Span {
-    let observer = OBSERVER.get().copied();
+    let observer = OBSERVER.get().map(|observer| observer.event);
     if let Some(record) = observer {
         record(Event::Enter(activity()));
     }

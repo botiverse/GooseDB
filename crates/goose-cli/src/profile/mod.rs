@@ -13,8 +13,10 @@
 // limitations under the License.
 
 //! Standalone local query capture. Sampling happens outside the SQL process.
+mod clocks;
 mod counters;
 mod recorder;
+mod samples;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -79,7 +81,7 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
     } else if let Some(sql) = &args.sql {
         sql_args.extend(["--command".into(), sql.into()]);
     }
-    let cpu = out.join("cpu.json.gz");
+    let cpu = out.join("cpu.json");
     let mut cmd;
     if cfg!(target_os = "linux") {
         // A VM may advertise cycles while counting none. cpu-clock samples
@@ -88,6 +90,9 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         cmd.args([
             "record",
             "-q",
+            "--timestamp-boundary",
+            "-k",
+            "mono",
             "-F",
             "199",
             "-e",
@@ -137,6 +142,7 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
             )));
         }
     }
+    samples::clip(&out)?;
     eprintln!(
         "Timeline: {}\nCPU flame graph: samply load {}",
         out.join("trace.json").display(),

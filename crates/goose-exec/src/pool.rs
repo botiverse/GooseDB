@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod credit;
+mod profiling;
 
 use std::any::Any;
 use std::cell::Cell;
@@ -99,8 +100,14 @@ pub const DEFAULT_CPU_QUANTUM_NS: u64 = 2_500_000;
 #[derive(Default)]
 pub struct DriverSignal {
     generation: std::sync::atomic::AtomicU64,
-    pools: Mutex<Vec<std::sync::Weak<PoolState>>>,
+    pools: Mutex<SignalListeners>,
     local: Condvar,
+}
+
+#[derive(Default)]
+struct SignalListeners {
+    pools: Vec<std::sync::Weak<PoolState>>,
+    profiled_waits: Vec<std::sync::Weak<std::sync::atomic::AtomicU64>>,
 }
 
 impl DriverSignal {
@@ -109,8 +116,22 @@ impl DriverSignal {
     }
 
     pub(crate) fn notify(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-        let subscribers = std::mem::take(&mut *self.pools.lock());
+        let subscribers = {
+            let mut listeners = self.pools.lock();
+            self.generation.fetch_add(1, Ordering::Release);
+            if !listeners.profiled_waits.is_empty() {
+                if let Some(at) = goose_ir::timeline::timestamp() {
+                    for wake in listeners
+                        .profiled_waits
+                        .drain(..)
+                        .filter_map(|w| w.upgrade())
+                    {
+                        wake.store(at, Ordering::Release);
+                    }
+                }
+            }
+            std::mem::take(&mut listeners.pools)
+        };
         self.local.notify_all();
         for pool in subscribers.into_iter().filter_map(|p| p.upgrade()) {
             let _queue = pool.queue.lock();
@@ -132,10 +153,25 @@ impl DriverTicket {
             observed,
         }
     }
-    fn subscribe(&self, pool: &std::sync::Weak<PoolState>) {
+    fn subscribe(
+        &self,
+        pool: &std::sync::Weak<PoolState>,
+        wake: Option<&Arc<std::sync::atomic::AtomicU64>>,
+    ) {
         let mut listeners = self.signal.pools.lock();
-        if !self.changed() && !listeners.iter().any(|p| p.ptr_eq(pool)) {
-            listeners.push(pool.clone());
+        if self.changed() {
+            if let Some(wake) = wake {
+                // The signal arrived before registration. This driver is ready at park time.
+                wake.store(0, Ordering::Release);
+            }
+            return;
+        }
+        if !listeners.pools.iter().any(|p| p.ptr_eq(pool)) {
+            listeners.pools.push(pool.clone());
+        }
+        if let Some(wake) = wake {
+            listeners.profiled_waits.retain(|w| w.strong_count() != 0);
+            listeners.profiled_waits.push(Arc::downgrade(wake));
         }
     }
     fn changed(&self) -> bool {
@@ -151,6 +187,13 @@ pub enum DriverBlock {
 }
 
 impl DriverBlock {
+    fn state(&self) -> &'static str {
+        match self {
+            Self::ScanIo => "scan IO",
+            Self::ExchangeInput(_) => "exchange input",
+            Self::OutputCredit(_) => "output credit",
+        }
+    }
     fn ticket(&self) -> Option<&DriverTicket> {
         match self {
             Self::ScanIo => None,
@@ -172,9 +215,13 @@ impl DriverBlock {
         if let Some(t) = self.ticket() {
             let mut guard = t.signal.pools.lock();
             if !t.changed() {
+                let _wait =
+                    goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Wait(self.state()));
                 t.signal.local.wait_for(&mut guard, self.timeout());
             }
         } else {
+            let _wait =
+                goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Wait(self.state()));
             std::thread::sleep(self.timeout());
         }
     }
@@ -281,6 +328,7 @@ struct Runnable {
     drivers: VecDeque<usize>,
 }
 struct QueueState {
+    profiling: profiling::DriverQueues,
     running: BTreeMap<String, usize>,
     ready: VecDeque<Runnable>,
     waiting: Vec<(fastant::Instant, Option<DriverBlock>, Arc<ScopeTask>, usize)>,
@@ -304,6 +352,7 @@ impl QueueState {
         }
     }
     fn ready_driver(&mut self, task: Arc<ScopeTask>, driver: usize) {
+        self.profiling.ready(task.profile_pipeline, driver);
         if let Some(entry) = self.ready.iter_mut().find(|r| Arc::ptr_eq(&r.task, &task)) {
             entry.drivers.push_back(driver);
         } else {
@@ -354,6 +403,7 @@ impl QueueState {
         let mut runnable = self.ready.remove(i)?;
         let driver = runnable.drivers.pop_front()?;
         let task = runnable.task.clone();
+        self.profiling.dispatch(task.profile_pipeline, driver);
         if !runnable.drivers.is_empty() {
             self.ready.push_back(runnable);
         }
@@ -449,6 +499,7 @@ impl MorselThreadPool {
         let num_workers = num_workers.max(1);
         let state = Arc::new(PoolState {
             queue: Mutex::new(QueueState {
+                profiling: Default::default(),
                 running: BTreeMap::new(),
                 ready: VecDeque::new(),
                 waiting: Vec::new(),
@@ -716,9 +767,7 @@ impl MorselThreadPool {
         let run_first = participate && initial_wait.is_none();
         let initial_blocked = initial_wait.is_some();
         if let Some((delay, reason)) = initial_wait {
-            if let Some(ticket) = reason.as_ref().and_then(DriverBlock::ticket) {
-                ticket.subscribe(&task.pool);
-            }
+            queue.profiling.park(&task, 0, delay, reason.as_ref());
             queue
                 .waiting
                 .push((fastant::Instant::now() + delay, reason, task.clone(), 0));
@@ -726,6 +775,11 @@ impl MorselThreadPool {
         }
         let first = usize::from(participate || initial_blocked);
         if first < num_drivers {
+            if task.profile_pipeline != 0 {
+                for d in first..num_drivers {
+                    queue.profiling.ready(task.profile_pipeline, d);
+                }
+            }
             queue.ready.push_back(Runnable {
                 task: task.clone(),
                 drivers: (first..num_drivers).collect(),
@@ -759,6 +813,9 @@ impl MorselThreadPool {
                     run_claim(shared, &task, driver, true);
                     q = shared.queue.lock();
                 } else {
+                    let _idle = goose_ir::timeline::enter(|| {
+                        goose_ir::timeline::Activity::Wait("scheduler idle")
+                    });
                     shared.wait(&mut q);
                 }
             }
@@ -771,12 +828,18 @@ impl MorselThreadPool {
                     run_claim(shared, &other, driver, false);
                     q = shared.queue.lock();
                 } else {
+                    let _idle = goose_ir::timeline::enter(|| {
+                        goose_ir::timeline::Activity::Wait("scheduler idle")
+                    });
                     shared.wait(&mut q);
                 }
             }
         }
         let mut completion = task.completion.lock();
         while completion.remaining != 0 || completion.in_flight != 0 {
+            let _idle = goose_ir::timeline::enter(|| {
+                goose_ir::timeline::Activity::Wait("scope completion")
+            });
             task.done_cv.wait(&mut completion);
         }
         let panic = completion.panic.take();
@@ -822,7 +885,9 @@ fn worker_loop(shared: &PoolState) {
             run_claim(shared, &task, driver, false);
             q = shared.queue.lock();
         } else {
+            goose_ir::timeline::worker_park(true);
             shared.wait(&mut q);
+            goose_ir::timeline::worker_park(false);
         }
     }
 }
@@ -885,6 +950,7 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             shared.changed.notify_all();
         }
         QuantumStep::Wait((), delay) => {
+            q.profiling.park(task, driver, delay, None);
             let at = fastant::Instant::now() + delay;
             let earlier = q.waiting.iter().all(|(old, _, _, _)| *old > at);
             q.waiting.push((at, None, task.clone(), driver));
@@ -893,9 +959,8 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
             }
         }
         QuantumStep::Blocked((), reason) => {
-            if let Some(ticket) = reason.ticket() {
-                ticket.subscribe(&task.pool);
-            }
+            q.profiling
+                .park(task, driver, reason.timeout(), Some(&reason));
             q.waiting.push((
                 fastant::Instant::now() + reason.timeout(),
                 Some(reason),
@@ -916,6 +981,112 @@ fn run_claim(shared: &PoolState, task: &Arc<ScopeTask>, driver: usize, external:
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn parked_driver_and_running_peer_have_separate_intervals() {
+        use std::sync::atomic::AtomicU64;
+
+        use goose_ir::timeline::Activity;
+        use goose_ir::timeline::DriverInterval;
+        use goose_ir::timeline::Event;
+        use goose_ir::timeline::Observer;
+        use goose_ir::timeline::{self};
+
+        // Installing the query observer affects the process. Keep parallel tests
+        // and their scheduler scopes outside this fixture.
+        const CHILD: &str = "GOOSE_TEST_DRIVER_PROFILE";
+        if goose_ir::GlobalContext::current()
+            .env_var_os(CHILD)
+            .is_none()
+        {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pool::tests::parked_driver_and_running_peer_have_separate_intervals",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        static ORIGIN: OnceLock<fastant::Instant> = OnceLock::new();
+        static WAITS: Mutex<Vec<DriverInterval>> = Mutex::new(Vec::new());
+        static BEGUN: AtomicU64 = AtomicU64::new(0);
+        static MIDDLE: AtomicU64 = AtomicU64::new(0);
+        static END: AtomicU64 = AtomicU64::new(0);
+        fn now() -> u64 {
+            ORIGIN
+                .get_or_init(fastant::Instant::now)
+                .elapsed()
+                .as_nanos() as u64
+        }
+        assert!(
+            timeline::install(Observer {
+                timestamp: now,
+                event: |e| {
+                    if let Event::DriverInterval(span) = e {
+                        WAITS.lock().push(span);
+                    }
+                },
+            })
+            .is_ok(),
+            "independent process"
+        );
+        let pool = MorselThreadPool::for_worker(1);
+        let signal = Arc::new(DriverSignal::default());
+        pool.scope_quanta(2, &|_| false, &|driver, resumed, _| {
+            if driver == 0 && !resumed {
+                return QuantumStep::Blocked(
+                    true,
+                    DriverBlock::ExchangeInput(Some(DriverTicket::new(
+                        &signal,
+                        signal.generation(),
+                    ))),
+                );
+            }
+            if driver == 1 {
+                let _compute = timeline::enter(|| Activity::Compute {
+                    operator: "peer",
+                    rows: 1,
+                });
+                BEGUN.store(now(), Ordering::Relaxed);
+                std::hint::black_box(
+                    (0u64..50000).fold(0u64, |a, x| std::hint::black_box(a).wrapping_add(x)),
+                );
+                MIDDLE.store(now(), Ordering::Relaxed);
+                signal.notify();
+                std::hint::black_box(
+                    (0u64..50000).fold(0u64, |a, x| std::hint::black_box(a).wrapping_add(x)),
+                );
+                END.store(now(), Ordering::Relaxed);
+            }
+            QuantumStep::Done
+        });
+        let waits = WAITS.lock();
+        let wait = waits
+            .iter()
+            .find(|s| s.driver == 0 && s.state == "exchange input")
+            .unwrap();
+        let queued = waits
+            .iter()
+            .find(|s| s.driver == 0 && s.state == "queued" && s.from_ns == wait.to_ns)
+            .unwrap();
+        assert!(wait.from_ns <= BEGUN.load(Ordering::Relaxed));
+        assert!(MIDDLE.load(Ordering::Relaxed) <= wait.to_ns);
+        assert!(wait.to_ns <= END.load(Ordering::Relaxed));
+        assert!(END.load(Ordering::Relaxed) <= queued.to_ns);
+        println!(
+            "A exchange [{}..{}], A queued [{}..{}], B compute [{}..{}] ns",
+            wait.from_ns,
+            wait.to_ns,
+            queued.from_ns,
+            queued.to_ns,
+            BEGUN.load(Ordering::Relaxed),
+            END.load(Ordering::Relaxed)
+        );
+    }
 
     #[test]
     fn suspended_parent_driver_drops_out_of_runnable_demand() {
