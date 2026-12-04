@@ -62,7 +62,7 @@ goose-sql = { path = "crates/goose-sql", version = "0.1.0" }
 goose-test-utils = { path = "crates/goose-test-utils", version = "0.1.0" }
 goose-vector = { path = "crates/goose-vector", version = "0.1.0" }
 
-ahash = "0.8"
+hashcrew = { version = "0.3", features = ["xxhash"] }
 apache-avro = "0.23"
 arrow-array = "60.2"
 arrow-buffer = "60.2"

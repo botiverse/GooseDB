@@ -39,7 +39,7 @@ use goose_vector::Vector;
 use parking_lot::Mutex;
 
 use super::assemble::projected_batch;
-use super::splitmix64;
+use super::hash_u64;
 use super::HashJoinTable;
 use super::JoinProbeScratch;
 use super::ProbeSpec;
@@ -295,7 +295,7 @@ fn partition_batch_by_exprs(
     let seed_mix = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let mut buckets: Vec<Vec<u32>> = (0..parts).map(|_| Vec::new()).collect();
     for (row, &h) in hash_buf.iter().enumerate() {
-        let mixed = splitmix64(h ^ seed_mix);
+        let mixed = hash_u64(h ^ seed_mix);
         let part = (mixed as usize) & (parts - 1);
         buckets[part].push(row as u32);
     }
@@ -403,7 +403,7 @@ impl GracePartitionWriters {
 enum CollectorState {
     InMemory {
         batches: Vec<RowVector>,
-        seen_allocs: ahash::AHashSet<usize>,
+        seen_allocs: goose_ir::hash::TableSet<usize>,
         reservation: MemoryReservation,
     },
     Spilled,
@@ -442,7 +442,7 @@ impl GraceBuildCollector {
             spilled: AtomicBool::new(false),
             state: Mutex::new(CollectorState::InMemory {
                 batches: Vec::new(),
-                seen_allocs: ahash::AHashSet::default(),
+                seen_allocs: goose_ir::hash::TableSet::default(),
                 reservation: MemoryReservation::new(memory_pool, "HashJoinBuildCollect"),
             }),
             writers: GracePartitionWriters::new(

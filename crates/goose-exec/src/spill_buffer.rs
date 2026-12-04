@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::Arc;
 
-use ahash::AHashSet;
+use goose_ir::hash::TableSet;
 use goose_ir::ErrorCode;
 use goose_ir::Schema;
 use goose_vector::RowVector;
@@ -602,7 +602,7 @@ pub(crate) struct SpillableBatchBuffer {
     metrics: Arc<OperatorMetrics>,
     label: &'static str,
     in_memory: VecDeque<BufferedBatch>,
-    slabs: AHashSet<(usize, usize)>,
+    slabs: TableSet<(usize, usize)>,
     memory_bytes: usize,
     soft_limit: Option<usize>,
     writer: Option<Box<dyn SpillFileWriter>>,
@@ -627,7 +627,7 @@ impl SpillableBatchBuffer {
             metrics,
             label,
             in_memory: VecDeque::new(),
-            slabs: AHashSet::default(),
+            slabs: TableSet::default(),
             memory_bytes: 0,
             soft_limit,
             writer: None,

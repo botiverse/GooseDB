@@ -191,7 +191,7 @@ impl SetOperation<'_> {
         self.visit(input, |b, h| {
             let mut ids: [Vec<u32>; 8] = Default::default();
             for (i, &hash) in h.iter().enumerate() {
-                let part = (goose_vector::splitmix64(hash ^ u64::from(depth)) & 7) as usize;
+                let part = (goose_ir::hash::hash_u64(hash ^ u64::from(depth)) & 7) as usize;
                 ids[part].push(i as u32);
             }
             for (part, rows) in parts.iter_mut().zip(ids) {

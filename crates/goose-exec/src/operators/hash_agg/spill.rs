@@ -55,13 +55,7 @@ use crate::spill_buffer::SpillableBatchBuffer;
 /// Maximum recursive re-partitioning depth when a single skewed partition overflows memory.
 const MAX_SPILL_DEPTH: u8 = 6;
 
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
+use goose_ir::hash::hash_u64;
 
 #[inline]
 fn check_cancelled(
@@ -98,7 +92,7 @@ fn partition_batch_by_leading_keys(
         let mixed = if seed == 0 {
             h >> 48
         } else {
-            splitmix64(h ^ seed_mix)
+            hash_u64(h ^ seed_mix)
         };
         let part = (mixed as usize) & (parts - 1);
         buckets[part].push(row as u32);
@@ -723,7 +717,7 @@ impl DistinctAggregation<'_> {
                         first = Some(key);
                     }
                 }
-                let p = splitmix64(h ^ u64::from(depth).wrapping_mul(0x9e3779b97f4a7c15)) as usize
+                let p = hash_u64(h ^ u64::from(depth).wrapping_mul(0x9e3779b97f4a7c15)) as usize
                     & (fan - 1);
                 rows[p].push(r as u32);
             }

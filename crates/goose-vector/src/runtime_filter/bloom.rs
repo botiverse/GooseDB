@@ -16,15 +16,15 @@
 
 use std::sync::Arc;
 
-use super::splitmix64;
+use goose_ir::hash::hash_u64;
 
 // Each block has 64 bits. Four expected keys per block targets 16 bits per key;
-// the 512-byte minimum also bounds the tiny exact list used for metadata pruning.
+// sparse_key_bytes uses the 512-byte minimum for tiny lists. Budgeted lists may use up to 8 KiB.
 const TARGET_KEYS_PER_BLOCK: usize = 4;
 const MIN_BLOCKS: usize = 64;
 const MAX_METADATA_KEY_BYTES: usize = 8 * 1024;
-// Reuse three disjoint six-bit slices from the hash to probe one register.
-const PROBE_SHIFTS: [u32; 3] = [12, 18, 24];
+// Select the block with low hash bits and its three probes with disjoint high six-bit slices.
+const PROBE_SHIFTS: [u32; 3] = [46, 52, 58];
 
 #[inline]
 fn probe_mask(hash: u64) -> u64 {
@@ -139,7 +139,7 @@ impl BloomFilter {
                 .reserve_exact(keys.size_hint().1.unwrap());
         }
         for key in keys {
-            filter.insert_hash(splitmix64(key as u64));
+            filter.insert_hash(hash_u64(key as u64));
             if retain {
                 filter.sparse_keys.push(key);
             }
@@ -159,5 +159,31 @@ impl BloomFilter {
 
     fn blocks(&self) -> &Vec<u64> {
         self.shared_blocks.as_deref().unwrap_or(&self.blocks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_filters_keep_the_block_selector_independent_of_the_probes() {
+        // With 262144 blocks, low-bit probes overlap the 18-bit block selector.
+        // Insert even integer keys and probe the disjoint odd half of the same domain.
+        const KEYS: u64 = 1_000_000;
+        let mut filter = BloomFilter::with_expected_keys(KEYS as usize);
+        for key in 0..KEYS {
+            filter.insert_hash(hash_u64(2 * key));
+        }
+        let mut false_positives = 0;
+        for key in 0..KEYS {
+            assert!(filter.might_contain_hash(hash_u64(2 * key)));
+            false_positives += usize::from(filter.might_contain_hash(hash_u64(2 * key + 1)));
+        }
+        // A three-probe blocked filter at this load admits about one percent.
+        assert!(
+            false_positives < KEYS as usize * 15 / 1000,
+            "{false_positives}"
+        );
     }
 }

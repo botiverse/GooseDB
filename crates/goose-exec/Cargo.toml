@@ -28,7 +28,6 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-ahash = { workspace = true }
 crossbeam-deque = { workspace = true }
 datasketches = { workspace = true }
 exn = { workspace = true }

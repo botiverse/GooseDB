@@ -197,7 +197,7 @@ fn streaming_bounded_rank_prefilter(
                     .iter()
                     .map(|s| eval_expr(&s.expr, batch).map(|v| v.to_flat()))
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut allocations = ahash::AHashSet::default();
+                let mut allocations = goose_ir::hash::TableSet::default();
                 let mut key_bytes = 0usize;
                 for col in partition.iter().chain(&ordering) {
                     col.visit_allocations(&mut |id, bytes| {
@@ -494,7 +494,7 @@ fn execute_charged(
         })
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
-    let mut allocations = ahash::AHashSet::default();
+    let mut allocations = goose_ir::hash::TableSet::default();
     batch.visit_allocations(|id, _| {
         allocations.insert(id);
     });

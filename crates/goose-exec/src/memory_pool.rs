@@ -24,11 +24,11 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use ahash::AHashMap;
+use goose_ir::hash::TableMap;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
 
-pub(crate) type SharedSlabs = AHashMap<(usize, usize), usize>;
+pub(crate) type SharedSlabs = TableMap<(usize, usize), usize>;
 
 use crate::error::ExecError;
 
@@ -49,7 +49,7 @@ pub struct MemoryPool {
     parent: Option<Arc<MemoryPool>>,
     reserved_bytes: AtomicUsize,
     peak_bytes: AtomicUsize,
-    slabs: Mutex<AHashMap<(usize, usize), (usize, usize)>>,
+    slabs: Mutex<TableMap<(usize, usize), (usize, usize)>>,
 }
 
 impl MemoryPool {
@@ -409,7 +409,7 @@ impl Drop for MemoryReservation {
 /// Estimates total heap bytes held by a slice of [`RowVector`]s, deduplicating shared
 /// underlying allocations (such as sliced batches) across the entire slice.
 pub(crate) fn estimate_batches_bytes(batches: &[RowVector]) -> usize {
-    let mut seen = ahash::AHashSet::default();
+    let mut seen = goose_ir::hash::TableSet::default();
     let mut total = 0usize;
     for b in batches {
         total = total

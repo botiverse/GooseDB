@@ -59,12 +59,12 @@ cargo x bench --query-suite suite.json --compare-baseline before.json
 
 Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 
-- `goose-ir`: `stacksafe` only.
-- `goose-vector`: `ahash`, `goose-ir`, `exn`, `macroweave` only.
+- `goose-ir`: `hashcrew`, `stacksafe` only.
+- `goose-vector`: `goose-ir`, `exn`, `macroweave` only.
 - `goose-function`: `goose-ir`, `goose-vector`, `exn`, `macroweave`, `regex`, `stacksafe` only.
 - `goose-optimizer`: `goose-function`, `goose-ir`, `goose-vector`, `stacksafe` only.
 - `goose-sql`: `goose-function`, `goose-ir`, `exn`, `sqlparser`, `stacksafe` only.
-- `goose-exec`: `ahash`, `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` only.
+- `goose-exec`: `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` only.
 - Core crates (`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`) forbid normal dependencies on `goose-io`, `tokio`, `serde`, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, `parquet`, `cache2`, `flate2`, `lz4_flex`, `opendal`, and `zstd`.
 - `goose-io`: Exclusively owns `arrow-ipc`, `cache2`, `flate2`, `lz4_flex`, `opendal`, and `zstd` (and isolates `arrow-*` and `parquet`). Must not depend on `goose-sql`, `goose-optimizer`, `goose-exec`, `goose-dataframe`, `goose-control`, or `goose-cli`.
 - `goose-dataframe`: Must not depend on `goose-control` or `goose-cli`.

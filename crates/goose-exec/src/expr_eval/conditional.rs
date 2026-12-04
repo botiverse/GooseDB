@@ -15,7 +15,7 @@
 use std::hash::Hash;
 use std::sync::Arc;
 
-use ahash::AHashSet;
+use goose_ir::hash::TableSet;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
@@ -52,7 +52,7 @@ fn membership<T: Eq + Hash>(
     if items.len() <= 4 {
         scan(&|v| items.contains(v));
     } else {
-        let set: AHashSet<_> = items.into_iter().collect();
+        let set: TableSet<_> = items.into_iter().collect();
         scan(&|v| set.contains(v));
     }
     Vector::Flat(FlatVector::Boolean {

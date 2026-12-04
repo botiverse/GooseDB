@@ -255,7 +255,7 @@ fn finish_version_hash(
     if etag.is_none() && version.is_none() && mtime.is_none() {
         return None;
     }
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = goose_ir::hash::Xxh3_64::new();
     hasher.update(&content_len.to_le_bytes());
     for (tag, val) in [
         (b"etag:" as &[u8], etag),
@@ -267,9 +267,7 @@ fn finish_version_hash(
             hasher.update(val.as_bytes());
         }
     }
-    Some(u64::from_le_bytes(
-        hasher.finalize().as_bytes()[..8].try_into().unwrap(),
-    ))
+    Some(hasher.digest())
 }
 
 fn version_hash_from_meta(meta: &Metadata) -> Option<u64> {

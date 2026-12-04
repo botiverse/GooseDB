@@ -279,7 +279,7 @@ macro_rules! dispatch_int_compiled {
             $pred_ty::SingleRfBloom { min, max, bloom } => {
                 let (min, max, bloom) = (*min, *max, *bloom);
                 $run!($s, move |v| {
-                    v >= min && v <= max && bloom.might_contain_hash(splitmix64($hash_expr(v)))
+                    v >= min && v <= max && bloom.might_contain_hash(hash_u64($hash_expr(v)))
                 })
             }
             $pred_ty::SingleBetween { lo, hi } => {

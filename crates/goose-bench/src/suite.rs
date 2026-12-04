@@ -30,6 +30,7 @@ use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::ExecutionProfile;
 use goose_io::write_parquet_file;
+use goose_ir::hash::Xxh3_64;
 use goose_ir::parse_date32;
 use goose_ir::variant::parse_json_into;
 use goose_ir::DataType;
@@ -135,8 +136,16 @@ pub struct WorkloadResult {
     pub samples_ms: Vec<f64>,
 }
 
+/// Hash used for the canonical, length-delimited result cells in this report.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum ChecksumAlgorithm {
+    #[serde(rename = "xxh3-64")]
+    Xxh3_64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchReport {
+    pub checksum_algorithm: ChecksumAlgorithm,
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query_suite: Option<QuerySuite>,
@@ -742,22 +751,6 @@ fn float_cells_agree(a: &[FloatCell], b: &[FloatCell]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| a.agrees(b))
 }
 
-#[derive(Clone, Copy)]
-struct ResultHash(u64);
-
-impl ResultHash {
-    fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-
-    fn push(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 ^= u64::from(byte);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01B3);
-        }
-    }
-}
-
 struct ResultSignature {
     rows_out: usize,
     checksum: u64,
@@ -849,21 +842,21 @@ impl EncodedResultRow {
         }
     }
 
-    fn hash_exact(&self, hash: &mut ResultHash, floats: &mut Option<Vec<FloatCell>>) {
-        hash.push(&(self.exact.len() as u64).to_le_bytes());
-        hash.push(&self.exact);
+    fn hash_exact(&self, hash: &mut Xxh3_64, floats: &mut Option<Vec<FloatCell>>) {
+        hash.update(&(self.exact.len() as u64).to_le_bytes());
+        hash.update(&self.exact);
         if let Some(floats) = floats {
             floats.extend_from_slice(&self.floats);
         }
     }
 }
 
-fn hash_result_schema(schema: &Schema) -> ResultHash {
-    let mut checksum = ResultHash::new();
+fn hash_result_schema(schema: &Schema) -> Xxh3_64 {
+    let mut checksum = Xxh3_64::new();
     for field in &schema.fields {
         let data_type = field.data_type.to_string();
-        checksum.push(&(data_type.len() as u64).to_le_bytes());
-        checksum.push(data_type.as_bytes());
+        checksum.update(&(data_type.len() as u64).to_le_bytes());
+        checksum.update(data_type.as_bytes());
     }
     checksum
 }
@@ -871,8 +864,8 @@ fn hash_result_schema(schema: &Schema) -> ResultHash {
 struct OrderedResultSignature {
     rows_out: usize,
     float_columns: usize,
-    exact_values: ResultHash,
-    exact_markers: ResultHash,
+    exact_values: Xxh3_64,
+    exact_markers: Xxh3_64,
     float_cells: Option<Vec<FloatCell>>,
     scratch: EncodedResultRow,
 }
@@ -887,7 +880,7 @@ impl OrderedResultSignature {
                 .iter()
                 .filter(|field| field.data_type.is_float())
                 .count(),
-            exact_values: exact,
+            exact_values: exact.clone(),
             exact_markers: exact,
             float_cells: Some(Vec::new()),
             scratch: EncodedResultRow::default(),
@@ -919,14 +912,14 @@ impl OrderedResultSignature {
 
     fn finish(self) -> ResultSignature {
         let exact = if self.float_columns == 0 || self.float_cells.is_none() {
-            self.exact_values
+            &self.exact_values
         } else {
-            self.exact_markers
+            &self.exact_markers
         };
         ResultSignature {
             rows_out: self.rows_out,
-            checksum: self.exact_values.0,
-            exact_checksum: exact.0,
+            checksum: self.exact_values.digest(),
+            exact_checksum: exact.digest(),
             float_cells: self.float_cells,
             report_floats: self.rows_out.saturating_mul(self.float_columns) <= MAX_REPORT_FLOATS,
         }
@@ -1018,13 +1011,15 @@ fn compute_result_signature(
             scratch.hash_exact(&mut full, &mut None);
         }
     }
-    if !keep || float_columns == 0 {
-        full = exact;
-    }
+    let checksum = if !keep || float_columns == 0 {
+        exact.digest()
+    } else {
+        full.digest()
+    };
     ResultSignature {
         rows_out,
-        checksum: full.0,
-        exact_checksum: exact.0,
+        checksum,
+        exact_checksum: exact.digest(),
         float_cells,
         report_floats: float_count <= MAX_REPORT_FLOATS,
     }
@@ -1290,6 +1285,7 @@ pub fn run_benchmark(cfg: &BenchConfig) -> exn::Result<(BenchReport, bool), Benc
         (cfg.seed, cfg.row_group_size)
     };
     let report = BenchReport {
+        checksum_algorithm: ChecksumAlgorithm::Xxh3_64,
         version: MANIFEST_VERSION,
         query_suite: external.map(|(suite, _)| suite),
         git_sha: detect_git_sha(),

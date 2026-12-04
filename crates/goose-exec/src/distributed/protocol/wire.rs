@@ -130,10 +130,7 @@ impl KeyRange {
     }
 
     fn hash_value(words: &mut [u64], value: i64) {
-        goose_vector::BloomFilter::insert_block_hash(
-            words,
-            goose_vector::runtime_filter::splitmix64(value as u64),
-        );
+        goose_vector::BloomFilter::insert_block_hash(words, goose_ir::hash::hash_u64(value as u64));
     }
 
     // Convert once, while the exact ring still uniquely identifies every key.

@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use ahash::AHashSet;
+use goose_ir::hash::TableSet;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
 use goose_ir::DataType;
@@ -139,7 +139,7 @@ impl EqKeyValue {
 #[derive(Debug)]
 pub(crate) struct EqualityDeleteSet {
     pub(super) equality_ids: Vec<i32>,
-    pub(super) deleted_keys: AHashSet<Vec<EqKeyValue>>,
+    pub(super) deleted_keys: TableSet<Vec<EqKeyValue>>,
 }
 
 #[derive(Debug)]
@@ -550,7 +550,7 @@ impl IcebergTableSource {
             col_bindings.push((file_col_idx, file_dt, target_dt));
         }
 
-        let mut deleted_keys = AHashSet::new();
+        let mut deleted_keys = TableSet::default();
         for rg_idx in 0..meta.num_row_groups() {
             let rg_rows = crate::parquet_reader::row_group_rows(meta.row_group(rg_idx))?;
             if rg_rows == 0 {

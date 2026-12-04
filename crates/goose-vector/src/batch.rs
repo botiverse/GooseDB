@@ -278,7 +278,7 @@ impl RowVector {
     }
 
     pub fn approx_memory_bytes(&self) -> usize {
-        let mut seen = ahash::AHashSet::default();
+        let mut seen = goose_ir::hash::TableSet::default();
         let mut total = std::mem::size_of::<Self>()
             + self.columns.capacity() * std::mem::size_of::<Arc<Vector>>();
         self.visit_allocations(|id, bytes| {

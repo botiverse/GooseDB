@@ -1140,15 +1140,15 @@ fn scalar_bytes(value: &ScalarValue) -> usize {
     })
 }
 
-fn input_allocations(batch: &RowVector) -> ahash::AHashSet<usize> {
-    let mut seen = ahash::AHashSet::default();
+fn input_allocations(batch: &RowVector) -> goose_ir::hash::TableSet<usize> {
+    let mut seen = goose_ir::hash::TableSet::default();
     batch.visit_allocations(|id, _| {
         seen.insert(id);
     });
     seen
 }
 
-fn vector_bytes(value: &Vector, seen: &mut ahash::AHashSet<usize>) -> usize {
+fn vector_bytes(value: &Vector, seen: &mut goose_ir::hash::TableSet<usize>) -> usize {
     let mut bytes = 0usize;
     value.visit_allocations(&mut |id, size| {
         if seen.insert(id) {

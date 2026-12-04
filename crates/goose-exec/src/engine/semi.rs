@@ -161,7 +161,7 @@ fn integer_filter(
         } else {
             goose_vector::BloomFilter::insert_block_hash(
                 &mut words,
-                goose_vector::runtime_filter::splitmix64(v as u64),
+                goose_ir::hash::hash_u64(v as u64),
             );
         }
     })?;

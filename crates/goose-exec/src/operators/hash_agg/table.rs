@@ -103,7 +103,7 @@ pub(super) struct StringArena {
     // out-of-line keys can point directly into the original buffers.
     adopt_after: Option<usize>,
     retained_input_bytes: usize,
-    slab_index: ahash::AHashMap<(usize, usize), u32>,
+    slab_index: goose_ir::hash::TableMap<(usize, usize), u32>,
     indexed: usize,
     active_batch: Option<(Arc<Vec<StringBuffer>>, u32)>,
 }
@@ -1301,7 +1301,7 @@ impl GroupKeyStore for I64KeyStore {
 
     const CACHE_HASH: bool = false;
     fn hash_at(&self, _: &[u64], group: usize) -> u64 {
-        goose_vector::splitmix64(self.keys[group] as u64)
+        goose_ir::hash::hash_u64(self.keys[group] as u64)
     }
     fn new_store(cfg: &DataType) -> Self {
         Self {
@@ -1468,7 +1468,7 @@ impl I64AggTable {
             // Partition routing already hashes every selected key. In a local
             // table or a compact radix piece, hash only keys that need a lookup.
             let hash = |r: usize, k: i64| {
-                hashes.map_or_else(|| goose_vector::splitmix64(k as u64), |h| h[r])
+                hashes.map_or_else(|| goose_ir::hash::hash_u64(k as u64), |h| h[r])
             };
             table.keys.refresh_index();
             if !table.keys.index.is_empty() {
@@ -1700,7 +1700,7 @@ impl Utf8AggTable {
         let slot = |v: StringView| {
             let tail = v.payload_u64_le();
             let tag = v.prefix_u32_le() ^ tail as u32 ^ (tail >> 32) as u32;
-            (tag.wrapping_mul(0x9e37_79b1) >> (32 - SLOTS.trailing_zeros())) as usize
+            goose_ir::hash::hash_u64(u64::from(tag)) as usize & (SLOTS - 1)
         };
         let mut cache = [(StringView::default(), u32::MAX); SLOTS];
         for (group, &view) in self.keys.views.iter().enumerate() {

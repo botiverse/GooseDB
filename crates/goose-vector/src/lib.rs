@@ -118,7 +118,6 @@ pub use kernels::try_cast_vector;
 pub use kernels::MAX_STRING_BYTES;
 pub use macroweave;
 pub use runtime_filter::exact_bitset_allowed_with_budget;
-pub use runtime_filter::splitmix64;
 pub use runtime_filter::BloomFilter;
 pub use runtime_filter::RuntimeFilter;
 pub use runtime_filter::RuntimeFilterKind;
