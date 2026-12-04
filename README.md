@@ -1,12 +1,12 @@
 # GooseDB
 
-**Run the same SQL on your laptop and on a cluster.** GooseDB is an open-source analytical database built from scratch in Rust. Embed it in your Python process, query files with the standalone `goose` CLI, or run the same binary as a coordinator and workers.
+**One SQL engine from your laptop to a cluster.** GooseDB is an open-source analytical database built from scratch in Rust. Query a file in your Python process, then run the same SQL on a cluster. Both use the same operators and SQL semantics.
 
-- **Embedded queries** run without a server. The Python package has no runtime package dependencies and exposes query results through the Apache Arrow C Stream interface.
-- **Distributed queries** use direct worker-to-worker TCP exchange by default. Credits bound the data in flight. Object-storage exchange is also available, and operators can spill to a scratch directory under memory pressure.
-- **File and table access** covers Parquet, JSONL, CSV and Iceberg on local disk or object storage. You can also keep working sets in a `.goose` file.
-- **Resource controls** include per-query memory and scan budgets, deadlines and weighted scheduling across tenants.
-- **Scoped access** keeps catalog names separate from file paths. A `Goosefile` binds credentials to the mounts that use them.
+- **Embedded first.** Run your first local query with zero configuration or server processes. The Python package declares `dependencies = []` and exposes query results through Apache Arrow C Streams.
+- **Scale out without a rewrite.** The binary runs three commands, `sql`, `serve` and `worker`. Add coordinators and workers as needed. Workers exchange data directly over TCP by default, with credits bounding the data in flight. Object-storage exchange is also available.
+- **Query data where it lives.** Read Parquet, JSONL, CSV and Iceberg on local disk or object storage. Keep working sets in a `.goose` file.
+- **Bound query costs.** Set memory and scan budgets and deadlines per query. Operators can spill to scratch under memory pressure, and weighted scheduling shares resources across tenants.
+- **Scope access by default.** A `Goosefile` binds credentials to individual mounts. Catalog names and file paths resolve in separate scopes.
 
 GooseDB is pre-1.0. Its native format and wire protocol are at version 1 and may change before release.
 
