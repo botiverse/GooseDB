@@ -49,7 +49,7 @@ use serde::Serialize;
 
 use crate::BenchError;
 
-pub const DEFAULT_BENCH_SEED: u64 = 0x4252_4953_4B32_3032;
+pub const DEFAULT_BENCH_SEED: u64 = u64::from_be_bytes(*b"GOOSE001");
 pub const DEFAULT_BENCH_ROWS: usize = 500_000;
 pub const QUICK_BENCH_ROWS: usize = 100_000;
 pub const DEFAULT_ROW_GROUP_SIZE: usize = 32_768;

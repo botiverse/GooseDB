@@ -134,9 +134,12 @@ WHERE user = 5 AND CAST(t.doc.address.zip AS BIGINT) = 17
 5 17 17
 
 query I nosort
-SELECT catalog.t.a FROM (VALUES (1)) t(a)
+SELECT t.a FROM (VALUES (1)) t(a)
 ----
 1
+
+statement error
+SELECT catalog.t.a FROM (VALUES (1)) t(a)
 
 query I nosort
 SELECT 3 AS user WHERE user = 3
