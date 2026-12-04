@@ -32,7 +32,6 @@ use std::sync::RwLock;
 use deletes::bind_equality_deletes;
 use deletes::LazyDeleteCache;
 use deletes::ResolvedDeletes;
-use evolution::adapted_rg_compressed_bytes;
 use evolution::adapted_rg_stats;
 use evolution::build_file_column_mapping;
 use goose_ir::DataType;
@@ -1625,6 +1624,11 @@ impl TableSource for IcebergTableSource {
             Some(p) => p.to_vec(),
             None => (0..self.schema.len()).collect(),
         };
+        if proj_indices.iter().any(|&col| col >= self.schema.len()) {
+            return Err(exn::Exn::new(IoError::data_corruption(
+                "Iceberg projection index is outside the table schema",
+            )));
+        }
         enum PendingIcebergMorsel {
             Parquet(ParquetMorsel, Option<Arc<PageScanPlan>>),
             Adapted(Box<IcebergAdaptedMorsel>),
@@ -1691,7 +1695,7 @@ impl TableSource for IcebergTableSource {
         let filter_feedback = (!filters.is_empty() || !runtime_filters.is_empty())
             .then(|| crate::table_source::AdaptiveFilterFeedback::new(self.schema.len()));
 
-        let mut prefetch_cols = proj_indices;
+        let mut prefetch_cols = proj_indices.clone();
         for expr in filters {
             collect_expr_col_indices(expr, &self.schema, &mut prefetch_cols);
         }
@@ -1797,14 +1801,27 @@ impl TableSource for IcebergTableSource {
                 evolution::FileColumnSource::Direct { file_col_idx } => Some(*file_col_idx),
                 _ => None,
             };
-            let page_predicates = crate::parquet_reader::collect_table_early_predicates(
+            let early_predicates = crate::parquet_reader::collect_table_early_predicates(
                 &target_schema,
                 runtime_filters,
                 filters,
-            )
-            .into_iter()
-            .filter_map(|(ci, preds)| Some((direct(ci)?, preds)))
-            .collect::<Vec<_>>();
+            );
+            let planned_leaves = evolution::planned_leaves(
+                &column_sources,
+                proj_indices
+                    .iter()
+                    .copied()
+                    .chain(early_predicates.iter().map(|(column, _)| *column))
+                    .chain(
+                        eq_deletes_arc
+                            .iter()
+                            .flat_map(|delete| delete.table_col_indices.iter().copied()),
+                    ),
+            );
+            let page_predicates = early_predicates
+                .into_iter()
+                .filter_map(|(ci, preds)| Some((direct(ci)?, preds)))
+                .collect::<Vec<_>>();
             let index_file = IndexFile {
                 key: &resolved_key,
                 metadata: meta,
@@ -1861,11 +1878,9 @@ impl TableSource for IcebergTableSource {
                     stats.pruned_row_groups += 1;
                     continue;
                 }
-                stats.bytes_scanned += if use_fast_path {
-                    rg_compressed_bytes(rg_meta, projection)
-                } else {
-                    adapted_rg_compressed_bytes(&column_sources, rg_meta, projection)
-                };
+                stats.bytes_scanned = stats
+                    .bytes_scanned
+                    .saturating_add(rg_compressed_bytes(rg_meta, Some(&planned_leaves)));
 
                 if rg_rows > 0 {
                     surviving_groups.push((rg_idx, rg_rows, cur_offset, pages));
