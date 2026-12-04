@@ -1583,6 +1583,23 @@ impl TableSource for IcebergTableSource {
         runtime_filters: &[RuntimeFilter],
         morsel_size: usize,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.plan_morsels_for_drivers(
+            projection,
+            filters,
+            runtime_filters,
+            morsel_size,
+            usize::MAX,
+        )
+    }
+
+    fn plan_morsels_for_drivers(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+        drivers: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let m_size = morsel_size.max(1);
         let proj_opt = projection.map(|p| p.to_vec());
         let proj_indices: Vec<usize> = match projection {
@@ -1785,6 +1802,7 @@ impl TableSource for IcebergTableSource {
                 .filter_map(direct)
                 .collect::<Vec<_>>();
             let mut rg_offset = 0u64;
+            let mut surviving_groups = Vec::new();
             for rg_idx in 0..meta.num_row_groups() {
                 stats.total_row_groups += 1;
                 let rg_meta = meta.row_group(rg_idx);
@@ -1830,11 +1848,20 @@ impl TableSource for IcebergTableSource {
                     adapted_rg_compressed_bytes(&column_sources, rg_meta, projection)
                 };
 
-                let num_morsels_in_rg = if rg_rows == 0 {
-                    0
-                } else {
-                    rg_rows.div_ceil(m_size)
-                };
+                if rg_rows > 0 {
+                    surviving_groups.push((rg_idx, rg_rows, cur_offset, pages));
+                }
+            }
+
+            // Footers are loaded lazily. Decide from groups that survived in this
+            // file, without opening other files just to size the current scan.
+            let enough_groups = surviving_groups.len()
+                >= crate::parquet_reader::parallel_row_group_threshold(drivers);
+            for (rg_idx, rg_rows, cur_offset, pages) in surviving_groups {
+                let rg_meta = meta.row_group(rg_idx);
+                let stride =
+                    crate::parquet_reader::row_group_stride(rg_rows, m_size, enough_groups);
+                let num_morsels_in_rg = rg_rows.div_ceil(stride);
                 let slot_id_opt =
                     if pages.is_none() && use_fast_path && enable_prefetch && num_morsels_in_rg > 0
                     {
@@ -1867,8 +1894,8 @@ impl TableSource for IcebergTableSource {
                     .as_ref()
                     .map_or(std::slice::from_ref(&all), |p| p.rows.as_slice());
                 for range in ranges {
-                    for start in range.clone().step_by(m_size) {
-                        let count = (range.end - start).min(m_size);
+                    for start in range.clone().step_by(stride) {
+                        let count = (range.end - start).min(stride);
                         if use_fast_path {
                             morsel_slot_ids.push(slot_id_opt);
                             raw_morsels.push(PendingIcebergMorsel::Parquet(
