@@ -25,6 +25,19 @@ use super::*;
 use crate::sql_fixture::SqlFixture;
 
 #[test]
+fn explain_analyze_reports_matched_cardinality_and_maximum() {
+    let ctx = SessionContext::new();
+    let SqlOutput::Explain(text) = ctx
+        .fixture_output("EXPLAIN ANALYZE SELECT * FROM (VALUES (1), (2), (3)) t(i) ORDER BY i")
+        .unwrap()
+    else {
+        panic!("expected profile")
+    };
+    assert!(text.contains("estimated=3 actual=3 q_error=1"), "{text}");
+    assert!(text.contains("max_q_error=1 matched="), "{text}");
+}
+
+#[test]
 fn attached_goose_database_persists_catalog_and_data() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     let path = dir.join("app.goose");

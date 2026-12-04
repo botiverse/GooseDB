@@ -215,7 +215,7 @@ impl MetricsSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProfileHashAggMode {
     Single,
     Partial,
@@ -223,7 +223,7 @@ pub enum ProfileHashAggMode {
     CascadingRollup,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ProfileOperatorKind {
     Scan { table_name: String },
     Filter,
@@ -441,3 +441,6 @@ impl ExecutionProfile {
         self.spill_metric(self.spill_files, |n| n.metrics.spill_files)
     }
 }
+
+mod cardinality;
+pub use cardinality::CardinalityProfile;

@@ -356,6 +356,10 @@ pub enum ScanMorsels {
 }
 
 pub trait TableSource: Send + Sync {
+    fn statistics_source(&self) -> &'static str {
+        "catalog"
+    }
+
     /// Splits expose stable immutable storage ranges shared by all stage participants.
     fn prefers_cache_affinity(&self) -> bool {
         false
@@ -437,6 +441,11 @@ pub trait TableSource: Send + Sync {
     /// Marginal statistics from resident metadata. Planning must never open a file here.
     fn column_stats(&self, _column: &str) -> Option<goose_ir::ColumnStatistics> {
         None
+    }
+
+    fn distinct_estimate(&self, column: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.estimated_distinct_count(column)
+            .map(|n| goose_ir::stats::Estimate::point(n, self.statistics_source()))
     }
 
     /// Estimated matching rows for an equality, using only resident split statistics.

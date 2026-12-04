@@ -358,7 +358,7 @@ impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
 
 #[derive(Clone, Default)]
 struct ColumnEstimates {
-    ndv: OnceLock<Option<u64>>,
+    ndv: OnceLock<Option<goose_ir::stats::Estimate<u64>>>,
     bounds: OnceLock<Option<goose_ir::ColumnStatistics>>,
 }
 
@@ -1003,7 +1003,7 @@ impl ParquetTableSource {
         &self.keys
     }
 
-    fn column_ndv(&self, col: usize) -> Option<u64> {
+    fn column_ndv(&self, col: usize) -> Option<goose_ir::stats::Estimate<u64>> {
         let integer = |v: &ScalarValue| match v {
             ScalarValue::Date32(n) | ScalarValue::Int32(n) => Some(i64::from(*n)),
             ScalarValue::Int64(n) => Some(*n),
@@ -1021,6 +1021,8 @@ impl ParquetTableSource {
         .then(metadata::ByteDomain::default);
         let mut distinct_sum = Some(0u64);
         let mut has_null = false;
+        let mut nulls_known = true;
+        let mut nonempty_groups = 0;
         for file in &self.files {
             for (rg, stats) in file.metadata.row_groups().iter().zip(&file.rg_stats) {
                 let rows = u64::try_from(rg.num_rows()).ok()?;
@@ -1033,10 +1035,12 @@ impl ParquetTableSource {
                     continue;
                 };
                 let st = stats.get(col)?.as_ref()?;
+                nulls_known &= st.null_count.is_some();
                 has_null |= st.null_count != Some(0);
                 if st.null_count == Some(rows) {
                     continue;
                 }
+                nonempty_groups += 1;
                 if let Some((l, h)) = st
                     .min
                     .as_ref()
@@ -1080,19 +1084,40 @@ impl ParquetTableSource {
                 0
             }
         });
-        let estimate = if same_value {
-            u64::from(single_value.is_some())
-        } else {
-            span.into_iter()
-                .chain(distinct_sum)
-                .chain(bytes.and_then(metadata::ByteDomain::ndv))
-                .min()?
-        };
-        Some(
-            estimate
-                .saturating_add(u64::from(has_null))
-                .min(self.total_rows),
-        )
+        use goose_ir::stats::Estimate;
+        let with_null = |n: u64| n.saturating_add(u64::from(has_null)).min(self.total_rows);
+        // Different row groups may share keys, so their counts can only be added
+        // as an upper bound. A single group and a known NULL bucket are exact.
+        if nulls_known && (same_value || nonempty_groups == 1) {
+            if let Some(n) = if same_value {
+                Some(u64::from(single_value.is_some()))
+            } else {
+                distinct_sum
+            } {
+                let n = with_null(n);
+                return Some(Estimate {
+                    point: Some(n),
+                    lo: Some(n),
+                    hi: Some(n),
+                    provenance: goose_ir::stats::Provenance::Exact("parquet-footer"),
+                });
+            }
+        }
+        if same_value {
+            return Some(Estimate::upper(
+                with_null(u64::from(single_value.is_some())),
+                "footer-single-value",
+            ));
+        }
+        [
+            (span, "integer-span"),
+            (distinct_sum, "row-group-distinct-sum"),
+            (bytes.and_then(metadata::ByteDomain::ndv), "byte-domain"),
+        ]
+        .into_iter()
+        .filter_map(|(n, rule)| Some((n?, rule)))
+        .min_by_key(|(n, _)| *n)
+        .map(|(n, rule)| Estimate::upper(with_null(n), rule))
     }
 
     pub fn object_store(&self) -> Option<&Arc<dyn ObjectStore>> {
@@ -1153,6 +1178,10 @@ fn tail_morsel(split: &IoMorsel) -> Option<(&ParquetMorsel, Option<&PlannedParqu
 }
 
 impl TableSource for ParquetTableSource {
+    fn statistics_source(&self) -> &'static str {
+        "parquet-footer"
+    }
+
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.object_store.is_some() {
             crate::parquet_reader::arm_parquet_prefetch(morsels);
@@ -1566,6 +1595,10 @@ impl TableSource for ParquetTableSource {
     }
 
     fn estimated_distinct_count(&self, name: &str) -> Option<u64> {
+        self.distinct_estimate(name)?.costing_value()
+    }
+
+    fn distinct_estimate(&self, name: &str) -> Option<goose_ir::stats::Estimate<u64>> {
         let col = self.schema.index_of(name)?;
         if col >= self.physical_schema.len() || !self.lazy_files.is_empty() {
             return None;

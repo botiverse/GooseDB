@@ -83,6 +83,7 @@ fn record(
 pub struct OptimizationResult {
     pub plan: LogicalPlan,
     pub trace: Vec<RuleTraceEntry>,
+    pub join_trace: String,
 }
 
 impl OptimizationResult {
@@ -99,6 +100,7 @@ impl OptimizationResult {
         if out.is_empty() {
             out.push_str("No RBO rules modified the plan.\n");
         }
+        out.push_str(&self.join_trace);
         out
     }
 }
@@ -185,11 +187,24 @@ impl Optimizer {
         stats: Option<&dyn StatisticsProvider>,
     ) -> Result<OptimizationResult, IrError> {
         let mut trace = Vec::new();
-        let plan =
-            self.optimize_with_observer(plan, stats, |iteration, rule_name, changed, p| {
-                record(&mut trace, iteration, rule_name, changed, p);
-            })?;
-        Ok(OptimizationResult { plan, trace })
+        let join_trace = std::cell::RefCell::new(String::new());
+        let mut observe = |iteration, name, changed, p: &LogicalPlan| {
+            record(&mut trace, iteration, name, changed, p)
+        };
+        let (plan, iteration) = self.normalize(plan, stats, &mut observe)?;
+        let plan = self.finish(
+            plan,
+            self.topology,
+            stats,
+            iteration,
+            Some(&join_trace),
+            &mut observe,
+        )?;
+        Ok(OptimizationResult {
+            plan,
+            trace,
+            join_trace: join_trace.into_inner(),
+        })
     }
 
     pub fn optimize_pre_routing(
@@ -229,11 +244,15 @@ impl Optimizer {
             workers,
             broadcast_threshold,
         });
+        let join_trace = trace
+            .as_ref()
+            .map(|_| std::cell::RefCell::new(String::new()));
         let plan = self.finish(
             plan,
             pool,
             stats,
             next_iteration,
+            join_trace.as_ref(),
             &mut |iteration, name, changed, plan| {
                 if let Some(trace) = &mut trace {
                     record(trace, iteration, name, changed, plan);
@@ -243,6 +262,9 @@ impl Optimizer {
         Ok(OptimizationResult {
             plan,
             trace: trace.unwrap_or_default(),
+            join_trace: join_trace
+                .map(std::cell::RefCell::into_inner)
+                .unwrap_or_default(),
         })
     }
 
@@ -256,7 +278,14 @@ impl Optimizer {
         mut observe: impl FnMut(usize, &'static str, bool, &LogicalPlan),
     ) -> Result<LogicalPlan, IrError> {
         let (plan, next_iteration) = self.normalize(plan, stats, &mut observe)?;
-        self.finish(plan, self.topology, stats, next_iteration, &mut observe)
+        self.finish(
+            plan,
+            self.topology,
+            stats,
+            next_iteration,
+            None,
+            &mut observe,
+        )
     }
 
     fn normalize(
@@ -308,10 +337,11 @@ impl Optimizer {
         pool: Option<JoinReorder>,
         stats: Option<&dyn StatisticsProvider>,
         next_iter: usize,
+        join_trace: Option<&std::cell::RefCell<String>>,
         observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
     ) -> Result<LogicalPlan, IrError> {
         if let Some(rule) = pool {
-            let (next, changed) = rule.optimize_with_stats(plan, stats)?;
+            let (next, changed) = rule.search(plan, stats, join_trace)?;
             observe(next_iter, rule.name(), changed, &next);
             plan = next;
             // Reordering exposes new join inputs for predicate and aggregate
@@ -488,9 +518,17 @@ mod tests {
         };
 
         let optimizer = Optimizer::new();
+        let plain = optimizer
+            .optimize_pre_routing(root.clone(), Some(&stats), false)
+            .unwrap();
+        let plain = optimizer
+            .finalize_for_topology(plain, 1, 0, Some(&stats))
+            .unwrap();
+        assert!(plain.join_trace.is_empty());
         let res = optimizer
             .optimize_with_trace_and_stats(root, Some(&stats))
             .unwrap();
+        assert_eq!(res.join_trace, include_str!("tests/star_join.trace"));
         assert!(
             res.trace.iter().any(|step| {
                 step.rule_name == "FinalProjectionPruning"

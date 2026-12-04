@@ -18,6 +18,7 @@ pub mod manifest;
 pub mod metadata;
 pub mod reader;
 pub mod rest_client;
+mod statistics;
 pub mod writer;
 
 pub use compact::cleanup_aborted_remote_compaction;

@@ -1401,6 +1401,7 @@ dependencies = [
  "chrono",
  "clap",
  "crc32fast",
+ "datasketches",
  "exn",
  "fastant",
  "flate2",

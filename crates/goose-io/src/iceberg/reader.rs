@@ -147,6 +147,7 @@ struct CachedIcebergFooter {
 }
 
 pub struct IcebergTableSource {
+    sketch_ndvs: HashMap<i32, goose_ir::stats::Estimate<u64>>,
     metadata_location: Option<String>,
     properties: HashMap<String, String>,
     storage_credentials: crate::credentials::StorageCredentials,
@@ -342,6 +343,7 @@ impl IcebergTableSource {
 
         Ok(Self {
             metadata_location: None,
+            sketch_ndvs: HashMap::new(),
             properties: HashMap::new(),
             storage_credentials: credentials,
             store,
@@ -713,7 +715,20 @@ impl IcebergTableSource {
             }
         }
 
-        Ok(Self {
+        let sketch_ndvs = snapshot
+            .filter(|_| allowed_keys.is_none() && !for_compaction)
+            .map(|s| {
+                super::statistics::snapshot_ndvs(
+                    &metadata,
+                    s.snapshot_id,
+                    &table_dir,
+                    store.as_ref(),
+                    &storage_credentials,
+                )
+            })
+            .unwrap_or_default();
+        let table = Self {
+            sketch_ndvs,
             metadata_location: None,
             properties: metadata.properties,
             storage_credentials,
@@ -746,7 +761,13 @@ impl IcebergTableSource {
             delete_files_loaded: AtomicUsize::new(0),
             footer_reads: AtomicUsize::new(0),
             pre_pruned_files: 0,
-        })
+        };
+        // A snapshot carrying column sketches opts in to loading its complementary
+        // manifest ranges at open. Ordinary table opens retain lazy manifest pruning.
+        if !table.sketch_ndvs.is_empty() {
+            table.try_data_files()?;
+        }
+        Ok(table)
     }
 
     /// Reopen a snapshot through the same metadata and storage grant that resolved this table.
@@ -1240,6 +1261,10 @@ impl IcebergTableSource {
 }
 
 impl TableSource for IcebergTableSource {
+    fn statistics_source(&self) -> &'static str {
+        "iceberg-metadata"
+    }
+
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.store.is_some() {
             crate::parquet_reader::arm_parquet_prefetch(morsels);
@@ -1405,6 +1430,15 @@ impl TableSource for IcebergTableSource {
         })
     }
 
+    fn distinct_estimate(&self, name: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        let field = self.ice_fields.get(self.schema.index_of(name)?)?;
+        self.sketch_ndvs.get(&field.id).copied().or_else(|| {
+            self.column_stats(name)?
+                .distinct_count
+                .map(|n| goose_ir::stats::Estimate::upper(n, "manifest-domain"))
+        })
+    }
+
     fn column_stats(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
         let index = self.schema.index_of(name)?;
         let field = self.ice_fields.get(index)?;
@@ -1418,7 +1452,7 @@ impl TableSource for IcebergTableSource {
             .all_data_files
             .read()
             .unwrap_or_else(|e| e.into_inner());
-        crate::stats::planning_stats(files.as_ref()?.iter().map(|file| {
+        let mut stats = crate::stats::planning_stats(files.as_ref()?.iter().map(|file| {
             Some((
                 u64::try_from(file.record_count).ok()?,
                 ColumnStats {
@@ -1436,7 +1470,11 @@ impl TableSource for IcebergTableSource {
                         .and_then(|n| u64::try_from(*n).ok()),
                 },
             ))
-        }))
+        }))?;
+        if let Some(estimate) = self.sketch_ndvs.get(&field.id) {
+            stats.distinct_count = estimate.point;
+        }
+        Some(stats)
     }
 
     fn estimated_row_count(&self) -> Option<u64> {

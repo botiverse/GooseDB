@@ -1533,6 +1533,16 @@ impl TableSource for GooseTableSource {
         })
     }
 
+    fn statistics_source(&self) -> &'static str {
+        "native-catalog"
+    }
+
+    fn distinct_estimate(&self, name: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.column_stats(name)?
+            .distinct_count
+            .map(|n| goose_ir::stats::Estimate::upper(n, "stripe-domain"))
+    }
+
     fn column_stats(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
         let index = self.schema.index_of(name)?;
         crate::stats::planning_stats(

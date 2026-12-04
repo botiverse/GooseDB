@@ -702,6 +702,8 @@ impl ControlPlane {
             explain_mode,
             logical_tree,
             opt_plan,
+            cardinality,
+            join_trace,
             temp_opt_tree,
             rbo_trace,
             phys_plan,
@@ -726,6 +728,7 @@ impl ControlPlane {
                 .expect("execution catalog");
             let guard = &state.session;
             let PreparedSql {
+                admission_trace,
                 discovery_snapshot: _,
                 explain: explain_mode,
                 logical_tree,
@@ -754,8 +757,9 @@ impl ControlPlane {
                 exn::bail!(stateless_temp_error());
             }
 
+            let admission_trace = admission_trace.map(std::cell::RefCell::new);
             let (routing_mode, mode) = if explain_mode.is_some_and(|(_, analyze)| !analyze) {
-                self.preview_route(plan, est_bytes, state, guard)
+                self.preview_route(plan, est_bytes, state, guard, admission_trace.as_ref())
             } else {
                 match dispatch {
                     ExecutionDispatch::FixedWorkers { addrs, .. }
@@ -901,6 +905,9 @@ impl ControlPlane {
             }
 
             let opt_plan = plan;
+            let cardinality = explain_mode
+                .is_some_and(|(_, analyze)| analyze)
+                .then(|| goose_exec::CardinalityProfile::new(&opt_plan, guard));
             let (phys_plan, choices) =
                 PhysicalPlanner::new_with_stats(&exec_cfg, &catalog_snapshot, Some(guard))
                     .plan_with_choices(&opt_plan, target_workers, explain_mode.is_some())
@@ -912,6 +919,14 @@ impl ControlPlane {
                 explain_mode,
                 logical_tree,
                 opt_plan,
+                cardinality,
+                if let Some(trace) = admission_trace {
+                    let mut capture = trace.into_inner();
+                    capture.push_str(&opt_res.join_trace);
+                    capture
+                } else {
+                    opt_res.join_trace
+                },
                 temp_opt_tree,
                 rbo_trace,
                 phys_plan,
@@ -949,6 +964,7 @@ impl ControlPlane {
                     "== Logical Plan ==\n{logical_tree}\n== Optimized Logical Plan ==\n{opt_tree}\n== Physical Plan ({routing_mode:?}) ==\n{phys_tree}\n"
                 );
                 if verbose {
+                    explain_text.push_str(&goose_io::redact_uri_in_text(&join_trace));
                     explain_text.push_str("\n== RBO Rule Trace ==\n");
                     for t in &rbo_trace {
                         if t.changed {
@@ -1101,7 +1117,7 @@ impl ControlPlane {
             response.explain_text = Some(format!(
                 "== Logical Plan ==\n{}\n== Optimized Logical Plan ==\n{}\n== Physical Plan ({routing_mode:?}) ==\n{}\n== Execution Profile ==\n{}",
                 response.logical_plan, response.optimized_plan, response.physical_plan,
-                goose_io::redact_uri_in_text(&profile.format_tree())
+                goose_io::redact_uri_in_text(&format!("{}{}{}",profile.format_tree(),cardinality.as_ref().map(|c|c.format(&profile)).unwrap_or_default(),join_trace))
             ));
         } else {
             (

@@ -47,8 +47,94 @@ pub struct ColumnStatistics {
     pub distinct_count: Option<u64>,
 }
 
+/// A statistic can be a measurement, a sketch, or just a limit on possible values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Estimate<T> {
+    pub point: Option<T>,
+    pub lo: Option<T>,
+    pub hi: Option<T>,
+    pub provenance: Provenance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provenance {
+    Exact(&'static str),
+    Metadata(&'static str),
+    Bound(&'static str),
+    Sketch {
+        source: &'static str,
+        snapshot: i64,
+        standard_deviations: Option<u8>,
+    },
+}
+
+impl<T: Copy> Estimate<T> {
+    pub fn point(value: T, source: &'static str) -> Self {
+        Self {
+            point: Some(value),
+            lo: None,
+            hi: None,
+            provenance: Provenance::Metadata(source),
+        }
+    }
+    pub fn upper(value: T, rule: &'static str) -> Self {
+        Self {
+            point: None,
+            lo: None,
+            hi: Some(value),
+            provenance: Provenance::Bound(rule),
+        }
+    }
+    /// The cost model uses an available upper bound as a conservative domain size.
+    pub fn costing_value(self) -> Option<T> {
+        self.point.or(self.hi)
+    }
+}
+
+impl std::fmt::Display for Estimate<u64> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.provenance {
+            Provenance::Exact(source) => write!(f, "exact({source})")?,
+            Provenance::Metadata(source) => write!(f, "stats({source})")?,
+            Provenance::Bound(rule) => write!(f, "bound({rule})")?,
+            Provenance::Sketch {
+                source,
+                snapshot,
+                standard_deviations,
+            } => {
+                write!(f, "sketch({source},snapshot={snapshot}")?;
+                if let Some(sigma) = standard_deviations {
+                    write!(f, ",sigma={sigma}")?;
+                }
+                f.write_str(")")?;
+            }
+        }
+        if let Some(n) = self.point {
+            write!(f, ":point={n}")?;
+        }
+        if let Some(n) = self.lo {
+            write!(f, ":lo={n}")?;
+        }
+        if let Some(n) = self.hi {
+            write!(f, ":hi={n}")?;
+        }
+        Ok(())
+    }
+}
+
 /// Read-only statistics provider used by cost-based optimization rules and physical planning.
 pub trait StatisticsProvider: Send + Sync {
+    fn statistics_source(&self, _table: &str) -> &'static str {
+        "catalog"
+    }
+
+    fn distinct_estimate(&self, table: &str, column: &str) -> Option<Estimate<u64>> {
+        self.column_stats(table, column)
+            .and_then(|s| s.distinct_count)
+            .or_else(|| self.column_distinct_count(table, column))
+            .map(|n| Estimate::point(n, self.statistics_source(table)))
+    }
+
     fn table_stats(&self, table_name: &str) -> Option<TableStatistics>;
     fn column_stats(&self, _table: &str, _column: &str) -> Option<ColumnStatistics> {
         None

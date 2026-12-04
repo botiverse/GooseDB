@@ -35,12 +35,31 @@ pub fn key_ndv_expr_with_ctes(
     stats: &dyn StatisticsProvider,
     ctes: &HashMap<u64, &LogicalPlan>,
 ) -> Option<u64> {
-    key_ndv(p, expr, ctes, |table, column| {
-        stats
-            .column_stats(table, column)
-            .and_then(|s| s.distinct_count)
-            .or_else(|| stats.column_distinct_count(table, column))
-    })
+    key_domain(p, expr, stats, ctes)?.costing_value()
+}
+
+/// Distinguish the domain used for costing from a measured point estimate.
+pub fn key_domain(
+    p: &LogicalPlan,
+    expr: &Expr,
+    stats: &dyn StatisticsProvider,
+    ctes: &HashMap<u64, &LogicalPlan>,
+) -> Option<super::Estimate<u64>> {
+    let origin = expression_origin(p, expr, ctes)?;
+    if origin.filtered && origin.domain.is_none() {
+        return None;
+    }
+    let source = stats.distinct_estimate(origin.table, &origin.column);
+    match origin.domain {
+        Some(hi)
+            if source
+                .and_then(|s| s.costing_value())
+                .is_none_or(|n| hi < n) =>
+        {
+            Some(super::Estimate::upper(hi, "literal-domain"))
+        }
+        _ => source,
+    }
 }
 
 /// Estimates the output domain through direct lineage and literal bounds.

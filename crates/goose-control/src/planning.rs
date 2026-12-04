@@ -213,6 +213,7 @@ pub(super) enum PlanCapture {
 }
 
 pub(super) struct PreparedSql {
+    pub(super) admission_trace: Option<String>,
     pub(super) discovery_snapshot: Option<Arc<CatalogState>>,
     pub(super) explain: Option<(bool, bool)>,
     pub(super) logical_tree: Option<String>,
@@ -610,6 +611,7 @@ impl ControlPlane {
             Some(session),
         );
         Ok(PreparedSql {
+            admission_trace: need_rbo_trace.then(String::new),
             discovery_snapshot: None,
             explain,
             logical_tree,
@@ -636,7 +638,7 @@ impl ControlPlane {
     fn route_admission(
         &self,
         state: &CatalogState,
-        prepared: PreparedStatement,
+        mut prepared: PreparedStatement,
         cfg: &PoolConfig,
         cap: Option<u64>,
     ) -> exn::Result<(AdmissionPlan, crate::routing::WorkerDemand), ControlError> {
@@ -647,9 +649,19 @@ impl ControlPlane {
             )));
         }
         let sources = state.session.effective_catalog();
-        let need = match &prepared {
+        let need = match &mut prepared {
             PreparedStatement::Plan(p) if !p.explain.is_some_and(|(_, analyze)| !analyze) => {
-                self.worker_demand(&p.optimized.plan, bytes, cfg, state, &state.session)
+                let trace = p.admission_trace.take().map(std::cell::RefCell::new);
+                let demand = self.worker_demand(
+                    &p.optimized.plan,
+                    bytes,
+                    cfg,
+                    state,
+                    &state.session,
+                    trace.as_ref(),
+                );
+                p.admission_trace = trace.map(std::cell::RefCell::into_inner);
+                demand
             }
             _ => Default::default(),
         };

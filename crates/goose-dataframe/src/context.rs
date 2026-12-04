@@ -436,6 +436,17 @@ impl SessionContext {
 }
 
 impl StatisticsProvider for SessionContext {
+    fn statistics_source(&self, table: &str) -> &'static str {
+        self.resident_source(table)
+            .map_or("unknown", |s| s.statistics_source())
+    }
+    fn distinct_estimate(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.resident_source(table)?.distinct_estimate(column)
+    }
     fn column_stats(&self, table: &str, column: &str) -> Option<goose_ir::ColumnStatistics> {
         self.resident_source(table)?.column_stats(column)
     }
@@ -1135,7 +1146,7 @@ fn explain_dataframe(
     analyze: bool,
 ) -> exn::Result<String, DataFrameError> {
     if analyze {
-        df.explain_analyze()
+        df.explain_analyze_with_trace(verbose)
     } else if verbose {
         df.explain_verbose()
     } else {
