@@ -1064,6 +1064,10 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
             w.write_slice(window_exprs, encode_window);
             encode_schema(w, schema);
         }
+        PhysicalPlan::OrderedProducer { input } => {
+            w.u8(27);
+            encode_physical_plan(w, input);
+        }
         PhysicalPlan::WithCtes { ctes, body } => {
             w.u8(17);
             w.write_slice(ctes, |w, cte| {
@@ -1728,6 +1732,9 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                 })
             })?,
             body: Box::new(decode_physical_plan(r)?),
+        }),
+        27 => Ok(PhysicalPlan::OrderedProducer {
+            input: Box::new(decode_physical_plan(r)?),
         }),
         22 => Ok(PhysicalPlan::CteRef {
             id: r.u64()?,
