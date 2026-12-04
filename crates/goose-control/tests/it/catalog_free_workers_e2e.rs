@@ -1253,8 +1253,8 @@ fn goose_write_options_survive_local_and_distributed_appends_and_compaction() {
             }
         );
         let payload = src.encode_stage_source(&[]).unwrap().unwrap();
-        let len = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
-        let scan: serde_json::Value = serde_json::from_slice(&payload[5..5 + len]).unwrap();
+        let len = u32::from_le_bytes(payload[3..7].try_into().unwrap()) as usize;
+        let scan: serde_json::Value = serde_json::from_slice(&payload[7..7 + len]).unwrap();
         let stripes = scan["Goose"]["stripes"].as_array().unwrap();
         let rows: Vec<_> = stripes
             .iter()

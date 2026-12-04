@@ -138,7 +138,7 @@ async fn distributed_ctas_and_full_outer_join_use_object_store_shuffle() {
     .with_job_store(
         Arc::new(MemoryJobStore::new(64)),
         JobOptions {
-            auth: Some(BearerToken::new(token_str.into()).unwrap()),
+            cluster_auth: Some(BearerToken::new(token_str.into()).unwrap()),
             ..Default::default()
         },
     )

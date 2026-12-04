@@ -21,6 +21,15 @@ use crate::ProfileOperatorKind;
 use crate::ProfileRuntimeFilterMeta;
 
 #[test]
+fn optional_fields_reject_invalid_presence_bytes() {
+    for tag in [2, 255] {
+        let bytes = [tag, 42];
+        let mut reader = BufReader::new(&bytes);
+        assert!(reader.read_opt(BufReader::u8).is_err());
+    }
+}
+
+#[test]
 fn owned_committed_response_keeps_its_socket_buffer_through_forwarding() {
     let frame = vec![60, 3, 0, 0, 0, 11, 13, 17];
     let original_body = frame[5..].as_ptr();
