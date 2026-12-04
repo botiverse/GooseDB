@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -257,7 +257,7 @@ fn defer_build_keys(
         expr.referenced_keys_in(group_input, &mut referenced);
     }
     for key in referenced {
-        // A legacy Name key omits its qualifier. Protect every matching occurrence.
+        // A name-only key omits its qualifier. Protect every matching occurrence.
         group_input.index_of_key(&key)?;
         for (field, &slot) in group_input.fields.iter().zip(&columns) {
             if field.key() == key {

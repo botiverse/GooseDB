@@ -98,4 +98,4 @@ idle_ttl_secs = 120
 
 On Unix, `SIGHUP` re-validates `-w`/`--workspace` (`Goosefile`) and swaps it atomically without interrupting running queries or discarding the prior config on failure.
 
-**Multi-coordinator sticky routing**: Coordinators hold job state in memory only with no peer state sharing; route `/api/v1/jobs/{id}*` on `X-Brisk-Coordinator-Id` (or load-balancer stickiness).
+**Multi-coordinator sticky routing**: Coordinators hold job state in memory only with no peer state sharing; route `/api/v1/jobs/{id}*` on `X-Goose-Coordinator-Id` (or load-balancer stickiness).

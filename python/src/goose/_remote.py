@@ -1,4 +1,4 @@
-# Copyright 2026 Brisk Developers
+# Copyright 2026 GooseDB Developers
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -237,11 +237,11 @@ class RemoteSession:
             conn = http.client.HTTPConnection(ep.hostname, ep.port, timeout=limit)
         headers = {"Accept": _ARROW if arrow else "application/json"}
         if coordinator or self._coordinator:
-            headers["X-Brisk-Coordinator-Id"] = coordinator or self._coordinator
+            headers["X-Goose-Coordinator-Id"] = coordinator or self._coordinator
         if self._token:
             headers["Authorization"] = "Bearer " + self._token
         if self.tenant_id:
-            headers["X-Brisk-Tenant"] = self.tenant_id
+            headers["X-Goose-Tenant"] = self.tenant_id
         body = None
         if payload is not None:
             body = json.dumps(payload, allow_nan=False).encode()
@@ -249,7 +249,7 @@ class RemoteSession:
         try:
             conn.request(method, ep.path.rstrip("/") + "/api/v1/jobs" + path, body, headers)
             response = conn.getresponse()
-            affinity = response.getheader("X-Brisk-Coordinator-Id")
+            affinity = response.getheader("X-Goose-Coordinator-Id")
             if coordinator and affinity and affinity != coordinator:
                 response.close()
                 raise GooseError("Coordinator changed while accessing a job")

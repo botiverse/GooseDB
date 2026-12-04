@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -150,6 +150,14 @@ fn direct_http_ranges_retry_and_enforce_the_requested_length() {
     );
     let url = format!("{plain}?view=fixture");
     let store = OpenDalObjectStore::from_uri(&url, Default::default()).unwrap();
+    let budget = goose_vector::ScanByteBudget::tracked(None);
+    budget
+        .set_read_limits(goose_vector::ReadLimits {
+            max_inflight: std::num::NonZeroU32::new(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let _scope = budget.enter();
     for _ in 0..2 {
         let result = crate::block_on_io(store.get_range(&url, 2, 2)).unwrap();
         assert_eq!(&result[..], b"cd");
@@ -174,7 +182,7 @@ fn mutable_goose_objects_and_signed_urls_do_not_use_version_leases() {
         "s3://bucket/table.GOOSE",
         "s3a://bucket/table%2eGOOSE",
         "s3://bucket/escaped%3Fname%2eGOOSE",
-        "https://sample.example/table%2ebRiSK",
+        "https://sample.example/table%2egOoSE",
         "https://sample.example/data?sig=fixture",
         "file:///tmp/table.goose",
     ] {

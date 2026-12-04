@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -299,7 +299,7 @@ pub fn remote_compaction_staging_dir(run_id: &str) -> PathBuf {
     PathBuf::from("remote-compaction").join(run_id)
 }
 
-const COMPACTION_STAGING: &str = ".brisk-compaction";
+const COMPACTION_STAGING: &str = ".goose-compaction";
 const RUN_LOCK: &str = ".run-lock";
 
 /// Coordinates staging ownership across the coordinator and workers on the shared filesystem.

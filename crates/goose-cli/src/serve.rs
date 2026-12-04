@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -425,7 +425,7 @@ struct ServerAuth {
 fn server_auth(
     args: &ServeArgs,
     auth: &config::AuthSection,
-    legacy: bool,
+    has_bearer_token: bool,
 ) -> exn::Result<ServerAuth, CliError> {
     use goose_control::jobs::Authenticator;
     use goose_io::auth::JwtClaimsPolicy;
@@ -453,7 +453,7 @@ fn server_auth(
         || hmac_audience.is_some();
     let oidc_mode = oidc_uri.is_some() || oidc_issuer.is_some() || oidc_audience.is_some();
     if [
-        legacy,
+        has_bearer_token,
         !auth.tokens.is_empty(),
         hmac_mode,
         oidc_mode,

@@ -39,11 +39,11 @@ The included manifests enforce:
 
 ## 3. Zero-Downtime Upgrades & Worker Protocol Compatibility
 
-goose's internal worker wire protocol is strictly versioned (currently **v16**; incompatible peers fail fast at handshake rather than corrupting shuffle streams).
+goose's internal worker wire protocol is strictly versioned (currently **v1**; incompatible peers fail fast at handshake rather than corrupting shuffle streams).
 
 - **Within the same protocol version**: Roll `goose-coordinator` (`RollingUpdate`), then roll `goose-worker`.
 - **Across a protocol version bump**:
-  1. Ensure client traffic uses sticky routing on `X-Brisk-Coordinator-Id` (or run a brief blue/green coordinator+worker pair).
+  1. Ensure client traffic uses sticky routing on `X-Goose-Coordinator-Id` (or run a brief blue/green coordinator+worker pair).
   2. Roll workers and coordinator together to the matching image tag; verify all workers report `HEALTHY` in Console **Cluster** or via `goose_healthy_workers == goose_desired_workers`.
 
 ## 4. Hot-Reloading `Goosefile` Without Restart
@@ -89,4 +89,4 @@ Draining stops new split/stage assignments immediately, waits for active fragmen
 | `409 Conflict` on `POST /api/v1/jobs` | Reused `idempotency_key` with different SQL, params, workspace, or `stage_execution_mode` | Generate a fresh `idempotency_key` whenever request parameters change. |
 | `429 Too Many Requests` | Tenant or principal concurrency quota reached | Inspect `goose_tenant_active_queries`, `goose_queued_jobs`, or raise `PrincipalQuota.max_concurrency`. |
 | OOM or heavy disk spill | Memory limit exceeded on wide joins/aggregations | Verify disk-backed `/scratch` (`emptyDir`, not `Memory` tmpfs), check Console **Profile DAG** spill metrics, switch large multi-stage ETL to `stage_execution_mode = "batch"`, or raise worker memory limits. |
-| `404` polling `/api/v1/jobs/{id}` behind multi-coordinator LB | Follow-up request landed on a different coordinator | Enable sticky routing on `X-Brisk-Coordinator-Id` (or load-balancer session affinity). |
+| `404` polling `/api/v1/jobs/{id}` behind multi-coordinator LB | Follow-up request landed on a different coordinator | Enable sticky routing on `X-Goose-Coordinator-Id` (or load-balancer session affinity). |

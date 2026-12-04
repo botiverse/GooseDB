@@ -39,7 +39,6 @@ goose app.goose "SELECT COUNT(*) FROM daily_events"
 goose app.goose "OPTIMIZE DATABASE"
 ```
 
-Existing `.brisk` databases can be opened and updated in place with `goose`.
 
 Save mounts, catalogs, and scoped credentials in `./Goosefile` (loaded automatically with file-relative paths):
 

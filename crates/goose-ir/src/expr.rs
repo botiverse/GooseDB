@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -402,8 +402,9 @@ impl Expr {
         })
     }
 
-    /// Proves totality of a bound expression. A schema resolves legacy untyped columns.
-    /// Set `outer_in_scope` only when evaluation preserves the enclosing query bindings.
+    /// Proves totality of a bound expression. The input schema supplies column types when
+    /// available. Set `outer_in_scope` only when evaluation preserves the enclosing query
+    /// bindings.
     #[stacksafe]
     pub fn is_infallible_with(
         &self,

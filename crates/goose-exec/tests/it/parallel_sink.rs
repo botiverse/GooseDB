@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -576,7 +576,7 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
             .unwrap()
             .file_name()
             .to_string_lossy()
-            .starts_with(".brisk-tmp-")
+            .starts_with(".goose-tmp-")
     }));
     missing.stop();
     w1.stop();

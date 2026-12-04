@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -255,7 +255,7 @@ impl SessionContext {
         let basename = path.split(['?', '#']).next()?.rsplit('/').next()?;
         let extension = basename.rsplit_once('.')?.1.to_ascii_lowercase();
         match extension.as_str() {
-            "goose" | "brisk" => Some(SinkFormat::Goose),
+            "goose" => Some(SinkFormat::Goose),
             "parquet" => Some(SinkFormat::Parquet),
             _ => requested
                 .and_then(SinkFormat::custom_driver)

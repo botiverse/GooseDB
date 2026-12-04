@@ -1,4 +1,4 @@
-# Copyright 2026 Brisk Developers
+# Copyright 2026 GooseDB Developers
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -127,14 +127,6 @@ class DatabaseTest(unittest.TestCase):
             self.assertIsNotNone(getattr(goose, name))
         self.assertIs(goose.SchemaField, _stream.SchemaField)
 
-    def test_legacy_library_override_reports_migration(self):
-        with tempfile.NamedTemporaryFile() as library:
-            with patch.dict("os.environ", {"BRISK_LIB_PATH": library.name}, clear=True):
-                with self.assertRaisesRegex(goose.GooseError, "BRISK_LIB_PATH with GOOSE_LIB_PATH"):
-                    _ffi._library_path()
-                os.environ["GOOSE_LIB_PATH"] = library.name
-                self.assertEqual(_ffi._library_path(), Path(library.name).resolve())
-
     def test_version_and_library_override_errors(self):
         self.assertRegex(goose.version(), r"^\d+\.\d+\.\d+")
         with tempfile.TemporaryDirectory() as tmp:
@@ -161,7 +153,7 @@ class DatabaseTest(unittest.TestCase):
                    FALSE AS flag, NULL AS empty_value"""
             )
             self.assertEqual([f.format for f in result.schema[:9]], list("csCSILzzz"))
-            self.assertEqual(result.schema[9].metadata["ARROW:extension:name"], "brisk.variant_json")
+            self.assertEqual(result.schema[9].metadata["ARROW:extension:name"], "goose.variant_json")
             with localcontext() as ctx:
                 ctx.prec = 6
                 self.assertEqual(

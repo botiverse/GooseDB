@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -124,7 +124,8 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
     .with_job_store(
         Arc::new(goose_control::MemoryJobStore::new(64)),
         goose_control::JobOptions {
-            auth: Some(goose_control::BearerToken::new(token.into()).unwrap()),
+            auth: Some(goose_control::BearerToken::new("maintenance-client".into()).unwrap()),
+            cluster_auth: Some(goose_control::BearerToken::new(token.into()).unwrap()),
             ..Default::default()
         },
     )
@@ -167,7 +168,7 @@ async fn distributed_iceberg_data_manifest_expire_and_orphan_compaction_e2e() {
     let body = serde_json::to_vec(&json!({
         "sql": "OPTIMIZE TABLE sales (DATA, MANIFESTS, EXPIRE_SNAPSHOTS, REMOVE_ORPHANS, RETAIN_LAST 1, SORT_BY 'id', PROFILE balanced)"
     })).unwrap();
-    let auth = format!("Bearer {token}");
+    let auth = String::from("Bearer maintenance-client");
     let resp = http_request(
         "POST",
         &format!("{base}/api/v1/jobs"),

@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -147,7 +147,7 @@ pub(super) fn read_write_options(
     }
     let mut options = SinkOptions::default();
     for (property, value) in properties {
-        let Some(key) = property.strip_prefix("brisk.write.") else {
+        let Some(key) = property.strip_prefix("goose.write.") else {
             continue;
         };
         match key {
@@ -191,9 +191,9 @@ pub(super) fn read_write_options(
 impl IcebergTableMetadata {
     pub(super) fn set_write_options(&mut self, options: &SinkOptions) {
         self.properties
-            .retain(|key, _| !key.starts_with("brisk.write."));
+            .retain(|key, _| !key.starts_with("goose.write."));
         let mut put = |key: &str, value: String| {
-            self.properties.insert(format!("brisk.write.{key}"), value);
+            self.properties.insert(format!("goose.write.{key}"), value);
         };
         put("profile", options.profile.as_str().into());
         if let Some(value) = &options.compression {

@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -185,7 +185,7 @@ fn overwrite_accepts_only_matching_files_and_hive_directories() {
                 "{extension}/{reserved}"
             );
             assert!(directory.is_dir());
-            assert!(!root.join(format!(".brisk-lock-{extension}")).exists());
+            assert!(!root.join(format!(".goose-lock-{extension}")).exists());
             std::fs::remove_dir(&directory).unwrap();
         }
         let notes = target.join("notes.txt");
@@ -207,7 +207,7 @@ fn overwrite_accepts_only_matching_files_and_hive_directories() {
         let summary = commit_sink(&cfg, &schema, Vec::new()).unwrap();
         assert_eq!(summary.output_files.len(), 1);
         assert!(!data.exists());
-        assert!(!root.join(format!(".brisk-lock-{extension}")).exists());
+        assert!(!root.join(format!(".goose-lock-{extension}")).exists());
     }
     std::fs::remove_dir_all(root).unwrap();
 }

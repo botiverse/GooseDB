@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -49,10 +49,19 @@ use custom::decode_custom_stage_scan;
 pub use custom::encode_custom_stage_source;
 pub use custom::encode_custom_stage_source_with_options;
 use custom::CustomStageScan;
-use custom::CONFINED_CUSTOM_STAGE_SCAN_FORMAT;
-use custom::CUSTOM_STAGE_SCAN_FORMAT;
 
 const STAGE_SCAN_FORMAT_VERSION: u8 = 1;
+const BUILTIN_STAGE_SCAN: u8 = 0;
+const CUSTOM_STAGE_SCAN: u8 = 1;
+const STAGE_HEADER_LEN: usize = 3;
+
+fn stage_scan_header(kind: u8, http: crate::HttpUrlPolicy) -> [u8; STAGE_HEADER_LEN] {
+    let policy = match http {
+        crate::HttpUrlPolicy::BlockMetadataAndLinkLocal => 0,
+        crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback => 1,
+    };
+    [STAGE_SCAN_FORMAT_VERSION, kind, policy]
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum WireDataType {
@@ -551,11 +560,8 @@ pub(crate) fn encode_io_stage_scan(
         )))
     })?;
     let extra: usize = footer_blobs.iter().map(|b| 4 + b.len()).sum();
-    let mut out = Vec::with_capacity(1 + 4 + json.len() + 4 + extra);
-    out.push(match http_policy {
-        crate::HttpUrlPolicy::BlockMetadataAndLinkLocal => STAGE_SCAN_FORMAT_VERSION,
-        crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback => STAGE_SCAN_FORMAT_VERSION + 1,
-    });
+    let mut out = Vec::with_capacity(STAGE_HEADER_LEN + 4 + json.len() + 4 + extra);
+    out.extend_from_slice(&stage_scan_header(BUILTIN_STAGE_SCAN, http_policy));
     let json_len = u32::try_from(json.len())
         .map_err(|_| IoError::overflow("Stage scan JSON exceeds 4 GiB wire limit"))?;
     out.extend_from_slice(&json_len.to_le_bytes());
@@ -575,35 +581,37 @@ pub(crate) fn encode_io_stage_scan(
 pub(crate) fn decode_io_stage_scan(
     bytes: &[u8],
 ) -> exn::Result<(IoStageScanPayload, Vec<Bytes>, crate::HttpUrlPolicy), IoError> {
-    let custom_http = match bytes.first().copied() {
-        Some(CUSTOM_STAGE_SCAN_FORMAT) => Some(crate::HttpUrlPolicy::BlockMetadataAndLinkLocal),
-        Some(CONFINED_CUSTOM_STAGE_SCAN_FORMAT) => {
-            Some(crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback)
-        }
-        _ => None,
+    let Some((&[version, kind, policy], bytes)) = bytes.split_first_chunk::<STAGE_HEADER_LEN>()
+    else {
+        exn::bail!(IoError::data_corruption("Truncated stage scan header"));
     };
-    if let Some(http) = custom_http {
-        let (scan, blobs) = decode_custom_stage_scan(&bytes[1..])?;
-        return Ok((IoStageScanPayload::Custom(scan), blobs, http));
+    if version != STAGE_SCAN_FORMAT_VERSION {
+        exn::bail!(IoError::data_corruption(format!(
+            "Unsupported stage scan format version {version}"
+        )));
     }
-    if bytes.len() < 9 {
+    let http_policy = match policy {
+        0 => crate::HttpUrlPolicy::BlockMetadataAndLinkLocal,
+        1 => crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback,
+        _ => exn::bail!(IoError::data_corruption("Invalid stage scan HTTP policy")),
+    };
+    match kind {
+        CUSTOM_STAGE_SCAN => {
+            let (scan, blobs) = decode_custom_stage_scan(bytes)?;
+            return Ok((IoStageScanPayload::Custom(scan), blobs, http_policy));
+        }
+        BUILTIN_STAGE_SCAN => {}
+        _ => exn::bail!(IoError::data_corruption("Invalid stage scan kind")),
+    }
+    if bytes.len() < 8 {
         exn::bail!(IoError::data_corruption("Truncated stage scan payload"));
     }
-    let http_policy = match bytes[0] {
-        STAGE_SCAN_FORMAT_VERSION => crate::HttpUrlPolicy::BlockMetadataAndLinkLocal,
-        version if version == STAGE_SCAN_FORMAT_VERSION + 1 => {
-            crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback
-        }
-        version => exn::bail!(IoError::data_corruption(format!(
-            "Unsupported stage scan format version {version}"
-        ))),
-    };
-    let json_len = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
-    let json_end = 5usize
+    let json_len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let json_end = 4usize
         .checked_add(json_len)
         .filter(|&end| end + 4 <= bytes.len())
         .ok_or_else(|| IoError::data_corruption("Truncated stage scan JSON payload"))?;
-    let payload: IoStageScanPayload = serde_json::from_slice(&bytes[5..json_end]).map_err(|e| {
+    let payload: IoStageScanPayload = serde_json::from_slice(&bytes[4..json_end]).map_err(|e| {
         exn::Exn::new(IoError::data_corruption(format!(
             "Invalid stage scan JSON payload: {e}"
         )))
@@ -831,14 +839,14 @@ mod tests {
     }
 
     #[test]
-    fn existing_stage_tags_keep_their_json_framing() {
+    fn version_one_stage_scans_roundtrip_the_http_policy() {
         let json = br#"{"Range":{"start":0,"stop":3,"step":1,"unit":null,"inclusive":false}}"#;
         let scan = serde_json::from_slice::<IoStageScanPayload>(json).unwrap();
         for (http, tag) in [
-            (HttpUrlPolicy::BlockMetadataAndLinkLocal, 1),
-            (HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback, 2),
+            (HttpUrlPolicy::BlockMetadataAndLinkLocal, 0),
+            (HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback, 1),
         ] {
-            let mut expected = vec![tag];
+            let mut expected = vec![1, 0, tag];
             expected.extend_from_slice(&(json.len() as u32).to_le_bytes());
             expected.extend_from_slice(json);
             expected.extend_from_slice(&0_u32.to_le_bytes());

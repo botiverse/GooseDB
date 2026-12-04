@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -795,7 +795,7 @@ async fn multihost_remote_s3_sinks_and_compaction_per_table_creds() {
     assert_eq!(
         snapshot_dir_entries(&remote_stage_root),
         stage_before_ins,
-        "Zero local .brisk-tmp-* staging entries may remain after remote INSERT"
+        "Zero local .goose-tmp-* staging entries may remain after remote INSERT"
     );
 
     // 2. Distributed CREATE OR REPLACE TABLE orders_sink ... AS SELECT across 2 zero-credential
@@ -847,7 +847,7 @@ async fn multihost_remote_s3_sinks_and_compaction_per_table_creds() {
     assert_eq!(
         snapshot_dir_entries(&remote_stage_root),
         stage_before_ctas,
-        "Zero local .brisk-tmp-* staging entries may remain after remote CTAS"
+        "Zero local .goose-tmp-* staging entries may remain after remote CTAS"
     );
 
     // 3. Distributed fresh-location CTAS (Iceberg + Parquet) with Coordinator default credentials
@@ -1253,8 +1253,8 @@ fn goose_write_options_survive_local_and_distributed_appends_and_compaction() {
             }
         );
         let payload = src.encode_stage_source(&[]).unwrap().unwrap();
-        let len = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
-        let scan: serde_json::Value = serde_json::from_slice(&payload[5..5 + len]).unwrap();
+        let len = u32::from_le_bytes(payload[3..7].try_into().unwrap()) as usize;
+        let scan: serde_json::Value = serde_json::from_slice(&payload[7..7 + len]).unwrap();
         let stripes = scan["Goose"]["stripes"].as_array().unwrap();
         let rows: Vec<_> = stripes
             .iter()

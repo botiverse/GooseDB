@@ -1,4 +1,4 @@
-// Copyright 2026 Brisk Developers
+// Copyright 2026 GooseDB Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,12 +16,12 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 
+use super::stage_scan_header;
+use super::CUSTOM_STAGE_SCAN;
+use super::STAGE_HEADER_LEN;
 use crate::error::IoError;
 use crate::format_spi::validate_driver_name;
 use crate::HttpUrlPolicy;
-
-pub(super) const CUSTOM_STAGE_SCAN_FORMAT: u8 = 3;
-pub(super) const CONFINED_CUSTOM_STAGE_SCAN_FORMAT: u8 = 4;
 
 const MAX_CUSTOM_DRIVER_NAME_LEN: usize = 64;
 const MAX_CUSTOM_LOCATION_LEN: usize = 16 * 1024;
@@ -78,7 +78,7 @@ pub fn encode_custom_stage_source_with_options(
     }
     // Five u32s delimit the three variable fields and the two lists. Every option
     // adds two u32s, and every blob adds one.
-    let fixed_size = 1 + 5 * 4 + options.len() * 8 + blobs.len() * 4;
+    let fixed_size = STAGE_HEADER_LEN + 5 * 4 + options.len() * 8 + blobs.len() * 4;
     let wire_size = [driver.len(), location.len(), payload.len()]
         .into_iter()
         .chain(options.iter().flat_map(|(k, v)| [k.len(), v.len()]))
@@ -90,10 +90,7 @@ pub fn encode_custom_stage_source_with_options(
         .ok_or_else(|| IoError::overflow("Custom stage scan exceeds its cumulative wire limit"))?;
 
     let mut out = Vec::with_capacity(wire_size);
-    out.push(match http {
-        HttpUrlPolicy::BlockMetadataAndLinkLocal => CUSTOM_STAGE_SCAN_FORMAT,
-        HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback => CONFINED_CUSTOM_STAGE_SCAN_FORMAT,
-    });
+    out.extend_from_slice(&stage_scan_header(CUSTOM_STAGE_SCAN, http));
     put_bytes(&mut out, driver.as_bytes());
     put_bytes(&mut out, location.as_bytes());
     put_len(&mut out, options.len());
@@ -122,7 +119,7 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 pub(super) fn decode_custom_stage_scan(
     bytes: &[u8],
 ) -> exn::Result<(CustomStageScan, Vec<Bytes>), IoError> {
-    if bytes.len() >= MAX_CUSTOM_STAGE_WIRE_BYTES {
+    if bytes.len() > MAX_CUSTOM_STAGE_WIRE_BYTES - STAGE_HEADER_LEN {
         exn::bail!(IoError::data_corruption(
             "Custom stage scan exceeds its cumulative wire limit"
         ));
@@ -221,8 +218,8 @@ mod tests {
         let options = BTreeMap::from([("projection".to_owned(), "α, β".to_owned())]);
         let blobs = [Bytes::from_static(b"footer"), Bytes::new()];
         for (http, tag) in [
-            (HttpUrlPolicy::BlockMetadataAndLinkLocal, 3),
-            (HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback, 4),
+            (HttpUrlPolicy::BlockMetadataAndLinkLocal, 0),
+            (HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback, 1),
         ] {
             let wire = encode_custom_stage_source_with_options(
                 "bcol",
@@ -233,23 +230,28 @@ mod tests {
                 http,
             )
             .unwrap();
-            assert_eq!(wire[0], tag);
-            let (scan, decoded_blobs) = decode_custom_stage_scan(&wire[1..]).unwrap();
+            assert_eq!(wire[..STAGE_HEADER_LEN], [1, CUSTOM_STAGE_SCAN, tag]);
+            let (scan, decoded_blobs) =
+                decode_custom_stage_scan(&wire[STAGE_HEADER_LEN..]).unwrap();
             assert_eq!(scan.driver, "bcol");
             assert_eq!(scan.location.as_deref(), Some("s3://bucket/part.bcol"));
             assert_eq!(scan.options, options);
             assert_eq!(scan.payload.as_ref(), b"split\0payload");
             assert_eq!(decoded_blobs, blobs);
-            for len in 1..wire.len() {
+            for len in STAGE_HEADER_LEN..wire.len() {
                 assert_eq!(
-                    decode_custom_stage_scan(&wire[1..len]).unwrap_err().code,
+                    decode_custom_stage_scan(&wire[STAGE_HEADER_LEN..len])
+                        .unwrap_err()
+                        .code,
                     ErrorCode::DataCorruption
                 );
             }
             let mut trailing = wire;
             trailing.push(0);
             assert_eq!(
-                decode_custom_stage_scan(&trailing[1..]).unwrap_err().code,
+                decode_custom_stage_scan(&trailing[STAGE_HEADER_LEN..])
+                    .unwrap_err()
+                    .code,
                 ErrorCode::DataCorruption
             );
         }
@@ -258,7 +260,7 @@ mod tests {
     #[test]
     fn custom_stage_codec_rejects_untrusted_fields_and_duplicate_options() {
         let raw = encode_custom_stage_source("bcol", None, b"", HttpUrlPolicy::default()).unwrap();
-        let wire = &raw[1..];
+        let wire = &raw[STAGE_HEADER_LEN..];
         // One u32 at each length/count field. Test that even in a short frame no
         // unbounded allocation is attempted for an oversized declaration.
         for offset in [0, 8, 12, 16, 20] {

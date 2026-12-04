@@ -115,7 +115,7 @@ function defaultTabState(): TabExecutionState {
   };
 }
 
-const SAVED_QUERIES_KEY = "brisk_console_saved_queries";
+const SAVED_QUERIES_KEY = "goose_console_saved_queries";
 
 function readSavedQueries(): SavedQueryItem[] {
   try {
