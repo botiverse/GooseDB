@@ -498,7 +498,16 @@ mod tests {
             }),
             "join reordering and projection pruning must converge"
         );
-        insta::assert_snapshot!("star_join", res.plan.display_tree());
+        let tree = res.plan.display_tree();
+        // Selective supplier and part joins MUST run before unfiltered ddate!
+        let pos_supp = tree.find("supplier").unwrap();
+        let pos_part = tree.find("part").unwrap();
+        let pos_ddate = tree.find("ddate").unwrap();
+        assert!(
+            pos_supp < pos_ddate && pos_part < pos_ddate,
+            "tree:\n{tree}"
+        );
+        insta::assert_snapshot!("star_join", tree);
         assert_eq!(res.plan.schema(), proj_schema);
     }
 

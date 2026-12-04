@@ -1158,6 +1158,25 @@ mod tests {
         let (reordered, _) = JoinReorder::LOCAL
             .optimize_with_stats(j3, Some(&stats))
             .unwrap();
-        insta::assert_snapshot!("cycle_closing_join", reordered.display_tree());
+        let tree = reordered.display_tree();
+        // Neither fact table may be joined on single-key M:N `inv_item_sk = cs_item_sk` alone:
+        // the cycle-closing date dimension (`d2`) must join before `inv` and `sales` meet so the
+        // outer join carries BOTH the item key and the date key.
+        let root_join_line = tree
+            .lines()
+            .find(|l| l.trim_start().starts_with("Join (Inner):"))
+            .expect("root inner join");
+        assert!(
+            root_join_line.contains("inv_item_sk") && root_join_line.contains("inv_date_sk"),
+            "Expected inv to join with BOTH inv_item_sk and inv_date_sk at the top, got:\n{tree}"
+        );
+        assert!(
+            !tree
+                .lines()
+                .any(|l| l.contains("on=[inv_item_sk = cs_item_sk]")
+                    || l.contains("on=[cs_item_sk = inv_item_sk]")),
+            "Must never produce an unconstrained single-key M:N inv_item_sk = cs_item_sk join:\n{tree}"
+        );
+        insta::assert_snapshot!("cycle_closing_join", tree);
     }
 }
