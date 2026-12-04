@@ -243,6 +243,16 @@ ORDER BY id
 1 aa
 2 skip
 
+query ITT nosort
+SELECT id, REGEXP_REPLACE(s, '([0-9])', '<$1>', 'g'),
+       CASE WHEN use_group THEN REGEXP_EXTRACT(s, '([0-9])', 1) ELSE 'skip' END
+FROM (VALUES (1,'é17',true),(2,'x2',false),(3,CAST(NULL AS VARCHAR),true)) t(id,s,use_group)
+ORDER BY id
+----
+1 é<1><7> 1
+2 x<2> skip
+3 NULL NULL
+
 query I nosort
 SELECT COALESCE(s, REGEXP_EXTRACT('abc','[')) = 'safe'
 FROM (VALUES ('safe'),('safe')) t(s)
