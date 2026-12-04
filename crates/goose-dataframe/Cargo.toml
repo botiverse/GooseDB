@@ -39,3 +39,6 @@ goose-ir = { workspace = true }
 goose-optimizer = { workspace = true }
 goose-sql = { workspace = true }
 goose-vector = { workspace = true }
+
+[dev-dependencies]
+insta.workspace = true

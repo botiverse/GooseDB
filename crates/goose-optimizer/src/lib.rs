@@ -546,6 +546,7 @@ mod tests {
             pos_supp < pos_ddate && pos_part < pos_ddate,
             "tree:\n{tree}"
         );
+        insta::assert_snapshot!("star_join", tree);
         assert_eq!(res.plan.schema(), proj_schema);
     }
 
@@ -589,29 +590,25 @@ mod tests {
 
         let opt = Optimizer::new().optimize_with_trace(sink).unwrap();
         let tree = opt.plan.display_tree();
-        // Sink stays at root with its 4-column summary schema
         assert!(
-            tree.starts_with("Sink: target='/tmp/sink_out'"),
-            "tree:\n{tree}"
+            tree.contains("filters=[(o_totalprice > 150)]"),
+            "constant filter must reach orders: {tree}"
         );
+        assert!(
+            tree.contains("filters=[(c_mktsegment = 'BUILDING')]"),
+            "customer filter must reach its scan: {tree}"
+        );
+        assert!(
+            !tree.contains("o_comment") && !tree.contains("c_acctbal"),
+            "unused scan columns: {tree}"
+        );
+        insta::assert_snapshot!("sink_filter_projection", tree);
         assert_eq!(opt.plan.schema(), SinkSpec::output_schema());
         // Sink input keeps both projected columns (o_orderkey, c_mktsegment)
         let LogicalPlan::Sink { input, .. } = &opt.plan else {
             panic!("expected Sink");
         };
         assert_eq!(input.schema(), proj_schema);
-        // Constant folded (100 + 50 -> 150) and predicates pushed into TableScans!
-        assert!(
-            tree.contains("filters=[(o_totalprice > 150)]"),
-            "tree:\n{tree}"
-        );
-        assert!(
-            tree.contains("filters=[(c_mktsegment = 'BUILDING')]"),
-            "tree:\n{tree}"
-        );
-        // Unused columns o_comment and c_acctbal were pruned from TableScans!
-        assert!(!tree.contains("o_comment"), "tree:\n{tree}");
-        assert!(!tree.contains("c_acctbal"), "tree:\n{tree}");
     }
 
     #[test]
@@ -676,15 +673,18 @@ mod tests {
             schema: Schema::new(vec![Field::new("h_k", DataType::Int64, false)]),
             input: Box::new(j2.clone()),
         };
-        for plan in [expanded, windowed, j2] {
+        for (name, plan) in [
+            ("selective_join_expand", expanded),
+            ("selective_join_window", windowed),
+            ("selective_join", j2),
+        ] {
             let tree = Optimizer::new()
                 .optimize_with_stats(plan, Some(&stats))
                 .unwrap()
                 .display_tree();
-            assert!(
-                tree.find("TableScan: mid").unwrap() < tree.find("TableScan: huge").unwrap(),
-                "expected mid ahead of the selective huge scan:\n{tree}"
-            );
+            assert!(tree.find("TableScan: mid").unwrap() < tree.find("TableScan: huge").unwrap(),
+                "join the filtered relation before the unfiltered mid input in execution order: {tree}");
+            insta::assert_snapshot!(name, tree);
         }
     }
 }

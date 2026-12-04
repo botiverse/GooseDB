@@ -1456,5 +1456,6 @@ mod tests {
                     || l.contains("on=[cs_item_sk = inv_item_sk]")),
             "Must never produce an unconstrained single-key M:N inv_item_sk = cs_item_sk join:\n{tree}"
         );
+        insta::assert_snapshot!("cycle_closing_join", tree);
     }
 }
