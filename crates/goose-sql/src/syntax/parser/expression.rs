@@ -18,7 +18,7 @@ impl Grammar<'_> {
     pub(super) fn expr(&mut self) -> Result<Expr> {
         self.prec(0)
     }
-    fn prec(&mut self, min: u8) -> Result<Expr> {
+    pub(super) fn prec(&mut self, min: u8) -> Result<Expr> {
         self.nested(|p| {
             let mut expr = p.prefix()?;
             loop {
@@ -106,6 +106,23 @@ impl Grammar<'_> {
                     };
                     continue;
                 }
+                if p.eat("[") {
+                    let mut chain = vec![AccessExpr::Subscript(p.subscript()?)];
+                    loop {
+                        if p.eat("[") {
+                            chain.push(AccessExpr::Subscript(p.subscript()?));
+                        } else if p.eat(".") {
+                            chain.push(AccessExpr::Dot(Expr::Identifier(p.ident()?)));
+                        } else {
+                            break;
+                        }
+                    }
+                    expr = Expr::CompoundFieldAccess {
+                        root: Box::new(expr),
+                        access_chain: chain,
+                    };
+                    continue;
+                }
                 if p.eat("::") {
                     expr = Expr::Cast {
                         kind: CastKind::DoubleColon,
@@ -131,6 +148,31 @@ impl Grammar<'_> {
             }
             Ok(expr)
         })
+    }
+    fn subscript(&mut self) -> Result<Subscript> {
+        let bound = |p: &mut Self| {
+            if p.at(":") || p.at("]") {
+                Ok(None)
+            } else {
+                p.expr().map(Some)
+            }
+        };
+        let lower_bound = bound(self)?;
+        let value = if self.eat(":") {
+            let upper_bound = bound(self)?;
+            let stride = if self.eat(":") { bound(self)? } else { None };
+            Subscript::Slice {
+                lower_bound,
+                upper_bound,
+                stride,
+            }
+        } else {
+            Subscript::Index {
+                index: lower_bound.ok_or_else(|| self.error("Expected an index"))?,
+            }
+        };
+        self.expect("]")?;
+        Ok(value)
     }
     fn prefix(&mut self) -> Result<Expr> {
         let token = self
@@ -176,7 +218,66 @@ impl Grammar<'_> {
                 Expr::Tuple(values)
             });
         }
-        if self.at("FLOOR") || self.at("CEIL") || self.at("CEILING") {
+        let named_array =
+            self.at("ARRAY") && self.tokens.get(self.pos + 1).is_some_and(|t| t.text == "[");
+        if named_array || self.at("[") {
+            self.pos += usize::from(named_array) + 1;
+            let elem = if self.eat("]") {
+                vec![]
+            } else {
+                let items = self.list(Self::expr)?;
+                self.expect("]")?;
+                items
+            };
+            return Ok(Expr::Array(Array {
+                elem,
+                named: named_array,
+            }));
+        }
+        if self.eat("POSITION") {
+            self.expect("(")?;
+            let expr = Box::new(self.prec(6)?);
+            self.expect("IN")?;
+            let haystack = Box::new(self.expr()?);
+            self.expect(")")?;
+            return Ok(Expr::Position {
+                expr,
+                r#in: haystack,
+            });
+        }
+        if self.eat("TRIM") {
+            self.expect("(")?;
+            let trim_where = if self.eat("BOTH") {
+                Some(TrimWhereField::Both)
+            } else if self.eat("LEADING") {
+                Some(TrimWhereField::Leading)
+            } else if self.eat("TRAILING") {
+                Some(TrimWhereField::Trailing)
+            } else {
+                None
+            };
+            let first = if self.at("FROM") {
+                None
+            } else {
+                Some(Box::new(self.expr()?))
+            };
+            let (trim_what, expr) = if self.eat("FROM") {
+                (first, Box::new(self.expr()?))
+            } else {
+                (
+                    None,
+                    first.ok_or_else(|| self.error("Expected TRIM argument"))?,
+                )
+            };
+            self.expect(")")?;
+            return Ok(Expr::Trim {
+                expr,
+                trim_where,
+                trim_what,
+                trim_characters: None,
+            });
+        }
+        if self.at("FLOOR") || self.at("CEIL") {
             let floor = self.eat("FLOOR");
             if !floor {
                 self.pos += 1;
@@ -395,18 +496,28 @@ impl Grammar<'_> {
             } else {
                 None
             };
+            let mut clauses = vec![];
             let args = if self.eat(")") {
                 vec![]
             } else {
-                let a = self.list(|p| {
-                    Ok(FunctionArg::Unnamed(if p.eat("*") {
-                        FunctionArgExpr::Wildcard
-                    } else {
-                        FunctionArgExpr::Expr(p.expr()?)
-                    }))
-                })?;
+                let a = self.list(|p| p.function_argument())?;
+                if self.eat("ORDER") {
+                    self.expect("BY")?;
+                    clauses.push(FunctionArgumentClause::OrderBy(self.list(Self::order)?));
+                }
                 self.expect(")")?;
                 a
+            };
+            let within_group = if self.eat("WITHIN") {
+                self.expect("GROUP")?;
+                self.expect("(")?;
+                self.expect("ORDER")?;
+                self.expect("BY")?;
+                let order = self.list(Self::order)?;
+                self.expect(")")?;
+                order
+            } else {
+                vec![]
             };
             let filter = if self.eat("FILTER") {
                 self.expect("(")?;
@@ -422,11 +533,11 @@ impl Grammar<'_> {
                 args: FunctionArguments::List(FunctionArgumentList {
                     duplicate_treatment,
                     args,
-                    clauses: vec![],
+                    clauses,
                 }),
                 uses_odbc_syntax: false,
                 parameters: FunctionArguments::None,
-                within_group: vec![],
+                within_group,
                 filter,
                 null_treatment: None,
                 over: if self.eat("OVER") {
@@ -442,6 +553,33 @@ impl Grammar<'_> {
             Expr::CompoundIdentifier(names)
         })
     }
+    pub(super) fn function_argument(&mut self) -> Result<FunctionArg> {
+        if self.eat("*") {
+            return Ok(FunctionArg::Unnamed(FunctionArgExpr::Wildcard));
+        }
+        if self
+            .peek()
+            .is_some_and(|t| matches!(t.kind, Kind::Word | Kind::Identifier))
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|t| matches!(t.text, "=>" | ":="))
+        {
+            let name = self.ident()?;
+            let operator = if self.eat("=>") {
+                FunctionArgOperator::RightArrow
+            } else {
+                self.expect(":=")?;
+                FunctionArgOperator::Assignment
+            };
+            return Ok(FunctionArg::Named {
+                name,
+                operator,
+                arg: FunctionArgExpr::Expr(self.expr()?),
+            });
+        }
+        Ok(FunctionArg::Unnamed(FunctionArgExpr::Expr(self.expr()?)))
+    }
     fn date_field(&mut self) -> Result<DateTimeField> {
         let pos = self.pos;
         let id = self.ident()?;
@@ -456,6 +594,9 @@ impl Grammar<'_> {
             "SECOND" => D::Second,
             "QUARTER" => D::Quarter,
             "DOW" => D::Dow,
+            "ISODOW" => D::Isodow,
+            "MILLISECOND" => D::Millisecond,
+            "MICROSECOND" => D::Microsecond,
             "DOY" => D::Doy,
             "EPOCH" => D::Epoch,
             _ => {
@@ -465,7 +606,7 @@ impl Grammar<'_> {
         };
         Ok(field)
     }
-    fn window(&mut self) -> Result<WindowType> {
+    pub(super) fn window(&mut self) -> Result<WindowType> {
         if !self.eat("(") {
             return Ok(WindowType::NamedWindow(self.ident()?));
         }
@@ -549,11 +690,49 @@ impl Grammar<'_> {
         self.expect(")")?;
         Ok(Expr::Exists { subquery, negated })
     }
-    fn value(&mut self) -> Result<Option<ValueWithSpan>> {
+    pub(super) fn value(&mut self) -> Result<Option<ValueWithSpan>> {
         let Some(t) = self.peek() else {
             return Ok(None);
         };
+        let span = self.locations[self.pos];
+        if t.word("X")
+            && self.tokens.get(self.pos + 1).is_some_and(|n| {
+                n.kind == Kind::String && n.text.starts_with('\'') && n.span.start == t.span.end
+            })
+        {
+            let next = self.tokens[self.pos + 1];
+            self.pos += 2;
+            return Ok(Some(ValueWithSpan {
+                value: Value::HexStringLiteral(next.value()),
+                span,
+            }));
+        }
+        if t.text == ":"
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|n| n.kind == Kind::Word)
+        {
+            let next = self.tokens[self.pos + 1];
+            self.pos += 2;
+            return Ok(Some(ValueWithSpan {
+                value: Value::Placeholder(format!(":{}", next.text)),
+                span,
+            }));
+        }
         let value = match t.kind {
+            Kind::Parameter => Value::Placeholder(t.text.to_owned()),
+            Kind::Symbol if t.text == "?" => Value::Placeholder(t.text.to_owned()),
+            Kind::String if t.text.starts_with('$') => {
+                Value::DollarQuotedString(DollarQuotedString {
+                    value: t.value(),
+                    tag: t.text[1..]
+                        .split('$')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                })
+            }
             Kind::Number => Value::Number(t.text.to_owned(), false),
             Kind::String if t.text.starts_with('\'') => Value::SingleQuotedString(t.value()),
             Kind::Word if t.word("NULL") => Value::Null,
@@ -564,7 +743,7 @@ impl Grammar<'_> {
         self.pos += 1;
         Ok(Some(ValueWithSpan { value, span }))
     }
-    fn ty(&mut self) -> Result<DataType> {
+    pub(super) fn ty(&mut self) -> Result<DataType> {
         let id = self.ident()?;
         Ok(match id.value.to_ascii_uppercase().as_str() {
             "UINT8" => DataType::UInt8,
