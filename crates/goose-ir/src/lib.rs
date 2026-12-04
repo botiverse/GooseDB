@@ -14,13 +14,15 @@
 
 //! Pure logical relational algebra (`LogicalPlan`), untyped/typed expressions (`UntypedExpr`,
 //! `Expr`), query-unique `ColumnId` identity, 8-byte trailer-rooted binary
-//! `Variant`, `SinkSpec`, and `StatisticsProvider`. Depends only on `stacksafe`.
+//! `Variant`, `SinkSpec`, and `StatisticsProvider`. Shared query hashing uses XXH3 from `hashcrew`.
 
 pub mod decimal;
 pub mod display;
 pub mod error;
 pub mod expr;
 mod global;
+pub use global::sample_bits;
+pub mod hash;
 pub mod plan;
 pub mod properties;
 mod span;

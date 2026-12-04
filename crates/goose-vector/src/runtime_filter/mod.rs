@@ -12,19 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod integer_set;
+//! Join filters shared by in-memory probes and storage scans.
+mod bloom;
+mod exact_bitset;
 
 use std::sync::Arc;
 
-use ahash::RandomState;
+pub use bloom::BloomFilter;
+pub use exact_bitset::exact_bitset_allowed_with_budget;
+use exact_bitset::should_use_exact_bitset;
+pub use exact_bitset::CompressedBitsetPlan;
+pub use exact_bitset::ExactBitset;
+pub use exact_bitset::EXACT_BITSET_MAX_SPAN;
 use goose_ir::col;
+use goose_ir::hash::hash_bytes;
+use goose_ir::hash::hash_u64;
 use goose_ir::lit;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-pub use integer_set::CompressedBitsetPlan;
-pub use integer_set::ExactIntegerSet;
 
 use crate::Bitmap;
 use crate::FlatVector;
@@ -32,142 +39,8 @@ use crate::MutableBuffer;
 use crate::SelectivityVector;
 use crate::Vector;
 
-// Default upper span safety cap for unbounded exact bitsets (~4 MiB).
-pub const EXACT_BITSET_MAX_SPAN: i128 = 33_554_432;
-const SMALL_EXACT_BYTES: usize = 32 * 1024;
-
-/// Returns true when an exact dense bitset over `span + 1` values is memory-competitive
-/// with a Bloom filter of `key_count` entries and fits within `max_bitset_bytes`.
-#[inline]
-pub fn exact_bitset_allowed_with_budget(
-    span: i128,
-    key_count: usize,
-    max_bitset_bytes: usize,
-) -> bool {
-    if span < 0 || max_bitset_bytes == 0 {
-        return false;
-    }
-    let Some(num_bits) = (span as u128).checked_add(1) else {
-        return false;
-    };
-    let bitset_bytes = num_bits.div_ceil(8);
-    if bitset_bytes > max_bitset_bytes as u128 {
-        return false;
-    }
-    bitset_bytes <= competitive_exact_bytes(key_count) as u128
-}
-
-fn competitive_exact_bytes(key_count: usize) -> usize {
-    SMALL_EXACT_BYTES.max(BloomFilter::estimated_bytes(key_count).saturating_mul(4))
-}
-
-#[inline]
-fn should_use_exact_bitset(span: i128, key_count: usize) -> bool {
-    let default_max_bytes = ((EXACT_BITSET_MAX_SPAN as usize) + 1).div_ceil(8);
-    exact_bitset_allowed_with_budget(span, key_count, default_max_bytes)
-}
-
-#[inline]
-pub fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-#[inline]
-fn probe_mask(h: u64) -> u64 {
-    let b1 = (h >> 12) & 63;
-    let b2 = (h >> 18) & 63;
-    let b3 = (h >> 24) & 63;
-    (1u64 << b1) | (1u64 << b2) | (1u64 << b3)
-}
-
-/// Cache-friendly 64-bit register-blocked Bloom filter (3 probes per 64-bit word).
-#[derive(Debug, Clone, PartialEq)]
-pub struct BloomFilter {
-    blocks: Vec<u64>,
-    shared_blocks: Option<Arc<Vec<u64>>>,
-    mask: usize,
-    // Complete integer key set, when small enough to prune gaps in file metadata.
-    sparse_keys: Vec<i64>,
-}
-
-impl BloomFilter {
-    /// Returns the allocation size in bytes for a Bloom filter sized to `expected_keys`.
-    #[inline]
-    pub fn estimated_bytes(expected_keys: usize) -> usize {
-        let num_blocks = (expected_keys / 4).max(64).next_power_of_two();
-        num_blocks.saturating_mul(std::mem::size_of::<u64>())
-    }
-
-    /// Size limit for tiny literal lists and convenience builders without a metadata budget.
-    pub fn sparse_key_bytes(rows: usize) -> usize {
-        let bytes = rows.saturating_mul(size_of::<i64>());
-        if bytes <= Self::estimated_bytes(0) {
-            bytes
-        } else {
-            0
-        }
-    }
-
-    /// Keep metadata pruning keys within 8 KiB and the joint Bloom allocation
-    /// within four times the standalone Bloom size.
-    pub fn metadata_key_bytes(rows: usize, distinct: usize) -> usize {
-        let bytes = rows.saturating_mul(size_of::<i64>());
-        let bloom = Self::estimated_bytes(distinct);
-        if bytes <= 8 * 1024 && bytes.saturating_add(bloom) <= bloom.saturating_mul(4) {
-            bytes
-        } else {
-            0
-        }
-    }
-
-    pub fn with_expected_keys(expected_keys: usize) -> Self {
-        let num_blocks = (expected_keys / 4).max(64).next_power_of_two();
-        Self {
-            blocks: vec![0u64; num_blocks],
-            shared_blocks: None,
-            mask: num_blocks - 1,
-            sparse_keys: Vec::new(),
-        }
-    }
-
-    /// Shared blocks received from an exchange, without retaining a second copy.
-    pub fn from_blocks(words: Arc<Vec<u64>>) -> Self {
-        assert!(words.len().is_power_of_two());
-        Self {
-            mask: words.len() - 1,
-            blocks: Vec::new(),
-            shared_blocks: Some(words),
-            sparse_keys: Vec::new(),
-        }
-    }
-
-    pub fn insert_block_hash(blocks: &mut [u64], hash: u64) {
-        let i = (hash as usize) & (blocks.len() - 1);
-        blocks[i] |= probe_mask(hash);
-    }
-
-    #[inline]
-    pub fn insert_hash(&mut self, h: u64) {
-        if let Some(blocks) = self.shared_blocks.take() {
-            self.blocks = Arc::unwrap_or_clone(blocks);
-        }
-        Self::insert_block_hash(&mut self.blocks, h);
-    }
-
-    #[inline]
-    pub fn might_contain_hash(&self, h: u64) -> bool {
-        let idx = (h as usize) & self.mask;
-        let m = probe_mask(h);
-        (self.blocks()[idx] & m) == m
-    }
-
-    fn blocks(&self) -> &Vec<u64> {
-        self.shared_blocks.as_deref().unwrap_or(&self.blocks)
-    }
-}
+// Exact keys improve pruning, but their total budget is bounded relative to a Bloom-only filter.
+const EXACT_FILTER_BUDGET_MULTIPLIER: usize = 4;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeFilterKind {
@@ -175,13 +48,13 @@ pub enum RuntimeFilterKind {
     Int32 {
         min: i32,
         max: i32,
-        exact_bitset: Option<Arc<ExactIntegerSet>>,
+        exact_bitset: Option<Arc<ExactBitset>>,
         bloom: Option<Arc<BloomFilter>>,
     },
     Int64 {
         min: i64,
         max: i64,
-        exact_bitset: Option<Arc<ExactIntegerSet>>,
+        exact_bitset: Option<Arc<ExactBitset>>,
         bloom: Option<Arc<BloomFilter>>,
     },
     Range {
@@ -192,7 +65,6 @@ pub enum RuntimeFilterKind {
         min: String,
         max: String,
         bloom: Arc<BloomFilter>,
-        hash_seed: (u64, u64),
     },
 }
 
@@ -225,13 +97,11 @@ impl RuntimeFilter {
                 ..
             } => {
                 exact_bitset.as_ref().map_or(0, |b| b.allocated_bytes())
-                    + bloom.as_ref().map_or(0, |b| {
-                        (b.blocks().capacity() + b.sparse_keys.capacity()) * 8
-                    })
+                    + bloom.as_ref().map_or(0, |b| b.allocated_bytes())
             }
             RuntimeFilterKind::Utf8 {
                 min, max, bloom, ..
-            } => min.capacity() + max.capacity() + bloom.blocks().capacity() * 8,
+            } => min.capacity() + max.capacity() + bloom.allocated_bytes(),
             RuntimeFilterKind::Range { min, max } => {
                 let bytes = |v: &ScalarValue| match v {
                     ScalarValue::Binary(b) => b.capacity(),
@@ -300,25 +170,11 @@ impl RuntimeFilter {
         else {
             return None;
         };
-        let mut filter = BloomFilter::with_expected_keys(distinct);
-        let retain = keys.size_hint().1.is_some_and(|n| {
-            let bytes = BloomFilter::metadata_key_bytes(n, distinct);
-            bytes != 0 && bytes <= sparse_bytes
-        });
-        if retain {
-            filter
-                .sparse_keys
-                .reserve_exact(keys.size_hint().1.unwrap());
-        }
-        for key in keys {
-            filter.insert_hash(splitmix64(key as u64));
-            if retain {
-                filter.sparse_keys.push(key);
-            }
-        }
-        filter.sparse_keys.sort_unstable();
-        filter.sparse_keys.dedup();
-        *bloom = Some(Arc::new(filter));
+        *bloom = Some(Arc::new(BloomFilter::from_integer_keys(
+            keys,
+            distinct,
+            sparse_bytes,
+        )));
         Some(self)
     }
 
@@ -332,9 +188,9 @@ impl RuntimeFilter {
         match &self.kind {
             RuntimeFilterKind::Int32 { bloom: Some(b), .. }
             | RuntimeFilterKind::Int64 { bloom: Some(b), .. }
-                if !b.sparse_keys.is_empty() =>
+                if !b.sorted_keys().is_empty() =>
             {
-                Some(&b.sparse_keys)
+                Some(b.sorted_keys())
             }
             _ => None,
         }
@@ -502,7 +358,7 @@ impl RuntimeFilter {
         column_name: impl Into<String>,
         min: i32,
         max: i32,
-        bitset: impl Into<ExactIntegerSet>,
+        bitset: impl Into<ExactBitset>,
         estimated_selectivity: f64,
     ) -> Self {
         Self {
@@ -525,7 +381,7 @@ impl RuntimeFilter {
         column_name: impl Into<String>,
         min: i64,
         max: i64,
-        bitset: impl Into<ExactIntegerSet>,
+        bitset: impl Into<ExactBitset>,
         estimated_selectivity: f64,
     ) -> Self {
         Self {
@@ -600,14 +456,11 @@ impl RuntimeFilter {
         if distinct == 0 {
             return Self::empty(column_name);
         }
-        let seed = (0x517c_c1b7_2722_0a95u64, 0x9e37_79b9_7f4a_7c15u64);
-        let rs =
-            RandomState::with_seeds(seed.0, seed.1, 0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb);
         let mut bloom = BloomFilter::with_expected_keys(distinct);
         let mut min: Option<&str> = None;
         let mut max: Option<&str> = None;
         for s in keys {
-            bloom.insert_hash(rs.hash_one(s.as_bytes()));
+            bloom.insert_hash(hash_bytes(s.as_bytes()));
             min = Some(min.map_or(s, |v| v.min(s)));
             max = Some(max.map_or(s, |v| v.max(s)));
         }
@@ -618,7 +471,6 @@ impl RuntimeFilter {
                 min: min.unwrap_or_default().to_owned(),
                 max: max.unwrap_or_default().to_owned(),
                 bloom: Arc::new(bloom),
-                hash_seed: seed,
             },
             estimated_selectivity: 0.25,
             logical_type: None,
@@ -656,8 +508,8 @@ impl RuntimeFilter {
             _ => ScalarValue::Int64(v),
         };
         let sparse = match &self.kind {
-            RuntimeFilterKind::Int32 { bloom: Some(b), .. } => Some((&b.sparse_keys, true)),
-            RuntimeFilterKind::Int64 { bloom: Some(b), .. } => Some((&b.sparse_keys, false)),
+            RuntimeFilterKind::Int32 { bloom: Some(b), .. } => Some((b.sorted_keys(), true)),
+            RuntimeFilterKind::Int64 { bloom: Some(b), .. } => Some((b.sorted_keys(), false)),
             _ => None,
         };
         if let Some((keys, narrow)) =
@@ -886,7 +738,7 @@ impl RuntimeFilter {
                 } else if let Some(bf) = bloom {
                     eval_words_with_masks(len, active_bm, nulls.as_ref(), |i| {
                         let v = slice[i];
-                        v >= lo && v <= hi && bf.might_contain_hash(splitmix64(v as i64 as u64))
+                        v >= lo && v <= hi && bf.might_contain_hash(hash_u64(v as i64 as u64))
                     })
                 } else {
                     eval_words_with_masks(len, active_bm, nulls.as_ref(), |i| {
@@ -920,31 +772,20 @@ impl RuntimeFilter {
                 })
             }
             (
-                RuntimeFilterKind::Utf8 {
-                    min,
-                    max,
-                    bloom,
-                    hash_seed,
-                },
+                RuntimeFilterKind::Utf8 { min, max, bloom },
                 FlatVector::Utf8 {
                     views,
                     buffers,
                     nulls,
                 },
             ) => {
-                let rs = RandomState::with_seeds(
-                    hash_seed.0,
-                    hash_seed.1,
-                    0xbf58_476d_1ce4_e5b9,
-                    0x94d0_49bb_1331_11eb,
-                );
                 let v_slice = views.as_slice();
                 let bm = eval_words_with_masks(len, active_bm, nulls.as_ref(), |i| {
                     let s = v_slice[i].as_str(buffers);
                     if s < min.as_str() || s > max.as_str() {
                         return false;
                     }
-                    bloom.might_contain_hash(rs.hash_one(s.as_bytes()))
+                    bloom.might_contain_hash(hash_bytes(s.as_bytes()))
                 });
                 SelectivityVector::from_bitmap(bm)
             }
@@ -992,7 +833,7 @@ impl RuntimeFilter {
                     return bs.might_contain_offset(off);
                 }
                 if let Some(bf) = bloom {
-                    return bf.might_contain_hash(splitmix64(*v as i64 as u64));
+                    return bf.might_contain_hash(hash_u64(*v as i64 as u64));
                 }
                 true
             }
@@ -1013,7 +854,7 @@ impl RuntimeFilter {
                     return bs.might_contain_offset(off);
                 }
                 if let Some(bf) = bloom {
-                    return bf.might_contain_hash(splitmix64(*v as u64));
+                    return bf.might_contain_hash(hash_u64(*v as u64));
                 }
                 true
             }
@@ -1035,29 +876,15 @@ impl RuntimeFilter {
                     return bs.might_contain_offset(off);
                 }
                 if let Some(bf) = bloom {
-                    return bf.might_contain_hash(splitmix64(v64 as u64));
+                    return bf.might_contain_hash(hash_u64(v64 as u64));
                 }
                 true
             }
-            (
-                RuntimeFilterKind::Utf8 {
-                    min,
-                    max,
-                    bloom,
-                    hash_seed,
-                },
-                ScalarValue::Utf8(s),
-            ) => {
+            (RuntimeFilterKind::Utf8 { min, max, bloom }, ScalarValue::Utf8(s)) => {
                 if s.as_str() < min.as_str() || s.as_str() > max.as_str() {
                     return false;
                 }
-                let rs = RandomState::with_seeds(
-                    hash_seed.0,
-                    hash_seed.1,
-                    0xbf58_476d_1ce4_e5b9,
-                    0x94d0_49bb_1331_11eb,
-                );
-                bloom.might_contain_hash(rs.hash_one(s.as_bytes()))
+                bloom.might_contain_hash(hash_bytes(s.as_bytes()))
             }
             _ => true,
         }
@@ -1088,7 +915,7 @@ fn eval_i64(
         })
     } else if let Some(bloom) = bloom {
         eval_words_with_masks(len, active, valid, |r| {
-            checked(r).is_some_and(|v| bloom.might_contain_hash(splitmix64(v as u64)))
+            checked(r).is_some_and(|v| bloom.might_contain_hash(hash_u64(v as u64)))
         })
     } else {
         eval_words_with_masks(len, active, valid, |r| checked(r).is_some())
@@ -1096,7 +923,7 @@ fn eval_i64(
     SelectivityVector::from_bitmap(mask)
 }
 
-fn bitset_covers_range(min: i64, max: i64, words: &ExactIntegerSet) -> bool {
+fn bitset_covers_range(min: i64, max: i64, words: &ExactBitset) -> bool {
     min <= max && words.covers_offset((max as u64).wrapping_sub(min as u64))
 }
 

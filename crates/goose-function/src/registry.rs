@@ -700,9 +700,8 @@ impl FuncRegistry {
                         |ordinal| {
                             let index = (ordinal.0.saturating_sub(1) as u64) / (block as u64);
                             Int64(
-                                (goose_vector::splitmix64(
-                                    index ^ goose_vector::splitmix64(seed as u64),
-                                ) ^ (1u64 << 63)) as i64,
+                                (goose_ir::sample_bits(index ^ goose_ir::sample_bits(seed as u64))
+                                    ^ (1u64 << 63)) as i64,
                             )
                         },
                     );

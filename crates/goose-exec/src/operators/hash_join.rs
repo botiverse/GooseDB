@@ -62,10 +62,8 @@ pub(crate) fn membership_budget(pool: Option<&Arc<MemoryPool>>, retained: usize)
 
 pub(super) fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
     match pool.filter(|p| p.limit_bytes() < usize::MAX) {
-        Some(p) => {
-            let avail = p.available_bytes();
-            (avail / 2).min(lookup::DEFAULT_MAX_DIRECT_BYTES)
-        }
+        // Lookup checks key density and reserves space for duplicate links before allocation.
+        Some(p) => p.available_bytes() / 2,
         None => lookup::DEFAULT_MAX_DIRECT_BYTES,
     }
 }
@@ -75,7 +73,7 @@ fn exact_rf_bitset_allowed(span: i128, valid_cnt: usize, max_bitset_bytes: usize
     exact_bitset_allowed_with_budget(span, valid_cnt, max_bitset_bytes)
 }
 
-pub(super) use goose_vector::runtime_filter::splitmix64;
+pub(super) use goose_ir::hash::hash_u64;
 
 pub(super) fn hash_bucket_count(rows: usize) -> exn::Result<usize, ExecError> {
     rows.checked_mul(2)

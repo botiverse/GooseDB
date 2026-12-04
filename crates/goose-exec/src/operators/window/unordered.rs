@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ahash::AHashMap;
+use goose_ir::hash::TableMap;
 use goose_ir::properties::direct_slot;
 use goose_ir::DataType;
 use goose_vector::DictionaryVector;
@@ -126,7 +126,7 @@ pub(super) fn decimal_window(
     reservation.try_grow(descriptors)?;
     let mut indices = Vec::with_capacity(batches.len());
     let mut states = vec![DecimalGroup::default()];
-    let mut groups = AHashMap::default();
+    let mut groups = TableMap::default();
     let mut capacity = 0;
     for batch in batches {
         check()?;

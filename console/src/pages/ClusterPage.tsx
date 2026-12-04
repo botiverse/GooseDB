@@ -61,13 +61,14 @@ export function ClusterPage({
   const totalCap = workers.reduce((acc, w) => acc + w.slot_capacity, 0);
   const totalTasks = workers.reduce((acc, w) => acc + w.active_tasks, 0);
 
-  async function handleDrain(workerId: string) {
+  async function handleDrain(worker: WorkerEntry) {
     try {
-      await api.drainWorker(workerId);
-      onToast(`Drain requested for ${workerId}`, "warn");
-      onReload();
+      await api.drainWorker(worker);
+      onToast(`Drain requested for ${worker.worker_id}`, "warn");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Drain failed", "err");
+    } finally {
+      onReload();
     }
   }
 
@@ -253,7 +254,7 @@ export function ClusterPage({
                           <button
                             className="nb-btn nb-btn-sm nb-btn-danger ml-1.5"
                             disabled={w.state.toUpperCase() === "DRAINING"}
-                            onClick={() => void handleDrain(w.worker_id)}
+                            onClick={() => void handleDrain(w)}
                           >
                             Drain
                           </button>

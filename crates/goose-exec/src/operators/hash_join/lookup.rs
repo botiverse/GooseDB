@@ -18,7 +18,6 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
 use goose_ir::DataType;
-use goose_vector::hash_vector;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
@@ -28,7 +27,7 @@ use parking_lot::Mutex;
 
 use super::alloc_empty_atomic_buckets;
 use super::hash_bucket_count;
-use super::splitmix64;
+use super::hash_u64;
 use super::EMPTY_BUCKET;
 use crate::error::ExecError;
 use crate::pool::MorselThreadPool;
@@ -204,7 +203,7 @@ impl Storage {
     fn bucket(&self, row: usize, slots: usize) -> usize {
         match self {
             Self::PackedU64(values) | Self::DomainU64 { values, .. } => {
-                splitmix64(values[row]) as usize & (slots - 1)
+                hash_u64(values[row]) as usize & (slots - 1)
             }
             Self::DomainU128 { values, .. } => hash_wide(values[row]) as usize & (slots - 1),
             Self::Generic(hashes) => hashes[row] as usize & (slots - 1),
@@ -461,17 +460,12 @@ where
     }
 }
 fn hash_wide(v: u128) -> u64 {
-    splitmix64(
-        v as u64
-            ^ ((v >> 64) as u64)
-                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                .rotate_left(29),
-    )
+    goose_ir::hash::hash_bytes(&v.to_le_bytes())
 }
 
 fn hashed(keys: &[FlatVector], start: usize, out: &mut [u64]) {
     for (i, v) in keys.iter().enumerate() {
-        hash_vector(&Vector::Flat(v.slice(start, out.len())), out, i > 0);
+        goose_vector::hash_key_column(&Vector::Flat(v.slice(start, out.len())), out, i, keys.len());
     }
 }
 
@@ -660,7 +654,7 @@ impl Lookup {
         let all_int = !null_equals_null.iter().any(|&flag| flag)
             && keys.iter().all(|v| width(&v.data_type()).is_some());
         let valid = validity(&keys, null_equals_null);
-        let mut allocations = ahash::AHashSet::default();
+        let mut allocations = goose_ir::hash::TableSet::default();
         let mut key_bytes = null_equals_null.len();
         let mut visit = |id, bytes| {
             if allocations.insert(id) {
@@ -968,7 +962,7 @@ impl Lookup {
     }
 
     pub(crate) fn approx_memory_bytes(&self) -> usize {
-        let mut seen = ahash::AHashSet::default();
+        let mut seen = goose_ir::hash::TableSet::default();
         let mut keys_bytes = self.null_equals_null.capacity();
         let mut visit = |id: usize, bytes: usize| {
             if seen.insert(id) {
@@ -1194,7 +1188,7 @@ impl Probe<'_> {
             }
             Storage::PackedU64(values) | Storage::DomainU64 { values, .. } => {
                 let k = self.narrow[row];
-                let slot = splitmix64(k) as usize & mask;
+                let slot = hash_u64(k) as usize & mask;
                 chain!(slot, |br: usize| values[br] == k);
             }
             Storage::DomainU128 { values, .. } => {

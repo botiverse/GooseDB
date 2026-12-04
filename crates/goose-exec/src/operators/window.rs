@@ -27,7 +27,6 @@ use goose_ir::WindowExpr;
 use goose_ir::WindowFrameBound as Bound;
 use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
-use goose_vector::hash_vector;
 use goose_vector::FlatVector;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
@@ -197,7 +196,7 @@ fn streaming_bounded_rank_prefilter(
                     .iter()
                     .map(|s| eval_expr(&s.expr, batch).map(|v| v.to_flat()))
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut allocations = ahash::AHashSet::default();
+                let mut allocations = goose_ir::hash::TableSet::default();
                 let mut key_bytes = 0usize;
                 for col in partition.iter().chain(&ordering) {
                     col.visit_allocations(&mut |id, bytes| {
@@ -212,7 +211,12 @@ fn streaming_bounded_rank_prefilter(
                 }
                 let mut hashes = vec![0; n];
                 for (i, v) in partition.iter().enumerate() {
-                    hash_vector(&Vector::Flat(v.clone()), &mut hashes, i > 0);
+                    goose_vector::hash_key_column(
+                        &Vector::Flat(v.clone()),
+                        &mut hashes,
+                        i,
+                        partition.len(),
+                    );
                 }
                 let (mut rows, offsets) = keys::groups((0..n).collect(), &hashes, &partition);
                 let compare = comparator(&ordering, &first.order_by);
@@ -494,7 +498,7 @@ fn execute_charged(
         })
         .into_iter()
         .collect::<Result<Vec<_>, _>>()?;
-    let mut allocations = ahash::AHashSet::default();
+    let mut allocations = goose_ir::hash::TableSet::default();
     batch.visit_allocations(|id, _| {
         allocations.insert(id);
     });
@@ -527,7 +531,12 @@ fn execute_charged(
             let len = chunk.min(n - start);
             let mut hashes = vec![0; len];
             for (k, v) in keys.iter().enumerate() {
-                hash_vector(&Vector::Flat(v.slice(start, len)), &mut hashes, k > 0);
+                goose_vector::hash_key_column(
+                    &Vector::Flat(v.slice(start, len)),
+                    &mut hashes,
+                    k,
+                    keys.len(),
+                );
             }
             let mut ends = vec![0; nshards + 1];
             for &h in &hashes {

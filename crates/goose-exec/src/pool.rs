@@ -160,10 +160,12 @@ impl DriverBlock {
     fn timeout(&self) -> Duration {
         // A source without notifications must be polled. Notified drivers
         // still revisit deadlines and external cancellation during silence.
+        const CANCELLATION_RECHECK: Duration = Duration::from_millis(50);
+        const UNNOTIFIED_POLL: Duration = Duration::from_millis(2);
         if self.ticket().is_some() {
-            Duration::from_millis(50)
+            CANCELLATION_RECHECK
         } else {
-            Duration::from_millis(2)
+            UNNOTIFIED_POLL
         }
     }
     pub(crate) fn wait_local(&self) {

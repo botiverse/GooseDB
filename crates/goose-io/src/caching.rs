@@ -313,7 +313,7 @@ pub fn file_version(path: &Path) -> exn::Result<(u64, u64), IoError> {
     metadata_version(&m)
 }
 pub(crate) fn metadata_version(m: &std::fs::Metadata) -> exn::Result<(u64, u64), IoError> {
-    let mut hash = blake3::Hasher::new();
+    let mut hash = goose_ir::hash::Xxh3_64::new();
     hash.update(&m.len().to_le_bytes());
     let modified = m
         .modified()
@@ -331,10 +331,7 @@ pub(crate) fn metadata_version(m: &std::fs::Metadata) -> exn::Result<(u64, u64),
         hash.update(&m.ctime().to_le_bytes());
         hash.update(&m.ctime_nsec().to_le_bytes());
     }
-    Ok((
-        m.len(),
-        u64::from_le_bytes(hash.finalize().as_bytes()[..8].try_into().unwrap()),
-    ))
+    Ok((m.len(), hash.digest()))
 }
 impl ObjectStore for LocalFileStore {
     fn schedules_reads(&self) -> bool {

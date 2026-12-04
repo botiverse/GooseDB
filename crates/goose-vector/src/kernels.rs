@@ -36,6 +36,7 @@ pub use cmp::eval_is_null;
 pub use cmp::select_boolean;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+pub use hash::hash_key_column;
 pub use hash::hash_vector;
 
 use crate::bitmap::Bitmap;

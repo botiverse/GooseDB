@@ -1357,7 +1357,6 @@ dependencies = [
 name = "goose-exec"
 version = "0.1.0"
 dependencies = [
- "ahash",
  "crossbeam-deque",
  "datasketches",
  "exn",
@@ -1386,7 +1385,6 @@ dependencies = [
 name = "goose-io"
 version = "0.1.0"
 dependencies = [
- "ahash",
  "apache-avro",
  "arrow-array",
  "arrow-buffer",
@@ -1436,6 +1434,7 @@ dependencies = [
 name = "goose-ir"
 version = "0.1.0"
 dependencies = [
+ "hashcrew",
  "stacksafe",
 ]
 
@@ -1481,7 +1480,6 @@ dependencies = [
 name = "goose-vector"
 version = "0.1.0"
 dependencies = [
- "ahash",
  "exn",
  "goose-ir",
  "macroweave",

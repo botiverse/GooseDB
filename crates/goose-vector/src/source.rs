@@ -14,7 +14,7 @@
 
 //! Pure I/O-agnostic scan source, extensible morsel, and sink/storage provider traits.
 //!
-//! Keeping these traits in `goose-vector` (which depends only on `ahash`, `goose-ir`, `exn`, and
+//! Keeping these traits in `goose-vector` (which depends only on `goose-ir`, `exn`, and
 //! `macroweave`) decouples `goose-exec` from `goose-io` so the execution engine remains
 //! synchronous and completely free of `tokio`, `serde`, `arrow-*`, `parquet`, `opendal`, and
 //! `cache2`.

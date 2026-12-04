@@ -1,6 +1,12 @@
 # Contributing to goose
 
+goose runs SQL over open table and file formats on local disks and object storage. Query changes should preserve results across local and distributed execution and account for bytes read, peak memory, and intermediate rows.
+
 goose targets **Rust 1.98.0 (MSRV)** on edition `2021` with `unsafe_op_in_unsafe_fn = "deny"`, `allow_attributes = "deny"`, and `allow_attributes_without_reason = "deny"`. Linting runs stable Clippy (with `clippy.toml` disallowed primitives), nightly `rustfmt`, `taplo`, `typos`, `hawkeye`, `cargo-deny`, and workspace dependency/source policy checks (`xtask/src/policy.rs`).
+
+## Workspace
+
+The engine crates live in `crates/`. Public SQL contracts are exercised in `tests/sqllogictest/` and cross-crate execution tests in `crates/goose-test-utils/tests/`. The language clients live in `python/` and `sdks/`. Run `cargo x --help` at the repository root for the supported development commands. The implementation is in [xtask](xtask/src/main.rs).
 
 ## Tooling Setup
 
@@ -16,6 +22,7 @@ cargo install --locked hawkeye cargo-deny taplo-cli typos-cli
 Run all workspace checks before opening a pull request (CI runs these alongside C ABI packaging verification and quick benchmarks):
 
 ```sh
+cargo x policy
 cargo x check
 cargo x lint
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
@@ -55,21 +62,46 @@ cargo x bench --query-suite suite.json --save-baseline before.json
 cargo x bench --query-suite suite.json --compare-baseline before.json
 ```
 
+### Cold reference comparison
+
+An external runner can check an independently measured cold reference. Supply the intended candidate revision, query names and number of paired process blocks. Each pair uses the same dataset revision, storage profile and execution resources. The runner checks the returned rows before it sets `answers_match`.
+
+```sh
+python3 scripts/check-query-reference.py pairs.json --revision "$REVISION" --queries scan filter aggregate --blocks 5
+```
+
+The JSON envelope contains `candidate_revision`, `reference_revision`, `dataset_revision`, `storage_profile`, `"phase":"cold"` and a `pairs` array. Each entry has `query`, zero-based `block`, `candidate_seconds`, `reference_seconds` and `answers_match`. Every named query must be within 10% of its reference median by default. The command also prints the geometric mean. Missing measurements and incorrect answers fail the comparison.
+
+The nightly SF100 workflow uses a Linux runner labeled `sf100`. Set the repository variables `GOOSE_SF100_MANIFEST` and `GOOSE_SF100_BASELINE` to the paths of the prepared dataset manifest and its historical report on that runner. The workflow runs on the default branch at eight threads and archives both the first report and any repeat for 30 days. A slowdown must exceed the percentage threshold and three times the sum of the baseline and current median absolute deviations. The same workload must cross both thresholds on an automatic second run to fail. Configuration or answer mismatches fail immediately. A maintainer promotes a report only after reviewing its input revision, answers, execution settings and timings. Preserve the prior version and record the source commit and run ID when switching the runner baseline. Nightly runs never replace it automatically. An empty manifest variable leaves the nightly job disabled.
+
 ## Crate Dependency Boundaries
 
 Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 
-- `goose-ir`: `stacksafe` only.
-- `goose-vector`: `ahash`, `goose-ir`, `exn`, `macroweave` only.
+- `goose-ir`: `hashcrew`, `stacksafe` only.
+- `goose-vector`: `goose-ir`, `exn`, `macroweave` only.
 - `goose-function`: `goose-ir`, `goose-vector`, `exn`, `macroweave`, `regex`, `stacksafe` only.
 - `goose-optimizer`: `goose-function`, `goose-ir`, `goose-vector`, `stacksafe` only.
 - `goose-sql`: `goose-function`, `goose-ir`, `exn`, `nom`, `stacksafe` only.
-- `goose-exec`: `ahash`, `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` only.
+- `goose-exec`: `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` only.
 - Core crates (`goose-ir`, `goose-vector`, `goose-function`, `goose-optimizer`, `goose-exec`) forbid normal dependencies on `goose-io`, `tokio`, `serde`, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, `parquet`, `cache2`, `flate2`, `lz4_flex`, `opendal`, and `zstd`.
 - `goose-io`: Exclusively owns `arrow-ipc`, `cache2`, `flate2`, `lz4_flex`, `opendal`, and `zstd` (and isolates `arrow-*` and `parquet`). Must not depend on `goose-sql`, `goose-optimizer`, `goose-exec`, `goose-dataframe`, `goose-control`, or `goose-cli`.
 - `goose-dataframe`: Must not depend on `goose-control` or `goose-cli`.
 - `goose-control`: Must not depend on `goose-cli` or `IO_ONLY` crates.
 - `goose-cli`: Must not depend on `IO_ONLY` crates, `arrow-array`, `arrow-buffer`, `arrow-ipc`, `arrow-schema`, or `parquet`.
+
+## Query engine design
+
+1. **General Optimization Only (Zero Overfitting)**: Every planner rule and execution optimization must derive from general relational properties (`LogicalProperties`), physical data layouts, and shared cost models. Never hardcode query templates, AST shapes, table names, or benchmark-specific shortcuts.
+2. **Correctness & Pure Declarative SQL First**: Preserve exact type/NULL/overflow/NaN/decimal semantics, deterministic cancellation, and crash-safe recovery across all execution modes. Keep SQL strictly pure (`SELECT`/DML/DDL/`COPY`/`OPTIMIZE`); session mounts, secrets, settings, and `stage_execution_mode` (`auto | interactive | batch`) belong exclusively in `WorkspaceSpec`, `JobRequest`, and SDKs—never imperative SQL `SET`.
+3. **Full Vectorization & Minimal Readable LOC**: Execute over 64-byte aligned vectors (`AlignedBuffer`, `SelectivityVector`, `GooseFrame`), compact width/macro-dispatched kernels (`macroweave`), and compiler auto-vectorization without hand-written CPU-specific intrinsics unless explicitly justified. Consolidate shared abstractions and prefer net-smaller, readable code over duplicated fast paths.
+4. **Strict Crate DAG (`cargo x policy`)**:
+   - `goose-ir` (`LogicalPlan`, `Expr`, `ErrorCode`, `Variant`, `GlobalContext`) -> `goose-vector` (columns, `GooseFrame`, storage traits) -> `goose-function` (registry, `type_check`, kernels) -> `goose-sql` | `goose-optimizer` | `goose-exec` (morsel engine, `MemoryPool`, WFQ, shuffle/AQE).
+   - `goose-io` exclusively owns `IO_ONLY` (`opendal`, `cache2`, `parquet`, `apache-avro`, `arrow-ipc`, codecs, `.goose`, LZ4 spill). Core crates and `goose-cli` never depend on `IO_ONLY`, `arrow-*`, or `parquet`.
+   - `goose-dataframe` exposes embedded `Database`/`Session` and the 11-symbol C11 ABI; `goose-control` runs stateless HTTP coordinators, active-active workers, and the single-file air-gapped Console; `goose-cli` provides the single `goose` binary.
+5. **Single Host Boundary & Foundational Stack**: Route all OS/env/clock/parallelism/cgroup reads through `goose_ir::GlobalContext` (`crates/goose-ir/src/global.rs`). Use `fastant::Instant`, `fastrace`, `logforth`, `exn::Result<T, CrateError>`, `asyncband`, `parking_lot`, and `cache2` (`std::time::Instant`, `tokio::sync::*`, library `println!`/`eprintln!`, `Result<_, String>`, and `#[allow(...)]` are denied; use `#[expect(..., reason = "...")]` only when unavoidable).
+6. **Strict Resource & Failure Governance**: Account every operator, exchange, and cache under `MemoryPool`, `ScanByteBudget`, `QueryDeadline`, 3-layer WFQ (`TenantTag`), and `DiskSpillRuntime`. Distinguish pipelined `interactive` pre-publication whole-query retry (`ScanCheckpoint`) from materialized `batch` stage-fragment replay.
+7. **Clean-Sheet Repository Discipline**: Keep source, docs, tests, and commit messages self-contained—zero external engine/product names, comparative wording, `"inspired"` phrasing, or `docs/rfcs`. Keep external cross-engine harnesses outside the repository.
 
 ## Nine-Pillar Engineering Charter
 
@@ -85,18 +117,22 @@ Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 | 8. Multi-mode verification | Validate semantics across local, distributed, spill, and protocol modes and guard regressions with deterministic benchmarks. | Differential oracle (`goose-test-utils`), `.slt`, `cargo x bench --quick` in CI |
 | 9. Clean-sheet discipline | Keep code, docs, and commits self-contained without `docs/rfcs` or comparative wording. | `xtask/src/policy.rs` clean-sheet guard |
 
-## Pull Requests
+## Rust changes and regression tests
 
-Use conventional commits matching `.github/semantic.yml` (e.g. `fix(io): preserve null rows in dictionary scans`, `feat(sql): add iceberg_scan time-travel`). Include root-cause context, regression tests at the nearest layer, and `cargo x bench --compare-baseline` results for performance changes.
+Name types for their role. Use `Options` for unvalidated caller input and `Config` for resolved settings. Logical and physical query plans have distinct engine contracts. Keep module interfaces small, put imports at the top, and let [rustfmt.toml](rustfmt.toml) determine import grouping. Use the narrowest visibility that serves a production caller.
 
-### Cold reference comparison
+Exercise the public entry point for observable behavior. Put a private invariant's regression next to the implementation. For a scheduling or clock boundary, use a barrier, notification, or controlled clock so the result is reproducible. For execution changes, cover single-thread, parallel, distributed, and spill paths where the behavior applies.
 
-An external runner can check an independently measured cold reference. Supply the intended candidate revision, query names and number of paired process blocks. Each pair uses the same dataset revision, storage profile and execution resources. The runner checks the returned rows before it sets `answers_match`.
+## Documentation and release notes
 
-```sh
-python3 scripts/check-query-reference.py pairs.json --revision "$REVISION" --queries scan filter aggregate --blocks 5
-```
+Describe observable results, errors, and resource ownership at the API boundary. Link to files with repository-relative paths. Keep setup and operating instructions current in [the guides](docs/). Put historical changes in [CHANGELOG.md](CHANGELOG.md).
 
-The JSON envelope contains `candidate_revision`, `reference_revision`, `dataset_revision`, `storage_profile`, `"phase":"cold"` and a `pairs` array. Each entry has `query`, zero-based `block`, `candidate_seconds`, `reference_seconds` and `answers_match`. Every named query must be within 10% of its reference median by default. The command also prints the geometric mean. Missing measurements and incorrect answers fail the comparison.
+Maintain the Unreleased section against the last published version. Group related changes by their effect on callers. A performance entry names the workload and data scale; a breaking change describes what the caller must update. Fold fixes made during development into the final description of that feature. Internal tooling changes belong in the PR description.
 
-The nightly SF100 workflow uses a Linux runner labeled `sf100`. Set the repository variables `GOOSE_SF100_MANIFEST` and `GOOSE_SF100_BASELINE` to the paths of the prepared dataset manifest and its historical report on that runner. The workflow runs on the default branch at eight threads and archives both the first report and any repeat for 30 days. A slowdown must exceed the percentage threshold and three times the sum of the baseline and current median absolute deviations. The same workload must cross both thresholds on an automatic second run to fail. Configuration or answer mismatches fail immediately. A maintainer promotes a report only after reviewing its input revision, answers, execution settings and timings. Preserve the prior version and record the source commit and run ID when switching the runner baseline. Nightly runs never replace it automatically. An empty manifest variable leaves the nightly job disabled.
+## Commits and pull requests
+
+Give each commit and pull request a subject of the form `type: imperative summary` or `type(scope): imperative summary`. Choose a [configured type](.github/semantic.yml) and use the scope to name the affected subsystem when it helps. For example, `fix(io): preserve null rows in dictionary scans`. Use the commit body to explain why when the subject alone leaves the reason unclear.
+
+The title check covers pull requests. When squash-merging, verify that the resulting commit subject follows the same convention.
+
+In the PR description, summarize the observable change, its motivation, and the checks you ran. Include the input and expected result for a query fix. For performance changes, report the comparison method, scale, thread count, and mechanism measured. Include design notes when a reviewer needs to understand a tradeoff.

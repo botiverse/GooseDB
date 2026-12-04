@@ -116,7 +116,7 @@ impl WitnessGroups {
 
     fn position(slots: &[(i64, Extrema)], key: i64) -> usize {
         let mask = slots.len() - 1;
-        let mut pos = goose_vector::splitmix64(key as u64) as usize & mask;
+        let mut pos = goose_ir::hash::hash_u64(key as u64) as usize & mask;
         while slots[pos].0 != 0 && slots[pos].0 != key {
             pos = (pos + 1) & mask;
         }
@@ -199,6 +199,24 @@ impl WitnessGroups {
             .filter(|key| *key != 0)
             .chain(self.zero.as_ref().map(|_| 0))
     }
+}
+
+// For a frequently probed witness filter, a larger exact bitmap can avoid materializing
+// Bloom false positives. Limit the extra space by both its footprint relative to Bloom
+// and the headroom available to this query and its ancestors.
+fn repeated_probes_favor_exact(
+    keys: usize,
+    probe_rows: u64,
+    exact_bytes: usize,
+    bloom_bytes: usize,
+    pool: Option<&MemoryPool>,
+) -> bool {
+    probe_rows / 16 >= keys as u64
+        && exact_bytes <= bloom_bytes.saturating_mul(8)
+        && pool.is_some_and(|p| {
+            p.limit_bytes() < usize::MAX
+                && exact_bytes <= (p.limit_bytes() / 64).min(p.available_bytes() / 16)
+        })
 }
 
 impl CandidateIndex {
@@ -288,20 +306,26 @@ impl CandidateIndex {
         let exact_bytes = usize::try_from(span / 64 + 1)
             .unwrap_or(usize::MAX)
             .saturating_mul(8);
-        let filter = if exact_bytes <= budget
-            && goose_vector::exact_bitset_allowed_with_budget(span, count, budget)
-            && charge.try_grow(exact_bytes).is_ok()
-        {
+        let bloom_bytes = BloomFilter::estimated_bytes(count);
+        let use_exact = (exact_bytes <= budget
+            && goose_vector::exact_bitset_allowed_with_budget(span, count, budget))
+            || repeated_probes_favor_exact(
+                count,
+                self.spec.witness_rows,
+                exact_bytes,
+                bloom_bytes,
+                ctx.memory_pool.as_deref(),
+            );
+        let filter = if use_exact && charge.try_grow(exact_bytes).is_ok() {
             range.with_integer_bitset(keys, exact_bytes).or_else(|| {
                 charge.shrink(exact_bytes);
                 None
             })?
         } else {
-            let bytes = BloomFilter::estimated_bytes(count);
-            if bytes > budget {
+            if bloom_bytes > budget {
                 return None;
             }
-            charge.try_grow(bytes).ok()?;
+            charge.try_grow(bloom_bytes).ok()?;
             range.with_integer_bloom(keys, count)?
         };
         Some(
@@ -515,6 +539,30 @@ mod tests {
     use goose_vector::MemoryTableSource;
 
     use super::*;
+
+    #[test]
+    fn repeated_witness_probes_require_headroom_and_density() {
+        let mib = 1024 * 1024;
+        let keys = 2 * mib;
+        let pool = MemoryPool::new(2048 * mib);
+        let exact = |keys: usize, probes, pool: Option<&MemoryPool>| {
+            repeated_probes_favor_exact(
+                keys,
+                probes,
+                24 * mib,
+                BloomFilter::estimated_bytes(keys),
+                pool,
+            )
+        };
+        let probes = keys as u64 * 32;
+        assert!(exact(keys, probes, Some(&pool)));
+        assert!(!exact(keys, keys as u64, Some(&pool)));
+        assert!(!exact(keys / 16, probes, Some(&pool)));
+        assert!(!exact(keys, probes, None));
+        let mut other = MemoryReservation::new(Some(pool.clone()), "other operator");
+        other.try_grow(1800 * mib).unwrap();
+        assert!(!exact(keys, probes, Some(&pool)));
+    }
 
     #[test]
     fn witness_slots_preserve_zero_extremes_and_collisions_across_growth() {

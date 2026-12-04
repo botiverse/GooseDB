@@ -1108,7 +1108,7 @@ impl HashAggExec {
                 }
                 hash_buf.resize(num_rows, 0);
                 for (ki, kv) in key_vecs.iter().enumerate() {
-                    hash_vector(kv, hash_buf, ki > 0);
+                    goose_vector::hash_key_column(kv, hash_buf, ki, key_vecs.len());
                 }
                 table.keys.prepare_batch_readers(
                     &readers,
@@ -1141,7 +1141,7 @@ impl HashAggExec {
             } => {
                 hash_buf.resize(num_rows, 0);
                 for (ki, kv) in key_vecs.iter().enumerate() {
-                    hash_vector(kv, hash_buf, ki > 0);
+                    goose_vector::hash_key_column(kv, hash_buf, ki, key_vecs.len());
                 }
                 scatter_partition_rows(
                     part_rows,
@@ -1223,7 +1223,7 @@ impl HashAggExec {
         };
         stage.hash_buf.resize(num_rows, 0);
         for (ki, kv) in key_vecs.iter().enumerate() {
-            hash_vector(kv, &mut stage.hash_buf, ki > 0);
+            goose_vector::hash_key_column(kv, &mut stage.hash_buf, ki, key_vecs.len());
         }
         stage.scatter_batch(key_vecs, arg_vecs, active_indices, num_rows)?;
         // Bounded external aggregation can flush these raw pieces directly. An

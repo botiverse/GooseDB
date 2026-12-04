@@ -15,7 +15,7 @@
 //! Stage-local bounded-load rendezvous placement for immutable scan ranges.
 use std::sync::Arc;
 
-use goose_vector::splitmix64;
+use goose_ir::hash::hash_u64;
 use goose_vector::IoMorsel;
 
 use crate::memory_pool::MemoryPool;
@@ -23,18 +23,15 @@ use crate::memory_pool::MemoryReservation;
 use crate::ExecError;
 
 pub(crate) fn path_hash(path: &str) -> u64 {
-    // FNV-1a has a fixed definition across processes, versions and architectures.
-    path.as_bytes().iter().fold(0xcbf29ce484222325, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
-    })
+    goose_ir::hash::hash_bytes(path.as_bytes())
 }
 
 fn key(split: &IoMorsel, subdivide: bool) -> Option<u64> {
     let (object, range) = split.locality_key()?;
-    let unit = splitmix64(path_hash(object) ^ splitmix64(range));
+    let unit = hash_u64(path_hash(object) ^ hash_u64(range));
     if let IoMorsel::Custom(m) = split {
         if subdivide {
-            return Some(splitmix64(unit ^ m.locality_offset()));
+            return Some(hash_u64(unit ^ m.locality_offset()));
         }
     }
     Some(unit)
@@ -143,7 +140,7 @@ fn assign(ranges: &mut [(u64, u128)], ring: &[u64], shared_cache: bool) {
                 let overflow = (load[i] + bytes).saturating_sub(ceiling);
                 (
                     overflow,
-                    std::cmp::Reverse(splitmix64(*key ^ ring[i])),
+                    std::cmp::Reverse(hash_u64(*key ^ ring[i])),
                     std::cmp::Reverse(ring[i]),
                 )
             })
