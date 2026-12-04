@@ -88,3 +88,15 @@ Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 ## Pull Requests
 
 Use conventional commits matching `.github/semantic.yml` (e.g. `fix(io): preserve null rows in dictionary scans`, `feat(sql): add iceberg_scan time-travel`). Include root-cause context, regression tests at the nearest layer, and `cargo x bench --compare-baseline` results for performance changes.
+
+### Cold reference comparison
+
+An external runner can check an independently measured cold reference. Supply the intended candidate revision, query names and number of paired process blocks. Each pair uses the same dataset revision, storage profile and execution resources. The runner checks the returned rows before it sets `answers_match`.
+
+```sh
+python3 scripts/check-query-reference.py pairs.json --revision "$REVISION" --queries scan filter aggregate --blocks 5
+```
+
+The JSON envelope contains `candidate_revision`, `reference_revision`, `dataset_revision`, `storage_profile`, `"phase":"cold"` and a `pairs` array. Each entry has `query`, zero-based `block`, `candidate_seconds`, `reference_seconds` and `answers_match`. Every named query must be within 10% of its reference median by default. The command also prints the geometric mean. Missing measurements and incorrect answers fail the comparison.
+
+The nightly SF100 workflow uses a Linux runner labeled `sf100`. Set the repository variables `GOOSE_SF100_MANIFEST` and `GOOSE_SF100_BASELINE` to the paths of the prepared dataset manifest and its historical report on that runner. The workflow runs on the default branch, checks the previous baseline at eight threads, and writes the current report to the runner temporary directory. An empty manifest variable leaves the nightly job disabled.
