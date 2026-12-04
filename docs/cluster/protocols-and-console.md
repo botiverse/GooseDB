@@ -23,7 +23,7 @@ When client auth is enabled, `/api/v1/*` and `/metrics` require `Authorization: 
 | `GET /api/v1/tables/{name}/maintenance` | Introspection | `query:read` / `cluster:admin` | File counts, small files (`< 16 MiB`), deletes, snapshots, compaction check |
 | `GET /api/v1/queries`, `GET /api/v1/queries/{id}` | Introspection | `cluster:admin` | Recent query history and profiles |
 | `GET /api/v1/cluster` | Introspection | `cluster:admin` | Worker pool snapshot and sandbox posture |
-| `POST /api/v1/admin/workers/{id}/drain` | Admin | `cluster:admin` | Drain a worker without cluster credentials |
+| `POST /api/v1/admin/workers/{id}/drain` | Admin | `cluster:admin` | Drain the observed worker registration by sending its decimal-string `generation` from the cluster snapshot; an empty request drains the current registration |
 | `GET /api/v1/cluster/worker-slots` | Introspection | `cluster:admin` | On-demand worker slot occupancy, WFQ CPU drivers, and arbitration events |
 | `GET /api/v1/cache`, `GET /api/v1/cache/stats` | Introspection | `cluster:admin` | Coordinator and worker L1/L2 object cache2 diagnostics |
 | `GET /api/v1/autoscaler/metrics` | Introspection | `cluster:admin` | `desired_workers`, active/queued queries, `scale_to_zero_ready`, `drain_worker_ids` |

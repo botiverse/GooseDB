@@ -183,9 +183,14 @@ export const api = {
   cacheStats(signal?: AbortSignal): Promise<CacheStatsResponse> {
     return requestJson("/api/v1/cache/stats", { signal });
   },
-  drainWorker(workerId: string): Promise<WorkerEntry> {
-    return requestJson(`/api/v1/admin/workers/${encodeURIComponent(workerId)}/drain`, {
+  drainWorker({ worker_id, generation }: Pick<WorkerEntry, "worker_id" | "generation">): Promise<WorkerEntry> {
+    if (!generation || !/^\d+$/.test(generation)) {
+      throw new Error("Refresh the worker list to get its current registration.");
+    }
+    return requestJson(`/api/v1/admin/workers/${encodeURIComponent(worker_id)}/drain`, {
       method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ generation }),
     });
   },
   workerSlots(workerId: string, after?: number, signal?: AbortSignal): Promise<WorkerSlotsResponse> {

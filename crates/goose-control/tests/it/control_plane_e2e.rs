@@ -108,7 +108,7 @@ async fn test_coordinator_workers_adaptive_routing_and_autoscaler_e2e() {
         assert_eq!(resp.status, 200);
 
         let registered: Value = serde_json::from_slice(&resp.body).unwrap();
-        let generation = registered["generation"].as_u64().unwrap();
+        let generation = registered["generation"].as_str().unwrap();
         let hb = http_post_json(
             &format!("{base}/api/v1/internal/worker/heartbeat"),
             &json!({ "worker_id": wid, "generation": generation, "active_tasks": 0, "cpu_cores": 2 }),
@@ -912,10 +912,20 @@ async fn http_worker_heartbeat_drain_register_and_missing_table_status_codes() {
     let http_server = crate::common::TestHttpServer::start(control.clone()).await;
     let base = http_server.url();
 
+    for invalid in [json!(1), json!("18446744073709551616"), json!("")] {
+        let malformed = http_post_json(
+            &format!("{base}/api/v1/internal/worker/heartbeat"),
+            &json!({ "worker_id": "ghost", "generation": invalid }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(malformed.status, 400);
+    }
+
     // Unregistered worker heartbeat and drain must return 404 (triggers worker re-registration).
     let missing_hb = http_post_json(
         &format!("{base}/api/v1/internal/worker/heartbeat"),
-        &json!({ "worker_id": "ghost", "generation": 1, "active_tasks": 0 }),
+        &json!({ "worker_id": "ghost", "generation": "1", "active_tasks": 0 }),
     )
     .await
     .unwrap();
@@ -923,7 +933,7 @@ async fn http_worker_heartbeat_drain_register_and_missing_table_status_codes() {
 
     let missing_drain = http_post_json(
         &format!("{base}/api/v1/internal/worker/ghost/drain"),
-        &json!({ "generation": 1 }),
+        &json!({ "generation": "1" }),
     )
     .await
     .unwrap();
@@ -948,8 +958,10 @@ async fn http_worker_heartbeat_drain_register_and_missing_table_status_codes() {
     .await
     .unwrap();
     assert_eq!(reg.status, 200);
-    let generation = serde_json::from_slice::<Value>(&reg.body).unwrap()["generation"]
-        .as_u64()
+    let generation: u64 = serde_json::from_slice::<Value>(&reg.body).unwrap()["generation"]
+        .as_str()
+        .unwrap()
+        .parse()
         .unwrap();
 
     let dup_rpc = http_post_json(
@@ -962,7 +974,7 @@ async fn http_worker_heartbeat_drain_register_and_missing_table_status_codes() {
 
     let wrong_gen_hb = http_post_json(
         &format!("{base}/api/v1/internal/worker/heartbeat"),
-        &json!({ "worker_id": "w1", "generation": generation + 99, "active_tasks": 0 }),
+        &json!({ "worker_id": "w1", "generation": (generation + 99).to_string(), "active_tasks": 0 }),
     )
     .await
     .unwrap();
@@ -970,7 +982,7 @@ async fn http_worker_heartbeat_drain_register_and_missing_table_status_codes() {
 
     let wrong_gen_drain = http_post_json(
         &format!("{base}/api/v1/internal/worker/w1/drain"),
-        &json!({ "generation": generation + 99 }),
+        &json!({ "generation": (generation + 99).to_string() }),
     )
     .await
     .unwrap();
@@ -981,7 +993,7 @@ async fn http_worker_heartbeat_drain_register_and_missing_table_status_codes() {
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     let evicted_hb = http_post_json(
         &format!("{base}/api/v1/internal/worker/heartbeat"),
-        &json!({ "worker_id": "w1", "generation": generation, "active_tasks": 0 }),
+        &json!({ "worker_id": "w1", "generation": generation.to_string(), "active_tasks": 0 }),
     )
     .await
     .unwrap();

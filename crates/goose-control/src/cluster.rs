@@ -64,7 +64,7 @@ pub struct WorkerEntry {
     pub last_heartbeat_ms: u64,
     pub registered_at_ms: u64,
     pub state: WorkerLifecycleState,
-    #[serde(default)]
+    #[serde(with = "generation_json")]
     pub generation: u64,
     #[serde(default)]
     pub instance_id: u64,
@@ -117,6 +117,29 @@ pub struct ClusterSnapshot {
     pub scale_out_threshold_bytes: u64,
     pub workers: Vec<WorkerEntry>,
     pub autoscaler: AutoscalerMetrics,
+}
+
+/// Registration IDs are opaque decimal strings on the HTTP API so every u64 survives JSON.
+pub(crate) mod generation_json {
+    use serde::de::Error;
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+
+    pub fn serialize<S: Serializer>(generation: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(generation)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
+        let value = String::deserialize(input)?;
+        value.parse().map_err(D::Error::custom)
+    }
+
+    pub fn optional<'de, D: Deserializer<'de>>(input: D) -> Result<Option<u64>, D::Error> {
+        Option::<String>::deserialize(input)?
+            .map(|value| value.parse().map_err(D::Error::custom))
+            .transpose()
+    }
 }
 
 /// Manages registered workers, heartbeats, graceful drain, stale eviction,
@@ -1054,6 +1077,8 @@ mod tests {
     #[test]
     fn replacement_of_a_draining_instance_fences_delayed_messages() {
         let state = ClusterState::new(1);
+        // Two adjacent registrations share the same JavaScript Number at this magnitude.
+        state.worker_generation.store(1 << 53, Ordering::Relaxed);
         let join = |instance_id, generation| {
             state.start_worker_registration(
                 "reused".into(),
@@ -1083,6 +1108,11 @@ mod tests {
             .is_err());
         assert!(!state.invalidate_worker(&first));
         assert_eq!(state.healthy_workers()[0].generation, next.generation);
+        let response = serde_json::to_value(state.snapshot("coordinator")).unwrap();
+        let current = &response["workers"][0];
+        assert_eq!(current["generation"], "9007199254740993");
+        let decoded: ClusterSnapshot = serde_json::from_value(response).unwrap();
+        assert_eq!(decoded.workers[0].generation, next.generation);
     }
 
     #[test]
