@@ -93,8 +93,8 @@ fn control(auth: Authenticator) -> ControlPlane {
 }
 fn policy() -> JwtClaimsPolicy {
     JwtClaimsPolicy {
-        issuer: "urn:goose:test".into(),
-        // The pre-signed test vectors carry this audience.
+        // The pre-signed test vectors carry this issuer and audience.
+        issuer: "urn:brisk:test".into(),
         audience: "brisk".into(),
         tenant_claim: "tenant".into(),
     }
