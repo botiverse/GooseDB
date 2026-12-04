@@ -54,11 +54,14 @@ impl CreditJob {
         job: Option<&CreditJob>,
         addr: &str,
     ) -> Result<WireMessage, DistributedError> {
-        if goose_vector::ScanByteBudget::current()
-            .remaining()
-            .is_none()
-        {
-            return Ok(WireMessage::OpenJob { job_id });
+        let budget = goose_vector::ScanByteBudget::current();
+        let read_limits = budget.read_limits().cloned().unwrap_or_default();
+        if budget.remaining().is_none() {
+            return Ok(WireMessage::OpenJob {
+                job_id,
+                scan_credit: None,
+                read_limits,
+            });
         }
         let job = job.ok_or_else(|| {
             DistributedError::transport(
@@ -71,10 +74,10 @@ impl CreditJob {
             .as_mut()
             .expect("registered credit job")
             .insert(addr.to_owned());
-        Ok(WireMessage::OpenBudgetedJob {
+        Ok(WireMessage::OpenJob {
             job_id,
-            worker: addr.into(),
-            endpoint: job.server.endpoint.clone(),
+            scan_credit: Some((addr.into(), job.server.endpoint.clone())),
+            read_limits,
         })
     }
 }

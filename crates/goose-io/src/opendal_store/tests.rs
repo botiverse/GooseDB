@@ -150,6 +150,14 @@ fn direct_http_ranges_retry_and_enforce_the_requested_length() {
     );
     let url = format!("{plain}?view=fixture");
     let store = OpenDalObjectStore::from_uri(&url, Default::default()).unwrap();
+    let budget = goose_vector::ScanByteBudget::tracked(None);
+    budget
+        .set_read_limits(goose_vector::ReadLimits {
+            max_inflight: std::num::NonZeroU32::new(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let _scope = budget.enter();
     for _ in 0..2 {
         let result = crate::block_on_io(store.get_range(&url, 2, 2)).unwrap();
         assert_eq!(&result[..], b"cd");

@@ -822,3 +822,45 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
         assert_eq!(rf.is_exact(), last != i64::MAX);
     }
 }
+
+#[test]
+fn worker_open_encodes_read_caps_only_when_configured() {
+    for cap in [None, std::num::NonZeroU32::new(2)] {
+        let limits = goose_vector::ReadLimits {
+            max_inflight: cap,
+            stores: cap
+                .into_iter()
+                .map(|n| ("s3://events".to_owned(), n))
+                .collect(),
+        };
+        for scan_credit in [
+            None,
+            Some((
+                "a".into(),
+                ScanCreditEndpoint {
+                    addr: "127.0.0.1:1".into(),
+                    instance: 7,
+                },
+            )),
+        ] {
+            let message = WireMessage::OpenJob {
+                job_id: 19,
+                read_limits: limits.clone(),
+                scan_credit,
+            };
+            let bytes = message.encode();
+            assert_eq!(bytes[0], 24);
+            for unused_tag in [63, 79, 80] {
+                let mut unsupported = bytes.clone();
+                unsupported[0] = unused_tag;
+                assert!(WireMessage::decode(&unsupported).is_err());
+            }
+            let decoded = WireMessage::decode(&bytes).unwrap();
+            assert_eq!(decoded.encode(), bytes);
+            let WireMessage::OpenJob { read_limits, .. } = decoded else {
+                panic!("expected an open job")
+            };
+            assert_eq!(read_limits, limits);
+        }
+    }
+}

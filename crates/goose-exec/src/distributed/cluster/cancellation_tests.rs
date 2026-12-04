@@ -47,6 +47,7 @@ use crate::planner::PhysicalPlan;
 
 pub(super) struct PacedScan {
     pub(super) expected_tenant: goose_ir::TenantTag,
+    expected_cap: Option<u32>,
     pub(super) source: MemoryTableSource,
     pub(super) reads: AtomicUsize,
     pub(super) started: mpsc::Sender<()>,
@@ -84,6 +85,13 @@ impl TableSource for PacedScan {
         b: usize,
     ) -> exn::Result<Vec<RowVector>, goose_vector::IoError> {
         assert_eq!(goose_ir::TenantTag::current(), self.expected_tenant);
+        if let Some(cap) = self.expected_cap {
+            let limits = goose_vector::ScanByteBudget::current();
+            assert_eq!(
+                limits.read_limits().unwrap().max_inflight.unwrap().get(),
+                cap
+            );
+        }
         if self.reads.fetch_add(1, Ordering::Relaxed) == 0 {
             self.started.send(()).unwrap();
         }
@@ -173,6 +181,7 @@ fn cancels_active_morsels_locally_and_broadcasts_to_each_tcp_worker() {
         let (started, rx) = mpsc::channel();
         let source = Arc::new(PacedScan {
             expected_tenant: tenant,
+            expected_cap: None,
             source: MemoryTableSource::new("paced", schema.clone(), vec![batch; 256]),
             reads: 0.into(),
             started,
@@ -244,4 +253,83 @@ fn cancels_active_morsels_locally_and_broadcasts_to_each_tcp_worker() {
             h.join().unwrap();
         }
     }
+}
+
+#[test]
+fn prepared_pipeline_reads_with_the_registered_job_limit() {
+    use crate::distributed::protocol::EncodedStageScan;
+    use crate::distributed::transport::send_rpc;
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let data = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(42)]).unwrap(),
+        )],
+    )
+    .unwrap();
+    let (started, _observed) = mpsc::channel();
+    let scan = Arc::new(PacedScan {
+        expected_tenant: Default::default(),
+        expected_cap: Some(1),
+        source: MemoryTableSource::new("input", schema.clone(), vec![data]),
+        reads: 0.into(),
+        started,
+    });
+    let worker = WorkerNode::start_with_storage(
+        "127.0.0.1:0",
+        ExecutionConfig::default(),
+        Arc::new(PacedStorage(scan.clone())),
+    )
+    .unwrap();
+    let rpc = |msg| send_rpc(&worker.addr(), &msg).unwrap();
+    let job_id = 17;
+    let stage_id = super::PREPARED_STAGE | 1;
+    assert!(matches!(
+        rpc(WireMessage::OpenJob {
+            scan_credit: None,
+            job_id,
+            read_limits: goose_vector::ReadLimits {
+                max_inflight: std::num::NonZeroU32::new(1),
+                ..Default::default()
+            }
+        }),
+        WireMessage::Ack
+    ));
+    assert!(matches!(
+        rpc(WireMessage::PreparePipelineStage {
+            job_id,
+            stage_id,
+            reserve: true,
+            tenant: Default::default(),
+            deadline: Default::default()
+        }),
+        WireMessage::Pong { .. }
+    ));
+    let reply = rpc(WireMessage::RunStage {
+        job_id,
+        stage_id,
+        worker_id: 0,
+        num_workers: 1,
+        plan: PhysicalPlan::Scan {
+            spec: TableScanSpec::new("input", schema.clone()),
+        },
+        stage_scans: vec![EncodedStageScan {
+            table_name: "input".into(),
+            schema,
+            kind_tag: goose_vector::STAGE_SOURCE_KIND_IO,
+            payload: Vec::new(),
+            credentials: Vec::new(),
+        }],
+        outgoing: None,
+        incoming_shuffle: None,
+        incoming_exchanges: Vec::new(),
+        stream_results: false,
+        memory_limit_bytes: None,
+        deadline: Default::default(),
+        tenant: Default::default(),
+        max_scan_bytes: None,
+        split_policy: None,
+    });
+    assert!(matches!(reply, WireMessage::StageResult { .. }));
+    assert_eq!(scan.reads.load(Ordering::Relaxed), 1);
 }

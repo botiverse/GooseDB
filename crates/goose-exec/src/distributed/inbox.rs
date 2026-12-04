@@ -722,24 +722,29 @@ impl WorkerInbox {
         self.open_with_spill(job_id, None);
     }
 
+    #[cfg(test)]
     pub fn open_with_spill(&self, job_id: u64, spill_runtime: Option<Arc<dyn SpillRuntime>>) {
-        self.open_with_scan_charge(job_id, spill_runtime, None);
+        self.open_with_read_limits(job_id, spill_runtime, None, Default::default())
+            .unwrap();
     }
 
-    pub fn open_with_scan_charge(
+    pub fn open_with_read_limits(
         &self,
         job_id: u64,
         spill_runtime: Option<Arc<dyn SpillRuntime>>,
         scan_charge: Option<goose_vector::RemoteScanCharge>,
-    ) {
+        limits: goose_vector::ReadLimits,
+    ) -> exn::Result<(), goose_vector::IoError> {
         let mut guard = self.inner.lock();
         let job = guard
             .jobs
             .entry(job_id)
             .or_insert_with(|| Job::new(spill_runtime));
+        job.static_progress.set_read_limits(limits)?;
         if scan_charge.is_some() {
             job.scan_charge = scan_charge;
         }
+        Ok(())
     }
 
     pub fn flag(&self, job_id: u64) -> Result<Arc<AtomicBool>, DistributedError> {
