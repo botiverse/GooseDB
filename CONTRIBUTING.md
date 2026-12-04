@@ -32,7 +32,27 @@ Use `cargo x lint --fix` to apply safe Clippy fixes, format Rust and TOML, and u
 ```sh
 cargo x bench --quick
 cargo x bench --save-baseline target/bench-before.json
-cargo x bench --compare-baseline target/bench-before.json --max-regression-pct 15
+cargo x bench --compare-baseline target/bench-before.json --max-regression-pct 10
+```
+
+Use `--query-suite suite.json` to run SQL against an immutable local dataset. Paths resolve relative to the manifest. For example, this manifest benchmarks one Parquet table.
+
+```json
+{
+  "dataset": "events-2026-01-01",
+  "input_rows": 100000,
+  "input_bytes": 3145728,
+  "memory_limit_bytes": 1073741824,
+  "tables": {"events": {"format": "parquet", "files": ["events.parquet"]}},
+  "queries": {"event_count": "SELECT COUNT(*) FROM events"}
+}
+```
+
+For an Iceberg table, supply `{"format":"iceberg","root":"events","snapshot_id":123}` as the table entry. A suite must specify its snapshot. A Parquet table can supply a `file_sizes` object mapping its declared paths to expected byte lengths; mismatches fail before timing. The throughput columns use the declared size of the whole input. The baseline records the manifest, query checksums and timings. Compare runs with the same manifest and execution settings.
+
+```sh
+cargo x bench --query-suite suite.json --save-baseline before.json
+cargo x bench --query-suite suite.json --compare-baseline before.json
 ```
 
 ## Crate Dependency Boundaries
@@ -68,3 +88,15 @@ Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
 ## Pull Requests
 
 Use conventional commits matching `.github/semantic.yml` (e.g. `fix(io): preserve null rows in dictionary scans`, `feat(sql): add iceberg_scan time-travel`). Include root-cause context, regression tests at the nearest layer, and `cargo x bench --compare-baseline` results for performance changes.
+
+### Cold reference comparison
+
+An external runner can check an independently measured cold reference. Supply the intended candidate revision, query names and number of paired process blocks. Each pair uses the same dataset revision, storage profile and execution resources. The runner checks the returned rows before it sets `answers_match`.
+
+```sh
+python3 scripts/check-query-reference.py pairs.json --revision "$REVISION" --queries scan filter aggregate --blocks 5
+```
+
+The JSON envelope contains `candidate_revision`, `reference_revision`, `dataset_revision`, `storage_profile`, `"phase":"cold"` and a `pairs` array. Each entry has `query`, zero-based `block`, `candidate_seconds`, `reference_seconds` and `answers_match`. Every named query must be within 10% of its reference median by default. The command also prints the geometric mean. Missing measurements and incorrect answers fail the comparison.
+
+The nightly SF100 workflow uses a Linux runner labeled `sf100`. Set the repository variables `GOOSE_SF100_MANIFEST` and `GOOSE_SF100_BASELINE` to the paths of the prepared dataset manifest and its historical report on that runner. The workflow runs on the default branch at eight threads and archives both the first report and any repeat for 30 days. A slowdown must exceed the percentage threshold and three times the sum of the baseline and current median absolute deviations. The same workload must cross both thresholds on an automatic second run to fail. Configuration or answer mismatches fail immediately. A maintainer promotes a report only after reviewing its input revision, answers, execution settings and timings. Preserve the prior version and record the source commit and run ID when switching the runner baseline. Nightly runs never replace it automatically. An empty manifest variable leaves the nightly job disabled.
