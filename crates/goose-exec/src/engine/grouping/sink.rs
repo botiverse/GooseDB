@@ -38,6 +38,11 @@ pub(in crate::engine) struct AggregateDriver {
 
 impl AggregateDriver {
     fn ingest(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
+        let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+            operator: "HashAggregate",
+            instance: Some(self.exec.metrics.profile_id()),
+            rows: batch.active_rows(),
+        });
         let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
         self.exec.ingest_batch(state, batch)?;
         let (private, slabs) = state.memory_breakdown();

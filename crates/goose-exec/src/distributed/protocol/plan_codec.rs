@@ -1838,6 +1838,7 @@ fn decode_profile_node_body(
     };
 
     let metrics = MetricsSnapshot {
+        local_operator_ids: Vec::new(),
         // Sampled scan clocks are local to a worker.
         scan_timing: Default::default(),
         wall_time_ns: r.u64()?,

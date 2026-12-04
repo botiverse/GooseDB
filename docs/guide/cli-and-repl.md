@@ -23,6 +23,7 @@ File diagnostics use the original filename and line number, including earlier st
 | Subcommand | Role |
 | --- | --- |
 | `sql` | Execute SQL non-interactively or open a local/remote interactive REPL (default) |
+| `profile` | Run one local SQL statement in a dedicated process and capture thread intervals and CPU stack samples |
 | `serve` | Run a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and Web Console |
 | `worker` | Join a coordinator as a stateless direct-TCP worker |
 
@@ -37,6 +38,44 @@ goose --endpoint <URL> ["<SQL>"]
 A first argument becomes `--warehouse <ARG>` when it is a `sample://...` URI (no whitespace), an existing local file/directory (non-`.goose` files print guidance to use `SELECT * FROM '<path>'`), a `.goose` path, or a whitespace-free remote URI (`s3://`, `s3a://`, `s3n://`, `gs://`, `gcs://`, `az://`, `azblob://`, `abfs://`, `abfss://`, `http://`, `https://`) not starting with `-`, `/*`, or a SQL keyword (`SELECT`, `WITH`, `VALUES`, `CALL`, `CREATE`, `DROP`, `INSERT`, `COPY`, `DESCRIBE`, `DESC`, `EXPLAIN`, `SHOW`, `PIVOT`, `UNPIVOT`, `SUMMARIZE`, `OPTIMIZE`).
 
 `goose sql` connects remotely when `--endpoint` is passed, or when `GOOSE_ENDPOINT` is set without a warehouse (printing a `stderr` notice so environment-selected remote runs are explicit); local runs execute in-process (`Ctrl-C` cancels directly) and remote runs submit `/api/v1/jobs` over Arrow IPC. Automatic `./Goosefile` and `~/.config/goose/workspace.goose` discovery applies only to local SQL; remote SQL loads `-w`/`GOOSE_WORKSPACE` under remote policy.
+
+## Capture a local query
+
+Install samply 0.13.1. Linux also requires `perf` with permission to sample a
+child process. For function names in the flame graph, build with symbols:
+
+```sh
+cargo rustc --release --locked -p goose-cli --bin goose -- -C strip=none
+target/release/goose profile --file query.sql --threads 4 --out capture
+samply load capture/cpu.json
+```
+
+Pass one SQL statement directly or use `--file`. Each capture needs a new
+directory. `result.json` contains the returned rows. Open `trace.json` in
+Perfetto to see exclusive intervals on OS threads and separate tracks for
+logical drivers. A driver waiting for input can share a time range with
+another driver computing on the same thread. Its queue time begins when
+work becomes eligible and ends at dispatch.
+
+`profile.json` records the query window, OS thread IDs, physical operator
+instances, input and output row counts where observed, and exclusive thread CPU
+nanoseconds when available. A scan's per-row cost uses emitted rows. Linux also
+records each participating thread's scheduler CPU and runqueue time when
+`/proc` exposes them. macOS records process-wide instructions and cycles.
+Unavailable measurements appear as null. The timeline has a one-million-interval
+limit. Its summary includes every observed interval and reports the first
+omission and the number dropped.
+
+`cpu.json` contains 199 Hz stack samples in the SQL execution window.
+`sample-window.json` records the clock mapping and sample counts per OS thread.
+Linux retains the original `perf.data` recording as `cpu.data`. Keep the
+executable with symbols available to samply. On macOS keep its symbol sidecar
+alongside the capture.
+
+To measure the instruction cost of interval recording on macOS, repeat the
+same profile with `GOOSE_PROFILE_COUNTERS_ONLY=1` and a fresh output directory.
+The calibration run skips interval recording and reads the same two process
+counters over the same execution window.
 
 ## Configuration Precedence & Sizes
 

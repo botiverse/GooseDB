@@ -40,7 +40,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-const KNOWN_SUBCOMMANDS: &[&str] = &["sql", "serve", "worker"];
+const KNOWN_SUBCOMMANDS: &[&str] = &["sql", "serve", "worker", "profile"];
 
 /// Parses SQL shorthand and opens a positional Goose database or warehouse.
 pub fn parse_cli_from<I, T>(itr: I) -> Result<Cli, clap::Error>
@@ -209,6 +209,8 @@ fn is_warehouse_shorthand(arg: &str) -> bool {
 pub enum Command {
     /// Run SQL or open a local or remote SQL REPL
     Sql(SqlArgs),
+    /// Profile a single local query with a timeline and CPU samples
+    Profile(crate::profile::Args),
     /// Serve SQL over HTTP with an embedded console
     Serve(Box<ServeArgs>),
     /// Join a coordinator as an elastic worker

@@ -129,7 +129,7 @@ impl PartialOutput<'_> {
 }
 
 pub(in crate::engine) struct DriverPartialAgg<'a> {
-    exec: Arc<HashAggExec>,
+    pub(in crate::engine) exec: Arc<HashAggExec>,
     state: DriverAggState,
     reservation: MemoryReservation,
     output: PartialOutput<'a>,

@@ -297,6 +297,8 @@ impl PhysicalPullSink {
         }
         let mut state = self.slot.state.lock();
         while !state.available && state.closed.is_none() {
+            let _wait =
+                goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Wait("downstream"));
             self.slot.cvar.wait(&mut state);
         }
         if let Some(error) = &state.closed {
