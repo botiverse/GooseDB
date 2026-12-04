@@ -32,126 +32,6 @@ fn display(tokens: &[Token]) -> String {
     out
 }
 
-/// Normalize ASOF syntax that places the matching inequality in the ON expression.
-/// A literal match condition encodes the requested outer join in the AST.
-pub(super) fn normalize_asof(sql: &str) -> exn::Result<Option<String>, SqlError> {
-    if !sql
-        .as_bytes()
-        .windows(4)
-        .any(|term| term.eq_ignore_ascii_case(b"asof"))
-    {
-        return Ok(None);
-    }
-    let mut sig = tokens(sql)?;
-    let mut changed = false;
-    let mut pos = 0usize;
-    while pos < sig.len() {
-        if !word(sig.get(pos), "ASOF") {
-            pos += 1;
-            continue;
-        }
-        let mut join = pos + 1;
-        let left = word(sig.get(join), "LEFT");
-        if left || word(sig.get(join), "INNER") {
-            join += 1;
-            if left && word(sig.get(join), "OUTER") {
-                join += 1;
-            }
-        }
-        if !word(sig.get(join), "JOIN") {
-            pos += 1;
-            continue;
-        }
-        let prefix = if pos > 0 && word(sig.get(pos - 1), "LEFT") {
-            1
-        } else if pos >= 2 && word(sig.get(pos - 2), "LEFT") && word(sig.get(pos - 1), "OUTER") {
-            2
-        } else {
-            0
-        };
-        let mut depth = 0usize;
-        let on = (join + 1..sig.len()).find(|&i| {
-            match sig[i] {
-                Token::LParen | Token::LBracket => depth += 1,
-                Token::RParen | Token::RBracket => {
-                    if depth == 0 {
-                        return true;
-                    }
-                    depth -= 1;
-                }
-                Token::Comma | Token::SemiColon if depth == 0 => return true,
-                _ => {}
-            }
-            depth == 0
-                && [
-                    "ON",
-                    "MATCH_CONDITION",
-                    "JOIN",
-                    "WHERE",
-                    "GROUP",
-                    "ORDER",
-                    "LIMIT",
-                ]
-                .iter()
-                .any(|kw| word(sig.get(i), kw))
-        });
-        let marker = if left || prefix != 0 {
-            "MATCH_CONDITION(TRUE)"
-        } else {
-            "MATCH_CONDITION(FALSE)"
-        };
-        let Some(keyword) = on else {
-            break;
-        };
-        if word(sig.get(keyword), "ON") {
-            sig.splice(keyword..keyword, tokens(marker)?);
-        } else if word(sig.get(keyword), "MATCH_CONDITION") && (prefix != 0 || join != pos + 1) {
-            let Some(close) = match_condition_end(&sig, keyword + 1) else {
-                // Let the parser report an invalid condition.
-                pos += 1;
-                continue;
-            };
-            let mut replacement = tokens(marker)?;
-            replacement.extend(tokens("ON")?);
-            replacement.extend_from_slice(&sig[keyword + 1..=close]);
-            let has_on = word(sig.get(close + 1), "ON");
-            if has_on {
-                replacement.extend(tokens("AND")?);
-            }
-            sig.splice(keyword..close + 1 + usize::from(has_on), replacement);
-        } else {
-            pos += 1;
-            continue;
-        }
-        sig.drain(pos + 1..join);
-        sig.drain(pos - prefix..pos);
-        pos -= prefix;
-        changed = true;
-        pos += 1;
-    }
-    Ok(changed.then(|| display(&sig)))
-}
-
-fn match_condition_end(tokens: &[Token], open: usize) -> Option<usize> {
-    if tokens.get(open) != Some(&Token::LParen) {
-        return None;
-    }
-    let mut depth = 1;
-    for (i, token) in tokens.iter().enumerate().skip(open + 1) {
-        match token {
-            Token::LParen => depth += 1,
-            Token::RParen => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 use std::collections::HashSet;
 
 use goose_ir::binary;
@@ -174,7 +54,6 @@ use sqlparser::ast::Expr as SqlExpr;
 use sqlparser::ast::ExprWithAlias;
 use sqlparser::ast::Query;
 use sqlparser::ast::SelectItem;
-use sqlparser::ast::Statement;
 use sqlparser::ast::{self};
 
 use super::declared_name;
@@ -183,6 +62,7 @@ use super::query::allocate_cte_id;
 use super::scope::BindScope;
 use super::SqlBinder;
 use super::SqlStatement;
+use crate::syntax::ast::Statement;
 
 const PIVOT_MAX_VALUES: usize = 1024;
 type ExplainOptions = Option<(bool, bool)>;

@@ -20,7 +20,6 @@ use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
 use sqlparser::ast::Ident;
 use sqlparser::ast::Query;
-use sqlparser::ast::Statement;
 
 use super::bind_column_defs;
 use crate::binder::etl_options::find_matching_rparen;
@@ -37,6 +36,7 @@ use crate::binder::etl_options::EtlOptionBuilder;
 use crate::binder::guardrails::parse_one_statement;
 use crate::binder::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::ast::Statement;
 use crate::syntax::command::Token;
 use crate::syntax::command::TokenWithSpan;
 
@@ -90,19 +90,6 @@ impl SqlBinder<'_> {
         let sig = raw_tokens.iter().collect::<Vec<_>>();
         if sig.is_empty() {
             return Ok(None);
-        }
-
-        if let [drop, temp, table, ..] = sig.as_slice() {
-            if is_word_ci(&drop.token, "DROP")
-                && is_word_ci(&temp.token, "TEMP")
-                && is_word_ci(&table.token, "TABLE")
-            {
-                let start = temp.span.start;
-                let end = temp.span.end;
-                let normalized = format!("{}TEMPORARY{}", &sql[..start], &sql[end..]);
-                let parsed = parse_one_statement(&normalized)?;
-                return Ok(Some(CustomEtl::Statement(Box::new(parsed))));
-            }
         }
 
         let (is_explain, analyze, verbose, start_idx) = parse_explain_prefix(&sig);
@@ -212,19 +199,9 @@ impl SqlBinder<'_> {
                 .ok_or_else(|| SqlError::invalid_sql("Unmatched CREATE TABLE column list"))?;
             let columns = &tokens[idx + 1..close];
             let defs = strip_column_modifiers(columns, &mut column_overrides)?;
-            let Statement::CreateTable(ct) =
-                parse_one_statement(&format!("CREATE TABLE __goose_cols ({defs})"))?
-            else {
-                exn::bail!(SqlError::invalid_sql(
-                    "Invalid CREATE TABLE column definitions"
-                ));
-            };
-            if !ct.constraints.is_empty() {
-                exn::bail!(SqlError::invalid_sql(
-                    "CREATE TABLE with table constraints is not supported"
-                ));
-            }
-            empty_schema = Some(Schema::new(bind_column_defs(&ct.columns)?));
+            empty_schema = Some(Schema::new(bind_column_defs(
+                &crate::syntax::parser::column_definitions(&defs)?,
+            )?));
             idx = close + 1;
         }
 
@@ -244,7 +221,7 @@ impl SqlBinder<'_> {
         };
 
         let clause_start = idx;
-        let as_idx = parse_ctas_clauses(tokens, &mut idx, &mut etl_opts)?;
+        let as_idx = parse_ctas_clauses(tokens, &mut idx, &mut etl_opts, &mut empty_schema)?;
         if temporary {
             if !etl_opts.column_overrides.is_empty() {
                 exn::bail!(SqlError::invalid_sql(
@@ -583,6 +560,7 @@ fn parse_ctas_clauses(
     tokens: &[&TokenWithSpan],
     idx: &mut usize,
     etl_opts: &mut EtlOptionBuilder,
+    schema: &mut Option<Schema>,
 ) -> exn::Result<Option<usize>, SqlError> {
     while *idx < tokens.len() {
         if matches!(tokens[*idx].token, Token::SemiColon) {
@@ -632,6 +610,36 @@ fn parse_ctas_clauses(
                 .is_some_and(|t| is_word_ci(&t.token, "BY"))
         {
             *idx += 2;
+            let open = *idx;
+            if let Some(close) = find_matching_rparen(tokens, open)
+                .filter(|_| tokens.get(open).is_some_and(|t| t.token == Token::LParen))
+            {
+                let inner = &tokens[open + 1..close];
+                if inner.get(1).is_some_and(|t| t.token != Token::Comma) {
+                    let defs = inner
+                        .iter()
+                        .map(|t| t.token.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let columns = crate::syntax::parser::column_definitions(&defs)?;
+                    let partition_fields = bind_column_defs(&columns)?;
+                    for (column, field) in columns.into_iter().zip(partition_fields) {
+                        if let Some(schema) = schema.as_mut() {
+                            if crate::binder::etl_options::resolve_partition_col(
+                                (&column.name).into(),
+                                &schema.fields,
+                            )?
+                            .is_none()
+                            {
+                                schema.fields.push(field);
+                            }
+                        }
+                        etl_opts.partition_by.push(column.name);
+                    }
+                    *idx = close + 1;
+                    continue;
+                }
+            }
             *idx = parse_partition_list_tokens(tokens, *idx, &mut etl_opts.partition_by)?;
         } else if is_word_ci(&tokens[*idx].token, "OPTIONS")
             || is_word_ci(&tokens[*idx].token, "WITH")

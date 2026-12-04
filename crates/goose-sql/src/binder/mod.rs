@@ -41,9 +41,9 @@ pub use guardrails::validate_read_only_sql;
 pub use sample::load_sample_result_schema;
 pub use sample::SampleLoadSpec;
 use scope::BindScope;
-use sqlparser::ast::Statement;
 
 use crate::error::SqlError;
+use crate::syntax::ast::Statement;
 
 type BoundSelect = (LogicalPlan, BindScope);
 type CteScope = HashMap<String, (u64, Schema)>;
@@ -276,25 +276,28 @@ impl<'a> SqlBinder<'a> {
     fn bind_statement_inner(&mut self, stmt: &Statement) -> exn::Result<SqlStatement, SqlError> {
         match stmt {
             Statement::Query(q) => Ok(SqlStatement::Query(self.bind_query(q)?)),
-            Statement::CreateTable(ct) => self.bind_create_table_stmt(ct),
-            Statement::Insert(ins) => Ok(SqlStatement::Query(self.bind_insert(ins)?)),
-            Statement::ShowTables { .. } => Ok(SqlStatement::ShowTables),
-            Statement::ExplainTable { table_name, .. } => {
+            Statement::Insert {
+                table,
+                columns,
+                source,
+                overwrite,
+            } => Ok(SqlStatement::Query(
+                self.bind_insert(table, columns, source, *overwrite)?,
+            )),
+            Statement::ShowTables => Ok(SqlStatement::ShowTables),
+            Statement::Describe(table_name) => {
                 let name = self.resolve_table_reference(table_name)?;
                 if name.is_empty() {
                     exn::bail!(SqlError::invalid_sql("DESCRIBE requires a table name"));
                 }
                 Ok(SqlStatement::DescribeTable { table_name: name })
             }
-            Statement::ShowColumns { show_options, .. } => self.bind_show_columns(show_options),
             Statement::Drop {
-                object_type,
-                if_exists,
                 names,
-                purge,
                 temporary,
-                ..
-            } => self.bind_drop_table(object_type, *if_exists, names, *purge, *temporary),
+                if_exists,
+                purge,
+            } => self.bind_drop_table(*if_exists, names, *purge, *temporary),
             Statement::Explain {
                 analyze,
                 verbose,
@@ -319,24 +322,7 @@ impl<'a> SqlBinder<'a> {
                     ))),
                 }
             }
-            Statement::Delete(_) | Statement::Update(_) | Statement::Merge(_) => exn::bail!(SqlError::invalid_sql(
-                "Row-level DELETE, UPDATE and MERGE are not supported; rewrite partitions or tables with INSERT OVERWRITE or CREATE OR REPLACE TABLE"
-            )),
-            Statement::AlterTable(_) | Statement::AlterIndex { .. } | Statement::AlterView(_) | Statement::AlterSchema(_) => exn::bail!(SqlError::invalid_sql(
-                "ALTER DDL is not supported; recreate the table with CREATE OR REPLACE TABLE"
-            )),
-            Statement::Truncate(_) => exn::bail!(SqlError::invalid_sql(
-                "TRUNCATE is not supported; replace the table with INSERT OVERWRITE or CREATE OR REPLACE TABLE"
-            )),
-            Statement::StartTransaction { .. } | Statement::Commit { .. } | Statement::Rollback { .. } | Statement::Savepoint { .. } | Statement::ReleaseSavepoint { .. } => exn::bail!(SqlError::invalid_sql(
-                "Multi-statement transactions are not supported; each statement commits atomically"
-            )),
-            other => {
-                let rendered = other.to_string();
-                let keyword = rendered.split_whitespace().next().filter(|word| sqlparser::keywords::ALL_KEYWORDS.contains(word));
-                let message = keyword.map_or_else(|| "Unsupported SQL statement".to_owned(), |word| format!("Unsupported SQL statement: {word}"));
-                exn::bail!(SqlError::invalid_sql(message));
-            }
+            Statement::Unsupported(message) => Err(SqlError::invalid_sql(*message).into()),
         }
     }
 }
@@ -381,12 +367,10 @@ fn parse_goose_sql(sql: &str) -> exn::Result<ParsedSql, SqlError> {
     if let Some(etl) = SqlBinder::parse_custom_etl_sql(sql)? {
         return Ok(ParsedSql::Etl(etl));
     }
-    match parse_one_statement(sql) {
-        Ok(stmt) => Ok(ParsedSql::Etl(etl::CustomEtl::Statement(Box::new(stmt)))),
-        Err(error) => SqlBinder::parse_ctas_fallback(sql)?
-            .map(|c| ParsedSql::Create(Box::new(c)))
-            .ok_or(error),
+    if let Some(create) = SqlBinder::parse_ctas_fallback(sql)? {
+        return Ok(ParsedSql::Create(Box::new(create)));
     }
+    parse_one_statement(sql).map(|stmt| ParsedSql::Etl(etl::CustomEtl::Statement(Box::new(stmt))))
 }
 
 /// Checks one statement's grammar without looking up tables or binding parameters.
@@ -405,12 +389,7 @@ pub fn mutates_temp_tables(sql: &str) -> bool {
         }
         Ok(ParsedSql::Create(create)) => create.temporary && create.explain.is_none(),
         Ok(ParsedSql::Etl(etl::CustomEtl::Statement(stmt))) => match stmt.as_ref() {
-            Statement::CreateTable(create) => create.temporary,
-            Statement::Drop {
-                object_type: sqlparser::ast::ObjectType::Table,
-                temporary,
-                ..
-            } => *temporary,
+            Statement::Drop { temporary, .. } => *temporary,
             _ => false,
         },
         _ => false,

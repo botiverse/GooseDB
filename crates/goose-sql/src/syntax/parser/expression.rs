@@ -190,6 +190,12 @@ impl Grammar<'_> {
         if self.eat("EXISTS") {
             return self.exists(false);
         }
+        if self.eat("~") {
+            return Ok(Expr::UnaryOp {
+                op: UnaryOperator::BitwiseNot,
+                expr: Box::new(self.prec(13)?),
+            });
+        }
         if self.at("-") || self.at("+") {
             let minus = self.eat("-");
             if !minus {
@@ -269,12 +275,17 @@ impl Grammar<'_> {
                     first.ok_or_else(|| self.error("Expected TRIM argument"))?,
                 )
             };
+            let trim_characters = if self.eat(",") {
+                Some(self.list(Self::expr)?)
+            } else {
+                None
+            };
             self.expect(")")?;
             return Ok(Expr::Trim {
                 expr,
                 trim_where,
                 trim_what,
-                trim_characters: None,
+                trim_characters,
             });
         }
         if self.at("FLOOR") || self.at("CEIL") {
@@ -528,6 +539,15 @@ impl Grammar<'_> {
             } else {
                 None
             };
+            let null_treatment = if self.eat("IGNORE") {
+                self.expect("NULLS")?;
+                Some(NullTreatment::IgnoreNulls)
+            } else if self.eat("RESPECT") {
+                self.expect("NULLS")?;
+                Some(NullTreatment::RespectNulls)
+            } else {
+                None
+            };
             return Ok(Expr::Function(Function {
                 name: names.into(),
                 args: FunctionArguments::List(FunctionArgumentList {
@@ -539,7 +559,7 @@ impl Grammar<'_> {
                 parameters: FunctionArguments::None,
                 within_group,
                 filter,
-                null_treatment: None,
+                null_treatment,
                 over: if self.eat("OVER") {
                     Some(self.window()?)
                 } else {
@@ -832,6 +852,10 @@ fn binary(t: &str) -> Option<(u8, BinaryOperator)> {
         "<=" => (5, B::LtEq),
         ">" => (5, B::Gt),
         ">=" => (5, B::GtEq),
+        "~" => (5, B::PGRegexMatch),
+        "~*" => (5, B::PGRegexIMatch),
+        "!~" => (5, B::PGRegexNotMatch),
+        "!~*" => (5, B::PGRegexNotIMatch),
         "|" => (6, B::BitwiseOr),
         "^" | "#" => (7, B::BitwiseXor),
         "&" => (8, B::BitwiseAnd),

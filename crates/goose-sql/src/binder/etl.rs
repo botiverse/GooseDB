@@ -27,16 +27,7 @@ use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
 use sqlparser::ast::ColumnDef;
 use sqlparser::ast::ColumnOption;
-use sqlparser::ast::CreateTable;
-use sqlparser::ast::CreateTableOptions;
-use sqlparser::ast::FileFormat;
-use sqlparser::ast::HiveDistributionStyle;
-use sqlparser::ast::Ident;
-use sqlparser::ast::Insert;
 use sqlparser::ast::ObjectName;
-use sqlparser::ast::ObjectType;
-use sqlparser::ast::ShowStatementOptions;
-use sqlparser::ast::TableObject;
 use syntax::CopySource;
 use syntax::CreateSource;
 pub(super) use syntax::CustomEtl;
@@ -45,16 +36,13 @@ use syntax::ParsedCopyFrom;
 pub(super) use syntax::ParsedCreate;
 
 use super::declared_name;
-use super::etl_options::apply_create_table_clauses;
 use super::etl_options::infer_copy_format_from_target;
 use super::etl_options::normalize_partition_cols;
-use super::etl_options::resolve_partition_col;
 use super::etl_options::validate_goose_sink;
 use super::etl_options::EtlOptionBuilder;
 use super::expr::alias_if_renamed;
 use super::expr::bind_data_type;
 use super::scan::custom_scan_uri;
-use super::scope::fold_unquoted_parts;
 use super::scope::ident_parts;
 use super::scope::IdentRef;
 use super::SinkTableTarget;
@@ -63,41 +51,13 @@ use super::SqlStatement;
 use crate::error::SqlError;
 
 impl SqlBinder<'_> {
-    pub(super) fn bind_show_columns(
-        &self,
-        show_options: &ShowStatementOptions,
-    ) -> exn::Result<SqlStatement, SqlError> {
-        let Some(parent_name) = show_options
-            .show_in
-            .as_ref()
-            .and_then(|si| si.parent_name.as_ref())
-        else {
-            exn::bail!(SqlError::invalid_sql(
-                "SHOW COLUMNS requires FROM <table> or IN <table>"
-            ));
-        };
-        let table_name = self.resolve_table_reference(parent_name)?;
-        if table_name.is_empty() {
-            exn::bail!(SqlError::invalid_sql(
-                "SHOW COLUMNS requires a non-empty table name"
-            ));
-        }
-        Ok(SqlStatement::DescribeTable { table_name })
-    }
-
     pub(super) fn bind_drop_table(
         &self,
-        object_type: &ObjectType,
         if_exists: bool,
         names: &[ObjectName],
         purge: bool,
         temporary: bool,
     ) -> exn::Result<SqlStatement, SqlError> {
-        if *object_type != ObjectType::Table {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "DROP {object_type} is not supported; only DROP TABLE is supported"
-            )));
-        }
         if names.len() != 1 {
             exn::bail!(SqlError::invalid_sql(
                 "DROP TABLE requires exactly one table name"
@@ -116,138 +76,6 @@ impl SqlBinder<'_> {
             if_exists,
             purge,
         })
-    }
-
-    pub(super) fn bind_create_table_stmt(
-        &mut self,
-        ct: &CreateTable,
-    ) -> exn::Result<SqlStatement, SqlError> {
-        if ct.external {
-            exn::bail!(SqlError::invalid_sql(
-                "CREATE EXTERNAL TABLE is not supported; use ATTACH, CREATE VIEW, or read_<format>(...)"
-            ));
-        }
-        if !ct.constraints.is_empty() {
-            exn::bail!(SqlError::invalid_sql(
-                "CREATE TABLE with table constraints is not supported"
-            ));
-        }
-        let table_name = fold_unquoted_parts(&ct.name);
-        if table_name.is_empty() {
-            exn::bail!(SqlError::invalid_sql(
-                "CREATE TABLE requires a non-empty table name"
-            ));
-        }
-        self.provider
-            .validate_table_write(&table_name, ct.temporary)?;
-        let already_exists = self.provider.catalog_table_exists(&table_name)?;
-
-        let location = ct
-            .location
-            .clone()
-            .or_else(|| ct.hive_formats.as_ref().and_then(|hf| hf.location.clone()));
-
-        if ct.temporary {
-            return self.bind_create_temp_table(ct, table_name, already_exists, location.is_some());
-        }
-
-        let goose_default = self.use_goose_default(&table_name, location.as_deref());
-        let write_mode = if ct.or_replace {
-            SinkWriteMode::Overwrite
-        } else {
-            SinkWriteMode::ErrorIfExists
-        };
-        let resolve_format =
-            |empty_fallback: SinkFormat| -> exn::Result<SinkFormat, SqlError> {
-                if ct.iceberg {
-                    return Ok(SinkFormat::Iceberg);
-                }
-                match &ct.file_format {
-                    None if goose_default => Ok(SinkFormat::Goose),
-                    None => Ok(empty_fallback),
-                    Some(FileFormat::PARQUET) => Ok(SinkFormat::Parquet),
-                    Some(other) => Ok(SinkFormat::from_str_or_custom(&other.to_string())
-                        .map_err(SqlError::from)?),
-                }
-            };
-
-        if let Some(query) = &ct.query {
-            let mut etl_opts = EtlOptionBuilder {
-                format: resolve_format(SinkFormat::Parquet)?,
-                format_explicit: ct.iceberg || ct.file_format.is_some(),
-                write_mode,
-                location,
-                partition_by: match &ct.hive_distribution {
-                    HiveDistributionStyle::PARTITIONED { columns } => {
-                        columns.iter().map(|col| col.name.clone()).collect()
-                    }
-                    _ => Vec::new(),
-                },
-                options: SinkOptions::default(),
-                column_overrides: Vec::new(),
-                unknown_options: Default::default(),
-            };
-            apply_create_table_clauses(ct, &mut etl_opts)?;
-            self.validate_registered_format(&etl_opts.format)?;
-            if ct.if_not_exists && already_exists {
-                return Ok(SqlStatement::NoOp {
-                    message: format!("Table '{table_name}' already exists; skipped"),
-                });
-            }
-
-            let input_plan = self.bind_query(query)?;
-            let input_plan = align_ctas_columns(input_plan, &ct.columns)?;
-            let input_schema = input_plan.schema();
-            let spec =
-                self.resolve_create_table_sink(table_name, &input_schema, ct.or_replace, etl_opts)?;
-            return Ok(SqlStatement::Query(LogicalPlan::Sink {
-                input: Box::new(input_plan),
-                spec,
-            }));
-        }
-
-        // Empty schema-only CREATE TABLE (...) DDL.
-        if ct.columns.is_empty() {
-            exn::bail!(SqlError::invalid_sql(
-                "CREATE TABLE requires column definitions or AS <query>"
-            ));
-        }
-        let mut fields = bind_column_defs(&ct.columns)?;
-        let mut partition_by = Vec::new();
-        if let HiveDistributionStyle::PARTITIONED { columns } = &ct.hive_distribution {
-            for col in columns {
-                let name = IdentRef::from(&col.name);
-                let col_name = if let Some(field) = resolve_partition_col(name, &fields)? {
-                    field.name.clone()
-                } else {
-                    let field = bind_single_column_def(col)?;
-                    let name = field.name.clone();
-                    fields.push(field);
-                    name
-                };
-                partition_by.push(Ident::with_quote('"', col_name));
-            }
-        }
-        let schema = Schema::new(fields);
-        let mut etl_opts = EtlOptionBuilder {
-            format: resolve_format(SinkFormat::Iceberg)?,
-            format_explicit: ct.iceberg || ct.file_format.is_some(),
-            write_mode,
-            location,
-            partition_by,
-            options: SinkOptions::default(),
-            column_overrides: Vec::new(),
-            unknown_options: Default::default(),
-        };
-        apply_create_table_clauses(ct, &mut etl_opts)?;
-
-        self.bind_empty_create_table(
-            table_name,
-            schema,
-            ct.if_not_exists,
-            already_exists,
-            etl_opts,
-        )
     }
 
     fn bind_empty_create_table(
@@ -348,74 +176,6 @@ impl SqlBinder<'_> {
         }
     }
 
-    fn bind_create_temp_table(
-        &mut self,
-        ct: &CreateTable,
-        name: String,
-        exists: bool,
-        has_location: bool,
-    ) -> exn::Result<SqlStatement, SqlError> {
-        if has_location
-            || ct.file_format.is_some()
-            || ct.iceberg
-            || ct.hive_formats.as_ref().is_some_and(|formats| {
-                formats.storage.is_some()
-                    || formats.row_format.is_some()
-                    || formats.serde_properties.is_some()
-            })
-            || !matches!(ct.hive_distribution, HiveDistributionStyle::NONE)
-            || !matches!(ct.table_options, CreateTableOptions::None)
-        {
-            exn::bail!(SqlError::invalid_sql(
-                "TEMP tables do not support LOCATION, USING, storage options, or PARTITIONED BY"
-            ));
-        }
-        if ct.if_not_exists && exists {
-            return Ok(SqlStatement::NoOp {
-                message: format!("Table '{name}' already exists; skipped"),
-            });
-        }
-        if exists && !ct.or_replace {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "Table '{name}' already exists"
-            )));
-        }
-        let location = format!("memory://{name}");
-        let format = SinkFormat::Memory;
-        if let Some(query) = &ct.query {
-            let input = self.bind_query(query)?;
-            let input = align_ctas_columns(input, &ct.columns)?;
-            let mode = if ct.or_replace {
-                SinkWriteMode::Overwrite
-            } else {
-                SinkWriteMode::ErrorIfExists
-            };
-            let mut spec = SinkSpec::new(location, format, mode);
-            spec.table_name = Some(name);
-            return Ok(SqlStatement::Query(LogicalPlan::Sink {
-                input: Box::new(input),
-                spec,
-            }));
-        }
-        if ct.columns.is_empty() {
-            exn::bail!(SqlError::invalid_sql(
-                "CREATE TEMP TABLE requires column definitions or AS <query>"
-            ));
-        }
-        Ok(SqlStatement::CreateTable {
-            name,
-            temporary: true,
-            schema: Schema::new(bind_column_defs(&ct.columns)?),
-            partition_by: Vec::new(),
-            location,
-            format,
-            format_version: 0,
-            options: SinkOptions::default(),
-            or_replace: ct.or_replace,
-            if_not_exists: ct.if_not_exists,
-        })
-    }
-
     fn schema_for_etl(
         &self,
         name: &str,
@@ -466,41 +226,22 @@ impl SqlBinder<'_> {
             })
     }
 
-    pub(super) fn bind_insert(&mut self, ins: &Insert) -> exn::Result<LogicalPlan, SqlError> {
-        if ins.replace_into
-            || ins.ignore
-            || ins.or.is_some()
-            || ins.on.is_some()
-            || ins.partitioned.is_some()
-            || ins.returning.is_some()
-            || ins.by_name
-            || ins.output.is_some()
-            || ins.overriding.is_some()
-        {
-            exn::bail!(SqlError::invalid_sql("Unsupported INSERT modifier"));
-        }
-        let TableObject::TableName(name) = &ins.table else {
-            exn::bail!(SqlError::invalid_sql(format!(
-                "Unsupported INSERT target: {}",
-                ins.table
-            )));
-        };
+    pub(super) fn bind_insert(
+        &mut self,
+        name: &ObjectName,
+        columns: &[ObjectName],
+        source: &sqlparser::ast::Query,
+        overwrite: bool,
+    ) -> exn::Result<LogicalPlan, SqlError> {
         let table_name = self.resolve_table_reference(name)?;
         let target = self.resolve_insert_target(&table_name)?;
-
-        let Some(source_query) = &ins.source else {
-            exn::bail!(SqlError::invalid_sql(
-                "INSERT requires a source query or VALUES clause"
-            ));
-        };
-        let input_plan = self.bind_query(source_query)?;
-        let write_mode = if ins.overwrite {
+        let input_plan = self.bind_query(source)?;
+        let write_mode = if overwrite {
             SinkWriteMode::Overwrite
         } else {
             SinkWriteMode::Append
         };
-
-        self.plan_insert_into(table_name, target, input_plan, &ins.columns, write_mode)
+        self.plan_insert_into(table_name, target, input_plan, columns, write_mode)
     }
 
     fn resolve_insert_target(&self, name: &str) -> exn::Result<SinkTableTarget, SqlError> {
@@ -737,16 +478,6 @@ fn lookup_catalog_name<T>(
         return Ok(None);
     }
     Ok(lookup(folded)?.map(|found| (folded.to_owned(), found)))
-}
-
-fn align_ctas_columns(
-    input: LogicalPlan,
-    columns: &[ColumnDef],
-) -> exn::Result<LogicalPlan, SqlError> {
-    if columns.is_empty() {
-        return Ok(input);
-    }
-    align_ctas_schema(input, &Schema::new(bind_column_defs(columns)?))
 }
 
 fn align_ctas_schema(input: LogicalPlan, schema: &Schema) -> exn::Result<LogicalPlan, SqlError> {

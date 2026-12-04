@@ -52,7 +52,11 @@ impl Grammar<'_> {
             if p.eat("ORDER") {
                 p.expect("BY")?;
                 query.order_by = Some(OrderBy {
-                    kind: OrderByKind::Expressions(p.list(Self::order)?),
+                    kind: if p.eat("ALL") {
+                        OrderByKind::All(p.order_options()?)
+                    } else {
+                        OrderByKind::Expressions(p.clause_list(Self::order)?)
+                    },
                     interpolate: None,
                 })
             }
@@ -205,7 +209,7 @@ impl Grammar<'_> {
         let projection = if flavor == SelectFlavor::FromFirstNoSelect {
             vec![]
         } else {
-            self.list(Self::item)?
+            self.clause_list(Self::item)?
         };
         let from = if let Some(from) = first_from {
             from
@@ -224,7 +228,7 @@ impl Grammar<'_> {
             if self.eat("ALL") {
                 GroupByExpr::All(vec![])
             } else {
-                GroupByExpr::Expressions(self.list(Self::group_key)?, vec![])
+                GroupByExpr::Expressions(self.clause_list(Self::group_key)?, vec![])
             }
         } else {
             GroupByExpr::Expressions(vec![], vec![])
@@ -326,6 +330,24 @@ impl Grammar<'_> {
                 ExcludeSelectItem::Single(self.name()?.into())
             });
         }
+        if self.at("EXCEPT")
+            && self.tokens.get(self.pos + 1).is_some_and(|t| t.text == "(")
+            && self.tokens.get(self.pos + 2).is_some_and(|t| {
+                !t.word("SELECT") && !t.word("WITH") && !t.word("VALUES") && t.text != "("
+            })
+        {
+            self.pos += 2;
+            let first_element = self.ident()?;
+            let mut additional_elements = vec![];
+            while self.eat(",") {
+                additional_elements.push(self.ident()?);
+            }
+            self.expect(")")?;
+            opts.opt_except = Some(ExceptSelectItem {
+                first_element,
+                additional_elements,
+            });
+        }
         if self.eat("REPLACE") {
             self.expect("(")?;
             let items = self.list(|p| {
@@ -360,7 +382,7 @@ impl Grammar<'_> {
         }
         Ok(opts)
     }
-    fn can_alias(&self) -> bool {
+    pub(super) fn can_alias(&self) -> bool {
         let Some(t) = self.peek() else { return false };
         t.kind == Kind::Identifier
             || (t.kind == Kind::Word
@@ -481,12 +503,16 @@ impl Grammar<'_> {
         false
     }
     fn primary_relation(&mut self) -> Result<TableFactor> {
+        let lateral = self.eat("LATERAL");
+        if lateral && !self.at("(") && !self.at("UNNEST") {
+            return Err(self.error("Expected a lateral subquery or UNNEST"));
+        }
         if self.eat("(") {
             if self.query_start() || self.starts_parenthesized_set() {
                 let subquery = Box::new(self.query()?);
                 self.expect(")")?;
                 return Ok(TableFactor::Derived {
-                    lateral: false,
+                    lateral,
                     subquery,
                     alias: self.opt_alias()?,
                     sample: None,
@@ -516,7 +542,7 @@ impl Grammar<'_> {
                 with_offset_alias: None,
             });
         }
-        let name = if let Some(t) = self
+        let mut name: ObjectName = if let Some(t) = self
             .peek()
             .filter(|t| t.kind == Kind::String && t.text.starts_with('\''))
         {
@@ -525,7 +551,7 @@ impl Grammar<'_> {
         } else {
             self.name()?.into()
         };
-        let args = if self.eat("(") {
+        let mut args = if self.eat("(") {
             Some(TableFunctionArgs {
                 args: if self.eat(")") {
                     vec![]
@@ -539,6 +565,48 @@ impl Grammar<'_> {
         } else {
             None
         };
+        if self.eat("VERSION") {
+            self.expect("AS")?;
+            self.expect("OF")?;
+            let id = self.value()?.filter(|v|matches!(&v.value,Value::Number(s,_) if s.bytes().all(|b|b.is_ascii_digit()))).ok_or_else(|| self.error("Expected an Iceberg snapshot ID"))?;
+            let named = |expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr));
+            if let Some(args) = args.as_mut() {
+                if !["read_iceberg", "iceberg_scan"]
+                    .iter()
+                    .any(|n| name.to_string().eq_ignore_ascii_case(n))
+                {
+                    return Err(self.error("VERSION AS OF requires Iceberg"));
+                }
+                args.args.push(named(Expr::BinaryOp {
+                    left: Box::new(Expr::Identifier(Ident::new("snapshot_id"))),
+                    op: BinaryOperator::Eq,
+                    right: Box::new(Expr::Value(id)),
+                }));
+            } else {
+                let mut parts: Vec<_> = name
+                    .0
+                    .into_iter()
+                    .filter_map(|p| p.as_ident().cloned())
+                    .collect();
+                let target = if parts.len() == 1 {
+                    let part = parts.pop().unwrap();
+                    if part.quote_style == Some('\'') {
+                        name = Ident::new("read_iceberg").into();
+                        Expr::Value(Value::SingleQuotedString(part.value).into())
+                    } else {
+                        name = Ident::new("iceberg_snapshot").into();
+                        Expr::Identifier(part)
+                    }
+                } else {
+                    name = Ident::new("iceberg_snapshot").into();
+                    Expr::CompoundIdentifier(parts)
+                };
+                args = Some(TableFunctionArgs {
+                    args: vec![named(target), named(Expr::Value(id))],
+                    settings: None,
+                });
+            }
+        }
         Ok(TableFactor::Table {
             name,
             args,
@@ -683,10 +751,77 @@ impl Grammar<'_> {
         }
         Ok(relation)
     }
+    fn asof_join(&mut self) -> Result<Join> {
+        let prefixed_left = self.eat("LEFT");
+        if prefixed_left {
+            self.eat("OUTER");
+        }
+        self.expect("ASOF")?;
+        let left = prefixed_left || self.eat("LEFT");
+        let explicit = left || self.eat("INNER");
+        if left {
+            self.eat("OUTER");
+        }
+        self.expect("JOIN")?;
+        let relation = self.relation()?;
+        let condition = if self.eat("MATCH_CONDITION") {
+            self.expect("(")?;
+            let expr = self.expr()?;
+            self.expect(")")?;
+            Some(expr)
+        } else {
+            None
+        };
+        let on = if self.eat("ON") {
+            Some(self.expr()?)
+        } else {
+            None
+        };
+        let (match_condition, constraint) = match (condition, on) {
+            (Some(condition), on) if !explicit => (
+                condition,
+                on.map_or(JoinConstraint::None, JoinConstraint::On),
+            ),
+            (condition, on) => {
+                let expr = match (condition, on) {
+                    (Some(c), Some(o)) => Expr::BinaryOp {
+                        left: Box::new(c),
+                        op: BinaryOperator::And,
+                        right: Box::new(o),
+                    },
+                    (Some(c), None) | (None, Some(c)) => c,
+                    _ => return Err(self.error("ASOF requires a match condition")),
+                };
+                (
+                    Expr::Value(Value::Boolean(left).into()),
+                    JoinConstraint::On(expr),
+                )
+            }
+        };
+        Ok(Join {
+            relation,
+            global: false,
+            join_operator: JoinOperator::AsOf {
+                match_condition,
+                constraint,
+            },
+        })
+    }
     fn joined(&mut self) -> Result<TableWithJoins> {
         let relation = self.relation()?;
         let mut joins = vec![];
         loop {
+            if self.at("ASOF")
+                || self.at("LEFT")
+                    && self.tokens[self.pos + 1..]
+                        .iter()
+                        .take(2)
+                        .find(|t| !t.word("OUTER"))
+                        .is_some_and(|t| t.word("ASOF"))
+            {
+                joins.push(self.asof_join()?);
+                continue;
+            }
             let natural = self.eat("NATURAL");
             let make: fn(JoinConstraint) -> JoinOperator = if self.at("JOIN") {
                 JoinOperator::Join
@@ -744,6 +879,35 @@ impl Grammar<'_> {
         }
         Ok(TableWithJoins { relation, joins })
     }
+    fn clause_list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let mut items = vec![item(self)?];
+        while self.eat(",") {
+            if self.peek().is_none()
+                || self.at(")")
+                || self.at(";")
+                || [
+                    "FROM",
+                    "WHERE",
+                    "GROUP",
+                    "HAVING",
+                    "WINDOW",
+                    "QUALIFY",
+                    "ORDER",
+                    "LIMIT",
+                    "OFFSET",
+                    "UNION",
+                    "EXCEPT",
+                    "INTERSECT",
+                ]
+                .iter()
+                .any(|w| self.at(w))
+            {
+                break;
+            }
+            items.push(item(self)?);
+        }
+        Ok(items)
+    }
     fn group_key(&mut self) -> Result<Expr> {
         if self.at("(") && self.tokens.get(self.pos + 1).is_some_and(|t| t.text == ")") {
             self.pos += 2;
@@ -783,6 +947,13 @@ impl Grammar<'_> {
     }
     pub(super) fn order(&mut self) -> Result<OrderByExpr> {
         let expr = self.expr()?;
+        Ok(OrderByExpr {
+            expr,
+            options: self.order_options()?,
+            with_fill: None,
+        })
+    }
+    fn order_options(&mut self) -> Result<OrderByOptions> {
         let sort = if self.eat("DESC") {
             Some(OrderBySort::Desc)
         } else if self.eat("ASC") {
@@ -800,10 +971,6 @@ impl Grammar<'_> {
         } else {
             None
         };
-        Ok(OrderByExpr {
-            expr,
-            options: OrderByOptions { sort, nulls_first },
-            with_fill: None,
-        })
+        Ok(OrderByOptions { sort, nulls_first })
     }
 }

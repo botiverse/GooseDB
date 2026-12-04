@@ -21,10 +21,12 @@ use super::lex;
 use super::Kind;
 use super::SourceSpan;
 use super::Token;
+use crate::syntax::ast::Statement;
 use crate::SqlError;
 
 mod expression;
 mod query;
+mod statement;
 
 type Result<T> = exn::Result<T, SqlError>;
 
@@ -38,6 +40,32 @@ pub(crate) fn parse(sql: &str) -> Result<Statement> {
 
 pub(crate) fn projection_list(sql: &str) -> Result<Vec<SelectItem>> {
     grammar(sql)?.complete(|p| p.list(Grammar::item))
+}
+
+pub(crate) fn column_definitions(sql: &str) -> Result<Vec<ColumnDef>> {
+    grammar(sql)?.complete(|p| {
+        p.list(|p| {
+            let name = p.ident()?;
+            let data_type = p.ty()?;
+            let mut options = vec![];
+            loop {
+                let option = if p.eat("NOT") {
+                    p.expect("NULL")?;
+                    ColumnOption::NotNull
+                } else if p.eat("NULL") {
+                    ColumnOption::Null
+                } else {
+                    break;
+                };
+                options.push(ColumnOptionDef { name: None, option });
+            }
+            Ok(ColumnDef {
+                name,
+                data_type,
+                options,
+            })
+        })
+    })
 }
 
 fn grammar(sql: &str) -> Result<Grammar<'_>> {
@@ -172,10 +200,7 @@ impl<'a> Grammar<'a> {
         Ok(names)
     }
     fn query_start(&self) -> bool {
-        self.at("SELECT") || self.at("WITH") || self.at("VALUES")
-    }
-    fn statement(&mut self) -> Result<Statement> {
-        Ok(Statement::Query(Box::new(self.query()?)))
+        self.at("SELECT") || self.at("WITH") || self.at("VALUES") || self.at("FROM")
     }
 }
 
@@ -202,7 +227,10 @@ mod tests {
     fn parses_nested_queries_and_quoted_unicode_names() {
         let sql = r#"WITH t AS (SELECT 2 AS "列") SELECT sum("列") OVER () FROM t"#;
         let statement = parse(sql).unwrap();
-        assert_eq!(statement.to_string(), sql);
+        let Statement::Query(query) = statement else {
+            panic!("expected query")
+        };
+        assert_eq!(query.to_string(), sql);
     }
 
     #[test]

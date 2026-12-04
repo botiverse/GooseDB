@@ -15,6 +15,7 @@
 //! Lexical grammar shared by SQL parsing and parameter substitution.
 
 pub use goose_ir::SourceSpan;
+pub(crate) mod ast;
 pub(crate) mod command;
 pub(crate) mod parser;
 
@@ -93,6 +94,8 @@ fn ordinary(input: &str) -> IResult<&str, Kind> {
         recognize(pair(take_while1(word_start), take_while(word_continue))).map(|_| Kind::Word),
         number.map(|_| Kind::Number),
         alt((
+            tag("!~*"),
+            tag("~*"),
             tag("->>"),
             tag("#>>"),
             tag("<=>"),
