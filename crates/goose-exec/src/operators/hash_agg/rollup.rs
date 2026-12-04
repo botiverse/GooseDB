@@ -14,6 +14,7 @@
 
 //! A strict prefix chain can merge the preceding level's distinct groups.
 //! Carry partial states across every level and finalize a separate output row per group.
+use goose_ir::hash::TableSet;
 use goose_ir::Field;
 
 use super::slot::finish_signed_sum;
@@ -41,7 +42,7 @@ pub(crate) fn prefix_chain(sets: &[Vec<Expr>], n: usize) -> bool {
     }
     // Different levels must remain distinguishable even when real keys are NULL.
     let tagged = (0..n).any(|i| {
-        let mut seen = HashSet::new();
+        let mut seen = TableSet::default();
         sets.iter()
             .all(|s| matches!(&s[i],Expr::Literal(v) if !v.is_null() && seen.insert(v)))
     });

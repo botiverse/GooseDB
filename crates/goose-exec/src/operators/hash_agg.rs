@@ -32,7 +32,6 @@ mod slot;
 pub(crate) mod spill;
 mod table;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 pub use adaptive::DriverAggState;

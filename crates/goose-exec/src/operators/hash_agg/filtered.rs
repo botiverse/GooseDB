@@ -14,6 +14,7 @@
 
 //! Keep source row numbers through group lookup. A filtered argument can then
 //! update ordinary typed accumulators without scattering CASE results into a vector.
+use goose_ir::hash::TableMap;
 use goose_vector::SelectivityVector;
 
 use super::shifted_sum::ShiftedSum;
@@ -203,7 +204,7 @@ pub(super) struct PreparedArguments {
 
 impl PreparedArguments {
     pub(super) fn compile(specs: &Arc<Vec<AggSpec>>, global: bool) -> Option<Self> {
-        let mut completed = std::collections::HashMap::<&Expr, usize>::new();
+        let mut completed = TableMap::<&Expr, usize>::default();
         let programs: Vec<_> = specs
             .iter()
             .enumerate()
@@ -275,7 +276,7 @@ fn arguments_with_programs<'a>(
     batch: &RowVector,
     programs: &[Option<Program>],
 ) -> exn::Result<Vec<Argument>, ExecError> {
-    let mut subtotals = std::collections::HashMap::new();
+    let mut subtotals = TableMap::default();
     let mut masks = Vec::new();
     let mut cache: Vec<(&Expr, Arc<Vector>)> = Vec::new();
     let mut build = |index: usize,
@@ -471,7 +472,7 @@ pub(super) fn decimal_pairs(specs: &[AggSpec]) -> Vec<(usize, usize)> {
     {
         return Vec::new();
     }
-    let mut pending = std::collections::HashMap::<&Expr, usize>::new();
+    let mut pending = TableMap::<&Expr, usize>::default();
     let mut pairs = Vec::new();
     for (i, spec) in specs.iter().enumerate() {
         if !matches!(spec.func, AggFunc::Sum | AggFunc::Avg)
