@@ -95,8 +95,7 @@ mod glibc {
         let mut residual = RESIDUAL.lock().unwrap_or_else(|err| err.into_inner());
         // Recheck after taking the lock. The other caller may have already trimmed.
         let Some(heap) = free_heap() else { return };
-        let threshold = limit.map_or(burst_threshold(), |limit| limit.min(burst_threshold()));
-        if heap.needs_sweep(&mut residual, threshold, limit) {
+        if heap.needs_sweep(&mut residual, burst_threshold(), limit) {
             // SAFETY: glibc synchronizes its arenas and accepts zero padding.
             unsafe { libc::malloc_trim(0) };
             *residual = free_heap().map_or(0, |after| after.resident);
@@ -175,6 +174,8 @@ mod glibc {
             };
             assert!(!small.needs_sweep(&mut residual, 256, None));
             assert_eq!(residual, 50);
+            // Tiny per-query limits do not turn a few unused pages into a large burst.
+            assert!(!small.needs_sweep(&mut 0, 256, Some(1)));
             assert!(after.needs_sweep(&mut residual, 256, None));
         }
     }
