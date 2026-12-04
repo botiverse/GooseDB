@@ -12,26 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use sqlparser::dialect::GenericDialect;
-use sqlparser::tokenizer::Token;
-use sqlparser::tokenizer::Tokenizer;
-
+use crate::syntax::command::tokens;
+use crate::syntax::command::Token;
 use crate::SqlError;
 
 fn word(token: Option<&Token>, expected: &str) -> bool {
     matches!(token, Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(expected))
-}
-
-fn tokens(sql: &str) -> exn::Result<Vec<Token>, SqlError> {
-    // These tokens are rendered back into SQL before parsing. Preserve escaped
-    // quotes in literals and identifiers through that intermediate representation.
-    Ok(Tokenizer::new(&GenericDialect {}, sql)
-        .with_unescape(false)
-        .tokenize()
-        .map_err(|e| SqlError::invalid_sql(format!("SQL tokenization error: {e}")))?
-        .into_iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
-        .collect())
 }
 
 fn display(tokens: &[Token]) -> String {
@@ -256,25 +242,8 @@ fn read_query(sql: &str) -> exn::Result<Box<Query>, SqlError> {
 }
 
 fn read_expressions(tokens: &[Token]) -> exn::Result<Vec<ExprWithAlias>, SqlError> {
-    let dialect = GenericDialect {};
     let sql = display(tokens);
-    let mut tokens = Tokenizer::new(&dialect, &sql)
-        .tokenize()
-        .map_err(|e| SqlError::invalid_sql(e.to_string()))?;
-    for token in &mut tokens {
-        if *token == Token::Sharp {
-            *token = Token::Caret;
-        }
-    }
-    let mut parser = sqlparser::parser::Parser::new(&dialect)
-        .with_recursion_limit(8192)
-        .with_tokens(tokens);
-    let items = parser
-        .parse_comma_separated(|p| p.parse_select_item())
-        .map_err(|e| SqlError::invalid_sql(e.to_string()))?;
-    if parser.peek_token_ref().token != Token::EOF {
-        exn::bail!(SqlError::invalid_sql("Expected expressions only"));
-    }
+    let items = crate::syntax::parser::projection_list(&sql)?;
     items
         .into_iter()
         .map(|item| match item {
@@ -479,7 +448,7 @@ pub(super) fn parse_exploratory(sql: &str) -> exn::Result<Option<ParsedExplorato
             else {
                 exn::bail!(SqlError::invalid_sql("Invalid UNPIVOT output names"));
             };
-            let ident = |word: &sqlparser::tokenizer::Word| {
+            let ident = |word: &crate::syntax::command::Word| {
                 word.quote_style.map_or_else(
                     || ast::Ident::new(word.value.clone()),
                     |quote| ast::Ident::with_quote(quote, word.value.clone()),

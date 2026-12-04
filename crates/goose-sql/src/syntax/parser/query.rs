@@ -203,7 +203,7 @@ impl Grammar<'_> {
             flavor: SelectFlavor::Standard,
         })
     }
-    fn item(&mut self) -> Result<SelectItem> {
+    pub(super) fn item(&mut self) -> Result<SelectItem> {
         if self.eat("*") {
             return Ok(SelectItem::Wildcard(WildcardAdditionalOptions::default()));
         }

@@ -20,13 +20,11 @@ use goose_ir::Field;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use sqlparser::ast;
-use sqlparser::dialect::GenericDialect;
-use sqlparser::tokenizer::Token;
-use sqlparser::tokenizer::Tokenizer;
 
 use super::SqlBinder;
 use super::SqlStatement;
 use crate::error::SqlError;
+use crate::syntax::command::Token;
 
 #[derive(Debug, Clone)]
 pub struct SampleLoadSpec {
@@ -137,13 +135,7 @@ pub(super) fn parse_call_sql(sql: &str) -> exn::Result<Option<SampleCall>, SqlEr
     if !starter.eq_ignore_ascii_case("CALL") && !starter.eq_ignore_ascii_case("EXPLAIN") {
         return Ok(None);
     }
-    let tokens = Tokenizer::new(&GenericDialect {}, sql)
-        .tokenize()
-        .map_err(|e| SqlError::invalid_sql(format!("SQL parse error: {e}")))?;
-    let significant = tokens
-        .into_iter()
-        .filter(|token| !matches!(token, Token::Whitespace(_)))
-        .collect::<Vec<_>>();
+    let significant = crate::syntax::command::tokens(sql)?;
     let mut tokens = significant.as_slice();
     let mut explain = None;
     if is_word(tokens.first(), "EXPLAIN") {
@@ -266,7 +258,7 @@ fn split_arguments(tokens: &[Token]) -> exn::Result<Vec<&[Token]>, SqlError> {
 
 fn literal_sample_name(tokens: &[Token], arg: &str) -> exn::Result<String, SqlError> {
     match tokens {
-        [Token::SingleQuotedString(name)] => scan_component(name, arg),
+        [Token::String(name)] => scan_component(name, arg),
         _ => exn::bail!(SqlError::invalid_sql(format!(
             "Expected a string literal for {arg}"
         ))),
@@ -288,7 +280,7 @@ fn identifier_component(value: &str) -> bool {
 
 fn number_token<'a>(tokens: &'a [Token], key: &str) -> exn::Result<&'a str, SqlError> {
     match tokens {
-        [Token::Number(n, false)] | [Token::Plus, Token::Number(n, false)] => Ok(n),
+        [Token::Number(n)] | [Token::Plus, Token::Number(n)] => Ok(n),
         _ => exn::bail!(SqlError::invalid_sql(format!(
             "Expected a nonnegative numeric literal for {key}"
         ))),
@@ -308,7 +300,7 @@ fn parse_scale_factor(raw: &str) -> exn::Result<f64, SqlError> {
 
 fn scale_factor_token(tokens: &[Token]) -> exn::Result<f64, SqlError> {
     // Accept signed zero, which has the same scale as zero.
-    if let [Token::Minus, Token::Number(n, false)] = tokens {
+    if let [Token::Minus, Token::Number(n)] = tokens {
         return parse_scale_factor(&format!("-{n}"));
     }
     parse_scale_factor(number_token(tokens, "sf")?)
@@ -335,7 +327,7 @@ fn bool_token(tokens: &[Token], key: &str) -> exn::Result<bool, SqlError> {
 
 fn text_token<'a>(tokens: &'a [Token], key: &str) -> exn::Result<&'a str, SqlError> {
     match tokens {
-        [Token::SingleQuotedString(text) | Token::DoubleQuotedString(text)] => Ok(text),
+        [Token::String(text)] => Ok(text),
         [Token::Word(word)] => Ok(&word.value),
         _ => exn::bail!(SqlError::invalid_sql(format!(
             "Expected a name or string for {key}"
@@ -361,7 +353,7 @@ fn qualifier_option(tokens: &[Token], key: &str) -> exn::Result<String, SqlError
 
 fn parse_tables(mut tokens: &[Token]) -> exn::Result<Vec<String>, SqlError> {
     let mut tables = match tokens {
-        [Token::SingleQuotedString(names)] => names
+        [Token::String(names)] => names
             .split(',')
             .map(|name| scan_component(name.trim(), "table"))
             .collect::<exn::Result<Vec<_>, _>>()?,
@@ -457,7 +449,7 @@ fn parse_load_spec(dataset: String, options: &[&[Token]]) -> exn::Result<SampleL
                 spec.format = Some(format);
             }
             "location" => match value {
-                [Token::SingleQuotedString(location)] if !location.trim().is_empty() => {
+                [Token::String(location)] if !location.trim().is_empty() => {
                     spec.location = Some(location.clone());
                 }
                 _ => exn::bail!(SqlError::invalid_sql(

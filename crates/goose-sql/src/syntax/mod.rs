@@ -15,6 +15,7 @@
 //! Lexical grammar shared by SQL parsing and parameter substitution.
 
 pub use goose_ir::SourceSpan;
+pub(crate) mod command;
 pub(crate) mod parser;
 
 use nom::branch::alt;

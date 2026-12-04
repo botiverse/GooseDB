@@ -435,42 +435,24 @@ fn quoted_location(name: &str) -> exn::Result<String, SqlError> {
 /// Parses zero-catalog `DESCRIBE '<path_or_uri>'` (and `DESC [TABLE] '<path_or_uri>'`) where the
 /// target is a single-quoted string literal rather than a catalog identifier.
 pub(super) fn parse_describe_location_sql(sql: &str) -> exn::Result<Option<String>, SqlError> {
-    use sqlparser::dialect::GenericDialect;
-    use sqlparser::tokenizer::Token;
-    use sqlparser::tokenizer::Tokenizer;
-
-    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
-        return Ok(None);
-    };
-    let mut sig: Vec<&Token> = tokens
-        .iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .collect();
-    while matches!(sig.last(), Some(Token::SemiColon)) {
+    use crate::syntax::lex;
+    use crate::syntax::Kind;
+    let mut sig = lex(sql)?;
+    sig.retain(|t| t.kind != Kind::Trivia);
+    while sig.last().is_some_and(|t| t.text == ";") {
         sig.pop();
     }
-    let Some(Token::Word(first)) = sig.first() else {
-        return Ok(None);
-    };
-    if first.quote_style.is_some()
-        || (!first.value.eq_ignore_ascii_case("DESCRIBE")
-            && !first.value.eq_ignore_ascii_case("DESC"))
+    if !sig
+        .first()
+        .is_some_and(|t| t.word("DESCRIBE") || t.word("DESC"))
     {
         return Ok(None);
     }
-    let rest = match sig.get(1) {
-        Some(Token::Word(w))
-            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("TABLE") =>
-        {
-            &sig[2..]
+    let target = 1 + usize::from(sig.get(1).is_some_and(|t| t.word("TABLE")));
+    if let [location] = &sig[target..] {
+        if location.kind == Kind::String && location.text.starts_with('\'') {
+            return quoted_location(&location.value()).map(Some);
         }
-        _ => &sig[1..],
-    };
-    if rest.len() != 1 {
-        return Ok(None);
     }
-    let Token::SingleQuotedString(loc) = rest[0] else {
-        return Ok(None);
-    };
-    quoted_location(loc).map(Some)
+    Ok(None)
 }

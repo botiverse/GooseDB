@@ -21,10 +21,6 @@ use goose_ir::SinkWriteMode;
 use sqlparser::ast::Ident;
 use sqlparser::ast::Query;
 use sqlparser::ast::Statement;
-use sqlparser::dialect::GenericDialect;
-use sqlparser::tokenizer::Token;
-use sqlparser::tokenizer::TokenWithSpan;
-use sqlparser::tokenizer::Tokenizer;
 
 use super::bind_column_defs;
 use crate::binder::etl_options::find_matching_rparen;
@@ -41,6 +37,8 @@ use crate::binder::etl_options::EtlOptionBuilder;
 use crate::binder::guardrails::parse_one_statement;
 use crate::binder::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::command::Token;
+use crate::syntax::command::TokenWithSpan;
 
 pub(in crate::binder) enum CustomEtl {
     Statement(Box<Statement>),
@@ -88,8 +86,8 @@ impl SqlBinder<'_> {
     pub(in crate::binder) fn parse_custom_etl_sql(
         sql: &str,
     ) -> exn::Result<Option<CustomEtl>, SqlError> {
-        let raw_tokens = tokenize_with_spans(sql)?;
-        let sig = significant_tokens(&raw_tokens);
+        let raw_tokens = crate::syntax::command::spanned(sql)?;
+        let sig = raw_tokens.iter().collect::<Vec<_>>();
         if sig.is_empty() {
             return Ok(None);
         }
@@ -99,9 +97,8 @@ impl SqlBinder<'_> {
                 && is_word_ci(&temp.token, "TEMP")
                 && is_word_ci(&table.token, "TABLE")
             {
-                let start =
-                    line_col_to_byte_offset(sql, temp.span.start.line, temp.span.start.column);
-                let end = line_col_to_byte_offset(sql, temp.span.end.line, temp.span.end.column);
+                let start = temp.span.start;
+                let end = temp.span.end;
                 let normalized = format!("{}TEMPORARY{}", &sql[..start], &sql[end..]);
                 let parsed = parse_one_statement(&normalized)?;
                 return Ok(Some(CustomEtl::Statement(Box::new(parsed))));
@@ -123,8 +120,8 @@ impl SqlBinder<'_> {
     pub(in crate::binder) fn parse_ctas_fallback(
         sql: &str,
     ) -> exn::Result<Option<ParsedCreate>, SqlError> {
-        let raw_tokens = tokenize_with_spans(sql)?;
-        let sig = significant_tokens(&raw_tokens);
+        let raw_tokens = crate::syntax::command::spanned(sql)?;
+        let sig = raw_tokens.iter().collect::<Vec<_>>();
         if sig.is_empty() {
             return Ok(None);
         }
@@ -290,8 +287,7 @@ impl SqlBinder<'_> {
             }));
         };
         let as_tok = tokens[as_pos];
-        let query_start =
-            line_col_to_byte_offset(sql, as_tok.span.end.line, as_tok.span.end.column);
+        let query_start = as_tok.span.end;
         let query_sql = sql[query_start..].trim();
         if query_sql.is_empty() {
             exn::bail!(SqlError::invalid_sql(
@@ -336,9 +332,7 @@ fn strip_column_modifiers(
                     .then(|| ColumnSetting::parse(&word.value))
                     .flatten()
                 {
-                    let Some(Token::SingleQuotedString(value)) =
-                        tokens.get(idx + 1).map(|t| &t.token)
-                    else {
+                    let Some(Token::String(value)) = tokens.get(idx + 1).map(|t| &t.token) else {
                         exn::bail!(SqlError::invalid_sql(
                             "Column ENCODING/COMPRESSION expects a quoted string"
                         ));
@@ -442,8 +436,8 @@ fn parse_copy(
     idx += 1;
 
     let location = match tokens.get(idx).map(|t| &t.token) {
-        Some(Token::SingleQuotedString(s)) if !s.trim().is_empty() => s.clone(),
-        Some(Token::SingleQuotedString(_)) => {
+        Some(Token::String(s)) if !s.trim().is_empty() => s.clone(),
+        Some(Token::String(_)) => {
             exn::bail!(SqlError::invalid_sql(format!(
                 "COPY {role} path cannot be empty"
             )));
@@ -601,7 +595,7 @@ fn parse_ctas_clauses(
         if is_word_ci(&tokens[*idx].token, "LOCATION") {
             *idx += 1;
             match tokens.get(*idx).map(|t| &t.token) {
-                Some(Token::SingleQuotedString(s)) => {
+                Some(Token::String(s)) => {
                     etl_opts.location = Some(s.clone());
                     *idx += 1;
                 }
@@ -666,19 +660,6 @@ fn parse_ctas_clauses(
     Ok(None)
 }
 
-fn tokenize_with_spans(sql: &str) -> exn::Result<Vec<TokenWithSpan>, SqlError> {
-    Tokenizer::new(&GenericDialect {}, sql)
-        .tokenize_with_location()
-        .map_err(|e| exn::Exn::new(SqlError::invalid_sql(format!("SQL tokenize error: {e}"))))
-}
-
-fn significant_tokens(raw_tokens: &[TokenWithSpan]) -> Vec<&TokenWithSpan> {
-    raw_tokens
-        .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
-        .collect()
-}
-
 fn parse_compound_ident<'a>(
     tokens: &[&'a TokenWithSpan],
     idx: &mut usize,
@@ -736,9 +717,8 @@ fn slice_paren_sql<'a>(
         .ok_or_else(|| SqlError::invalid_sql(unmatched_msg))?;
     let open_tok = tokens[open_idx];
     let close_tok = tokens[close_idx];
-    let start_byte = line_col_to_byte_offset(sql, open_tok.span.end.line, open_tok.span.end.column);
-    let end_byte =
-        line_col_to_byte_offset(sql, close_tok.span.start.line, close_tok.span.start.column);
+    let start_byte = open_tok.span.end;
+    let end_byte = close_tok.span.start;
     if start_byte > end_byte || end_byte > sql.len() {
         exn::bail!(SqlError::invalid_sql(span_msg));
     }
@@ -764,22 +744,4 @@ fn parse_explain_prefix(sig: &[&TokenWithSpan]) -> (bool, bool, bool, usize) {
         }
     }
     (true, analyze, verbose, idx)
-}
-
-/// Converts sqlparser's 1-based `(line, column)` (char-based) into a UTF-8 byte offset into `sql`.
-fn line_col_to_byte_offset(sql: &str, target_line: u64, target_col: u64) -> usize {
-    let mut line: u64 = 1;
-    let mut col: u64 = 1;
-    for (byte_idx, ch) in sql.char_indices() {
-        if line == target_line && col == target_col {
-            return byte_idx;
-        }
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    sql.len()
 }

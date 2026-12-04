@@ -26,12 +26,12 @@ use sqlparser::ast::Expr as SqlExpr;
 use sqlparser::ast::SqlOption;
 use sqlparser::ast::Value;
 use sqlparser::ast::{self};
-use sqlparser::tokenizer::Token;
-use sqlparser::tokenizer::TokenWithSpan;
 
 use super::expr::object_name_str;
 use super::scope::IdentRef;
 use crate::error::SqlError;
+use crate::syntax::command::Token;
+use crate::syntax::command::TokenWithSpan;
 
 pub(super) fn apply_create_table_clauses(
     ct: &CreateTable,
@@ -112,7 +112,7 @@ pub(super) fn token_as_ident(tok: &Token) -> Option<String> {
 
 pub(super) fn token_as_string_or_ident(tok: &Token) -> Option<String> {
     match tok {
-        Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => Some(s.clone()),
+        Token::String(s) => Some(s.clone()),
         Token::Word(w) => Some(w.value.clone()),
         _ => None,
     }
@@ -124,8 +124,7 @@ fn partition_identifier(token: &Token) -> Option<ast::Ident> {
             Some(quote) => ast::Ident::with_quote(quote, &word.value),
             None => ast::Ident::new(&word.value),
         }),
-        Token::SingleQuotedString(value) => Some(ast::Ident::new(value)),
-        Token::DoubleQuotedString(value) => Some(ast::Ident::with_quote('"', value)),
+        Token::String(value) => Some(ast::Ident::new(value)),
         _ => None,
     }
 }
@@ -167,7 +166,7 @@ pub(super) fn parse_partition_list_tokens(
     }
 
     match tokens.get(idx).map(|t| &t.token) {
-        Some(Token::SingleQuotedString(s)) => {
+        Some(Token::String(s)) => {
             for part in s.split(',') {
                 let trimmed = part.trim();
                 if !trimmed.is_empty() {
@@ -552,7 +551,7 @@ impl EtlOptionBuilder {
 
 pub(super) fn scalar_option_token(token: &Token, key: &str) -> exn::Result<String, SqlError> {
     match token {
-        Token::Number(s, _) => Ok(s.clone()),
+        Token::Number(s) => Ok(s.clone()),
         other => token_as_string_or_ident(other).ok_or_else(|| {
             SqlError::invalid_sql(format!(
                 "Option '{key}' expects a literal or identifier, got '{other}'"

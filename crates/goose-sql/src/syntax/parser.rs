@@ -33,6 +33,14 @@ type Result<T> = exn::Result<T, SqlError>;
 const MAX_NESTING: usize = 128;
 
 pub(crate) fn parse(sql: &str) -> Result<Statement> {
+    grammar(sql)?.complete(Grammar::statement)
+}
+
+pub(crate) fn projection_list(sql: &str) -> Result<Vec<SelectItem>> {
+    grammar(sql)?.complete(|p| p.list(Grammar::item))
+}
+
+fn grammar(sql: &str) -> Result<Grammar<'_>> {
     let mut tokens = Vec::new();
     let mut locations = Vec::new();
     let mut line = 1;
@@ -52,19 +60,13 @@ pub(crate) fn parse(sql: &str) -> Result<Statement> {
             tokens.push(token);
         }
     }
-    let mut parser = Grammar {
+    Ok(Grammar {
         sql,
         tokens,
         locations,
         pos: 0,
         depth: 0,
-    };
-    let statement = parser.statement()?;
-    while parser.eat(";") {}
-    if parser.peek().is_some() {
-        return Err(parser.error("Expected end of statement"));
-    }
-    Ok(statement)
+    })
 }
 
 struct Grammar<'a> {
@@ -77,6 +79,14 @@ struct Grammar<'a> {
 }
 
 impl<'a> Grammar<'a> {
+    fn complete<T>(mut self, parse: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let result = parse(&mut self)?;
+        while self.eat(";") {}
+        if self.peek().is_some() {
+            return Err(self.error("Expected end of statement"));
+        }
+        Ok(result)
+    }
     fn peek(&self) -> Option<Token<'a>> {
         self.tokens.get(self.pos).copied()
     }
