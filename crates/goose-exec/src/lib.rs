@@ -28,6 +28,7 @@ pub(crate) mod morsel;
 pub(crate) mod operators;
 pub mod planner;
 pub mod pool;
+mod spill_arbiter;
 pub(crate) mod spill_buffer;
 pub use config::ExecutionConfig;
 pub use config::ExecutionMode;

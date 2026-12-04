@@ -426,6 +426,18 @@ pub(crate) struct GraceBuildCollector {
     writers: GracePartitionWriters,
 }
 
+impl crate::spill_arbiter::SpillConsumer for GraceBuildCollector {
+    fn reclaimable_bytes(&self) -> usize {
+        match &*self.state.lock() {
+            CollectorState::InMemory { reservation, .. } => reservation.bytes(),
+            CollectorState::Spilled => 0,
+        }
+    }
+    fn spill(&self) -> exn::Result<(), ExecError> {
+        self.spill_buffered()
+    }
+}
+
 impl GraceBuildCollector {
     pub(crate) fn new(
         build_keys: Vec<Expr>,
@@ -475,7 +487,7 @@ impl GraceBuildCollector {
         allocations.sort_unstable_by_key(|entry| entry.0);
         allocations.dedup_by_key(|entry| entry.0);
         let mut guard = self.state.lock();
-        let to_spill = match &mut *guard {
+        match &mut *guard {
             CollectorState::Spilled => {
                 drop(guard);
                 return self.writers.write_batch(batch);
@@ -501,28 +513,37 @@ impl GraceBuildCollector {
                         batches.push(batch);
                         return Ok(());
                     }
-                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
-                        let buffered = std::mem::take(batches);
-                        seen_allocs.clear();
-                        let charge = std::mem::replace(
-                            reservation,
-                            MemoryReservation::new(None, "HashJoinBuildCollect"),
-                        );
-                        *guard = CollectorState::Spilled;
-                        self.spilled.store(true, Ordering::Release);
-                        (buffered, charge)
-                    }
+                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {}
                     Err(err) => return Err(err),
                 }
             }
-        };
-        drop(guard);
-        let (buffered, charge) = to_spill;
-        for buffered_batch in buffered {
-            self.writers.write_batch(buffered_batch)?;
         }
-        drop(charge);
+        drop(guard);
+        self.spill_buffered()?;
         self.writers.write_batch(batch)
+    }
+
+    /// Move the retained build input to its existing partition writers. Wait for any
+    /// concurrent transition to finish releasing its input reservations.
+    fn spill_buffered(&self) -> exn::Result<(), ExecError> {
+        let mut guard = self.state.lock();
+        let CollectorState::InMemory {
+            batches,
+            reservation,
+            ..
+        } = std::mem::replace(&mut *guard, CollectorState::Spilled)
+        else {
+            return Ok(());
+        };
+        // New input goes straight to writers. Keep the state lock until the old
+        // charge drops so arbitration cannot see an empty collector still holding RAM.
+        self.spilled.store(true, Ordering::Release);
+        for batch in batches {
+            self.writers.write_batch(batch)?;
+        }
+        drop(reservation);
+        drop(guard);
+        Ok(())
     }
 
     pub(crate) fn into_outcome(self) -> exn::Result<GraceBuildOutcome, ExecError> {

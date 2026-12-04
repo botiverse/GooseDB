@@ -31,6 +31,7 @@ use parking_lot::Mutex;
 pub(crate) type SharedSlabs = TableMap<(usize, usize), usize>;
 
 use crate::error::ExecError;
+use crate::spill_arbiter::SpillArbiter;
 
 /// Leave space for the hash index and row metadata when rereading each spill partition.
 pub(crate) fn spill_partitions(volume: usize, pool: Option<&MemoryPool>) -> usize {
@@ -44,6 +45,7 @@ pub(crate) fn spill_partitions(volume: usize, pool: Option<&MemoryPool>) -> usiz
 /// Thread-safe per-query memory budget shared across all operators and driver threads.
 #[derive(Debug)]
 pub struct MemoryPool {
+    pub(crate) spill_arbiter: Arc<SpillArbiter>,
     limit_bytes: usize,
     container: Option<goose_vector::ContainerMemory>,
     parent: Option<Arc<MemoryPool>>,
@@ -60,6 +62,7 @@ impl MemoryPool {
                 .as_ref()
                 .map_or(limit_bytes, |budget| limit_bytes.min(budget.limit())),
             container,
+            spill_arbiter: Arc::default(),
             parent: None,
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
@@ -73,6 +76,7 @@ impl MemoryPool {
         Arc::new(Self {
             limit_bytes: limit_bytes.min(self.limit_bytes),
             container: None,
+            spill_arbiter: self.spill_arbiter.clone(),
             parent: Some(self.clone()),
             reserved_bytes: AtomicUsize::new(0),
             peak_bytes: AtomicUsize::new(0),
@@ -223,6 +227,17 @@ impl MemoryReservation {
 
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Dropping a shared slab frees its charge only when this is the last lease.
+    pub(crate) fn reclaimable_bytes(&self) -> usize {
+        let Some(pool) = &self.pool else { return 0 };
+        let shared = pool.slabs.lock();
+        self.slabs
+            .keys()
+            .filter_map(|key| shared.get(key))
+            .filter(|(refs, _)| *refs == 1)
+            .fold(self.bytes, |total, (_, size)| total.saturating_add(*size))
     }
 
     pub(crate) fn pool(&self) -> Option<&Arc<MemoryPool>> {

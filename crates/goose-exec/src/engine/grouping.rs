@@ -14,6 +14,7 @@
 
 pub(super) mod partial;
 mod ranges;
+pub(super) mod sink;
 mod unique;
 
 use std::collections::HashSet;

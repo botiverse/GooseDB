@@ -46,6 +46,7 @@ use super::grouping::compute_step_needed_cols;
 use super::grouping::execute_grouping_filtered;
 use super::grouping::partial::DriverPartialAgg;
 use super::grouping::partial::PartialSink;
+use super::grouping::sink::AggregateSink;
 use super::grouping::GroupingRequest;
 use super::plan_base_rows;
 use super::plan_has_filter_or_reduction;
@@ -807,7 +808,11 @@ fn build_one_join(
             .saturating_add(schema.nominal_row_bytes())
             .saturating_mul(ctx.config.batch_size)
             .saturating_mul(ctx.config.num_drivers);
-        pool.child(available.saturating_sub(probe_work.min(available / 4)))
+        // Published build tables stay pinned across the probe subtree, including any
+        // intermediate input it materializes before producing a row.
+        const MIN_DOWNSTREAM_HEADROOM_DIVISOR: usize = 10;
+        let headroom = probe_work.clamp(available / MIN_DOWNSTREAM_HEADROOM_DIVISOR, available / 4);
+        pool.child(available.saturating_sub(headroom))
     });
 
     let spill_filter = grace_spill_rt.and_then(|_| {
@@ -903,12 +908,16 @@ fn build_one_join(
                 )
                 .with_spill_filter(spill_filter.clone()),
             );
+            let registration = build_pool
+                .as_ref()
+                .map(|pool| pool.spill_arbiter.register(&collector));
             let right_pipe = run_pipeline_with_filters(
                 right,
                 PipelineSinkKind::GraceBuild(Arc::clone(&collector)),
                 ctx,
                 build_filters,
             )?;
+            drop(registration);
             let outcome = Arc::try_unwrap(collector)
                 .map_err(|_| ExecError::internal("GraceBuildCollector still referenced"))?
                 .into_outcome()?;
@@ -2038,12 +2047,11 @@ fn build_driver_sink<'a>(
             Ok(DriverSink::GracePull(sink, None, source_metrics.clone()))
         }
         PipelineSinkKind::Witness(index) => Ok(DriverSink::Witness(index)),
-        PipelineSinkKind::HashAgg(exec, spill) => Ok(DriverSink::HashAgg {
-            exec: Arc::clone(exec),
-            state: Box::new(exec.new_driver_state()),
-            reservation: MemoryReservation::new(ctx.memory_pool.clone(), "HashAggExec"),
-            spill: spill.clone(),
-        }),
+        PipelineSinkKind::HashAgg(exec, spill) => Ok(DriverSink::HashAgg(AggregateSink::new(
+            exec.clone(),
+            spill.clone(),
+            ctx.memory_pool.clone(),
+        ))),
         PipelineSinkKind::HashAggStreamingPartial(exec, target) => {
             Ok(DriverSink::HashAggStreamingPartial(Box::new(
                 DriverPartialAgg::new(Arc::clone(exec), *target, effective_drivers, ctx),
@@ -2672,15 +2680,10 @@ fn collect_global_sink_result(
         PipelineSinkKind::HashAgg(_, _) => {
             let mut states = Vec::with_capacity(sinks.len());
             for s in sinks {
-                if let DriverSink::HashAgg {
-                    mut state,
-                    mut reservation,
-                    ..
-                } = s
-                {
-                    state.finish_ingest(&mut reservation)?;
-                    states.push((*state, reservation));
-                }
+                let DriverSink::HashAgg(agg) = s else {
+                    unreachable!("hash aggregate has a dedicated driver sink")
+                };
+                states.push(agg.finish()?);
             }
             Ok(GlobalSinkResult::AggStates(states))
         }
