@@ -517,6 +517,34 @@ fn reorder_component(
                 domain(edge.right_leaf, &edge.right_expr)
             )
             .unwrap();
+            // Only base scans and row-preserving or row-reducing wrappers inherit
+            // their source table's guaranteed row cap. Filters can only lower it.
+            fn upper(mut plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> Option<u64> {
+                loop {
+                    match plan {
+                        LogicalPlan::Project { input, .. }
+                        | LogicalPlan::Filter { input, .. }
+                        | LogicalPlan::SubqueryAlias { input, .. } => plan = input,
+                        LogicalPlan::TableScan(scan) => {
+                            return stats.row_count_upper_bound(&scan.table_name)
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            if let Some(s) = stats {
+                let upper = upper(&leaves[edge.left_leaf], s)
+                    .zip(upper(&leaves[edge.right_leaf], s))
+                    .map(|(a, b)| u128::from(a) * u128::from(b));
+                if let Some(hi) = upper {
+                    writeln!(
+                        out,
+                        "join_bound left={} right={} upper={hi} source=bound:input-row-product",
+                        edge.left_leaf, edge.right_leaf
+                    )
+                    .unwrap();
+                }
+            }
         }
     });
     let tree = if let [l, r] = ests.as_slice() {
@@ -548,8 +576,8 @@ fn reorder_component(
                     for factor in &discounts {
                         writeln!(
                             out,
-                            "factor basis={i} mask={} multiplier={} source=derived:key-domain",
-                            factor.pair, factor.factor
+                            "factor basis={i} mask={} multiplier={} source={}",
+                            factor.pair, factor.factor, factor.source
                         )
                         .unwrap();
                     }
@@ -739,6 +767,7 @@ struct PairFactor {
     left_leaf: usize,
     right_leaf: usize,
     factor: f64,
+    source: &'static str,
     fanout_key_cols: Option<(ColumnKey, ColumnKey)>,
 }
 
@@ -830,6 +859,7 @@ fn fk_or_mn_pair_factor(
             left_leaf: i,
             right_leaf: j,
             factor,
+            source: "derived:key-domain",
             fanout_key_cols: None,
         });
     }
@@ -872,6 +902,7 @@ fn fk_or_mn_pair_factor(
             left_leaf: i,
             right_leaf: j,
             factor: mn,
+            source: "derived:key-domain",
             fanout_key_cols: single_key_cols,
         });
     }
@@ -912,8 +943,43 @@ fn multi_key_pair_factor(
         left_leaf: i,
         right_leaf: j,
         factor: ratio.max(0.05),
+        source: "derived:key-domain",
         fanout_key_cols: None,
     })
+}
+
+/// Two large inputs equated on the same key as a smaller third input can
+/// multiply before the independent join keys become available. Without either
+/// key's NDV, cost this avoidable intermediate at the Cartesian size. The
+/// smaller input does not establish an NDV for either unjoined input.
+fn unknown_fanout(
+    (i, j): (usize, usize),
+    key_cols: (ColumnKey, ColumnKey),
+    edges: &[EquiEdge],
+    estimates: &[CardinalityEstimate],
+) -> Option<PairFactor> {
+    let smaller = estimates[i].base_rows.min(estimates[j].base_rows);
+    let shares_key = |leaf, expr: &Expr, other: usize| {
+        if other == i || other == j || estimates[other].base_rows >= smaller {
+            return false;
+        }
+        let key = bare_column_key(expr);
+        (leaf == i && key.as_ref() == Some(&key_cols.0))
+            || (leaf == j && key.as_ref() == Some(&key_cols.1))
+    };
+    let shared = edges.iter().any(|e| {
+        shares_key(e.left_leaf, &e.left_expr, e.right_leaf)
+            || shares_key(e.right_leaf, &e.right_expr, e.left_leaf)
+    });
+    let factor = PairFactor {
+        pair: (1 << i) | (1 << j),
+        left_leaf: i,
+        right_leaf: j,
+        factor: smaller,
+        source: "risk:unknown-key-multiplicity",
+        fanout_key_cols: Some(key_cols),
+    };
+    (shared && has_independent_cycle((1 << estimates.len()) - 1, &factor, edges)).then_some(factor)
 }
 
 /// Estimate multi-column fact-to-fact discounts, single-key FK overlap adjustments, and M:N
@@ -949,10 +1015,27 @@ fn composite_discounts(
                     (&leaves[i], &leaves[j]),
                     (estimates[i], estimates[j]),
                     keys[0],
-                    single_key_cols,
+                    single_key_cols.clone(),
                     stats,
                     cte_plans,
-                );
+                )
+                .or_else(|| {
+                    let (l, r) = keys[0];
+                    let unknown = |leaf: usize, key: &Expr| {
+                        goose_ir::stats::cardinality::key_domain(
+                            &leaves[leaf],
+                            key,
+                            stats,
+                            cte_plans,
+                        )
+                        .is_none()
+                    };
+                    if unknown(i, l) && unknown(j, r) {
+                        unknown_fanout((i, j), single_key_cols?, edges, estimates)
+                    } else {
+                        None
+                    }
+                });
             }
             multi_key_pair_factor(
                 (i, j),
@@ -1213,6 +1296,75 @@ mod tests {
             assert!(
                 matches!(join, LogicalPlan::Join {left, ..} if matches!(left.as_ref(), LogicalPlan::TableScan(s) if s.table_name == probe))
             );
+        }
+    }
+
+    #[test]
+    fn missing_key_multiplicity_plans() {
+        use crate::test_utils::inner_join;
+        use crate::test_utils::scan;
+        use crate::test_utils::MockStats;
+        let rows = [
+            ("people", 1500000),
+            ("purchases", 15000000),
+            ("items", 60000000),
+            ("vendors", 100000),
+            ("zones", 25),
+        ];
+        let base = MockStats::rows(rows);
+        let measured = MockStats::rows(rows)
+            .with_ndvs([("people", "p_zone", 100000), ("vendors", "v_zone", 100000)]);
+        for (label, stats, cycle, snapshot) in [
+            (
+                "unknown",
+                &base,
+                true,
+                include_str!("snapshots/shared_key_unknown.plan"),
+            ),
+            (
+                "known",
+                &measured,
+                true,
+                include_str!("snapshots/shared_key_measured.plan"),
+            ),
+            (
+                "tree",
+                &base,
+                false,
+                include_str!("snapshots/shared_key_tree.plan"),
+            ),
+        ] {
+            let pair = |l, r| (col(l), col(r));
+            let people = scan("people", &["person", "p_zone"]);
+            let purchases = scan("purchases", &["buyer", "purchase"]);
+            let items = scan("items", &["item_order", "item_vendor"]);
+            let vendors = scan("vendors", &["vendor", "v_zone"]);
+            let zones = scan("zones", &["zone"]);
+            let lhs = inner_join(people, purchases, vec![pair("person", "buyer")]);
+            let lhs = inner_join(lhs, items, vec![pair("purchase", "item_order")]);
+            let mut on = vec![pair("p_zone", "v_zone")];
+            if cycle {
+                on.push(pair("item_vendor", "vendor"));
+            }
+            let lhs = inner_join(lhs, vendors, on);
+            let plan = inner_join(lhs, zones, vec![pair("v_zone", "zone")]);
+            let trace = std::cell::RefCell::new(String::new());
+            let plan = reorder(
+                plan,
+                Context {
+                    stats: Some(stats),
+                    pool: JoinReorder::LOCAL,
+                    admission: false,
+                    trace: Some(&trace),
+                },
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+            .unwrap()
+            .data;
+            let risk = trace.borrow().contains("risk:unknown-key-multiplicity");
+            assert_eq!(risk, label == "unknown");
+            assert_eq!(plan.display_tree(), snapshot, "{label}");
         }
     }
 
