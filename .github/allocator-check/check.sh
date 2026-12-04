@@ -11,25 +11,20 @@ target/release/examples/tpchgen --sf 10 --out "$root"
 "$py" "$probe/run.py" "$root" prepare
 cp "$file" "$RUNNER_TEMP/allocator.rs"
 if [[ $RUNNER_OS == macOS ]]; then
-    settings=(system decay-0 decay-1000 decay-5000 decay-10000)
+    settings=(system decay-1000 decay-5000)
 else
-    settings=(page-4k page-64k)
+    settings=(d1000-p12 d1000-p16 d5000-p12 d5000-p16)
 fi
 for variant in "${settings[@]}"; do
     cp "$RUNNER_TEMP/allocator.rs" "$file"
     if [[ $variant == system ]]; then
-        python3 - "$file" <<'END'
-import sys
-from pathlib import Path
-p = Path(sys.argv[1])
-p.write_text(p.read_text().replace("#[global_allocator]", ""))
-END
+        sed -i.bak 's/^#\[global_allocator\]$//' "$file"
     elif [[ $RUNNER_OS == macOS ]]; then
         sed -i.bak -E "s/background_thread:true,dirty_decay_ms:[0-9]+/dirty_decay_ms:${variant#decay-}/" "$file"
-    elif [[ $variant == page-4k ]]; then
-        export AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE=12
     else
-        export AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE=16
+        decay=${variant%%-*}
+        export AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE=${variant##*p}
+        sed -i.bak -E "s/dirty_decay_ms:[0-9]+/dirty_decay_ms:${decay#d}/" "$file"
     fi
     rm -f "$file.bak"
     cargo build --release --locked --bin goose
@@ -37,10 +32,9 @@ END
 done
 uname -m
 getconf PAGESIZE
-for block in 1 2 3; do
-    order=(page-4k page-64k)
-    if [[ $block == 2 ]]; then order=(page-64k page-4k); fi
-    for variant in "${order[@]}"; do
-        "$py" "$probe/run.py" "$root" "$RUNNER_TEMP/goose-$variant" | tee -a allocator-results.jsonl
+for block in 0 1 2; do
+    for ((i=0; i<${#settings[@]}; i++)); do
+        variant=${settings[$(((i+block)%${#settings[@]}))]}
+        "$py" "$probe/run.py" "$root" "$RUNNER_TEMP/goose-$variant" "$((block+1))" | tee -a allocator-results.jsonl
     done
 done
