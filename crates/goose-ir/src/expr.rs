@@ -402,7 +402,7 @@ impl Expr {
         })
     }
 
-    /// Proves totality of a bound expression. A schema resolves legacy untyped columns.
+    /// Proves totality of a bound expression. The input schema supplies column types when available.
     /// Set `outer_in_scope` only when evaluation preserves the enclosing query bindings.
     #[stacksafe]
     pub fn is_infallible_with(

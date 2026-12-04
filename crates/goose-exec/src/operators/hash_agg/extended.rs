@@ -96,7 +96,7 @@ impl ExtendedAgg {
                 samples: Vec::new(),
                 quantile: spec.quantile(),
             },
-            _ => unreachable!("legacy aggregate has its own accumulator"),
+            _ => unreachable!("aggregate uses a dedicated accumulator"),
         };
         Self {
             func: spec.func,
