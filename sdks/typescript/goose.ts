@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Cap diagnostic JSON before buffering a full error response.
+const maxErrorBodyBytes = 64 * 1024;
+
 export type Row = Record<string, unknown>;
 export type Workspace = Record<string, unknown>;
 export type ConnectOptions = { endpoint: string; token?: string; workspace?: Workspace; headers?: HeadersInit };
@@ -84,7 +87,7 @@ async function httpError(response: Response): Promise<Error> {
       const {done, value} = await reader.read();
       if (done) break;
       size += value.length;
-      if (size > 65536) return fallback;
+      if (size > maxErrorBodyBytes) return fallback;
       text += decoder.decode(value, {stream: true});
     }
     const detail = JSON.parse(text + decoder.decode());

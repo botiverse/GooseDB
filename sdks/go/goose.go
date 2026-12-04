@@ -31,6 +31,9 @@ import (
 	"time"
 )
 
+// Bound the diagnostic JSON read from a peer. Read one extra byte to detect truncation.
+const maxErrorBodyBytes = 64 * 1024
+
 type Client struct {
 	endpoint    string
 	headers     http.Header
@@ -149,8 +152,8 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 			Code  string `json:"error_code"`
 		}
 		msg := fmt.Sprintf("Goose HTTP %d", res.StatusCode)
-		data, err := io.ReadAll(io.LimitReader(res.Body, 65537))
-		if err == nil && len(data) <= 65536 && json.Unmarshal(data, &detail) == nil && detail.Error != "" {
+		data, err := io.ReadAll(io.LimitReader(res.Body, maxErrorBodyBytes+1))
+		if err == nil && len(data) <= maxErrorBodyBytes && json.Unmarshal(data, &detail) == nil && detail.Error != "" {
 			if detail.Code != "" {
 				msg += " [" + detail.Code + "]"
 			}

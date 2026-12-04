@@ -91,7 +91,9 @@ use stripe::READ_BATCH_ROWS;
 const MAGIC: &[u8; 8] = b"GOOSEDB1";
 const VERSION: u16 = 1;
 const ROOT_BYTES: usize = 64;
-const DATA_START: u64 = 128;
+// Successive commits alternate between the two publication slots at the start of the file.
+const ROOT_SLOTS: usize = 2;
+const DATA_START: u64 = (ROOT_SLOTS * ROOT_BYTES) as u64;
 const MAX_CATALOG_BYTES: usize = 64 << 20;
 const REMOTE_TAIL_BYTES: u64 = 65_536;
 const FRAGMENT_TABLE: &str = "data";
@@ -106,28 +108,58 @@ struct Root {
     catalog_crc32: u32,
 }
 
+/// Byte offsets in a v1 root. The little-endian CRC covers all bytes preceding it.
+/// The header starts with the magic so readers can identify the format from the front;
+/// the footer ends with it so a tail read can identify a complete commit.
+#[derive(Clone, Copy)]
+struct RootLayout {
+    magic: usize,
+    version: usize,
+    fields: usize,
+    crc: usize,
+}
+
+const HEADER: RootLayout = RootLayout {
+    magic: 0,
+    version: 8,
+    fields: 16,
+    crc: 60,
+};
+const FOOTER: RootLayout = RootLayout {
+    magic: 56,
+    version: 44,
+    fields: 0,
+    crc: 52,
+};
+// Five consecutive u64 fields are followed by the catalog checksum.
+// Each version slot stores a u16 and six reserved zero bytes.
+const ROOT_FIELD_BYTES: usize = 5 * size_of::<u64>();
+const VERSION_SLOT_BYTES: usize = 8;
+
 impl Root {
-    fn decode(bytes: &[u8; ROOT_BYTES], footer: bool, actual_len: u64) -> Option<Self> {
-        let crc_end = if footer { 52 } else { 60 };
-        let magic = if footer { &bytes[56..64] } else { &bytes[..8] };
-        let version = if footer { 44 } else { 8 };
-        let field = if footer { 0 } else { 16 };
-        let u64_at = |i| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        let u32_at = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-        if magic != MAGIC
-            || bytes[version..version + 2] != VERSION.to_le_bytes()
-            || bytes[version + 2..version + 8].iter().any(|&b| b != 0)
-            || crc32fast::hash(&bytes[..crc_end]) != u32_at(crc_end)
+    fn decode(bytes: &[u8; ROOT_BYTES], layout: RootLayout, actual_len: u64) -> Option<Self> {
+        let field = layout.fields;
+        let u64_at = |i| u64::from_le_bytes(bytes[i..i + size_of::<u64>()].try_into().unwrap());
+        let u32_at = |i| u32::from_le_bytes(bytes[i..i + size_of::<u32>()].try_into().unwrap());
+        let version_end = layout.version + size_of::<u16>();
+        if &bytes[layout.magic..layout.magic + MAGIC.len()] != MAGIC
+            || bytes[layout.version..version_end] != VERSION.to_le_bytes()
+            || bytes[version_end..layout.version + VERSION_SLOT_BYTES]
+                .iter()
+                .any(|&b| b != 0)
+            || crc32fast::hash(&bytes[..layout.crc]) != u32_at(layout.crc)
         {
             return None;
         }
+        let [generation, committed_len, catalog_offset, compressed_len, uncompressed_len] =
+            std::array::from_fn(|i| u64_at(field + i * size_of::<u64>()));
         let root = Self {
-            generation: u64_at(field),
-            committed_len: u64_at(field + 8),
-            catalog_offset: u64_at(field + 16),
-            compressed_len: u64_at(field + 24),
-            uncompressed_len: u64_at(field + 32),
-            catalog_crc32: u32_at(field + 40),
+            generation,
+            committed_len,
+            catalog_offset,
+            compressed_len,
+            uncompressed_len,
+            catalog_crc32: u32_at(field + ROOT_FIELD_BYTES),
         };
         (root.generation > 0
             && root.committed_len >= DATA_START + ROOT_BYTES as u64
@@ -146,9 +178,9 @@ impl Root {
             .then_some(root)
     }
 
-    fn encode(self, footer: bool) -> [u8; ROOT_BYTES] {
+    fn encode(self, layout: RootLayout) -> [u8; ROOT_BYTES] {
         let mut bytes = [0; ROOT_BYTES];
-        let field = if footer { 0 } else { 16 };
+        let field = layout.fields;
         for (i, value) in [
             self.generation,
             self.committed_len,
@@ -159,25 +191,22 @@ impl Root {
         .into_iter()
         .enumerate()
         {
-            bytes[field + i * 8..field + (i + 1) * 8].copy_from_slice(&value.to_le_bytes());
+            let start = field + i * size_of::<u64>();
+            bytes[start..start + size_of::<u64>()].copy_from_slice(&value.to_le_bytes());
         }
-        bytes[field + 40..field + 44].copy_from_slice(&self.catalog_crc32.to_le_bytes());
-        if footer {
-            bytes[44..46].copy_from_slice(&VERSION.to_le_bytes());
-            let crc = crc32fast::hash(&bytes[..52]);
-            bytes[52..56].copy_from_slice(&crc.to_le_bytes());
-            bytes[56..64].copy_from_slice(MAGIC);
-        } else {
-            bytes[..8].copy_from_slice(MAGIC);
-            bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
-            let crc = crc32fast::hash(&bytes[..60]);
-            bytes[60..64].copy_from_slice(&crc.to_le_bytes());
-        }
+        let catalog_crc = field + ROOT_FIELD_BYTES;
+        bytes[catalog_crc..catalog_crc + size_of::<u32>()]
+            .copy_from_slice(&self.catalog_crc32.to_le_bytes());
+        bytes[layout.magic..layout.magic + MAGIC.len()].copy_from_slice(MAGIC);
+        bytes[layout.version..layout.version + size_of::<u16>()]
+            .copy_from_slice(&VERSION.to_le_bytes());
+        let crc = crc32fast::hash(&bytes[..layout.crc]);
+        bytes[layout.crc..layout.crc + size_of::<u32>()].copy_from_slice(&crc.to_le_bytes());
         bytes
     }
 
     fn slot(self) -> u64 {
-        (self.generation - 1) % 2 * ROOT_BYTES as u64
+        (self.generation - 1) % ROOT_SLOTS as u64 * ROOT_BYTES as u64
     }
 }
 
@@ -504,7 +533,7 @@ fn read_remote_root(store: &dyn ObjectStore, key: &str) -> Result<CatalogRead, I
 fn root_from_tail(tail: &[u8], len: u64) -> Option<Root> {
     let footer_start = tail.len().checked_sub(ROOT_BYTES)?;
     let footer = tail[footer_start..].try_into().ok()?;
-    Root::decode(footer, true, len).filter(|root| root.committed_len == len)
+    Root::decode(footer, FOOTER, len).filter(|root| root.committed_len == len)
 }
 
 fn read_committed_catalog(
@@ -522,7 +551,7 @@ fn read_committed_catalog(
             .as_ref()
             .try_into()
             .ok()
-            .and_then(|bytes| Root::decode(bytes, true, len));
+            .and_then(|bytes| Root::decode(bytes, FOOTER, len));
         if decoded != Some(root) {
             exn::bail!(IoError::data_corruption("Invalid Goose committed footer"));
         }
@@ -549,7 +578,7 @@ fn read_committed_catalog(
             .as_ref()
             .try_into()
             .ok()
-            .and_then(|raw| Root::decode(raw, false, len));
+            .and_then(|raw| Root::decode(raw, HEADER, len));
         if let Some(root) = root.filter(|root| root.slot() == offset && Some(*root) != latest) {
             candidates.push(root);
         }
@@ -589,13 +618,13 @@ fn write_footer(
         catalog_crc32: crc32fast::hash(&compressed),
     };
     out.write_all(&compressed).map_err(io_error)?;
-    out.write_all(&root.encode(true)).map_err(io_error)?;
+    out.write_all(&root.encode(FOOTER)).map_err(io_error)?;
     Ok(root)
 }
 
 fn write_slot(out: &mut (impl Seek + Write), root: Root) -> Result<(), IoError> {
     out.seek(SeekFrom::Start(root.slot())).map_err(io_error)?;
-    out.write_all(&root.encode(false)).map_err(io_error)?;
+    out.write_all(&root.encode(HEADER)).map_err(io_error)?;
     Ok(())
 }
 
@@ -712,7 +741,7 @@ impl From<CatalogRead> for ParsedCatalog {
 struct CachedCatalog {
     path: String,
     version: (u64, u64),
-    slots: [u8; 2 * ROOT_BYTES],
+    slots: [u8; ROOT_SLOTS * ROOT_BYTES],
     parsed: ParsedCatalog,
 }
 
@@ -733,11 +762,12 @@ impl CatalogCache {
                 .ok()
                 .and_then(|m| crate::caching::metadata_version(&m).ok())
         };
-        let Some(key) = version().filter(|k| k.0 == len && len >= (2 * ROOT_BYTES) as u64) else {
+        let Some(key) = version().filter(|k| k.0 == len && len >= (ROOT_SLOTS * ROOT_BYTES) as u64)
+        else {
             return read_local_root(file, len).map(Into::into);
         };
         // An equal-length slot rewrite can share both filesystem timestamps with the prior write.
-        let mut slots = [0; 2 * ROOT_BYTES];
+        let mut slots = [0; ROOT_SLOTS * ROOT_BYTES];
         file.read_exact_at(0, &mut slots)?;
         let cache = goose_ir::GlobalContext::current().extension_or_init(|_| Self::default());
         if let Some(entry) = cache

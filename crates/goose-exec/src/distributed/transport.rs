@@ -46,7 +46,6 @@ const MAX_QUEUED_STAGES: usize = 1024;
 const INITIAL_FRAME_MAX_WAIT: Duration = Duration::from_secs(5);
 pub(crate) mod mux;
 pub(super) mod mux_client;
-const PUSH_SHUFFLE_CHUNK_TAG: u8 = 22;
 const PUSH_SHUFFLE_HEADER_BYTES: usize = 1 + 8 + 8 + 2 + 4;
 
 pub(super) fn pool_sizes(cpus: usize) -> (usize, usize) {
@@ -106,7 +105,7 @@ pub(super) fn with_scheduled_write<T>(
 fn is_bulk_tag(tag: u8) -> bool {
     matches!(
         tag,
-        PUSH_SHUFFLE_CHUNK_TAG
+        WireMessage::PUSH_SHUFFLE_CHUNK_TAG
             | WireMessage::CREDITED_CHUNK_TAG
             | WireMessage::COMMITTED_CHUNK_TAG
             | WireMessage::RESULT_BATCH_TAG
@@ -682,7 +681,7 @@ pub(crate) fn push_chunk_vectored(
     }
     let mut header = [0u8; 4 + PUSH_SHUFFLE_HEADER_BYTES];
     header[0..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
-    header[4] = PUSH_SHUFFLE_CHUNK_TAG;
+    header[4] = WireMessage::PUSH_SHUFFLE_CHUNK_TAG;
     header[5..13].copy_from_slice(&job_id.to_le_bytes());
     header[13..21].copy_from_slice(&exchange_id.to_le_bytes());
     header[21..23].copy_from_slice(&bucket_id.to_le_bytes());
@@ -691,20 +690,26 @@ pub(crate) fn push_chunk_vectored(
     let scope = ConnectionScope::current(None);
     let pool = crate::ExecGlobalContext::current().rpc_pool();
     let mut stream = pool.checkout(addr, &scope)?;
-    with_scheduled_write(Some(PUSH_SHUFFLE_CHUNK_TAG), payload_len, || {
-        let timeout = rpc_timeout(FRAME_TIMEOUT)?;
-        let deadline = Instant::now() + timeout;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|e| DistributedError::transport(format!("TCP write timeout error: {e}")))?;
-        write_vectored_before(&mut stream, &header, chunk_bytes, deadline).map_err(|error| {
-            frame_error(
-                &format!("Worker {addr}: TCP write shuffle chunk error"),
-                error,
-            )
-        })?;
-        Ok(())
-    })?;
+    with_scheduled_write(
+        Some(WireMessage::PUSH_SHUFFLE_CHUNK_TAG),
+        payload_len,
+        || {
+            let timeout = rpc_timeout(FRAME_TIMEOUT)?;
+            let deadline = Instant::now() + timeout;
+            stream.set_write_timeout(Some(timeout)).map_err(|e| {
+                DistributedError::transport(format!("TCP write timeout error: {e}"))
+            })?;
+            write_vectored_before(&mut stream, &header, chunk_bytes, deadline).map_err(
+                |error| {
+                    frame_error(
+                        &format!("Worker {addr}: TCP write shuffle chunk error"),
+                        error,
+                    )
+                },
+            )?;
+            Ok(())
+        },
+    )?;
     let resp = read_frame_bounded(&mut stream, MAX_FRAME_BYTES, FRAME_TIMEOUT)
         .map_err(|e| prefix_worker_error(addr, e))?;
     pool.release(addr, scope, stream);

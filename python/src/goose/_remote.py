@@ -29,6 +29,8 @@ from ._ipc import Reader
 from ._params import prepare
 from ._workspace import read_workspace, workspace_tokens
 
+# Bound the diagnostic JSON read from an HTTP peer. One extra byte detects truncation.
+_MAX_ERROR_BODY_BYTES = 64 * 1024
 _ARROW = "application/vnd.apache.arrow.stream"
 _DONE = {"SUCCEEDED", "FAILED", "CANCELLED"}
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -258,8 +260,8 @@ class RemoteSession:
             if not 200 <= response.status < 300:
                 with response:
                     try:
-                        body = response.read(65537)
-                        detail = json.loads(body) if len(body) <= 65536 else None
+                        body = response.read(_MAX_ERROR_BODY_BYTES + 1)
+                        detail = json.loads(body) if len(body) <= _MAX_ERROR_BODY_BYTES else None
                     except (ValueError, http.client.IncompleteRead):
                         detail = None
                     raise _HttpError(response.status, detail)
