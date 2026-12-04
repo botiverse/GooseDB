@@ -22,6 +22,8 @@ pub enum Provenance {
     Catalog,
     ColumnRange,
     ParquetFooter,
+    StageMetadata,
+    StageFallback,
     IcebergSummary,
     IcebergManifestList,
     IcebergDataFiles,
@@ -47,7 +49,11 @@ impl Provenance {
     pub fn uses_default(self) -> bool {
         matches!(
             self,
-            Self::DefaultBase | Self::DefaultFloor | Self::PredicateDefault | Self::MixedDefault
+            Self::StageFallback
+                | Self::DefaultBase
+                | Self::DefaultFloor
+                | Self::PredicateDefault
+                | Self::MixedDefault
         )
     }
 }
@@ -75,6 +81,8 @@ impl fmt::Display for Provenance {
             Self::Logical => f.write_str("derived:logical-cardinality"),
             Self::DefaultFloor => f.write_str("default:one-row-floor"),
             Self::NativeCatalog => f.write_str("native-catalog"),
+            Self::StageMetadata => f.write_str("stage-file-counts"),
+            Self::StageFallback => f.write_str("default:stage-rows-per-file"),
             Self::ParquetFooter => f.write_str("parquet-footer"),
             Self::LiteralDomain => f.write_str("literal-domain"),
             Self::IcebergTheta { snapshot } => write!(f, "iceberg-theta,snapshot={snapshot}"),

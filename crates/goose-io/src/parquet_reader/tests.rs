@@ -28,6 +28,46 @@ use crate::stats::ColumnStats;
 use crate::table_source::AdaptiveFilterFeedback;
 
 #[test]
+fn stage_rows_with_missing_file_counts_have_no_proven_bound() {
+    use goose_ir::stats::Estimate;
+    use goose_ir::stats::Provenance;
+
+    use crate::stage_scan::ParquetStageFile;
+    use crate::stage_scan::ParquetStageScan;
+    use crate::stage_scan::WireSchema;
+    use crate::table_source::TableSource;
+
+    for (file_rows, source) in [
+        (Some(12), Provenance::StageMetadata),
+        (None, Provenance::StageFallback),
+    ] {
+        let scan = ParquetStageScan {
+            hidden_virtual_cols: 0,
+            physical_schema: WireSchema { fields: vec![] },
+            hive_fields: vec![],
+            // A pruned descriptor carries only the remaining files.
+            pre_pruned_files: 1,
+            files: vec![ParquetStageFile {
+                key: "remaining.parquet".into(),
+                hive_values: vec![],
+                file_size: Some(128),
+                file_rows,
+                footer_blob_idx: None,
+            }],
+            fallback_rows_per_file: 12,
+            fallback_bytes_per_file: 128,
+        };
+        let table =
+            super::ParquetTableSource::from_stage_scan("t", scan, &[], Default::default()).unwrap();
+        assert_eq!(
+            table.estimated_row_count(),
+            Some(Estimate::Point { value: 12, source })
+        );
+        assert_eq!(table.row_count_upper_bound(), None);
+    }
+}
+
+#[test]
 fn byte_domain_accounts_for_mixed_lengths_across_row_groups() {
     use super::metadata::ByteDomain;
     let stats = |lo: &str, hi: &str, nulls| ColumnStats {
@@ -368,7 +408,7 @@ fn hive_schema_union_widens_before_filtering_hidden_columns() {
             .flat_map(|m| source.read_morsel(m, 16).unwrap())
             .map(|b| b.active_rows())
             .sum();
-        assert_eq!(rows as u64, source.total_rows);
+        assert_eq!(rows as u64, source.total_rows.costing_value());
         assert_eq!(store.metrics().unwrap().snapshot().get_requests, gets);
     }
     std::fs::remove_dir_all(root).unwrap();
