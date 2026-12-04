@@ -4,8 +4,6 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
-- Scan moderately sized Iceberg row groups in one task when enough groups survive pruning to keep all scan drivers busy.
-
 - Capture a local query with `goose profile` to inspect operator CPU time, driver waits and sampled stacks on a common execution window.
 
 - Show executed operators, row estimates and observed metrics together in the default `EXPLAIN ANALYZE` tree. Use `EXPLAIN ANALYZE VERBOSE` for the physical plan and join search trace.
@@ -15,6 +13,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Use jemalloc for Rust allocations on glibc Linux x86-64 and arm64. In three eight-thread SF10 Iceberg runs on x86-64, median idle RSS 30 seconds after Q18 fell from 591 MiB to 119 MiB. Other glibc architectures use glibc’s own arena and trimming defaults.
 - Reuse idle threads between local result streams. Concurrent streams keep independent producers, so one slow reader can hold its batch without delaying another reader.
 
+- Scan moderately sized Iceberg row groups in one task when enough groups survive pruning to keep all scan drivers busy.
 - Use Iceberg snapshot Theta statistics and small unpartitioned manifest bounds when planning queries. Verbose plans show when optional statistics could not be used.
 
 - Rename the Python distribution and import to `pygoose` (`goose` is taken on PyPI); the CLI, the C ABI and the crate names stay `goose`. `python/pyproject.toml` now tracks the Cargo workspace version, and the release workflow refuses a tag that disagrees with either manifest.
