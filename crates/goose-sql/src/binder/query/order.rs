@@ -25,11 +25,6 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
-use sqlparser::ast;
-use sqlparser::ast::Expr as SqlExpr;
-use sqlparser::ast::OrderByKind;
-use sqlparser::ast::SelectItem;
-use sqlparser::ast::Value;
 
 use super::transform::reject_unnest;
 use crate::binder::expr::SelectAliases;
@@ -37,6 +32,11 @@ use crate::binder::scope::BindScope;
 use crate::binder::scope::ScopeCol;
 use crate::binder::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::ast;
+use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::OrderByKind;
+use crate::syntax::ast::SelectItem;
+use crate::syntax::ast::Value;
 
 pub(super) enum PlannedOrderKey {
     Slot(usize),
@@ -74,7 +74,6 @@ impl SqlBinder<'_> {
 
         let Some(ast::OrderBy {
             kind: OrderByKind::Expressions(order_exprs),
-            interpolate,
             ..
         }) = order_by
         else {
@@ -84,8 +83,6 @@ impl SqlBinder<'_> {
                 visible_len,
             });
         };
-
-        validate_order_by_list(interpolate.is_some(), order_exprs)?;
 
         let has_star = projection_ast.iter().any(|item| {
             matches!(
@@ -268,7 +265,6 @@ impl SqlBinder<'_> {
         let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
             unreachable!("handled ORDER BY ALL above");
         };
-        validate_order_by_list(order_by.interpolate.is_some(), order_exprs)?;
 
         let mut sort_exprs = Vec::with_capacity(order_exprs.len());
         for oe in order_exprs {
@@ -353,7 +349,6 @@ fn parse_sort_options(options: &ast::OrderByOptions) -> (bool, bool) {
     let asc = match &options.sort {
         Some(ast::OrderBySort::Desc) => false,
         Some(ast::OrderBySort::Asc) | None => true,
-        Some(ast::OrderBySort::Using(_)) => unreachable!(),
     };
     (asc, options.nulls_first.unwrap_or(false))
 }
@@ -362,7 +357,7 @@ fn parse_order_ordinal(expr: &SqlExpr, len: usize) -> exn::Result<Option<usize>,
     let SqlExpr::Value(v) = expr else {
         return Ok(None);
     };
-    let Value::Number(raw, _) = &v.value else {
+    let Value::Number(raw) = &v.value else {
         return Ok(None);
     };
     if !raw.bytes().all(|c| c.is_ascii_digit()) {
@@ -375,22 +370,6 @@ fn parse_order_ordinal(expr: &SqlExpr, len: usize) -> exn::Result<Option<usize>,
         .filter(|&n| n < len)
         .ok_or_else(|| SqlError::invalid_sql("ORDER BY ordinal is outside the SELECT list"))?;
     Ok(Some(pos))
-}
-
-fn validate_order_by_list(
-    has_interpolate: bool,
-    order_exprs: &[ast::OrderByExpr],
-) -> exn::Result<(), SqlError> {
-    if has_interpolate
-        || order_exprs.iter().any(|oe| {
-            oe.with_fill.is_some() || matches!(oe.options.sort, Some(ast::OrderBySort::Using(_)))
-        })
-    {
-        exn::bail!(SqlError::invalid_sql(
-            "ORDER BY with INTERPOLATE, WITH FILL or USING is not supported"
-        ));
-    }
-    Ok(())
 }
 
 fn missing_order_column(error: &SqlError) -> bool {
@@ -408,7 +387,7 @@ fn order_all_options(order: &ast::OrderBy) -> exn::Result<Option<(bool, bool)>, 
             if !exprs.iter().any(is_all) {
                 return Ok(None);
             }
-            if exprs.len() != 1 || exprs[0].with_fill.is_some() {
+            if exprs.len() != 1 {
                 exn::bail!(SqlError::invalid_sql(
                     "ORDER BY ALL requires a single sort specification"
                 ));
@@ -416,9 +395,6 @@ fn order_all_options(order: &ast::OrderBy) -> exn::Result<Option<(bool, bool)>, 
             &exprs[0].options
         }
     };
-    if order.interpolate.is_some() || matches!(opts.sort, Some(ast::OrderBySort::Using(_))) {
-        exn::bail!(SqlError::invalid_sql("Unsupported ORDER BY ALL modifier"));
-    }
     Ok(Some(parse_sort_options(opts)))
 }
 

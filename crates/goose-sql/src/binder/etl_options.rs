@@ -20,10 +20,10 @@ use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
-use sqlparser::ast::{self};
 
 use super::scope::IdentRef;
 use crate::error::SqlError;
+use crate::syntax::ast::{self};
 use crate::syntax::command::Token;
 use crate::syntax::command::TokenWithSpan;
 

@@ -19,11 +19,11 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
-use sqlparser::ast;
 
 use super::SqlBinder;
 use super::SqlStatement;
 use crate::error::SqlError;
+use crate::syntax::ast;
 use crate::syntax::command::Token;
 
 #[derive(Debug, Clone)]
@@ -549,7 +549,7 @@ fn scan_number_arg(expr: &ast::Expr, key: &str) -> exn::Result<String, SqlError>
         _ => (expr, false),
     };
     if let ast::Expr::Value(value) = expr {
-        if let ast::Value::Number(n, false) = &value.value {
+        if let ast::Value::Number(n) = &value.value {
             return Ok(if negative { format!("-{n}") } else { n.clone() });
         }
     }

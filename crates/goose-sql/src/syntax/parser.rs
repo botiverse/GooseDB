@@ -12,16 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use sqlparser::ast::helpers::attached_token::AttachedToken;
-use sqlparser::ast::*;
-use sqlparser::tokenizer::Location;
-use sqlparser::tokenizer::Span;
-
 use super::lex;
 use super::Kind;
 use super::SourceSpan;
 use super::Token;
 use crate::syntax::ast::Statement;
+use crate::syntax::ast::*;
 use crate::SqlError;
 
 mod expression;
@@ -47,51 +43,33 @@ pub(crate) fn column_definitions(sql: &str) -> Result<Vec<ColumnDef>> {
         p.list(|p| {
             let name = p.ident()?;
             let data_type = p.ty()?;
-            let mut options = vec![];
+            let mut nullable = true;
             loop {
-                let option = if p.eat("NOT") {
+                if p.eat("NOT") {
                     p.expect("NULL")?;
-                    ColumnOption::NotNull
+                    nullable = false;
                 } else if p.eat("NULL") {
-                    ColumnOption::Null
+                    nullable = true;
                 } else {
                     break;
-                };
-                options.push(ColumnOptionDef { name: None, option });
+                }
             }
             Ok(ColumnDef {
                 name,
                 data_type,
-                options,
+                nullable,
             })
         })
     })
 }
 
 fn grammar(sql: &str) -> Result<Grammar<'_>> {
-    let mut tokens = Vec::new();
-    let mut locations = Vec::new();
-    let mut line = 1;
-    let mut column = 1;
-    for token in lex(sql)? {
-        let start = Location::new(line, column);
-        for c in token.text.chars() {
-            if c == '\n' {
-                line += 1;
-                column = 1;
-            } else {
-                column += 1;
-            }
-        }
-        if token.kind != Kind::Trivia {
-            locations.push(Span::new(start, Location::new(line, column)));
-            tokens.push(token);
-        }
-    }
+    let mut tokens = lex(sql)?;
+    tokens.retain(|t| t.kind != Kind::Trivia);
     Ok(Grammar {
         sql,
+        source: sql.into(),
         tokens,
-        locations,
         pos: 0,
         depth: 0,
     })
@@ -100,8 +78,7 @@ fn grammar(sql: &str) -> Result<Grammar<'_>> {
 struct Grammar<'a> {
     sql: &'a str,
     tokens: Vec<Token<'a>>,
-    // The binder's existing AST uses character locations.
-    locations: Vec<Span>,
+    source: std::sync::Arc<str>,
     pos: usize,
     depth: usize,
 }
@@ -114,6 +91,15 @@ impl<'a> Grammar<'a> {
             return Err(self.error("Expected end of statement"));
         }
         Ok(result)
+    }
+    fn fragment(&self, start: usize) -> Fragment {
+        Fragment {
+            source: self.source.clone(),
+            span: SourceSpan {
+                start: self.tokens[start].span.start,
+                end: self.tokens[self.pos - 1].span.end,
+            },
+        }
     }
     fn peek(&self) -> Option<Token<'a>> {
         self.tokens.get(self.pos).copied()
@@ -177,7 +163,7 @@ impl<'a> Grammar<'a> {
         else {
             return Err(self.error("Expected identifier"));
         };
-        let span = self.locations[self.pos];
+        let span = Some(token.span);
         self.pos += 1;
         Ok(Ident {
             value: token.value(),
@@ -210,12 +196,7 @@ fn bare_query(body: SetExpr) -> Query {
         body: Box::new(body),
         order_by: None,
         limit_clause: None,
-        fetch: None,
-        locks: vec![],
-        for_clause: None,
-        settings: None,
-        format_clause: None,
-        pipe_operators: vec![],
+        fetch: false,
     }
 }
 
@@ -230,7 +211,30 @@ mod tests {
         let Statement::Query(query) = statement else {
             panic!("expected query")
         };
-        assert_eq!(query.to_string(), sql);
+        assert!(query.with.is_some());
+    }
+
+    #[test]
+    fn escape_literals_preserve_parameters_and_statement_boundaries() {
+        let script = r"SELECT E'it\'s ?; 中', E'line\nnext'; SELECT ?";
+        let statements = crate::split_sql_statements(script);
+        assert_eq!(statements.len(), 2);
+        let Statement::Query(query) = parse(&statements[0]).unwrap() else {
+            panic!()
+        };
+        let SetExpr::Select(select) = query.body.as_ref() else {
+            panic!()
+        };
+        let values = select
+            .projection
+            .iter()
+            .map(|item| match item {
+                SelectItem::UnnamedExpr(Expr::Value(v)) => v.clone().into_string().unwrap(),
+                _ => panic!(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, ["it's ?; 中", "line\nnext"]);
+        assert_eq!(crate::max_positional_parameter(&statements[0]).unwrap(), 0);
     }
 
     #[test]

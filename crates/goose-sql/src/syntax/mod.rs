@@ -39,6 +39,7 @@ pub(super) enum Kind {
     Word,
     Identifier,
     String,
+    EscapedString,
     Number,
     Parameter,
     Symbol,
@@ -58,6 +59,11 @@ impl Token<'_> {
     }
 
     pub(super) fn value(self) -> String {
+        if self.kind == Kind::EscapedString {
+            let mut value = String::new();
+            escape_literal(self.text, |c| value.push(c)).expect("validated escape literal");
+            return value;
+        }
         if self.kind == Kind::Identifier || self.kind == Kind::String {
             if self.text.starts_with('$') {
                 let width = self.text[1..].find('$').expect("lexed dollar delimiter") + 2;
@@ -120,6 +126,64 @@ fn ordinary(input: &str) -> IResult<&str, Kind> {
     .parse(input)
 }
 
+/// Returns the byte length of an E-prefixed string and emits decoded scalars.
+/// Scanning and materialization share the same escape rules.
+fn escape_literal(input: &str, mut emit: impl FnMut(char)) -> Option<usize> {
+    let mut chars = input.get(2..)?.char_indices().peekable();
+    while let Some((pos, c)) = chars.next() {
+        if c == '\'' {
+            if chars.next_if(|&(_, c)| c == '\'').is_some() {
+                emit('\'');
+                continue;
+            }
+            return Some(2 + pos + 1);
+        }
+        if c != '\\' {
+            emit(c);
+            continue;
+        }
+        let (_, esc) = chars.next()?;
+        let decoded = match esc {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'b' => '\x08',
+            'f' => '\x0c',
+            'u' | 'U' => {
+                let mut n = 0u32;
+                for _ in 0..if esc == 'u' { 4 } else { 8 } {
+                    n = n.checked_mul(16)? + chars.next()?.1.to_digit(16)?;
+                }
+                char::from_u32(n)?
+            }
+            'x' | '0'..='7' => {
+                let (radix, limit, mut n) = if esc == 'x' {
+                    (16, 2, None)
+                } else {
+                    (8, 2, esc.to_digit(8))
+                };
+                for _ in 0..limit {
+                    let Some((_, digit)) = chars.next_if(|&(_, c)| c.is_digit(radix)) else {
+                        break;
+                    };
+                    n = Some(n.unwrap_or(0) * radix + digit.to_digit(radix)?);
+                }
+                let byte = n.unwrap_or(u32::from('x')) as u8;
+                if !byte.is_ascii() {
+                    return None;
+                }
+                char::from(byte)
+            }
+            other => other,
+        };
+        if decoded == '\0' {
+            return None;
+        }
+        emit(decoded);
+    }
+    None
+}
+
 fn quoted(input: &str, quote: char) -> Option<usize> {
     let mut i = quote.len_utf8();
     loop {
@@ -177,6 +241,12 @@ pub(super) fn lex(sql: &str) -> exn::Result<Vec<Token<'_>>, SqlError> {
             (
                 block_comment(input).ok_or_else(|| fail("Unterminated block comment"))?,
                 Kind::Trivia,
+            )
+        } else if input.starts_with("E'") || input.starts_with("e'") {
+            (
+                escape_literal(input, |_| {})
+                    .ok_or_else(|| fail("Invalid or unterminated escape string"))?,
+                Kind::EscapedString,
             )
         } else if let Some(quote) = input
             .chars()

@@ -25,9 +25,6 @@ use goose_ir::SinkOptions;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
-use sqlparser::ast::ColumnDef;
-use sqlparser::ast::ColumnOption;
-use sqlparser::ast::ObjectName;
 use syntax::CopySource;
 use syntax::CreateSource;
 pub(super) use syntax::CustomEtl;
@@ -49,6 +46,8 @@ use super::SinkTableTarget;
 use super::SqlBinder;
 use super::SqlStatement;
 use crate::error::SqlError;
+use crate::syntax::ast::ColumnDef;
+use crate::syntax::ast::ObjectName;
 
 impl SqlBinder<'_> {
     pub(super) fn bind_drop_table(
@@ -230,7 +229,7 @@ impl SqlBinder<'_> {
         &mut self,
         name: &ObjectName,
         columns: &[ObjectName],
-        source: &sqlparser::ast::Query,
+        source: &crate::syntax::ast::Query,
         overwrite: bool,
     ) -> exn::Result<LogicalPlan, SqlError> {
         let table_name = self.resolve_table_reference(name)?;
@@ -608,20 +607,7 @@ pub(super) fn bind_column_defs(columns: &[ColumnDef]) -> exn::Result<Vec<Field>,
 
 fn bind_single_column_def(col: &ColumnDef) -> exn::Result<Field, SqlError> {
     let dt = bind_data_type(&col.data_type)?;
-    let mut nullable = true;
-    for opt in &col.options {
-        match opt.option {
-            ColumnOption::NotNull => nullable = false,
-            ColumnOption::Null => nullable = true,
-            _ => {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "Unsupported column option '{}' on column '{}'",
-                    opt.option, col.name.value
-                )));
-            }
-        }
-    }
-    Ok(Field::new(declared_name(&col.name), dt, nullable))
+    Ok(Field::new(declared_name(&col.name), dt, col.nullable))
 }
 
 fn align_expr_to_field(expr: Expr, src_type: &DataType, target: &Field) -> Expr {

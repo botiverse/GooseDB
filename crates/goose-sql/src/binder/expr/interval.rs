@@ -19,15 +19,15 @@ use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::UnaryOp;
 use goose_ir::UntypedExpr;
-use sqlparser::ast::BinaryOperator;
-use sqlparser::ast::Expr as SqlExpr;
-use sqlparser::ast::UnaryOperator;
-use sqlparser::ast::{self};
 
 use super::BindScope;
 use super::SelectAliases;
 use super::SqlBinder;
 use super::SqlError;
+use crate::syntax::ast::BinaryOperator;
+use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::UnaryOperator;
+use crate::syntax::ast::{self};
 
 pub(in crate::binder) struct Width {
     calendar: Option<Component>,
@@ -235,16 +235,11 @@ impl SqlBinder<'_> {
         scope: &BindScope,
         aliases: &SelectAliases,
     ) -> exn::Result<Width, SqlError> {
-        if iv.last_field.is_some() {
-            exn::bail!(SqlError::invalid_sql(
-                "Qualified interval ranges are unsupported"
-            ));
-        }
         let expr = self.lower_expr(&iv.value, scope, aliases)?;
         if let Some(unit) = &iv.leading_field {
             let unit = unit.to_string();
             if let SqlExpr::Value(v) = iv.value.as_ref() {
-                if let ast::Value::Number(value, _) = &v.value {
+                if let ast::Value::Number(value) = &v.value {
                     return Ok(Width::new(part(value, &unit)?));
                 }
             }

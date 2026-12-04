@@ -26,17 +26,17 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
-use sqlparser::ast::Expr as SqlExpr;
-use sqlparser::ast::FunctionArg;
-use sqlparser::ast::FunctionArgExpr;
-use sqlparser::ast::FunctionArguments;
-use sqlparser::ast::GroupByExpr;
 
 use super::expr::object_name_str;
 use super::expr::SelectAliases;
 use super::scope::BindScope;
 use super::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::FunctionArg;
+use crate::syntax::ast::FunctionArgExpr;
+use crate::syntax::ast::FunctionArguments;
+use crate::syntax::ast::GroupByExpr;
 
 type ExpandedGrouping = (LogicalPlan, Vec<Expr>, Vec<Vec<ScalarValue>>);
 
@@ -154,9 +154,9 @@ impl SetBuilder<'_, '_> {
                 return self.list(elements);
             }
             SqlExpr::Nested(inner) => return self.element(inner),
-            // sqlparser represents nested ROLLUP/CUBE inside GROUPING SETS as function calls.
+            // The grammar represents nested ROLLUP/CUBE inside GROUPING SETS as function calls.
             SqlExpr::Function(f)
-                if matches!(f.name.0.as_slice(), [part] if part.as_ident().is_some_and(|name|
+                if matches!(f.name.0.as_slice(), [part] if Some(part).is_some_and(|name|
                     name.quote_style.is_none()
                         && (name.value.eq_ignore_ascii_case("ROLLUP")
                             || name.value.eq_ignore_ascii_case("CUBE")))) =>
@@ -165,7 +165,6 @@ impl SetBuilder<'_, '_> {
                     || f.filter.is_some()
                     || f.null_treatment.is_some()
                     || !f.within_group.is_empty()
-                    || !matches!(f.parameters, FunctionArguments::None)
                 {
                     exn::bail!(SqlError::invalid_sql("Invalid grouping-set modifier"));
                 }
@@ -197,7 +196,7 @@ impl SetBuilder<'_, '_> {
         }
         let ordinal = match e {
             SqlExpr::Value(v) => match &v.value {
-                sqlparser::ast::Value::Number(n, _) if n.bytes().all(|b| b.is_ascii_digit()) => {
+                crate::syntax::ast::Value::Number(n) if n.bytes().all(|b| b.is_ascii_digit()) => {
                     Some(n)
                 }
                 _ => None,
@@ -245,10 +244,7 @@ impl Grouping {
         projections: &[Expr],
         aliases: &SelectAliases,
     ) -> exn::Result<Self, SqlError> {
-        let GroupByExpr::Expressions(items, modifiers) = group_by else {
-            if matches!(group_by, GroupByExpr::All(opts) if !opts.is_empty()) {
-                exn::bail!(SqlError::invalid_sql("Unsupported GROUP BY ALL modifier"));
-            }
+        let GroupByExpr::Expressions(items) = group_by else {
             let mut exprs = Vec::new();
             for expr in projections.iter().map(unaliased) {
                 if !expr.contains_aggregate()
@@ -266,11 +262,6 @@ impl Grouping {
                 set_id: None,
             });
         };
-        if !modifiers.is_empty() {
-            exn::bail!(SqlError::invalid_sql(
-                "Trailing GROUP BY modifiers are not supported"
-            ));
-        }
         let mut builder = SetBuilder {
             binder,
             scope,

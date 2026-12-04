@@ -71,7 +71,6 @@ impl Grammar<'_> {
                     };
                     p.expect(")")?;
                     expr = Expr::In {
-                        global: false,
                         expr: Box::new(expr),
                         negated: neg,
                         target,
@@ -90,7 +89,7 @@ impl Grammar<'_> {
                     expr = if insensitive {
                         Expr::ILike {
                             negated: neg,
-                            any: false,
+
                             expr: Box::new(expr),
                             pattern,
                             escape_char,
@@ -98,7 +97,7 @@ impl Grammar<'_> {
                     } else {
                         Expr::Like {
                             negated: neg,
-                            any: false,
+
                             expr: Box::new(expr),
                             pattern,
                             escape_char,
@@ -128,7 +127,6 @@ impl Grammar<'_> {
                         kind: CastKind::DoubleColon,
                         expr: Box::new(expr),
                         data_type: p.ty()?,
-                        format: None,
                     };
                     continue;
                 }
@@ -175,6 +173,7 @@ impl Grammar<'_> {
         Ok(value)
     }
     fn prefix(&mut self) -> Result<Expr> {
+        let start = self.pos;
         let token = self
             .peek()
             .ok_or_else(|| self.error("Expected an expression"))?;
@@ -235,10 +234,7 @@ impl Grammar<'_> {
                 self.expect("]")?;
                 items
             };
-            return Ok(Expr::Array(Array {
-                elem,
-                named: named_array,
-            }));
+            return Ok(Expr::Array(elem));
         }
         if self.eat("POSITION") {
             self.expect("(")?;
@@ -296,9 +292,9 @@ impl Grammar<'_> {
             self.expect("(")?;
             let expr = Box::new(self.expr()?);
             let field = if self.eat("TO") {
-                CeilFloorKind::DateTimeField(self.date_field()?)
+                self.date_field()?
             } else {
-                CeilFloorKind::DateTimeField(DateTimeField::NoDateTime)
+                DateTimeField::NoDateTime
             };
             self.expect(")")?;
             return Ok(if floor {
@@ -321,27 +317,17 @@ impl Grammar<'_> {
             return Ok(Expr::Interval(Interval {
                 value,
                 leading_field,
-                leading_precision: None,
-                last_field: None,
-                fractional_seconds_precision: None,
             }));
         }
         if self.eat("EXTRACT") {
             self.expect("(")?;
             let field = self.date_field()?;
-            let syntax = if self.eat(",") {
-                ExtractSyntax::Comma
-            } else {
+            if !self.eat(",") {
                 self.expect("FROM")?;
-                ExtractSyntax::From
-            };
+            }
             let expr = Box::new(self.expr()?);
             self.expect(")")?;
-            return Ok(Expr::Extract {
-                field,
-                syntax,
-                expr,
-            });
+            return Ok(Expr::Extract { field, expr });
         }
         if self.at("SUBSTRING") || self.at("SUBSTR") {
             let shorthand = self.eat("SUBSTR");
@@ -350,7 +336,7 @@ impl Grammar<'_> {
             }
             self.expect("(")?;
             let expr = Box::new(self.expr()?);
-            let comma = self.at(",");
+
             let substring_from = if self.eat(",") || self.eat("FROM") {
                 Some(Box::new(self.expr()?))
             } else {
@@ -366,8 +352,6 @@ impl Grammar<'_> {
                 expr,
                 substring_from,
                 substring_for,
-                special: comma,
-                shorthand,
             });
         }
         if self.eat("CASE") {
@@ -394,8 +378,6 @@ impl Grammar<'_> {
             };
             self.expect("END")?;
             return Ok(Expr::Case {
-                case_token: AttachedToken::empty(),
-                end_token: AttachedToken::empty(),
                 operand,
                 conditions,
                 else_result,
@@ -417,7 +399,6 @@ impl Grammar<'_> {
                 kind,
                 expr,
                 data_type,
-                format: None,
             });
         }
         if (self.at("DATE") || self.at("TIMESTAMP"))
@@ -430,11 +411,7 @@ impl Grammar<'_> {
             let value = self
                 .value()?
                 .ok_or_else(|| self.error("Expected a temporal literal"))?;
-            return Ok(Expr::TypedString(TypedString {
-                data_type,
-                value,
-                uses_odbc_syntax: false,
-            }));
+            return Ok(Expr::TypedString(TypedString { data_type, value }));
         }
         if let Some(v) = self.value()? {
             return Ok(Expr::Value(v));
@@ -491,12 +468,12 @@ impl Grammar<'_> {
             return Ok(Expr::Function(Function {
                 name: names.into(),
                 args: FunctionArguments::None,
-                uses_odbc_syntax: false,
-                parameters: FunctionArguments::None,
+
                 within_group: vec![],
                 filter: None,
                 null_treatment: None,
                 over: None,
+                text: self.fragment(start),
             }));
         }
         if self.eat("(") {
@@ -555,8 +532,7 @@ impl Grammar<'_> {
                     args,
                     clauses,
                 }),
-                uses_odbc_syntax: false,
-                parameters: FunctionArguments::None,
+
                 within_group,
                 filter,
                 null_treatment,
@@ -565,6 +541,7 @@ impl Grammar<'_> {
                 } else {
                     None
                 },
+                text: self.fragment(start),
             }));
         }
         Ok(if names.len() == 1 {
@@ -608,7 +585,7 @@ impl Grammar<'_> {
             "YEAR" => D::Year,
             "MONTH" => D::Month,
             "DAY" => D::Day,
-            "WEEK" => D::Week(None),
+            "WEEK" => D::Week,
             "HOUR" => D::Hour,
             "MINUTE" => D::Minute,
             "SECOND" => D::Second,
@@ -714,7 +691,7 @@ impl Grammar<'_> {
         let Some(t) = self.peek() else {
             return Ok(None);
         };
-        let span = self.locations[self.pos];
+        let span = Some(t.span);
         if t.word("X")
             && self.tokens.get(self.pos + 1).is_some_and(|n| {
                 n.kind == Kind::String && n.text.starts_with('\'') && n.span.start == t.span.end
@@ -741,94 +718,62 @@ impl Grammar<'_> {
             }));
         }
         let value = match t.kind {
+            Kind::EscapedString => Value::EscapedStringLiteral(t.value()),
             Kind::Parameter => Value::Placeholder(t.text.to_owned()),
             Kind::Symbol if t.text == "?" => Value::Placeholder(t.text.to_owned()),
-            Kind::String if t.text.starts_with('$') => {
-                Value::DollarQuotedString(DollarQuotedString {
-                    value: t.value(),
-                    tag: t.text[1..]
-                        .split('$')
-                        .next()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
-                })
-            }
-            Kind::Number => Value::Number(t.text.to_owned(), false),
+            Kind::String if t.text.starts_with('$') => Value::DollarQuotedString(t.value()),
+            Kind::Number => Value::Number(t.text.to_owned()),
             Kind::String if t.text.starts_with('\'') => Value::SingleQuotedString(t.value()),
             Kind::Word if t.word("NULL") => Value::Null,
             Kind::Word if t.word("TRUE") || t.word("FALSE") => Value::Boolean(t.word("TRUE")),
             _ => return Ok(None),
         };
-        let span = self.locations[self.pos];
+        let span = Some(t.span);
         self.pos += 1;
         Ok(Some(ValueWithSpan { value, span }))
     }
     pub(super) fn ty(&mut self) -> Result<DataType> {
+        let start = self.pos;
         let id = self.ident()?;
-        Ok(match id.value.to_ascii_uppercase().as_str() {
-            "UINT8" => DataType::UInt8,
-            "UINT16" => DataType::UInt16,
-            "UINT32" => DataType::UInt32,
-            "UINT64" => DataType::UInt64,
-            "INT16" => DataType::Int16,
-            "INT32" => DataType::Int32,
-            "INT64" => DataType::Int64,
-            "INT2" => DataType::Int2(None),
-            "INT4" => DataType::Int4(None),
-            "INT8" => DataType::Int8(None),
-            "UTINYINT" => DataType::UTinyInt,
-            "USMALLINT" => DataType::USmallInt,
-            "UBIGINT" => DataType::UBigInt,
-            "FLOAT" => DataType::Float(ExactNumberInfo::None),
-            "FLOAT32" => DataType::Float32,
-            "FLOAT64" => DataType::Float64,
-            "FLOAT4" => DataType::Float4,
-            "FLOAT8" => DataType::Float8,
-            "BLOB" => DataType::Blob(None),
-            "BYTEA" => DataType::Bytea,
-            "BINARY" => DataType::Binary(None),
-            "VARBINARY" => DataType::Varbinary(None),
-            "JSONB" => DataType::JSONB,
-            "INTEGER" => DataType::Integer(None),
-            "INT" => DataType::Int(None),
-            "BIGINT" => DataType::BigInt(None),
-            "SMALLINT" => DataType::SmallInt(None),
-            "TINYINT" => DataType::TinyInt(None),
-            "VARCHAR" => DataType::Varchar(None),
-            "CHAR" => DataType::Char(None),
-            "TEXT" => DataType::Text,
-            "STRING" => DataType::String(None),
-            "BOOLEAN" => DataType::Boolean,
-            "BOOL" => DataType::Bool,
-            "DATE" => DataType::Date,
-            "TIMESTAMP" => DataType::Timestamp(None, TimezoneInfo::None),
-            "REAL" => DataType::Real,
-            "DOUBLE" if self.eat("PRECISION") => DataType::DoublePrecision,
-            "DOUBLE" => DataType::Double(ExactNumberInfo::None),
-            "JSON" => DataType::JSON,
-            "DECIMAL" | "NUMERIC" | "DEC" => {
-                let mut info = ExactNumberInfo::None;
-                if self.eat("(") {
-                    let p = self.integer()?;
-                    info = if self.eat(",") {
-                        ExactNumberInfo::PrecisionAndScale(
-                            p,
-                            self.integer()?
-                                .try_into()
-                                .map_err(|_| self.error("Decimal scale out of range"))?,
-                        )
-                    } else {
-                        ExactNumberInfo::Precision(p)
-                    };
-                    self.expect(")")?;
-                }
-                match id.value.to_ascii_uppercase().as_str() {
-                    "DECIMAL" => DataType::Decimal(info),
-                    "DEC" => DataType::Dec(info),
-                    _ => DataType::Numeric(info),
-                }
+        let mut name = id.value.to_ascii_uppercase();
+        if name == "DOUBLE" && self.eat("PRECISION") {
+            name.push_str(" PRECISION");
+        } else if name == "CHARACTER" && self.eat("VARYING") {
+            name.push_str(" VARYING");
+        }
+        let (precision, scale) = if self.eat("(") {
+            let precision = self.integer()?;
+            let scale = if self.eat(",") {
+                let neg = self.eat("-");
+                let n = i64::try_from(self.integer()?).map_err(|_| self.error("Invalid scale"))?;
+                Some(if neg { -n } else { n })
+            } else {
+                None
+            };
+            self.expect(")")?;
+            (Some(precision), scale)
+        } else {
+            (None, None)
+        };
+        let unsigned = self.eat("UNSIGNED");
+        let time_zone = if name == "TIMESTAMP" && (self.at("WITH") || self.at("WITHOUT")) {
+            let with = self.eat("WITH");
+            if !with {
+                self.expect("WITHOUT")?;
             }
-            _ => DataType::Custom(id.into(), vec![]),
+            self.expect("TIME")?;
+            self.expect("ZONE")?;
+            Some(with)
+        } else {
+            None
+        };
+        Ok(DataType {
+            name,
+            precision,
+            scale,
+            unsigned,
+            time_zone,
+            span: self.fragment(start).span,
         })
     }
     fn integer(&mut self) -> Result<u64> {

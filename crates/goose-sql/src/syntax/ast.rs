@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use sqlparser::ast::ObjectName;
-use sqlparser::ast::Query;
+mod expr;
+mod query;
+pub(crate) use expr::*;
+pub(crate) use query::*;
 
 #[derive(Debug)]
 pub(crate) enum Statement {

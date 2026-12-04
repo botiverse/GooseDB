@@ -48,7 +48,7 @@ use crate::syntax::ast::Statement;
 type BoundSelect = (LogicalPlan, BindScope);
 type CteScope = HashMap<String, (u64, Schema)>;
 
-fn declared_name(name: &sqlparser::ast::Ident) -> String {
+fn declared_name(name: &crate::syntax::ast::Ident) -> String {
     if name.quote_style.is_some() {
         name.value.clone()
     } else {
@@ -207,7 +207,7 @@ pub enum SqlStatement {
 
 pub struct SqlBinder<'a> {
     provider: &'a dyn SchemaProvider,
-    named_windows: std::collections::HashMap<String, sqlparser::ast::WindowSpec>,
+    named_windows: std::collections::HashMap<String, crate::syntax::ast::WindowSpec>,
     ctes: Vec<CteScope>,
     cte_defs: Vec<goose_ir::CteDef>,
     alias_counter: std::rc::Rc<std::cell::Cell<usize>>,
@@ -253,7 +253,7 @@ impl<'a> SqlBinder<'a> {
 
     fn resolve_table_reference(
         &self,
-        name: &sqlparser::ast::ObjectName,
+        name: &crate::syntax::ast::ObjectName,
     ) -> exn::Result<String, SqlError> {
         self.resolve_table_reference_parts(
             expr::object_name_str(name),

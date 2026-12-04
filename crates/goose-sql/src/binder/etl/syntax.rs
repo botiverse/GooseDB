@@ -18,8 +18,6 @@ use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
-use sqlparser::ast::Ident;
-use sqlparser::ast::Query;
 
 use super::bind_column_defs;
 use crate::binder::etl_options::find_matching_rparen;
@@ -36,6 +34,8 @@ use crate::binder::etl_options::EtlOptionBuilder;
 use crate::binder::guardrails::parse_one_statement;
 use crate::binder::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::ast::Ident;
+use crate::syntax::ast::Query;
 use crate::syntax::ast::Statement;
 use crate::syntax::command::Token;
 use crate::syntax::command::TokenWithSpan;
@@ -289,8 +289,8 @@ impl SqlBinder<'_> {
     }
 }
 
-/// Strip storage modifiers at column-definition depth, leaving type and constraint parsing to
-/// sqlparser.
+/// Strip storage modifiers at column-definition depth, leaving types and nullability to the column
+/// grammar.
 fn strip_column_modifiers(
     tokens: &[&TokenWithSpan],
     options: &mut Vec<ColumnOverride>,

@@ -30,18 +30,11 @@ impl Grammar<'_> {
                     p.expect("(")?;
                     let query = Box::new(p.query()?);
                     p.expect(")")?;
-                    Ok(Cte {
-                        alias,
-                        query,
-                        from: None,
-                        materialized: None,
-                        closing_paren_token: AttachedToken::empty(),
-                    })
+                    Ok(Cte { alias, query })
                 })?;
                 Some(With {
                     recursive,
                     cte_tables,
-                    with_token: AttachedToken::empty(),
                 })
             } else {
                 None
@@ -57,7 +50,6 @@ impl Grammar<'_> {
                     } else {
                         OrderByKind::Expressions(p.clause_list(Self::order)?)
                     },
-                    interpolate: None,
                 })
             }
             let limit = if p.eat("LIMIT") {
@@ -70,36 +62,27 @@ impl Grammar<'_> {
                 None
             };
             let offset = if p.eat("OFFSET") {
-                Some(Offset {
-                    value: p.expr()?,
-                    rows: if p.eat("ROWS") {
-                        OffsetRows::Rows
-                    } else if p.eat("ROW") {
-                        OffsetRows::Row
-                    } else {
-                        OffsetRows::None
-                    },
-                })
+                let value = p.expr()?;
+                if !p.eat("ROWS") {
+                    p.eat("ROW");
+                }
+                Some(value)
             } else {
                 None
             };
             if limit.is_some() || offset.is_some() {
-                query.limit_clause = Some(LimitClause::LimitOffset {
-                    limit,
-                    offset,
-                    limit_by: vec![],
-                })
+                query.limit_clause = Some(LimitClause { limit, offset })
             }
             if p.eat("FETCH") {
                 if !p.eat("FIRST") {
                     p.expect("NEXT")?;
                 }
-                let quantity = if p.at("ROW") || p.at("ROWS") {
+                if p.at("ROW") || p.at("ROWS") {
                     None
                 } else {
                     Some(p.expr()?)
                 };
-                let percent = p.eat("PERCENT");
+                p.eat("PERCENT");
                 if !p.eat("ROWS") {
                     p.expect("ROW")?;
                 }
@@ -109,11 +92,7 @@ impl Grammar<'_> {
                 } else {
                     p.expect("ONLY")?;
                 }
-                query.fetch = Some(Fetch {
-                    with_ties,
-                    percent,
-                    quantity,
-                });
+                query.fetch = true;
             }
             Ok(query)
         })
@@ -129,13 +108,9 @@ impl Grammar<'_> {
                 p.expect("(")?;
                 let row = p.list(Self::expr)?;
                 p.expect(")")?;
-                Ok(Parens::with_empty_span(row))
+                Ok(row)
             })?;
-            SetExpr::Values(Values {
-                explicit_row: false,
-                value_keyword: false,
-                rows,
-            })
+            SetExpr::Values(rows)
         } else if self.eat("(") {
             let q = self.query()?;
             self.expect(")")?;
@@ -185,13 +160,7 @@ impl Grammar<'_> {
         Ok(left)
     }
     fn select(&mut self, first_from: Option<Vec<TableWithJoins>>) -> Result<Select> {
-        let flavor = if first_from.is_none() {
-            SelectFlavor::Standard
-        } else if self.eat("SELECT") {
-            SelectFlavor::FromFirst
-        } else {
-            SelectFlavor::FromFirstNoSelect
-        };
+        let implicit_star = first_from.is_some() && !self.eat("SELECT");
         let distinct = if self.eat("DISTINCT") {
             Some(if self.eat("ON") {
                 self.expect("(")?;
@@ -206,7 +175,7 @@ impl Grammar<'_> {
         } else {
             None
         };
-        let projection = if flavor == SelectFlavor::FromFirstNoSelect {
+        let projection = if implicit_star {
             vec![]
         } else {
             self.clause_list(Self::item)?
@@ -226,12 +195,12 @@ impl Grammar<'_> {
         let group_by = if self.eat("GROUP") {
             self.expect("BY")?;
             if self.eat("ALL") {
-                GroupByExpr::All(vec![])
+                GroupByExpr::All
             } else {
-                GroupByExpr::Expressions(self.clause_list(Self::group_key)?, vec![])
+                GroupByExpr::Expressions(self.clause_list(Self::group_key)?)
             }
         } else {
-            GroupByExpr::Expressions(vec![], vec![])
+            GroupByExpr::Expressions(vec![])
         };
         let having = if self.eat("HAVING") {
             Some(self.expr()?)
@@ -242,10 +211,7 @@ impl Grammar<'_> {
             self.list(|p| {
                 let name = p.ident()?;
                 p.expect("AS")?;
-                let value = match p.window()? {
-                    WindowType::WindowSpec(spec) => NamedWindowExpr::WindowSpec(spec),
-                    WindowType::NamedWindow(name) => NamedWindowExpr::NamedWindow(name),
-                };
+                let value = p.window()?;
                 Ok(NamedWindowDefinition(name, value))
             })?
         } else {
@@ -264,23 +230,7 @@ impl Grammar<'_> {
             having,
             distinct,
             qualify,
-            select_token: AttachedToken::empty(),
-            optimizer_hints: vec![],
-            select_modifiers: None,
-            top: None,
-            top_before_distinct: false,
-            exclude: None,
-            into: None,
-            lateral_views: vec![],
-            prewhere: None,
-            connect_by: vec![],
-            cluster_by: vec![],
-            distribute_by: vec![],
-            sort_by: vec![],
-            window_before_qualify: !named_window.is_empty(),
             named_window,
-            value_table_mode: None,
-            flavor,
         })
     }
     pub(super) fn item(&mut self) -> Result<SelectItem> {
@@ -295,7 +245,7 @@ impl Grammar<'_> {
             let names = self.name()?;
             if self.eat(".") && self.eat("*") {
                 return Ok(SelectItem::QualifiedWildcard(
-                    SelectItemQualifiedWildcardKind::ObjectName(names.into()),
+                    names.into(),
                     self.wildcard_options()?,
                 ));
             }
@@ -352,13 +302,9 @@ impl Grammar<'_> {
             self.expect("(")?;
             let items = self.list(|p| {
                 let expr = p.expr()?;
-                let as_keyword = p.eat("AS");
+                p.eat("AS");
                 let column_name = p.ident()?;
-                Ok(Box::new(ReplaceSelectElement {
-                    expr,
-                    as_keyword,
-                    column_name,
-                }))
+                Ok(ReplaceSelectElement { expr, column_name })
             })?;
             self.expect(")")?;
             opts.opt_replace = Some(ReplaceSelectItem { items });
@@ -452,26 +398,16 @@ impl Grammar<'_> {
                 .iter()
                 .any(|kw| t.word(kw)))
     }
-    fn alias(&mut self, explicit: bool) -> Result<TableAlias> {
+    fn alias(&mut self, _explicit: bool) -> Result<TableAlias> {
         let name = self.ident()?;
         let columns = if self.eat("(") {
-            let cols = self.list(|p| {
-                Ok(TableAliasColumnDef {
-                    name: p.ident()?,
-                    data_type: None,
-                })
-            })?;
+            let cols = self.list(|p| Ok(TableAliasColumnDef { name: p.ident()? }))?;
             self.expect(")")?;
             cols
         } else {
             vec![]
         };
-        Ok(TableAlias {
-            explicit,
-            name,
-            columns,
-            at: None,
-        })
+        Ok(TableAlias { name, columns })
     }
     fn opt_alias(&mut self) -> Result<Option<TableAlias>> {
         let explicit = self.eat("AS");
@@ -534,12 +470,10 @@ impl Grammar<'_> {
                 self.expect("ORDINALITY")?
             }
             let alias = self.opt_alias()?;
-            return Ok(TableFactor::UNNEST {
+            return Ok(TableFactor::Unnest {
                 alias,
                 array_exprs,
                 with_ordinality,
-                with_offset: false,
-                with_offset_alias: None,
             });
         }
         let mut name: ObjectName = if let Some(t) = self
@@ -560,7 +494,6 @@ impl Grammar<'_> {
                     self.expect(")")?;
                     args
                 },
-                settings: None,
             })
         } else {
             None
@@ -568,7 +501,12 @@ impl Grammar<'_> {
         if self.eat("VERSION") {
             self.expect("AS")?;
             self.expect("OF")?;
-            let id = self.value()?.filter(|v|matches!(&v.value,Value::Number(s,_) if s.bytes().all(|b|b.is_ascii_digit()))).ok_or_else(|| self.error("Expected an Iceberg snapshot ID"))?;
+            let id = self
+                .value()?
+                .filter(
+                    |v| matches!(&v.value,Value::Number(s) if s.bytes().all(|b|b.is_ascii_digit())),
+                )
+                .ok_or_else(|| self.error("Expected an Iceberg snapshot ID"))?;
             let named = |expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr));
             if let Some(args) = args.as_mut() {
                 if !["read_iceberg", "iceberg_scan"]
@@ -583,11 +521,7 @@ impl Grammar<'_> {
                     right: Box::new(Expr::Value(id)),
                 }));
             } else {
-                let mut parts: Vec<_> = name
-                    .0
-                    .into_iter()
-                    .filter_map(|p| p.as_ident().cloned())
-                    .collect();
+                let mut parts: Vec<_> = name.0;
                 let target = if parts.len() == 1 {
                     let part = parts.pop().unwrap();
                     if part.quote_style == Some('\'') {
@@ -603,7 +537,6 @@ impl Grammar<'_> {
                 };
                 args = Some(TableFunctionArgs {
                     args: vec![named(target), named(Expr::Value(id))],
-                    settings: None,
                 });
             }
         }
@@ -611,14 +544,8 @@ impl Grammar<'_> {
             name,
             args,
             alias: self.opt_alias()?,
-            with_hints: vec![],
-            version: None,
-            with_ordinality: false,
-            partitions: vec![],
-            json_path: None,
+
             sample: None,
-            index_directives: vec![],
-            inheritance: None,
         })
     }
     fn aliased_expr(&mut self) -> Result<ExprWithAlias> {
@@ -661,31 +588,19 @@ impl Grammar<'_> {
                     .value()?
                     .ok_or_else(|| self.error("Expected sample seed"))?;
                 self.expect(")")?;
-                Some(TableSampleSeed {
-                    modifier: TableSampleSeedModifier::Repeatable,
-                    value,
-                })
+                Some(value)
             } else {
                 None
             };
             let spec = Box::new(TableSample {
-                modifier: TableSampleModifier::TableSample,
                 name,
-                quantity: Some(TableSampleQuantity {
-                    parenthesized: true,
-                    value,
-                    unit,
-                }),
+                quantity: TableSampleQuantity { value, unit },
                 seed,
-                bucket: None,
-                offset: None,
             });
-            *sample = Some(if alias.is_none() {
+            if alias.is_none() {
                 *alias = self.opt_alias()?;
-                TableSampleKind::BeforeTableAlias(spec)
-            } else {
-                TableSampleKind::AfterTableAlias(spec)
-            });
+            }
+            *sample = Some(spec);
         }
         while self.at("PIVOT") || self.at("UNPIVOT") {
             let table = Box::new(relation);
@@ -716,7 +631,7 @@ impl Grammar<'_> {
                     aggregate_functions,
                     value_column,
                     value_source,
-                    default_on_null: None,
+
                     alias: self.opt_alias()?,
                 }
             } else {
@@ -800,7 +715,7 @@ impl Grammar<'_> {
         };
         Ok(Join {
             relation,
-            global: false,
+
             join_operator: JoinOperator::AsOf {
                 match_condition,
                 constraint,
@@ -873,7 +788,7 @@ impl Grammar<'_> {
             };
             joins.push(Join {
                 relation,
-                global: false,
+
                 join_operator: make(constraint),
             });
         }
@@ -950,7 +865,6 @@ impl Grammar<'_> {
         Ok(OrderByExpr {
             expr,
             options: self.order_options()?,
-            with_fill: None,
         })
     }
     fn order_options(&mut self) -> Result<OrderByOptions> {

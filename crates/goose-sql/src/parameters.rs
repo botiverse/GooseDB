@@ -73,7 +73,11 @@ pub fn bind_named_literals(
             _ => {}
         }
         may_subscript = match t.kind {
-            Kind::Identifier | Kind::String | Kind::Number | Kind::Parameter => true,
+            Kind::Identifier
+            | Kind::String
+            | Kind::EscapedString
+            | Kind::Number
+            | Kind::Parameter => true,
             Kind::Word => ![
                 "SELECT",
                 "ARRAY",

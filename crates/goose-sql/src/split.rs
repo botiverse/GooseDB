@@ -44,6 +44,7 @@ fn split_prefix_ranges(script: &str, eof: bool) -> (Vec<Range<usize>>, usize) {
     let mut quote = None;
     let mut dollar = None::<&[u8]>;
     let mut line_comment = false;
+    let mut escape_string = false;
     let mut block_depth = 0;
     while pos < bytes.len() {
         let b = bytes[pos];
@@ -68,6 +69,11 @@ fn split_prefix_ranges(script: &str, eof: bool) -> (Vec<Range<usize>>, usize) {
                 continue;
             }
         } else if let Some(c) = quote {
+            if escape_string && b == b'\\' && next.is_some() {
+                pos += 2;
+                continue;
+            }
+
             if b == c {
                 if next == Some(c) {
                     pos += 2;
@@ -84,6 +90,14 @@ fn split_prefix_ranges(script: &str, eof: bool) -> (Vec<Range<usize>>, usize) {
                     continue;
                 }
                 (b'\'' | b'"' | b'`', _) => {
+                    escape_string = b == b'\''
+                        && pos > 0
+                        && matches!(bytes[pos - 1], b'e' | b'E')
+                        && (pos == 1
+                            || script[..pos - 1]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| !c.is_alphanumeric() && !matches!(c, '_' | '$')));
                     quote = Some(b);
                     has_sql = true;
                 }

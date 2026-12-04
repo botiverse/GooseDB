@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use sqlparser::ast::Query;
-use sqlparser::ast::SetExpr;
-
 use crate::error::SqlError;
+use crate::syntax::ast::Query;
+use crate::syntax::ast::SetExpr;
 use crate::syntax::ast::Statement;
 pub(super) use crate::syntax::parser::parse as parse_one_statement;
 
@@ -68,25 +67,22 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
 
 #[stacksafe::stacksafe]
 fn is_read_only_query(query: &Query) -> bool {
-    query.locks.is_empty()
-        && query.with.as_ref().is_none_or(|with| {
-            with.cte_tables
-                .iter()
-                .all(|cte| is_read_only_query(&cte.query))
-        })
-        && is_read_only_set_expr(&query.body)
+    query.with.as_ref().is_none_or(|with| {
+        with.cte_tables
+            .iter()
+            .all(|cte| is_read_only_query(&cte.query))
+    }) && is_read_only_set_expr(&query.body)
 }
 
 #[stacksafe::stacksafe]
 fn is_read_only_set_expr(expr: &SetExpr) -> bool {
     match expr {
-        SetExpr::Select(select) => select.into.is_none(),
+        SetExpr::Select(_) => true,
         SetExpr::Values(_) => true,
         SetExpr::Query(query) => is_read_only_query(query),
         SetExpr::SetOperation { left, right, .. } => {
             is_read_only_set_expr(left) && is_read_only_set_expr(right)
         }
-        _ => false,
     }
 }
 

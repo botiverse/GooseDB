@@ -23,14 +23,6 @@ use goose_ir::WindowFrame;
 use goose_ir::WindowFrameBound;
 use goose_ir::WindowFrameUnits;
 use goose_ir::WindowFunc;
-use sqlparser::ast;
-use sqlparser::ast::DuplicateTreatment;
-use sqlparser::ast::Expr as SqlExpr;
-use sqlparser::ast::Function;
-use sqlparser::ast::FunctionArg;
-use sqlparser::ast::FunctionArgExpr;
-use sqlparser::ast::FunctionArguments;
-use sqlparser::ast::Value;
 
 use super::ensure_arity_untyped;
 use super::object_name_str;
@@ -38,6 +30,14 @@ use super::SelectAliases;
 use crate::binder::scope::BindScope;
 use crate::binder::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::ast;
+use crate::syntax::ast::DuplicateTreatment;
+use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::Function;
+use crate::syntax::ast::FunctionArg;
+use crate::syntax::ast::FunctionArgExpr;
+use crate::syntax::ast::FunctionArguments;
+use crate::syntax::ast::Value;
 
 impl SqlBinder<'_> {
     pub(super) fn lower_function(
@@ -59,18 +59,15 @@ impl SqlBinder<'_> {
                 "PERCENTILE_CONT" | "MODE" | "PERCENTILE_DISC"
             ))
             || func.null_treatment.is_some()
-            || !matches!(func.parameters, FunctionArguments::None)
         {
             exn::bail!(SqlError::invalid_sql(format!(
                 "Unsupported modifiers on {fname}: {func}"
             )));
         }
-        if matches!(func.args, FunctionArguments::None)
-            && func.over.is_none()
-            && !func.uses_odbc_syntax
-        {
+        if matches!(func.args, FunctionArguments::None) && func.over.is_none() {
             if let [part] = func.name.0.as_slice() {
-                if let Some(ident) = part.as_ident().filter(|id| id.quote_style.is_none()) {
+                if part.quote_style.is_none() {
+                    let ident = part;
                     if let Some(expr) =
                         self.try_resolve_name_untyped(scope, None, ident.into(), aliases)?
                     {
@@ -104,16 +101,11 @@ impl SqlBinder<'_> {
                     al.duplicate_treatment == Some(DuplicateTreatment::Distinct),
                 )
             }
-            FunctionArguments::Subquery(_) => {
-                exn::bail!(SqlError::invalid_sql(
-                    "Subquery function arguments are not supported"
-                ));
-            }
         };
 
-        let unquoted = matches!(func.name.0.as_slice(), [part] if part.as_ident().is_some_and(|id| id.quote_style.is_none()));
+        let unquoted = matches!(func.name.0.as_slice(), [part] if part.quote_style.is_none());
         if fname == "TRY" && unquoted {
-            if func.over.is_some() || func.uses_odbc_syntax || args_list.len() != 1 {
+            if func.over.is_some() || args_list.len() != 1 {
                 exn::bail!(SqlError::invalid_sql(
                     "TRY requires one unmodified expression"
                 ));
@@ -203,11 +195,6 @@ impl SqlBinder<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         let mut order_by = Vec::with_capacity(spec.order_by.len());
         for s in &spec.order_by {
-            if s.with_fill.is_some() || matches!(s.options.sort, Some(ast::OrderBySort::Using(_))) {
-                exn::bail!(SqlError::invalid_sql(
-                    "Window ORDER BY WITH FILL or USING is not supported"
-                ));
-            }
             order_by.push(UntypedSortExpr {
                 expr: self.lower_expr(&s.expr, scope, aliases)?,
                 asc: !matches!(s.options.sort, Some(ast::OrderBySort::Desc)),
@@ -231,7 +218,7 @@ impl SqlBinder<'_> {
             order_by,
             frame,
             filter,
-            output_name: func.to_string(),
+            output_name: func.text.to_string(),
         };
         if w.args
             .iter()
@@ -279,13 +266,6 @@ impl SqlBinder<'_> {
                     "{fname} requires a single WITHIN GROUP order key"
                 )));
             };
-            if sort.with_fill.is_some()
-                || matches!(sort.options.sort, Some(ast::OrderBySort::Using(_)))
-            {
-                exn::bail!(SqlError::invalid_sql(format!(
-                    "Unsupported {fname} sort option"
-                )));
-            }
             let key = self.lower_expr(&sort.expr, scope, aliases)?;
             let desc = matches!(sort.options.sort, Some(ast::OrderBySort::Desc));
             if fname != "PERCENTILE_CONT" {
@@ -325,13 +305,6 @@ impl SqlBinder<'_> {
         };
         if let [ast::FunctionArgumentClause::OrderBy(keys)] = clauses {
             for key in keys {
-                if key.with_fill.is_some()
-                    || matches!(key.options.sort, Some(ast::OrderBySort::Using(_)))
-                {
-                    exn::bail!(SqlError::invalid_sql(
-                        "Unsupported aggregate ORDER BY modifier"
-                    ));
-                }
                 order_by.push(UntypedSortExpr {
                     expr: self.lower_expr(&key.expr, scope, aliases)?,
                     asc: !matches!(key.options.sort, Some(ast::OrderBySort::Desc)),
@@ -494,9 +467,9 @@ impl SqlBinder<'_> {
                 FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => {
                     out.push(UntypedExpr::Wildcard { qualifier: None });
                 }
-                other => {
+                _ => {
                     exn::bail!(SqlError::invalid_sql(format!(
-                        "Unsupported function argument: {other}"
+                        "Unsupported function argument"
                     )));
                 }
             }
@@ -602,7 +575,7 @@ fn bind_window_frame(frame: &ast::WindowFrame) -> exn::Result<WindowFrame, SqlEr
     fn bound(b: &ast::WindowFrameBound) -> exn::Result<WindowFrameBound, SqlError> {
         use ast::WindowFrameBound as B;
         let offset = |e: &SqlExpr| match e {
-            SqlExpr::Value(v) if matches!(&v.value, Value::Number(_, _)) => {
+            SqlExpr::Value(v) if matches!(&v.value, Value::Number(_)) => {
                 v.value.to_string().parse::<u64>().map_err(|_| {
                     exn::Exn::new(SqlError::invalid_sql(
                         "Window offset requires an unsigned integer",
@@ -697,8 +670,8 @@ pub(in crate::binder) fn resolve_named_windows(
                 .get(&current)
                 .ok_or_else(|| SqlError::invalid_sql(format!("Unknown window '{current}'")))?;
             let parent = match body {
-                ast::NamedWindowExpr::WindowSpec(spec) => spec.window_name.as_ref(),
-                ast::NamedWindowExpr::NamedWindow(parent) => Some(parent),
+                ast::WindowType::WindowSpec(spec) => spec.window_name.as_ref(),
+                ast::WindowType::NamedWindow(parent) => Some(parent),
             };
             chain.push((current, *body));
             let Some(parent) = parent else { break };
@@ -706,10 +679,8 @@ pub(in crate::binder) fn resolve_named_windows(
         }
         for (name, body) in chain.into_iter().rev() {
             let spec = match body {
-                ast::NamedWindowExpr::WindowSpec(spec) => extend_window(&windows, spec)?,
-                ast::NamedWindowExpr::NamedWindow(parent) => {
-                    lookup_window(&windows, parent)?.clone()
-                }
+                ast::WindowType::WindowSpec(spec) => extend_window(&windows, spec)?,
+                ast::WindowType::NamedWindow(parent) => lookup_window(&windows, parent)?.clone(),
             };
             windows.insert(name, spec);
         }

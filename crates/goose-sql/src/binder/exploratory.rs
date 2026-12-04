@@ -50,11 +50,6 @@ use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
-use sqlparser::ast::Expr as SqlExpr;
-use sqlparser::ast::ExprWithAlias;
-use sqlparser::ast::Query;
-use sqlparser::ast::SelectItem;
-use sqlparser::ast::{self};
 
 use super::declared_name;
 use super::guardrails::parse_one_statement;
@@ -62,7 +57,12 @@ use super::query::allocate_cte_id;
 use super::scope::BindScope;
 use super::SqlBinder;
 use super::SqlStatement;
+use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprWithAlias;
+use crate::syntax::ast::Query;
+use crate::syntax::ast::SelectItem;
 use crate::syntax::ast::Statement;
+use crate::syntax::ast::{self};
 
 const PIVOT_MAX_VALUES: usize = 1024;
 type ExplainOptions = Option<(bool, bool)>;
@@ -669,7 +669,6 @@ impl SqlBinder<'_> {
             aggregate_functions,
             value_column,
             value_source,
-            default_on_null,
             ..
         } = factor
         else {
@@ -680,11 +679,6 @@ impl SqlBinder<'_> {
                 "PIVOT requires one pivot expression and one aggregate"
             ));
         };
-        if default_on_null.is_some() {
-            exn::bail!(SqlError::invalid_sql(
-                "PIVOT DEFAULT ON NULL is unsupported"
-            ));
-        }
         let pivot = self.pivot(input, scope, on, &aggregate.expr, None)?;
         let mut values = match value_source {
             ast::PivotValueSource::List(values) => self.pivot_values(values)?,
