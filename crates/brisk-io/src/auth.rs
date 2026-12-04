@@ -513,11 +513,11 @@ mod tests {
         let secret = [17; 32];
         let verifier = JwtVerifier::hmac(policy, &secret).unwrap();
         let key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
-        let now = GlobalContext::current()
-            .now_system_time()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = 1_700_000_000_u64;
+        let clock = GlobalContext::isolated()
+            .unix_micros((now * 1_000_000) as i64)
+            .build();
+        let _clock = clock.enter();
         let claims = serde_json::json!({"iss":"issuer","aud":["brisk"],"exp":now+300,"sub":"reader","organization":"alpha","scp":["query:read"],"quota":{"max_scan_bytes":100}});
         let sign = |claims: &Value| {
             let data = format!(

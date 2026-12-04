@@ -434,6 +434,9 @@ fn execute_streaming_stage_inner(
     ctx: &ExecutionContext<'_>,
     stream: &StreamingShuffle<'_>,
 ) -> exn::Result<ExecutionProfileNode, ExecError> {
+    if let PhysicalPlan::OrderedProducer { input } = plan {
+        return with_ordered_producer(ctx, |ctx| execute_streaming_stage_inner(input, ctx, stream));
+    }
     let cache = CteResults::default();
     let memory_pool = ctx
         .memory_pool
@@ -1343,6 +1346,20 @@ fn buffer_profiled_batches(
     Ok((batches, profile))
 }
 
+fn with_ordered_producer<T>(
+    ctx: &ExecutionContext<'_>,
+    run: impl FnOnce(&ExecutionContext<'_>) -> exn::Result<T, ExecError>,
+) -> exn::Result<T, ExecError> {
+    if ctx.worker_shard.is_some_and(|(_, n)| n != 1) {
+        return Err(ExecError::internal("Ordered producer requires a single worker").into());
+    }
+    let config = ctx.config.clone().with_num_drivers(1);
+    run(&ExecutionContext {
+        config: &config,
+        ..ctx.clone()
+    })
+}
+
 fn execute_node_stream(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
@@ -1350,6 +1367,9 @@ fn execute_node_stream(
 ) -> exn::Result<(BatchStream, ExecutionProfileNode), ExecError> {
     ctx.check_cancelled()?;
     match plan {
+        PhysicalPlan::OrderedProducer { input } => {
+            with_ordered_producer(ctx, |ctx| execute_node_stream(input, ctx, sink_summary))
+        }
         PhysicalPlan::HashJoin { join_type, .. } if join_type.appends_subquery_value() => {
             execute_subquery_join(plan, ctx, sink_summary)
         }

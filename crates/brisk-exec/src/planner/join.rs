@@ -37,9 +37,27 @@ impl PhysicalPlanner<'_> {
             unreachable!("plan_asof_join requires AsofJoin");
         };
         let mut probe = self.plan_node(left, workers, sizes)?;
-        let mut build = self.plan_node(right, workers, sizes)?;
+        let build_schema = right.schema_ref();
         let (keys, has_wide_float_key) =
-            coerce_join_keys(on, &probe.schema_ref(), &build.schema_ref(), None)?;
+            coerce_join_keys(on, &probe.schema_ref(), &build_schema, None)?;
+        let unique_build = || {
+            let slots = keys
+                .iter()
+                .map(|(_, key)| key)
+                .chain([right_time])
+                .filter_map(|key| brisk_ir::properties::direct_slot(key, &build_schema))
+                .collect::<Vec<_>>();
+            brisk_ir::properties::LogicalProperties::derive(right).unique_on(&slots)
+        };
+        // Ties make the original build order observable. Produce one ordered
+        // stream before the exchange, unless the join keys and time rule out ties.
+        let mut build = if workers > 1 && !unique_build() {
+            PhysicalPlan::OrderedProducer {
+                input: Box::new(self.plan_node(right, 1, sizes)?),
+            }
+        } else {
+            self.plan_node(right, workers, sizes)?
+        };
         if workers > 1 {
             let l_est = sizes.size(left);
             let r_est = sizes.size(right);
