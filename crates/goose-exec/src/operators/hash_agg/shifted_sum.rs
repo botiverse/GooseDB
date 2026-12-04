@@ -15,8 +15,7 @@
 //! Reduce SUM(x ± constant) from a single batch sum and non-NULL count.
 //! The declared source range must prove that every row operation fits in i64.
 
-use std::collections::HashMap;
-
+use goose_ir::hash::TableMap;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_vector::concrete::Int16Type;
@@ -104,7 +103,7 @@ impl ShiftedSum {
     pub(super) fn evaluate(
         &self,
         batch: &RowVector,
-        cache: &mut HashMap<usize, (i128, usize)>,
+        cache: &mut TableMap<usize, (i128, usize)>,
     ) -> Option<Option<i128>> {
         let index = batch
             .schema

@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
+use goose_ir::hash::TableSet;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -344,9 +344,9 @@ pub(super) fn f64_gt_sql(a: f64, b: f64) -> bool {
 pub enum AggSlot {
     Extended(Box<extended::ExtendedAgg>),
     Count(u64),
-    CountDistinct(HashSet<ScalarValue>),
+    CountDistinct(TableSet<ScalarValue>),
     Distinct {
-        seen: HashSet<ScalarValue>,
+        seen: TableSet<ScalarValue>,
         inner: Box<AggSlot>,
     },
     DecimalAvg(DecimalAverage),
@@ -386,7 +386,7 @@ impl AggSlot {
     pub fn new(spec: &AggSpec) -> Self {
         if spec.distinct && spec.func != AggFunc::Count {
             return Self::Distinct {
-                seen: HashSet::new(),
+                seen: TableSet::default(),
                 inner: Box::new(Self::new(&spec.after_dedup())),
             };
         }
@@ -396,7 +396,7 @@ impl AggSlot {
                 mean: 0.0,
                 m2: 0.0,
             },
-            AggFunc::Count if spec.distinct => Self::CountDistinct(HashSet::new()),
+            AggFunc::Count if spec.distinct => Self::CountDistinct(TableSet::default()),
             AggFunc::Count => Self::Count(0),
             AggFunc::Sum => match spec.output_type {
                 DataType::UInt64 => Self::SumU64 {
@@ -435,7 +435,7 @@ impl AggSlot {
 
     #[inline]
     fn approx_memory_bytes(&self) -> usize {
-        fn set_bytes(set: &HashSet<ScalarValue>) -> usize {
+        fn set_bytes(set: &TableSet<ScalarValue>) -> usize {
             let entry_bytes = std::mem::size_of::<ScalarValue>().saturating_add(1);
             let heap = set
                 .iter()
