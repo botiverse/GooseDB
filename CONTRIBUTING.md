@@ -91,7 +91,9 @@ Use conventional commits matching `.github/semantic.yml` (e.g. `fix(io): preserv
 
 ### Optimizer plan snapshots
 
-Optimizer plan-shape tests compare the full indented plan, including scan projections,
+SQL fixtures in `tests/optimizer/` run through the public EXPLAIN entry point and snapshot
+both logical and physical plans. Run `cargo test -p goose-dataframe sql_optimizer_plans`.
+Focused optimizer rule tests compare the full indented plan, including scan projections,
 pushed predicates and join keys. Run `cargo test -p goose-optimizer`. On a mismatch,
 inspect the diff and the adjacent `.snap.new` file. To accept an intentional plan
 change, run the affected test with `INSTA_UPDATE=always`, review the resulting

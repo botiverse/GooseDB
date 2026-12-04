@@ -17,6 +17,7 @@ mod distributed_exchange;
 mod dynamic_pivot;
 mod external_spill;
 mod format_spi;
+mod optimizer_plans;
 #[path = "../../../goose-test-utils/src/sql_fixture.rs"]
 pub mod sql_fixture;
 #[path = "../../../goose-control/tests/it/common/test_dir.rs"]

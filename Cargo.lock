@@ -1351,6 +1351,7 @@ dependencies = [
  "goose-optimizer",
  "goose-sql",
  "goose-vector",
+ "insta",
 ]
 
 [[package]]
