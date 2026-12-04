@@ -1078,6 +1078,73 @@ fn grouped_approx_distinct_preserves_explicit_precision_over_tcp_and_raw_spill()
 }
 
 #[test]
+fn decimal_distinct_sum_cancels_across_files_workers_and_spill() {
+    let dir = TestDir::new("distinct_decimal_sum");
+    let ty = DataType::Decimal(38, 0);
+    let schema = Arc::new(Schema::new(vec![Field::new("v", ty.clone(), true)]));
+    let max = 10i128.pow(38) - 1;
+    let mut paths = Vec::new();
+    for (index, sign) in [1, 1, -1, -1].into_iter().enumerate() {
+        // Each sign occurs in two files. A subtotal of just two adjacent coefficients
+        // exceeds i128, but all positive and negative coefficients ultimately cancel.
+        let mut values = (0..8192)
+            .map(|i| ScalarValue::Decimal128(sign * (max - i), 38, 0))
+            .collect::<Vec<_>>();
+        values.push(ScalarValue::Decimal128(1, 38, 0));
+        values.push(ScalarValue::Null(ty.clone()));
+        let vector = Vector::from_scalars(&ty, &values).unwrap();
+        let batch = RowVector::new(schema.clone(), vec![Arc::new(vector)]).unwrap();
+        let path = dir.join(format!("part-{index}.parquet"));
+        write_parquet_file(&path, &schema, &[batch], 512).unwrap();
+        paths.push(path);
+    }
+
+    let config = ExecutionConfig::default().with_num_drivers(2);
+    let workers = TestWorkerCluster::with_storage(2, &config, &goose_io::io_storage_provider());
+    let tcp = config
+        .clone()
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: workers.addresses(),
+        });
+    let spill = config.clone().with_memory_limit_bytes(Some(512 * 1024));
+    for (cfg, expect_spill) in [
+        (config, false),
+        (tcp.clone(), false),
+        (tcp, false),
+        (spill, true),
+    ] {
+        let mut ctx = SessionContext::with_config(cfg).with_spill_dir(dir.join("scratch"));
+        ctx.register_parquet("t", paths.clone()).unwrap();
+        let query = ctx
+            .fixture_query(
+                "SELECT SUM(DISTINCT v), SUM(v) FROM t GROUP BY v IS NULL ORDER BY v IS NULL",
+            )
+            .unwrap();
+        let (batches, profile) = query.collect_with_profile().unwrap();
+        let rows = concat_batches_to_rows(Arc::new(query.schema()), &batches).unwrap();
+        let null = ScalarValue::Null(ty.clone());
+        assert_eq!(
+            rows,
+            [
+                vec![
+                    ScalarValue::Decimal128(1, 38, 0),
+                    ScalarValue::Decimal128(4, 38, 0)
+                ],
+                vec![null.clone(), null],
+            ]
+        );
+        if expect_spill {
+            assert!(
+                profile.aggregate_spilled_bytes() > 0,
+                "{}",
+                profile.format_tree()
+            );
+        }
+        paths.reverse();
+    }
+}
+
+#[test]
 fn distributed_rollup_finalizes_wide_decimal_only_after_merging_workers() {
     let cfg = ExecutionConfig::default().with_num_drivers(2);
     let mut local = SessionContext::with_config(cfg.clone());

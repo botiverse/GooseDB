@@ -27,7 +27,6 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use ahash::AHashSet;
 use bytes::Bytes;
 use compiled_pred::cmp_ord;
 use compiled_pred::dict_word_is_set;
@@ -49,6 +48,8 @@ pub use gather::gather_payload_column;
 pub use gather::gather_payload_column_with_loader;
 #[cfg(test)]
 use gather::gather_rle_raw_dict_dense;
+use goose_ir::hash::hash_u64;
+use goose_ir::hash::TableSet;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -110,7 +111,6 @@ use thrift_scan::RawPageKind;
 use crate::error::IoError;
 use crate::pread::ColumnChunkSlice;
 use crate::pread::PreadFile;
-use crate::runtime_filter::splitmix64;
 use crate::runtime_filter::BloomFilter;
 use crate::runtime_filter::RuntimeFilter;
 use crate::runtime_filter::RuntimeFilterKind;

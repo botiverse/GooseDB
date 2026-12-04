@@ -20,6 +20,7 @@ pub mod binder;
 pub mod error;
 mod parameters;
 mod split;
+mod syntax;
 
 pub use binder::load_sample_result_schema;
 pub use binder::mutates_temp_tables;
@@ -39,12 +40,15 @@ pub use binder::SqlStatement;
 pub use error::SqlError;
 pub use goose_function::temporal::parse_timestamp_literal;
 pub use parameters::bind_named_literals;
+pub use parameters::bind_named_literals_mapped;
 pub use parameters::bind_positional_literals;
 pub use parameters::max_positional_parameter;
+pub use parameters::BoundSql;
 pub use split::split_sql_prefix;
 pub use split::split_sql_statement_ranges;
 pub use split::split_sql_statements;
 pub use split::strip_leading_sql_comments;
+pub use syntax::SourceSpan;
 
 pub fn sql_to_plan(
     sql: &str,
@@ -79,6 +83,104 @@ mod tests {
         ] {
             let SqlStatement::Query(plan) = sql_to_plan(sql, &catalog).unwrap() else { panic!("expected a query") };
             assert_eq!(plan.referenced_tables(), ["lineitem", "orders"], "{sql}");
+        }
+    }
+
+    #[test]
+    fn binding_diagnostics_use_original_expression_ranges() {
+        let catalog = test_catalog();
+        for (sql, primary, prior, id) in [
+            (
+                "SELECT '都市',\r\n    abs(lower(1, 2))",
+                "lower(1, 2)",
+                None,
+                Some("T0201"),
+            ),
+            (
+                "SELECT CASE WHEN TRUE THEN 1 ELSE '错' END",
+                "'错'",
+                Some("1"),
+                Some("T0101"),
+            ),
+            (
+                "SELECT DATE '2024-13-01'",
+                "'2024-13-01'",
+                None,
+                Some("T0103"),
+            ),
+            ("SELECT abs(\n  \"不存在\")", "\"不存在\"", None, None),
+            (
+                "CREATE TEMP TABLE x AS\n SELECT abs(缺列)",
+                "缺列",
+                None,
+                None,
+            ),
+            (
+                "COPY (SELECT abs(缺列)) TO '/tmp/x.parquet'",
+                "缺列",
+                None,
+                None,
+            ),
+            (
+                "PIVOT (SELECT 1 AS k) ON k USING sum(缺列)",
+                "缺列",
+                None,
+                None,
+            ),
+        ] {
+            let err = sql_to_plan(sql, &catalog).unwrap_err();
+            let span = err.span.unwrap_or_else(|| panic!("{sql}: {err}"));
+            assert_eq!(&sql[span.start..span.end], primary, "{sql}: {err}");
+            assert_eq!(
+                err.related_span.map(|s| &sql[s.start..s.end]),
+                prior,
+                "{sql}"
+            );
+            assert_eq!(err.diagnostic.map(|d| d.id()), id, "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn dialect_modifiers_keep_their_grammar_and_source_offsets() {
+        let catalog = test_catalog();
+        for sql in [
+            "SELECT EXTRACT(ISOWEEK FROM TIMESTAMP(6) '2020-01-01')",
+            "SELECT EXTRACT(DAYOFYEAR FROM TIMESTAMP WITHOUT TIME ZONE '2020-05-01')",
+            "SELECT CURRENT_TIMESTAMP + INTERVAL '1' MILLISECOND",
+            "SELECT CAST('1' AS VARIANT).a, PARSE_JSON('{}').key",
+            "SELECT * FROM (VALUES (1)) t(x) TABLESAMPLE ROW (10) SEED (1)",
+            "SELECT * FROM (VALUES (1)) t(x) TABLESAMPLE BLOCK (10) REPEATABLE (1)",
+            "SELECT COALESCE(NULL, 1,), [1,2,] FROM (VALUES (1,)) t(x)",
+        ] {
+            binder::validate_sql_syntax(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for sql in [
+            "SELECT CAST(1 AS BOOLEAN(10,5))",
+            "CREATE TEMP TABLE x (a BOOLEAN(10,5))",
+        ] {
+            assert!(binder::validate_sql_syntax(sql).is_err(), "{sql}");
+        }
+        let sql = "CREATE TEMP TABLE t (\n a INT,\n b)";
+        let e = sql_to_plan(sql, &catalog).unwrap_err();
+        assert_eq!(e.span.unwrap().line_column(sql), Some((3, 3)));
+    }
+
+    #[test]
+    fn function_names_can_be_column_names() {
+        for name in [
+            "position",
+            "floor",
+            "ceil",
+            "trim",
+            "extract",
+            "substring",
+            "substr",
+        ] {
+            sql_to_plan(
+                &format!("SELECT {name} FROM (SELECT 1 AS {name}) t"),
+                &test_catalog(),
+            )
+            .unwrap();
         }
     }
 

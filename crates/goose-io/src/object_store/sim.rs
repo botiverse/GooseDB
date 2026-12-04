@@ -27,6 +27,7 @@ use asyncband::event::ManualResetEvent;
 use asyncband::semaphore::Semaphore;
 use bytes::Bytes;
 use fastant::Instant;
+use goose_ir::sample_bits;
 use parquet::file::reader::ChunkReader;
 use parquet::file::reader::Length;
 use tokio::task::JoinSet;
@@ -42,13 +43,12 @@ use super::ObjectStore;
 use super::ObjectStoreMetrics;
 use crate::error::IoError;
 use crate::pread::PreadFile;
-use crate::runtime_filter::splitmix64;
 
 const BYTES_PER_MB: f64 = 1_000_000.0;
 
 #[inline]
 fn unit_f64(seed: u64, salt: u64) -> f64 {
-    let u = splitmix64(seed.wrapping_add(salt));
+    let u = sample_bits(seed.wrapping_add(salt));
     ((u >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 

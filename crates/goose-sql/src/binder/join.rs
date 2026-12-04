@@ -30,12 +30,6 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
 use goose_ir::Schema;
-use sqlparser::ast::Expr as SqlExpr;
-use sqlparser::ast::JoinConstraint;
-use sqlparser::ast::JoinOperator;
-use sqlparser::ast::TableFactor;
-use sqlparser::ast::Value;
-use sqlparser::ast::{self};
 
 use super::query::reject_unnest;
 use super::scope::ident_parts;
@@ -44,6 +38,13 @@ use super::scope::ResolveError;
 use super::scope::ScopeCol;
 use super::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
+use crate::syntax::ast::JoinConstraint;
+use crate::syntax::ast::JoinOperator;
+use crate::syntax::ast::TableFactor;
+use crate::syntax::ast::Value;
+use crate::syntax::ast::{self};
 
 impl SqlBinder<'_> {
     pub(super) fn bind_table_with_joins(
@@ -102,9 +103,7 @@ impl SqlBinder<'_> {
                 self.bind_table_factor(&join.relation)?
             };
             let (join_type, constraint) = match &join.join_operator {
-                JoinOperator::Join(c) | JoinOperator::Inner(c) | JoinOperator::StraightJoin(c) => {
-                    (JoinType::Inner, c)
-                }
+                JoinOperator::Join(c) | JoinOperator::Inner(c) => (JoinType::Inner, c),
                 JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => (JoinType::Left, c),
                 JoinOperator::FullOuter(c) => (JoinType::Full, c),
                 JoinOperator::Right(c) | JoinOperator::RightOuter(c) => (JoinType::Right, c),
@@ -151,8 +150,8 @@ impl SqlBinder<'_> {
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
         // The token normalizer uses a Boolean match condition for ON-clause ASOF syntax.
         // Native ASOF has a separate time inequality and defaults to left preservation.
-        let (kind, constraint) = match match_condition {
-            SqlExpr::Value(v) if matches!(v.value, Value::Boolean(_)) => {
+        let (kind, constraint) = match &match_condition.kind {
+            ExprKind::Value(v) if matches!(v.value, Value::Boolean(_)) => {
                 let kind = if v.value == Value::Boolean(true) {
                     JoinType::Left
                 } else {
@@ -163,14 +162,15 @@ impl SqlBinder<'_> {
                 }
                 (kind, constraint.clone())
             }
-            reference => {
+            _ => {
                 let expr = match constraint {
-                    JoinConstraint::On(extra) => SqlExpr::BinaryOp {
-                        left: Box::new(reference.clone()),
+                    JoinConstraint::On(extra) => ExprKind::BinaryOp {
+                        left: Box::new(match_condition.clone()),
                         op: ast::BinaryOperator::And,
                         right: Box::new(extra.clone()),
-                    },
-                    JoinConstraint::None => reference.clone(),
+                    }
+                    .into(),
+                    JoinConstraint::None => match_condition.clone(),
                     _ => exn::bail!(SqlError::invalid_sql("ASOF requires ON equality keys")),
                 };
                 (JoinType::Left, JoinConstraint::On(expr))
@@ -513,8 +513,7 @@ impl SqlBinder<'_> {
 }
 
 pub(super) fn is_unnest(factor: &TableFactor) -> bool {
-    matches!(factor, TableFactor::UNNEST { .. })
-        || matches!(factor, TableFactor::Function { name, .. } if name.to_string().eq_ignore_ascii_case("unnest"))
+    matches!(factor, TableFactor::Unnest { .. })
 }
 
 pub(super) fn is_lateral(factor: &TableFactor) -> bool {

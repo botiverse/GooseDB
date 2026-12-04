@@ -29,6 +29,7 @@ use goose_vector::VectorError;
 pub struct DataFrameError {
     pub code: ErrorCode,
     pub message: String,
+    pub sql_error: Option<Box<SqlError>>,
 }
 
 macro_rules! from_crate_error {
@@ -46,6 +47,7 @@ impl DataFrameError {
         Self {
             code,
             message: message.into(),
+            sql_error: None,
         }
     }
 
@@ -69,7 +71,30 @@ impl DataFrameError {
         Self::new(ErrorCode::Internal, message)
     }
 
-    from_crate_error!(from_sql, SqlError);
+    pub fn from_sql(err: Exn<SqlError>) -> Exn<Self> {
+        let sql = (*err).clone();
+        err.raise(Self {
+            code: sql.code,
+            message: sql.to_string(),
+            sql_error: Some(Box::new(sql)),
+        })
+    }
+
+    pub(crate) fn remap_sql(
+        err: Exn<Self>,
+        source: &str,
+        map: impl Fn(goose_ir::SourceSpan) -> goose_ir::SourceSpan,
+    ) -> Exn<Self> {
+        let Some(sql) = err.sql_error.as_deref().filter(|e| e.span.is_some()) else {
+            return err;
+        };
+        let sql = sql.clone().remap(source, map);
+        err.raise(Self {
+            code: sql.code,
+            message: sql.to_string(),
+            sql_error: Some(Box::new(sql)),
+        })
+    }
     from_crate_error!(from_io, IoError);
     from_crate_error!(from_exec, ExecError);
     from_crate_error!(from_distributed, DistributedError);

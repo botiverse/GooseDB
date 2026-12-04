@@ -279,3 +279,41 @@ query T
 SELECT json_extract_scalar(parse_json('{"x":[1.25,true]}'),'$.x[0]')
 ----
 1.25
+
+# Preserve operator precedence, literal types and schema labels through every SQL entry point.
+query III
+SELECT CASE WHEN NULL IS DISTINCT FROM TRUE = FALSE THEN 1 ELSE 0 END,
+       1 << 1 & 1, CASE WHEN 0x10 = X'10' THEN 1 ELSE 0 END
+----
+1 2 1
+
+query TTI
+SELECT PARSE_JSON('[5,6]') ->> 0 + 1, N'naïve', COALESCE(SAFE_CAST('bad' AS BIGINT), 9,)
+----
+6 naïve 9
+
+query I
+SELECT "row_number() OVER ()" FROM (SELECT row_number() /* trivia */ over ()) t
+----
+1
+
+query I
+SELECT s.x FROM ((SELECT 7 AS 'x')) AS s
+----
+7
+
+query I
+SELECT v FROM (VALUES (1), (2)) AS t(v) ORDER BY v LIMIT 1, 1
+----
+2
+
+query I
+SELECT version.v FROM (VALUES (1), (2)) version(v) ORDER BY v OFFSET 1 ROW LIMIT 1
+----
+2
+
+query I
+SELECT x FROM (VALUES (2), (1)) AS t(x)
+QUALIFY ROW_NUMBER() OVER w = 1 WINDOW w AS (ORDER BY x)
+----
+1

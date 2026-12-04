@@ -240,7 +240,7 @@ impl Cursor {
                 .map(|e| eval_expr(e, &batch))
                 .collect::<exn::Result<Vec<_>, _>>()?;
             let time = eval_expr(&self.time_expr, &batch)?;
-            let mut seen = ahash::AHashSet::new();
+            let mut seen = goose_ir::hash::TableSet::default();
             batch.visit_allocations(|id, _| {
                 seen.insert(id);
             });

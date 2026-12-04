@@ -407,7 +407,7 @@ fn normalize_frame(
     let mut validity = values
         .may_have_nulls()
         .then(|| MutableBitmap::with_capacity(len));
-    let mut distinct = ahash::AHashMap::new();
+    let mut distinct = goose_ir::hash::TableMap::default();
     let mut payload_size = 0usize;
     for i in 0..len {
         let value = values.get_scalar(i);

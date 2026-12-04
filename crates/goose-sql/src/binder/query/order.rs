@@ -25,11 +25,6 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
-use sqlparser::ast;
-use sqlparser::ast::Expr as SqlExpr;
-use sqlparser::ast::OrderByKind;
-use sqlparser::ast::SelectItem;
-use sqlparser::ast::Value;
 
 use super::transform::reject_unnest;
 use crate::binder::expr::SelectAliases;
@@ -37,6 +32,12 @@ use crate::binder::scope::BindScope;
 use crate::binder::scope::ScopeCol;
 use crate::binder::SqlBinder;
 use crate::error::SqlError;
+use crate::syntax::ast;
+use crate::syntax::ast::Expr as SqlExpr;
+use crate::syntax::ast::ExprKind;
+use crate::syntax::ast::OrderByKind;
+use crate::syntax::ast::SelectItem;
+use crate::syntax::ast::Value;
 
 pub(super) enum PlannedOrderKey {
     Slot(usize),
@@ -74,7 +75,6 @@ impl SqlBinder<'_> {
 
         let Some(ast::OrderBy {
             kind: OrderByKind::Expressions(order_exprs),
-            interpolate,
             ..
         }) = order_by
         else {
@@ -84,8 +84,6 @@ impl SqlBinder<'_> {
                 visible_len,
             });
         };
-
-        validate_order_by_list(interpolate.is_some(), order_exprs)?;
 
         let has_star = projection_ast.iter().any(|item| {
             matches!(
@@ -111,7 +109,7 @@ impl SqlBinder<'_> {
 
             // 2. Unambiguous bare SELECT output alias/column name takes precedence over pre-alias
             //    input expressions (e.g. `SELECT a AS x, -a AS a ORDER BY a`).
-            if matches!(&oe.expr, SqlExpr::Identifier(_)) {
+            if matches!(&oe.expr.kind, ExprKind::Identifier(_)) {
                 if let Some(bound) = self.bind_order_output(&oe.expr, &prospective_out_scope)? {
                     if !bound.contains_aggregate()
                         && !bound.contains_window()
@@ -124,7 +122,7 @@ impl SqlBinder<'_> {
             }
 
             // 3. Exact AST match to a visible SELECT item
-            let projected = if has_star || matches!(&oe.expr, SqlExpr::Value(_)) {
+            let projected = if has_star || matches!(&oe.expr.kind, ExprKind::Value(_)) {
                 None
             } else {
                 projection_ast.iter().position(|item| match item {
@@ -268,7 +266,6 @@ impl SqlBinder<'_> {
         let OrderByKind::Expressions(order_exprs) = &order_by.kind else {
             unreachable!("handled ORDER BY ALL above");
         };
-        validate_order_by_list(order_by.interpolate.is_some(), order_exprs)?;
 
         let mut sort_exprs = Vec::with_capacity(order_exprs.len());
         for oe in order_exprs {
@@ -353,16 +350,15 @@ fn parse_sort_options(options: &ast::OrderByOptions) -> (bool, bool) {
     let asc = match &options.sort {
         Some(ast::OrderBySort::Desc) => false,
         Some(ast::OrderBySort::Asc) | None => true,
-        Some(ast::OrderBySort::Using(_)) => unreachable!(),
     };
     (asc, options.nulls_first.unwrap_or(false))
 }
 
 fn parse_order_ordinal(expr: &SqlExpr, len: usize) -> exn::Result<Option<usize>, SqlError> {
-    let SqlExpr::Value(v) = expr else {
+    let ExprKind::Value(v) = &expr.kind else {
         return Ok(None);
     };
-    let Value::Number(raw, _) = &v.value else {
+    let Value::Number(raw) = &v.value else {
         return Ok(None);
     };
     if !raw.bytes().all(|c| c.is_ascii_digit()) {
@@ -377,22 +373,6 @@ fn parse_order_ordinal(expr: &SqlExpr, len: usize) -> exn::Result<Option<usize>,
     Ok(Some(pos))
 }
 
-fn validate_order_by_list(
-    has_interpolate: bool,
-    order_exprs: &[ast::OrderByExpr],
-) -> exn::Result<(), SqlError> {
-    if has_interpolate
-        || order_exprs.iter().any(|oe| {
-            oe.with_fill.is_some() || matches!(oe.options.sort, Some(ast::OrderBySort::Using(_)))
-        })
-    {
-        exn::bail!(SqlError::invalid_sql(
-            "ORDER BY with INTERPOLATE, WITH FILL or USING is not supported"
-        ));
-    }
-    Ok(())
-}
-
 fn missing_order_column(error: &SqlError) -> bool {
     error.code == goose_ir::ErrorCode::InvalidSql
         && error.message.starts_with("Column '")
@@ -404,11 +384,11 @@ fn order_all_options(order: &ast::OrderBy) -> exn::Result<Option<(bool, bool)>, 
         OrderByKind::All(opts) => opts,
         // GenericDialect represents the unquoted ALL keyword as a bare identifier.
         OrderByKind::Expressions(exprs) => {
-            let is_all = |e: &ast::OrderByExpr| matches!(&e.expr, SqlExpr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("ALL"));
+            let is_all = |e: &ast::OrderByExpr| matches!(&e.expr.kind, ExprKind::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("ALL"));
             if !exprs.iter().any(is_all) {
                 return Ok(None);
             }
-            if exprs.len() != 1 || exprs[0].with_fill.is_some() {
+            if exprs.len() != 1 {
                 exn::bail!(SqlError::invalid_sql(
                     "ORDER BY ALL requires a single sort specification"
                 ));
@@ -416,9 +396,6 @@ fn order_all_options(order: &ast::OrderBy) -> exn::Result<Option<(bool, bool)>, 
             &exprs[0].options
         }
     };
-    if order.interpolate.is_some() || matches!(opts.sort, Some(ast::OrderBySort::Using(_))) {
-        exn::bail!(SqlError::invalid_sql("Unsupported ORDER BY ALL modifier"));
-    }
     Ok(Some(parse_sort_options(opts)))
 }
 

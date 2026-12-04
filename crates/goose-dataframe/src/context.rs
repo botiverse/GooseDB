@@ -926,14 +926,18 @@ impl SessionContext {
 
     pub fn execute_etl_sql(&mut self, query: &str) -> exn::Result<SqlOutput, DataFrameError> {
         let _context = self.enter_context();
-        let statements = goose_sql::split_sql_statements(query);
+        let statements = goose_sql::split_sql_statement_ranges(query);
         let Some((last, prior)) = statements.split_last() else {
             return self.execute_etl_statement(query);
         };
-        for sql in prior {
-            self.execute_etl_statement(sql)?;
+        let mut execute = |range: &std::ops::Range<usize>| {
+            self.execute_etl_statement(&query[range.clone()])
+                .map_err(|e| DataFrameError::remap_sql(e, query, |s| s.offset(range.start)))
+        };
+        for range in prior {
+            execute(range)?;
         }
-        self.execute_etl_statement(last)
+        execute(last)
     }
 
     fn execute_etl_statement(&mut self, query: &str) -> exn::Result<SqlOutput, DataFrameError> {

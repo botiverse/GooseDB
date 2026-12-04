@@ -351,7 +351,7 @@ impl Job {
 struct Ledger {
     pool: Option<Arc<crate::memory_pool::MemoryPool>>,
     reservation: Option<crate::memory_pool::MemoryReservation>,
-    allocations: ahash::AHashMap<usize, usize>,
+    allocations: goose_ir::hash::TableMap<usize, usize>,
     bytes: usize,
 }
 

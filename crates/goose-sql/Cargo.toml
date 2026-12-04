@@ -31,5 +31,5 @@ workspace = true
 exn = { workspace = true }
 goose-function = { workspace = true }
 goose-ir = { workspace = true }
-sqlparser = { workspace = true }
+nom = { workspace = true }
 stacksafe = { workspace = true }

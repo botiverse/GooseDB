@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use goose_vector::runtime_filter::splitmix64;
 pub use goose_vector::runtime_filter::BloomFilter;
 pub use goose_vector::runtime_filter::RuntimeFilter;
 pub use goose_vector::runtime_filter::RuntimeFilterKind;

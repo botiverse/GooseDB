@@ -15,7 +15,6 @@
 //! Probe several occupied buckets together. Dispatch the typed equality operation
 //! once per column per block, then recheck misses against the current table so
 //! duplicates first inserted within this block see their group.
-use goose_vector::hash_vector;
 use goose_vector::StringView;
 
 use super::*;
@@ -227,7 +226,7 @@ pub(super) struct ShortPairs {
 
 impl ShortPairs {
     fn slot(key: u64) -> usize {
-        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize
+        goose_ir::hash::hash_u64(key) as usize & 63
     }
 
     fn insert(&mut self, key: u64) {
@@ -325,7 +324,7 @@ impl GenericAggTable {
         self.keys.prepare_batch_readers(&readers, 0);
         let mut hashes = [0; SLOTS];
         for (i, key) in unique.iter().enumerate() {
-            hash_vector(key, &mut hashes[..used], i > 0);
+            goose_vector::hash_key_column(key, &mut hashes[..used], i, unique.len());
         }
         for (i, hash) in hashes[..used].iter().enumerate() {
             seen[i] = self.find_or_insert_row(&readers, i, *hash);

@@ -41,14 +41,14 @@ pub use guardrails::validate_read_only_sql;
 pub use sample::load_sample_result_schema;
 pub use sample::SampleLoadSpec;
 use scope::BindScope;
-use sqlparser::ast::Statement;
 
 use crate::error::SqlError;
+use crate::syntax::ast::Statement;
 
 type BoundSelect = (LogicalPlan, BindScope);
 type CteScope = HashMap<String, (u64, Schema)>;
 
-fn declared_name(name: &sqlparser::ast::Ident) -> String {
+fn declared_name(name: &crate::syntax::ast::Ident) -> String {
     if name.quote_style.is_some() {
         name.value.clone()
     } else {
@@ -207,7 +207,7 @@ pub enum SqlStatement {
 
 pub struct SqlBinder<'a> {
     provider: &'a dyn SchemaProvider,
-    named_windows: std::collections::HashMap<String, sqlparser::ast::WindowSpec>,
+    named_windows: std::collections::HashMap<String, crate::syntax::ast::WindowSpec>,
     ctes: Vec<CteScope>,
     cte_defs: Vec<goose_ir::CteDef>,
     alias_counter: std::rc::Rc<std::cell::Cell<usize>>,
@@ -247,13 +247,13 @@ impl<'a> SqlBinder<'a> {
                 self.bind_exploratory(stmt, explain, tail)
             }
             ParsedSql::Etl(etl) => self.bind_custom_etl(etl),
-            ParsedSql::Create(create) => self.bind_ctas_fallback(*create),
+            ParsedSql::Create(create) => self.bind_create_table(*create),
         }
     }
 
     fn resolve_table_reference(
         &self,
-        name: &sqlparser::ast::ObjectName,
+        name: &crate::syntax::ast::ObjectName,
     ) -> exn::Result<String, SqlError> {
         self.resolve_table_reference_parts(
             expr::object_name_str(name),
@@ -276,25 +276,28 @@ impl<'a> SqlBinder<'a> {
     fn bind_statement_inner(&mut self, stmt: &Statement) -> exn::Result<SqlStatement, SqlError> {
         match stmt {
             Statement::Query(q) => Ok(SqlStatement::Query(self.bind_query(q)?)),
-            Statement::CreateTable(ct) => self.bind_create_table_stmt(ct),
-            Statement::Insert(ins) => Ok(SqlStatement::Query(self.bind_insert(ins)?)),
-            Statement::ShowTables { .. } => Ok(SqlStatement::ShowTables),
-            Statement::ExplainTable { table_name, .. } => {
+            Statement::Insert {
+                table,
+                columns,
+                source,
+                overwrite,
+            } => Ok(SqlStatement::Query(
+                self.bind_insert(table, columns, source, *overwrite)?,
+            )),
+            Statement::ShowTables => Ok(SqlStatement::ShowTables),
+            Statement::Describe(table_name) => {
                 let name = self.resolve_table_reference(table_name)?;
                 if name.is_empty() {
                     exn::bail!(SqlError::invalid_sql("DESCRIBE requires a table name"));
                 }
                 Ok(SqlStatement::DescribeTable { table_name: name })
             }
-            Statement::ShowColumns { show_options, .. } => self.bind_show_columns(show_options),
             Statement::Drop {
-                object_type,
-                if_exists,
                 names,
-                purge,
                 temporary,
-                ..
-            } => self.bind_drop_table(object_type, *if_exists, names, *purge, *temporary),
+                if_exists,
+                purge,
+            } => self.bind_drop_table(*if_exists, names, *purge, *temporary),
             Statement::Explain {
                 analyze,
                 verbose,
@@ -319,24 +322,7 @@ impl<'a> SqlBinder<'a> {
                     ))),
                 }
             }
-            Statement::Delete(_) | Statement::Update(_) | Statement::Merge(_) => exn::bail!(SqlError::invalid_sql(
-                "Row-level DELETE, UPDATE and MERGE are not supported; rewrite partitions or tables with INSERT OVERWRITE or CREATE OR REPLACE TABLE"
-            )),
-            Statement::AlterTable(_) | Statement::AlterIndex { .. } | Statement::AlterView(_) | Statement::AlterSchema(_) => exn::bail!(SqlError::invalid_sql(
-                "ALTER DDL is not supported; recreate the table with CREATE OR REPLACE TABLE"
-            )),
-            Statement::Truncate(_) => exn::bail!(SqlError::invalid_sql(
-                "TRUNCATE is not supported; replace the table with INSERT OVERWRITE or CREATE OR REPLACE TABLE"
-            )),
-            Statement::StartTransaction { .. } | Statement::Commit { .. } | Statement::Rollback { .. } | Statement::Savepoint { .. } | Statement::ReleaseSavepoint { .. } => exn::bail!(SqlError::invalid_sql(
-                "Multi-statement transactions are not supported; each statement commits atomically"
-            )),
-            other => {
-                let rendered = other.to_string();
-                let keyword = rendered.split_whitespace().next().filter(|word| sqlparser::keywords::ALL_KEYWORDS.contains(word));
-                let message = keyword.map_or_else(|| "Unsupported SQL statement".to_owned(), |word| format!("Unsupported SQL statement: {word}"));
-                exn::bail!(SqlError::invalid_sql(message));
-            }
+            Statement::Unsupported(message) => Err(SqlError::invalid_sql(*message).into()),
         }
     }
 }
@@ -381,12 +367,10 @@ fn parse_goose_sql(sql: &str) -> exn::Result<ParsedSql, SqlError> {
     if let Some(etl) = SqlBinder::parse_custom_etl_sql(sql)? {
         return Ok(ParsedSql::Etl(etl));
     }
-    match parse_one_statement(sql) {
-        Ok(stmt) => Ok(ParsedSql::Etl(etl::CustomEtl::Statement(Box::new(stmt)))),
-        Err(error) => SqlBinder::parse_ctas_fallback(sql)?
-            .map(|c| ParsedSql::Create(Box::new(c)))
-            .ok_or(error),
+    if let Some(create) = SqlBinder::parse_create_table(sql)? {
+        return Ok(ParsedSql::Create(Box::new(create)));
     }
+    parse_one_statement(sql).map(|stmt| ParsedSql::Etl(etl::CustomEtl::Statement(Box::new(stmt))))
 }
 
 /// Checks one statement's grammar without looking up tables or binding parameters.
@@ -405,12 +389,7 @@ pub fn mutates_temp_tables(sql: &str) -> bool {
         }
         Ok(ParsedSql::Create(create)) => create.temporary && create.explain.is_none(),
         Ok(ParsedSql::Etl(etl::CustomEtl::Statement(stmt))) => match stmt.as_ref() {
-            Statement::CreateTable(create) => create.temporary,
-            Statement::Drop {
-                object_type: sqlparser::ast::ObjectType::Table,
-                temporary,
-                ..
-            } => *temporary,
+            Statement::Drop { temporary, .. } => *temporary,
             _ => false,
         },
         _ => false,
@@ -435,42 +414,24 @@ fn quoted_location(name: &str) -> exn::Result<String, SqlError> {
 /// Parses zero-catalog `DESCRIBE '<path_or_uri>'` (and `DESC [TABLE] '<path_or_uri>'`) where the
 /// target is a single-quoted string literal rather than a catalog identifier.
 pub(super) fn parse_describe_location_sql(sql: &str) -> exn::Result<Option<String>, SqlError> {
-    use sqlparser::dialect::GenericDialect;
-    use sqlparser::tokenizer::Token;
-    use sqlparser::tokenizer::Tokenizer;
-
-    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
-        return Ok(None);
-    };
-    let mut sig: Vec<&Token> = tokens
-        .iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .collect();
-    while matches!(sig.last(), Some(Token::SemiColon)) {
+    use crate::syntax::lex;
+    use crate::syntax::Kind;
+    let mut sig = lex(sql)?;
+    sig.retain(|t| t.kind != Kind::Trivia);
+    while sig.last().is_some_and(|t| t.text == ";") {
         sig.pop();
     }
-    let Some(Token::Word(first)) = sig.first() else {
-        return Ok(None);
-    };
-    if first.quote_style.is_some()
-        || (!first.value.eq_ignore_ascii_case("DESCRIBE")
-            && !first.value.eq_ignore_ascii_case("DESC"))
+    if !sig
+        .first()
+        .is_some_and(|t| t.word("DESCRIBE") || t.word("DESC"))
     {
         return Ok(None);
     }
-    let rest = match sig.get(1) {
-        Some(Token::Word(w))
-            if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("TABLE") =>
-        {
-            &sig[2..]
+    let target = 1 + usize::from(sig.get(1).is_some_and(|t| t.word("TABLE")));
+    if let [location] = &sig[target..] {
+        if location.kind == Kind::String && location.text.starts_with('\'') {
+            return quoted_location(&location.value()).map(Some);
         }
-        _ => &sig[1..],
-    };
-    if rest.len() != 1 {
-        return Ok(None);
     }
-    let Token::SingleQuotedString(loc) = rest[0] else {
-        return Ok(None);
-    };
-    quoted_location(loc).map(Some)
+    Ok(None)
 }

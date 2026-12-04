@@ -28,8 +28,8 @@
 use std::sync::Arc;
 use std::sync::Weak;
 
-use ahash::AHashMap;
-use ahash::AHashSet;
+use goose_ir::hash::TableMap;
+use goose_ir::hash::TableSet;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -119,7 +119,7 @@ impl SavedLocal {
 #[derive(Default)]
 struct DriverUtf8Slabs {
     buffers: Vec<StringBuffer>,
-    id_to_idx: AHashMap<(usize, usize), u32>,
+    id_to_idx: TableMap<(usize, usize), u32>,
     last_arc: Option<(Weak<Vec<StringBuffer>>, Vec<u32>, bool)>,
 }
 
@@ -650,7 +650,7 @@ impl DriverRadixStage {
         if sample < 2 {
             return false;
         }
-        let mut seen = AHashSet::default();
+        let mut seen = TableSet::default();
         for i in 0..sample {
             let at = i * n / sample;
             seen.insert(self.hash_buf[if active.is_empty() { at } else { active[at] }]);

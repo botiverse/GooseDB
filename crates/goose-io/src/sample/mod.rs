@@ -22,12 +22,12 @@ use std::any::Any;
 use std::sync::Arc;
 
 use exn::Result;
+use goose_ir::sample_bits;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::Schema;
-use goose_vector::splitmix64;
 use goose_vector::CustomMorsel;
 use goose_vector::FlatVector;
 use goose_vector::IoMorsel;
@@ -266,8 +266,8 @@ impl SampleMountSpec {
 }
 
 fn random(seed: u64, table_tag: u64, row: u64, col_tag: u64) -> u64 {
-    let stream = splitmix64(seed ^ (table_tag << 32 | col_tag));
-    splitmix64(stream.wrapping_add(row))
+    let stream = sample_bits(seed ^ (table_tag << 32 | col_tag));
+    sample_bits(stream.wrapping_add(row))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

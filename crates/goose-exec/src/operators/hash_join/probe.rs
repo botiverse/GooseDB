@@ -27,9 +27,9 @@ use goose_vector::Vector;
 
 use super::assemble::assemble_join_batch;
 use super::assemble::AssembleSpec;
+use super::hash_u64;
 use super::lookup::Lookup;
 use super::lookup::Probe;
-use super::splitmix64;
 use super::DirectIntKey;
 use super::HashJoinTable;
 use super::JoinProbeScratch;
@@ -92,7 +92,7 @@ impl MatchRows for PackedRows<'_> {
             return;
         }
         let key = self.probe[row];
-        let mut hit = self.buckets[splitmix64(key) as usize & (self.buckets.len() - 1)];
+        let mut hit = self.buckets[hash_u64(key) as usize & (self.buckets.len() - 1)];
         while hit != EMPTY_BUCKET {
             let i = hit as usize;
             if self.build[i] == key && !next(hit) {

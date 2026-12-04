@@ -77,8 +77,9 @@ impl NumericAcc {
 }
 
 /// The sum of at most u64::MAX signed i128 coefficients fits in 192 bits.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct WideDecimal {
+pub struct WideDecimal {
     low: u128,
     high: i64,
 }

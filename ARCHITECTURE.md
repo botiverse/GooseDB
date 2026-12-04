@@ -8,13 +8,13 @@ Normal dependencies are verified by `cargo x lint` (`xtask/src/policy.rs`):
 
 | Crate | Purpose | Normal dependency boundary |
 | --- | --- | --- |
-| `goose-ir` | Logical plans, exprs, `ColumnId`, `ErrorCode`, schemas, `UniqueKeySet`, shared `stats::cardinality`/`scan`, allocation-free plan/expr traversals, `Variant`, `GlobalContext`, `TenantTag`, `WfqClock` | `stacksafe` only |
-| `goose-vector` | 64-byte aligned vectors, `StringView`, `BinaryView`, `SelectivityVector`, `GooseFrame`, storage traits | `ahash`, `goose-ir`, `exn`, `macroweave` |
+| `goose-ir` | Logical plans, exprs, `ColumnId`, `ErrorCode`, schemas, `UniqueKeySet`, shared `stats::cardinality`/`scan`, allocation-free plan/expr traversals, `Variant`, `GlobalContext`, `TenantTag`, `WfqClock` | `hashcrew`, `stacksafe` only |
+| `goose-vector` | 64-byte aligned vectors, `StringView`, `BinaryView`, `SelectivityVector`, `GooseFrame`, storage traits | `goose-ir`, `exn`, `macroweave` |
 | `goose-function` | Type-checked scalar/aggregate/window registry, range pruning, kernels | `goose-ir`, `goose-vector`, `exn`, `macroweave`, `regex`, `stacksafe` |
 | `goose-optimizer` | Pre-routing RBO/CTE extraction and post-admission topology-aware `JoinReorder` backed by `goose-ir::stats` | `goose-function`, `goose-ir`, `goose-vector`, `stacksafe` |
 | `goose-sql` | Pure SQL parser, binder, `SHOW`/`OPTIMIZE`/`CALL`, `$name` params, splitter | `goose-function`, `goose-ir`, `exn`, `sqlparser`, `stacksafe` |
 | `goose-io` | OpenDAL, `cache2`, `.goose` (`GOOSEDB1`), Parquet/Iceberg/text, `WorkspaceSpec`, `auth` (static/HMAC/OIDC), Arrow IPC/FFI, `credentials`, `http_client`, mounts, LZ4 spill | Exclusively owns `apache-avro`, `arrow-ipc`, `cache2`, `crc32fast`, `flate2`, `lz4_flex`, `opendal`, `opendal-http-transport-reqwest`, `roaring`, `snap`, `zstd`, Arrow/Parquet, `aws-lc-rs`/`base64`/`subtle`; forbids engine crates |
-| `goose-exec` | Morsel pipelines, `MemoryPool`, spill operators, distributed runtime | `ahash`, `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` |
+| `goose-exec` | Morsel pipelines, `MemoryPool`, spill operators, distributed runtime | `goose-function`, `goose-ir`, `goose-vector`, `crossbeam-deque`, `datasketches`, `exn`, `fastant`, `parking_lot`, `stacksafe` |
 | `goose-dataframe` | `Database`, CoW `Session`, `QueryStream`, `ExecutionProgressSnapshot`, Arrow Stream, 11-symbol `goose.h` | Exact: `goose-exec`, `goose-function`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `exn` |
 | `goose-control` | Ephemeral coordinators (in-memory jobs, `<scratch-dir>/results`), HTTP gateway, Prometheus `/metrics`, `manual`/`webhook` provisioners, console | Exact: `asyncband`, `blake3`, `goose-dataframe`, `goose-exec`, `goose-io`, `goose-ir`, `goose-optimizer`, `goose-sql`, `goose-vector`, `bytes`, `exn`, `fastant`, `fastrace`, `log`, `parking_lot`, `serde`, `serde_json`, `tokio` |
 | `goose-cli` | Single `goose` binary (`sql`, `serve`, `worker`) | `goose-dataframe`, `fastant`, `clap`, `toml`, `reqwest`, `logforth`, `asyncband` |

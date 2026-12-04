@@ -171,17 +171,33 @@ pub struct JobLimits {
     pub max_inflight_reads: Option<std::num::NonZeroU32>,
 }
 
-fn invalid_job_syntax(statement: &str, message: &str) -> ControlError {
-    fn positive_number(text: &str) -> Option<usize> {
-        if !text.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        text.parse().ok().filter(|&n| n > 0)
-    }
-    let coordinates = message.rsplit_once(" at Line: ").and_then(|(_, suffix)| {
-        let (line, column) = suffix.split_once(", Column: ")?;
-        Some((positive_number(line)?, positive_number(column)?))
-    });
+fn invalid_job_syntax(
+    statement: &str,
+    original: &str,
+    index: usize,
+    err: &goose_sql::SqlError,
+) -> ControlError {
+    // Locate errors against the submitted script. Bound parameters may expand
+    // to literals of a different width, even on earlier lines.
+    let coordinates = goose_sql::split_sql_statement_ranges(original)
+        .get(index)
+        .and_then(|range| {
+            let raw = &original[range.clone()];
+            let sql = raw.trim();
+            let offset = range.start + (raw.len() - raw.trim_start().len());
+            let span = if sql == statement {
+                err.span
+            } else {
+                goose_sql::validate_sql_syntax(sql)
+                    .err()
+                    .and_then(|e| e.span)
+            }?;
+            goose_sql::SourceSpan {
+                start: offset.checked_add(span.start)?,
+                end: offset.checked_add(span.end)?,
+            }
+            .line_column(original)
+        });
     let category = if statement
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .find(|s| !s.is_empty())
@@ -952,10 +968,10 @@ impl JobManager {
         let scopes = &control.principal.scopes;
         let write = scopes.contains("query:write");
         let mut checks = Vec::with_capacity(statements.len());
-        for statement in &statements {
+        for (index, statement) in statements.iter().enumerate() {
             if let Err(error) = goose_sql::validate_sql_syntax(statement) {
                 if !goose_sql::mutates_temp_tables(statement) {
-                    return Err(invalid_job_syntax(statement, &error.message).into());
+                    return Err(invalid_job_syntax(statement, &req.sql, index, &error).into());
                 }
             }
             let read_only = goose_sql::validate_read_only_sql(statement).is_ok();

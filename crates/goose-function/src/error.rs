@@ -22,6 +22,9 @@ use goose_vector::VectorError;
 pub struct FunctionError {
     pub code: ErrorCode,
     pub message: String,
+    pub diagnostic: Option<goose_ir::TypeDiagnostic>,
+    pub span: Option<goose_ir::SourceSpan>,
+    pub related_span: Option<goose_ir::SourceSpan>,
 }
 
 impl FunctionError {
@@ -29,6 +32,9 @@ impl FunctionError {
         Self {
             code,
             message: message.into(),
+            diagnostic: None,
+            span: None,
+            related_span: None,
         }
     }
 
@@ -59,7 +65,7 @@ impl FunctionError {
     pub fn from_vector(err: exn::Exn<VectorError>) -> exn::Exn<Self> {
         let code = err.code;
         let message = err.message.clone();
-        err.raise(Self { code, message })
+        err.raise(Self::new(code, message))
     }
 
     pub fn into_ir_error(self) -> IrError {

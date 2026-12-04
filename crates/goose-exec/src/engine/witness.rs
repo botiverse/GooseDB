@@ -116,7 +116,7 @@ impl WitnessGroups {
 
     fn position(slots: &[(i64, Extrema)], key: i64) -> usize {
         let mask = slots.len() - 1;
-        let mut pos = goose_vector::splitmix64(key as u64) as usize & mask;
+        let mut pos = goose_ir::hash::hash_u64(key as u64) as usize & mask;
         while slots[pos].0 != 0 && slots[pos].0 != key {
             pos = (pos + 1) & mask;
         }

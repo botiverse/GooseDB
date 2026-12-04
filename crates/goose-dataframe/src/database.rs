@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -499,9 +498,7 @@ impl Session {
         tables: Vec<goose_io::arrow_ffi::ArrowTableArgument>,
         empty_error: &'static str,
     ) -> exn::Result<QueryStream, DataFrameError> {
-        let mut prior = goose_sql::split_sql_statement_ranges(sql)
-            .into_iter()
-            .map(|range| sql[range].trim());
+        let mut prior = goose_sql::split_sql_statement_ranges(sql).into_iter();
         let Some(last) = prior.next_back() else {
             exn::bail!(DataFrameError::invalid_sql(empty_error));
         };
@@ -568,15 +565,23 @@ impl Session {
             goose_exec::MemoryPool::new,
         );
         guard.ctx.query_pool = Some(pool.clone());
-        for stmt in prior {
-            let (stream, _, _) =
-                self.execute_one(guard.ctx, &state, &bind_params(stmt, params)?, false)?;
+        let mut execute = |range: std::ops::Range<usize>, scoped| {
+            let bound = bind_params(&sql[range.clone()], params)
+                .map_err(|e| DataFrameError::remap_sql(e, sql, |s| s.offset(range.start)))?;
+            self.execute_one(guard.ctx, &state, &bound.sql, scoped)
+                .map_err(|e| {
+                    DataFrameError::remap_sql(e, sql, |s| {
+                        bound.original_span(s).offset(range.start)
+                    })
+                })
+        };
+        for range in prior {
+            let (stream, _, _) = execute(range, false)?;
             for batch in stream {
                 batch?;
             }
         }
-        let sql = bind_params(last, params)?;
-        let (stream, explain, eager) = self.execute_one(guard.ctx, &state, &sql, scoped)?;
+        let (stream, explain, eager) = execute(last, scoped)?;
         if eager {
             state.phase.store(3, Ordering::Release);
         }
@@ -689,7 +694,7 @@ impl QueryState {
 fn bind_params<'a>(
     sql: &'a str,
     params: &[(&str, ScalarValue)],
-) -> exn::Result<Cow<'a, str>, DataFrameError> {
+) -> exn::Result<goose_sql::BoundSql<'a>, DataFrameError> {
     let mut values = HashMap::with_capacity(params.len());
     for (name, value) in params {
         if name.is_empty() {
@@ -702,9 +707,9 @@ fn bind_params<'a>(
         }
     }
     if !sql.contains(['$', ':']) {
-        return Ok(Cow::Borrowed(sql));
+        return Ok(goose_sql::BoundSql::borrowed(sql));
     }
-    goose_sql::bind_named_literals(sql, |name| {
+    goose_sql::bind_named_literals_mapped(sql, |name| {
         let value = values.get(name).ok_or_else(|| {
             goose_sql::SqlError::invalid_sql(format!("Missing parameter '{name}'"))
         })?;
@@ -753,7 +758,6 @@ fn bind_params<'a>(
         }
         Ok(format!("CAST('{literal}' AS {ty})"))
     })
-    .map(Cow::Owned)
     .map_err(DataFrameError::from_sql)
 }
 
@@ -901,13 +905,41 @@ mod tests {
     }
 
     #[test]
+    fn binding_errors_locate_the_original_script_after_parameter_substitution() {
+        let db = Database::open(":memory:", Default::default()).unwrap();
+        let session = db.session(Default::default()).unwrap();
+        let sql = "SELECT 1;\r\n SELECT '市', :value, abs(不存在)";
+        let result = session.query(
+            sql,
+            &[("value", ScalarValue::Utf8("long parameter value".into()))],
+        );
+        let err = result.err().expect("unknown column");
+        let span = err.sql_error.as_ref().unwrap().span.unwrap();
+        assert_eq!(&sql[span.start..span.end], "不存在");
+        assert_eq!(span.line_column(sql), Some((2, 26)));
+        let script = "SELECT 1;\n  SELECT CASE WHEN TRUE THEN 42 ELSE '错' END";
+        let err = session
+            .execute_sql_script(script)
+            .err()
+            .expect("incompatible case results");
+        let diagnostic = err.sql_error.as_ref().unwrap();
+        let span = diagnostic.span.unwrap();
+        let other = diagnostic.related_span.unwrap();
+        assert_eq!(&script[span.start..span.end], "'错'");
+        assert_eq!(&script[other.start..other.end], "42");
+    }
+
+    #[test]
     fn parameter_binding_borrows_plain_statements_and_validates_names() {
         let arg = ("x", ScalarValue::Int64(42));
         let sql = "SELECT 1";
-        assert!(matches!(bind_params(sql, &[]).unwrap(), Cow::Borrowed(_)));
         assert!(matches!(
-            bind_params(sql, std::slice::from_ref(&arg)).unwrap(),
-            Cow::Borrowed(_)
+            bind_params(sql, &[]).unwrap().sql,
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            bind_params(sql, std::slice::from_ref(&arg)).unwrap().sql,
+            std::borrow::Cow::Borrowed(_)
         ));
         assert!(bind_params(sql, &[arg.clone(), arg]).is_err());
         assert!(bind_params(sql, &[("", ScalarValue::Int64(42))]).is_err());

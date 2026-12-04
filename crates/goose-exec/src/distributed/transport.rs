@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::VecDeque;
+use std::hash::BuildHasher;
 use std::io::IoSlice;
 use std::io::Read;
 use std::io::Write;
@@ -23,7 +24,6 @@ use std::net::ToSocketAddrs;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::LazyLock;
 use std::thread::JoinHandle;
 use std::thread::{self};
 use std::time::Duration;
@@ -348,9 +348,8 @@ impl Eq for RpcAuthToken {}
 
 impl RpcAuthToken {
     pub fn new(value: impl Into<Arc<str>>) -> Self {
-        static HASHER: LazyLock<ahash::RandomState> = LazyLock::new(ahash::RandomState::new);
         let value = value.into();
-        let fingerprint = HASHER.hash_one(&value);
+        let fingerprint = goose_ir::hash::TableHashBuilder.hash_one(&value);
         Self { value, fingerprint }
     }
 

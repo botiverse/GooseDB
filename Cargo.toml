@@ -62,7 +62,6 @@ goose-sql = { path = "crates/goose-sql", version = "0.1.0" }
 goose-test-utils = { path = "crates/goose-test-utils", version = "0.1.0" }
 goose-vector = { path = "crates/goose-vector", version = "0.1.0" }
 
-ahash = "0.8"
 apache-avro = "0.23"
 arrow-array = "60.2"
 arrow-buffer = "60.2"
@@ -88,10 +87,12 @@ exn = "0.4.0-rc.1"
 fastant = "0.1"
 fastrace = { version = "0.7", features = ["enable"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+hashcrew = { version = "0.3", features = ["xxhash"] }
 insta = { version = "1", default-features = false }
 log = "0.4"
 logforth = { version = "0.30", features = ["starter-log"] }
 macroweave = "0.1.1"
+nom = { version = "8", default-features = false, features = ["std"] }
 opendal = { version = "0.59.1", default-features = false }
 opendal-http-transport-reqwest = { version = "0.59.1", default-features = false, features = [
   "rustls",
@@ -109,7 +110,6 @@ rustyline = { version = "19.0", default-features = false, features = [
 ] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sqlparser = "0.64"
 stacksafe = { version = "1", default-features = false }
 tokio = { version = "1", features = [
   "rt-multi-thread",

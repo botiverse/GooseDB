@@ -258,7 +258,7 @@ impl OpenDalShuffleStore {
     }
 
     fn segment_uri(&self, id: ShuffleSegmentId, index: bool) -> String {
-        let hash = goose_vector::runtime_filter::splitmix64(id.attempt ^ u64::from(id.fragment));
+        let hash = goose_ir::hash::hash_u64(id.attempt ^ u64::from(id.fragment));
         let ext = if index { "idx" } else { "seg" };
         format!(
             "{}/{:02x}/{:016x}-{:08x}.{ext}",

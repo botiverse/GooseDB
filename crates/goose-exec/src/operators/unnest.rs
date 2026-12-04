@@ -14,8 +14,8 @@
 
 use std::sync::Arc;
 
-use ahash::AHashSet;
 use fastant::Instant;
+use goose_ir::hash::TableSet;
 use goose_ir::variant::VariantRef;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -75,7 +75,7 @@ impl UnnestOp {
             return Ok(());
         }
         let mut inputs = MemoryReservation::new(self.pool.clone(), "UnnestExec inputs");
-        let mut retained = AHashSet::default();
+        let mut retained = TableSet::default();
         if self.pool.is_some() {
             batch.visit_allocations(|id, _| {
                 retained.insert(id);
