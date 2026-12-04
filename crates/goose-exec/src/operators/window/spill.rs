@@ -795,7 +795,7 @@ impl<'a> WindowPartitionWriters<'a> {
             let vector = eval_expr(key, batch)?;
             let key_bytes = vector_bytes(&vector, &mut input_allocations(batch));
             scratch.try_grow(key_bytes)?;
-            hash_vector(&vector, &mut hashes, index != 0);
+            goose_vector::hash_key_column(&vector, &mut hashes, index, keys.len());
             drop(vector);
             scratch.shrink(key_bytes);
         }
@@ -1140,15 +1140,15 @@ fn scalar_bytes(value: &ScalarValue) -> usize {
     })
 }
 
-fn input_allocations(batch: &RowVector) -> ahash::AHashSet<usize> {
-    let mut seen = ahash::AHashSet::default();
+fn input_allocations(batch: &RowVector) -> goose_ir::hash::TableSet<usize> {
+    let mut seen = goose_ir::hash::TableSet::default();
     batch.visit_allocations(|id, _| {
         seen.insert(id);
     });
     seen
 }
 
-fn vector_bytes(value: &Vector, seen: &mut ahash::AHashSet<usize>) -> usize {
+fn vector_bytes(value: &Vector, seen: &mut goose_ir::hash::TableSet<usize>) -> usize {
     let mut bytes = 0usize;
     value.visit_allocations(&mut |id, size| {
         if seen.insert(id) {

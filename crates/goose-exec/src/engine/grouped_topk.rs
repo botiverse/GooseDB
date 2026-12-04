@@ -18,8 +18,8 @@
 
 use std::sync::Arc;
 
-use ahash::AHashMap;
 use fastant::Instant;
+use goose_ir::hash::TableMap;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -479,7 +479,7 @@ fn capacity_bytes(count: usize) -> usize {
 
 pub(super) struct Candidates {
     spec: Spec,
-    groups: AHashMap<i128, i128>,
+    groups: TableMap<i128, i128>,
     ranked: Vec<(i128, i128)>,
     cutoff: Option<(i128, i128)>,
     charged_capacity: usize,
@@ -490,7 +490,7 @@ impl Candidates {
     pub(super) fn new(spec: Spec, ctx: &ExecutionContext<'_>) -> Self {
         Self {
             spec,
-            groups: AHashMap::default(),
+            groups: TableMap::default(),
             ranked: Vec::new(),
             cutoff: None,
             charged_capacity: 0,

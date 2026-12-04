@@ -14,8 +14,8 @@
 
 use std::cmp::Ordering;
 
-use ahash::RandomState;
 use goose_function::string::LiteralLikeMatcher;
+use goose_ir::hash::hash_bytes;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -31,7 +31,7 @@ enum BytePredicate<'a> {
     Compare(BinaryOp, &'a [u8]),
     Range(&'a [u8], &'a [u8]),
     In(&'a [ScalarValue], &'a DataType),
-    Utf8Bloom(&'a [u8], &'a [u8], &'a BloomFilter, RandomState),
+    Utf8Bloom(&'a [u8], &'a [u8], &'a BloomFilter),
     Never,
     Any,
 }
@@ -63,19 +63,8 @@ impl<'a> BytePredicate<'a> {
                 RuntimeFilterKind::Range { min, max } => {
                     Self::Range(literal(min, dt)?, literal(max, dt)?)
                 }
-                RuntimeFilterKind::Utf8 {
-                    min,
-                    max,
-                    bloom,
-                    hash_seed,
-                } if *dt == DataType::Utf8 => {
-                    let hasher = RandomState::with_seeds(
-                        hash_seed.0,
-                        hash_seed.1,
-                        0xbf58_476d_1ce4_e5b9,
-                        0x94d0_49bb_1331_11eb,
-                    );
-                    Self::Utf8Bloom(min.as_bytes(), max.as_bytes(), bloom, hasher)
+                RuntimeFilterKind::Utf8 { min, max, bloom } if *dt == DataType::Utf8 => {
+                    Self::Utf8Bloom(min.as_bytes(), max.as_bytes(), bloom)
                 }
                 _ => return None,
             },
@@ -96,8 +85,8 @@ impl<'a> BytePredicate<'a> {
             },
             Self::Range(min, max) => value >= *min && value <= *max,
             Self::In(list, dt) => list.iter().any(|lit| literal(lit, dt) == Some(value)),
-            Self::Utf8Bloom(min, max, bloom, hasher) => {
-                value >= *min && value <= *max && bloom.might_contain_hash(hasher.hash_one(value))
+            Self::Utf8Bloom(min, max, bloom) => {
+                value >= *min && value <= *max && bloom.might_contain_hash(hash_bytes(value))
             }
             Self::Never => false,
             Self::Any => true,

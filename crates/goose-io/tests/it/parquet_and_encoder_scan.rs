@@ -312,7 +312,7 @@ fn test_adaptive_encoder_decisions_and_roundtrip_all_profiles() {
         Field::new("flag", DataType::Boolean, false),
     ]);
 
-    // Deterministic splitmix64 PRNG for genuinely incompressible 64-bit integers
+    // Deterministic hash_u64 PRNG for genuinely incompressible 64-bit integers
     let mut state: u64 = 0x1234_5678_9ABC_DEF0;
     let mut next_u64 = || -> u64 {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);

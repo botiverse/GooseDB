@@ -27,6 +27,6 @@ version.workspace = true
 [lints]
 workspace = true
 
-# Pure IR crate: std + stacksafe only.
 [dependencies]
+hashcrew = { workspace = true }
 stacksafe = { workspace = true }

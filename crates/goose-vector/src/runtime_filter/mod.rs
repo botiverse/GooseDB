@@ -18,7 +18,6 @@ mod exact_bitset;
 
 use std::sync::Arc;
 
-use ahash::RandomState;
 pub use bloom::BloomFilter;
 pub use exact_bitset::exact_bitset_allowed_with_budget;
 use exact_bitset::should_use_exact_bitset;
@@ -26,6 +25,8 @@ pub use exact_bitset::CompressedBitsetPlan;
 pub use exact_bitset::ExactBitset;
 pub use exact_bitset::EXACT_BITSET_MAX_SPAN;
 use goose_ir::col;
+use goose_ir::hash::hash_bytes;
+use goose_ir::hash::hash_u64;
 use goose_ir::lit;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -40,14 +41,6 @@ use crate::Vector;
 
 // Exact keys improve pruning, but their total budget is bounded relative to a Bloom-only filter.
 const EXACT_FILTER_BUDGET_MULTIPLIER: usize = 4;
-
-#[inline]
-pub fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuntimeFilterKind {
@@ -72,7 +65,6 @@ pub enum RuntimeFilterKind {
         min: String,
         max: String,
         bloom: Arc<BloomFilter>,
-        hash_seed: (u64, u64),
     },
 }
 
@@ -464,14 +456,11 @@ impl RuntimeFilter {
         if distinct == 0 {
             return Self::empty(column_name);
         }
-        let seed = (0x517c_c1b7_2722_0a95u64, 0x9e37_79b9_7f4a_7c15u64);
-        let rs =
-            RandomState::with_seeds(seed.0, seed.1, 0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb);
         let mut bloom = BloomFilter::with_expected_keys(distinct);
         let mut min: Option<&str> = None;
         let mut max: Option<&str> = None;
         for s in keys {
-            bloom.insert_hash(rs.hash_one(s.as_bytes()));
+            bloom.insert_hash(hash_bytes(s.as_bytes()));
             min = Some(min.map_or(s, |v| v.min(s)));
             max = Some(max.map_or(s, |v| v.max(s)));
         }
@@ -482,7 +471,6 @@ impl RuntimeFilter {
                 min: min.unwrap_or_default().to_owned(),
                 max: max.unwrap_or_default().to_owned(),
                 bloom: Arc::new(bloom),
-                hash_seed: seed,
             },
             estimated_selectivity: 0.25,
             logical_type: None,
@@ -750,7 +738,7 @@ impl RuntimeFilter {
                 } else if let Some(bf) = bloom {
                     eval_words_with_masks(len, active_bm, nulls.as_ref(), |i| {
                         let v = slice[i];
-                        v >= lo && v <= hi && bf.might_contain_hash(splitmix64(v as i64 as u64))
+                        v >= lo && v <= hi && bf.might_contain_hash(hash_u64(v as i64 as u64))
                     })
                 } else {
                     eval_words_with_masks(len, active_bm, nulls.as_ref(), |i| {
@@ -784,31 +772,20 @@ impl RuntimeFilter {
                 })
             }
             (
-                RuntimeFilterKind::Utf8 {
-                    min,
-                    max,
-                    bloom,
-                    hash_seed,
-                },
+                RuntimeFilterKind::Utf8 { min, max, bloom },
                 FlatVector::Utf8 {
                     views,
                     buffers,
                     nulls,
                 },
             ) => {
-                let rs = RandomState::with_seeds(
-                    hash_seed.0,
-                    hash_seed.1,
-                    0xbf58_476d_1ce4_e5b9,
-                    0x94d0_49bb_1331_11eb,
-                );
                 let v_slice = views.as_slice();
                 let bm = eval_words_with_masks(len, active_bm, nulls.as_ref(), |i| {
                     let s = v_slice[i].as_str(buffers);
                     if s < min.as_str() || s > max.as_str() {
                         return false;
                     }
-                    bloom.might_contain_hash(rs.hash_one(s.as_bytes()))
+                    bloom.might_contain_hash(hash_bytes(s.as_bytes()))
                 });
                 SelectivityVector::from_bitmap(bm)
             }
@@ -856,7 +833,7 @@ impl RuntimeFilter {
                     return bs.might_contain_offset(off);
                 }
                 if let Some(bf) = bloom {
-                    return bf.might_contain_hash(splitmix64(*v as i64 as u64));
+                    return bf.might_contain_hash(hash_u64(*v as i64 as u64));
                 }
                 true
             }
@@ -877,7 +854,7 @@ impl RuntimeFilter {
                     return bs.might_contain_offset(off);
                 }
                 if let Some(bf) = bloom {
-                    return bf.might_contain_hash(splitmix64(*v as u64));
+                    return bf.might_contain_hash(hash_u64(*v as u64));
                 }
                 true
             }
@@ -899,29 +876,15 @@ impl RuntimeFilter {
                     return bs.might_contain_offset(off);
                 }
                 if let Some(bf) = bloom {
-                    return bf.might_contain_hash(splitmix64(v64 as u64));
+                    return bf.might_contain_hash(hash_u64(v64 as u64));
                 }
                 true
             }
-            (
-                RuntimeFilterKind::Utf8 {
-                    min,
-                    max,
-                    bloom,
-                    hash_seed,
-                },
-                ScalarValue::Utf8(s),
-            ) => {
+            (RuntimeFilterKind::Utf8 { min, max, bloom }, ScalarValue::Utf8(s)) => {
                 if s.as_str() < min.as_str() || s.as_str() > max.as_str() {
                     return false;
                 }
-                let rs = RandomState::with_seeds(
-                    hash_seed.0,
-                    hash_seed.1,
-                    0xbf58_476d_1ce4_e5b9,
-                    0x94d0_49bb_1331_11eb,
-                );
-                bloom.might_contain_hash(rs.hash_one(s.as_bytes()))
+                bloom.might_contain_hash(hash_bytes(s.as_bytes()))
             }
             _ => true,
         }
@@ -952,7 +915,7 @@ fn eval_i64(
         })
     } else if let Some(bloom) = bloom {
         eval_words_with_masks(len, active, valid, |r| {
-            checked(r).is_some_and(|v| bloom.might_contain_hash(splitmix64(v as u64)))
+            checked(r).is_some_and(|v| bloom.might_contain_hash(hash_u64(v as u64)))
         })
     } else {
         eval_words_with_masks(len, active, valid, |r| checked(r).is_some())

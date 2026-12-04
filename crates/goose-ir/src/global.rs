@@ -616,6 +616,15 @@ impl GlobalContextBuilder {
     }
 }
 
+/// Deterministic counter-based sampling used by seeded SQL random values and generated data.
+/// The SplitMix64 permutation is part of the reproducible sample sequence.
+pub fn sample_bits(counter: u64) -> u64 {
+    let x = counter.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

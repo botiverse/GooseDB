@@ -173,7 +173,7 @@ pub(crate) fn sort_batches_parallel(
 
 /// Computed ordering expressions may own backing storage beyond their input.
 fn additional_key_bytes(batch: &RowVector, keys: &[FlatVector]) -> usize {
-    let mut seen = ahash::AHashSet::default();
+    let mut seen = goose_ir::hash::TableSet::default();
     batch.visit_allocations(|id, _| {
         seen.insert(id);
     });

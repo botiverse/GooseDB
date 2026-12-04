@@ -28,7 +28,6 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-ahash = { workspace = true }
 apache-avro = { workspace = true }
 asyncband = { workspace = true, features = ["once-cell"] }
 aws-lc-rs = { version = "1", default-features = false, features = [

@@ -16,7 +16,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use goose_ir::Partitioning;
-use goose_vector::hash_vector;
 use goose_vector::RowVector;
 
 use crate::error::ExecError;
@@ -95,9 +94,9 @@ pub(crate) fn scatter_batch(
     for (idx, e) in exprs.iter().enumerate() {
         let column = eval_expr(e, &batch)?;
         if let Some(rows) = &selected {
-            hash_vector(&column.take_shared(rows), &mut hashes, idx != 0);
+            goose_vector::hash_key_column(&column.take_shared(rows), &mut hashes, idx, exprs.len());
         } else {
-            hash_vector(&column, &mut hashes, idx != 0);
+            goose_vector::hash_key_column(&column, &mut hashes, idx, exprs.len());
         }
     }
     let n = num_partitions;

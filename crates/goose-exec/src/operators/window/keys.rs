@@ -32,7 +32,7 @@ pub(super) fn groups(
         .map(|key| column_comparator(key, true, true))
         .collect();
     let equal = |a, b| comparisons.iter().all(|compare| compare(a, b).is_eq());
-    let mut heads = ahash::AHashMap::<u64, usize>::new();
+    let mut heads = goose_ir::hash::TableMap::<u64, usize>::default();
     let mut groups = Vec::<(usize, Option<usize>, usize)>::new();
     let mut ids = Vec::with_capacity(rows.len());
     for &row in &rows {

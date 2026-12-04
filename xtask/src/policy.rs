@@ -59,8 +59,8 @@ fn dependencies(package: &Package) -> Result<(), String> {
         .collect();
 
     let expected: Option<&[&str]> = match package.name.as_str() {
-        "goose-ir" => Some(&["stacksafe"]),
-        "goose-vector" => Some(&["ahash", "goose-ir", "exn", "macroweave"]),
+        "goose-ir" => Some(&["hashcrew", "stacksafe"]),
+        "goose-vector" => Some(&["goose-ir", "exn", "macroweave"]),
         "goose-function" => Some(&[
             "goose-ir",
             "goose-vector",
@@ -78,7 +78,6 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "stacksafe",
         ]),
         "goose-exec" => Some(&[
-            "ahash",
             "goose-function",
             "goose-ir",
             "goose-vector",

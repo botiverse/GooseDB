@@ -54,7 +54,7 @@ pub(super) fn eval_inset_fast(
                     targets.contains(&s)
                 })
             } else {
-                let set: AHashSet<&str> = targets.into_iter().collect();
+                let set: TableSet<&str> = targets.into_iter().collect();
                 eval_words_mask(len, active_bm, nulls.as_ref(), |i| {
                     set.contains(vs[i].as_str(buffers))
                 })
@@ -85,7 +85,7 @@ pub(super) fn eval_inset_fast(
                     targets.contains(&v)
                 })
             } else {
-                let set: AHashSet<i32> = targets.into_iter().collect();
+                let set: TableSet<i32> = targets.into_iter().collect();
                 eval_words_mask(len, active_bm, nulls.as_ref(), |i| set.contains(&slice[i]))
             };
             Ok(Some(SelectivityVector::from_bitmap(bm)))
@@ -110,7 +110,7 @@ pub(super) fn eval_inset_fast(
                     targets.contains(&v)
                 })
             } else {
-                let set: AHashSet<i64> = targets.into_iter().collect();
+                let set: TableSet<i64> = targets.into_iter().collect();
                 eval_words_mask(len, active_bm, nulls.as_ref(), |i| set.contains(&slice[i]))
             };
             Ok(Some(SelectivityVector::from_bitmap(bm)))
@@ -263,14 +263,14 @@ impl<'a> I32Atom<'a> {
         match self {
             I32Atom::RfBitset { min, span, bitset } => rf_bitset_i32(v, *min, *span, bitset),
             I32Atom::RfBloom { min, max, bloom } => {
-                v >= *min && v <= *max && bloom.might_contain_hash(splitmix64(v as i64 as u64))
+                v >= *min && v <= *max && bloom.might_contain_hash(hash_u64(v as i64 as u64))
             }
             I32Atom::RfBitsetI64 { min, span, bitset } => {
                 rf_bitset_i64(v as i64, *min, *span, bitset)
             }
             I32Atom::RfBloomI64 { min, max, bloom } => {
                 let v64 = v as i64;
-                v64 >= *min && v64 <= *max && bloom.might_contain_hash(splitmix64(v64 as u64))
+                v64 >= *min && v64 <= *max && bloom.might_contain_hash(hash_u64(v64 as u64))
             }
             I32Atom::RfRangeI64 { lo, hi } => {
                 let v64 = v as i64;
@@ -515,7 +515,7 @@ impl<'a> I64Atom<'a> {
         match self {
             I64Atom::RfBitset { min, span, bitset } => rf_bitset_i64(v, *min, *span, bitset),
             I64Atom::RfBloom { min, max, bloom } => {
-                v >= *min && v <= *max && bloom.might_contain_hash(splitmix64(v as u64))
+                v >= *min && v <= *max && bloom.might_contain_hash(hash_u64(v as u64))
             }
             I64Atom::Cmp { op, lit } => cmp_ord(v, *op, *lit),
             I64Atom::Between { lo, hi } => v >= *lo && v <= *hi,
@@ -960,7 +960,7 @@ pub(super) fn eval_compiled_on_raw_dict(
             CompiledI32::SingleRfBloom { min, max, bloom } => {
                 let (min, max, bloom) = (*min, *max, *bloom);
                 run_raw::<i32>(raw_buf, num_values, words, move |v| {
-                    v >= min && v <= max && bloom.might_contain_hash(splitmix64(v as i64 as u64))
+                    v >= min && v <= max && bloom.might_contain_hash(hash_u64(v as i64 as u64))
                 })
             }
             CompiledI32::SingleBetween { lo, hi } => {
@@ -1001,7 +1001,7 @@ pub(super) fn eval_compiled_on_raw_dict(
             CompiledI64::SingleRfBloom { min, max, bloom } => {
                 let (min, max, bloom) = (*min, *max, *bloom);
                 run_raw::<i64>(raw_buf, num_values, words, move |v| {
-                    v >= min && v <= max && bloom.might_contain_hash(splitmix64(v as u64))
+                    v >= min && v <= max && bloom.might_contain_hash(hash_u64(v as u64))
                 })
             }
             CompiledI64::SingleBetween { lo, hi } => {

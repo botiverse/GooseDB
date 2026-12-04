@@ -14,7 +14,7 @@
 
 //! Per-group sets use the input type’s native representation. Partial cardinalities must never be
 //! added across workers, so DISTINCT runs after the ordinary grouping exchange.
-use ahash::AHashSet;
+use goose_ir::hash::TableSet;
 
 use super::*;
 
@@ -38,7 +38,7 @@ impl<S> GroupSets<S> {
     }
 }
 
-type HashGroups<T> = GroupSets<AHashSet<T>>;
+type HashGroups<T> = GroupSets<TableSet<T>>;
 impl<T: Eq + std::hash::Hash> HashGroups<T> {
     fn insert(&mut self, group: usize, value: T, payload: usize) {
         let set = &mut self.groups[group];
@@ -167,9 +167,11 @@ impl StringGroups {
     }
 
     fn add(&mut self, group: usize, value: &[u8]) {
-        static HASH: std::sync::LazyLock<ahash::RandomState> =
-            std::sync::LazyLock::new(ahash::RandomState::new);
-        self.insert(group, value, (HASH.hash_one(value) as u32).max(1));
+        self.insert(
+            group,
+            value,
+            (goose_ir::hash::hash_bytes(value) as u32).max(1),
+        );
     }
 
     fn merge(&mut self, dst: usize, other: &Self, src: usize) {
@@ -202,7 +204,7 @@ const INLINE_KEYS: usize = 7;
 
 pub(super) enum IntegerSet<T> {
     Inline { keys: [T; INLINE_KEYS], len: u8 },
-    Hashed(AHashSet<T>),
+    Hashed(TableSet<T>),
 }
 
 impl<T: Copy + Default> Default for IntegerSet<T> {
@@ -239,7 +241,8 @@ impl<T: Copy + Eq + std::hash::Hash> IntegerGroups<T> {
                     *len += 1;
                     return;
                 }
-                let mut set = AHashSet::with_capacity(INLINE_KEYS * 2);
+                let mut set =
+                    TableSet::with_capacity_and_hasher(INLINE_KEYS * 2, Default::default());
                 set.extend(*keys);
                 *entry = IntegerSet::Hashed(set);
                 0
@@ -277,7 +280,7 @@ impl<T: Copy + Eq + std::hash::Hash> IntegerGroups<T> {
 enum GroupKeys {
     Inline { keys: [i32; INLINE_KEYS], len: u8 },
     Narrow(Vec<i32>),
-    Hashed(Box<AHashSet<i64>>),
+    Hashed(Box<TableSet<i64>>),
 }
 
 impl Default for GroupKeys {
@@ -302,7 +305,7 @@ impl GroupKeys {
         match self {
             Self::Inline { .. } => 0,
             Self::Narrow(v) => v.capacity() * size_of::<i32>(),
-            Self::Hashed(s) => size_of::<AHashSet<i64>>() + Self::hash_bytes(s.capacity()),
+            Self::Hashed(s) => size_of::<TableSet<i64>>() + Self::hash_bytes(s.capacity()),
         }
     }
 
@@ -363,7 +366,7 @@ impl GroupKeys {
             }
         }
         let old = self.heap_bytes();
-        let mut hashed = AHashSet::with_capacity(self.len() + 1);
+        let mut hashed = TableSet::with_capacity_and_hasher(self.len() + 1, Default::default());
         self.visit(|v| {
             hashed.insert(v);
         });

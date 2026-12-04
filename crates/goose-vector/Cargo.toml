@@ -29,7 +29,6 @@ workspace = true
 
 # Columnar vector engine with no Arrow dependencies.
 [dependencies]
-ahash = { workspace = true }
 exn = { workspace = true }
 goose-ir = { workspace = true }
 macroweave = { workspace = true }

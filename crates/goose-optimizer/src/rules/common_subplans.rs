@@ -182,12 +182,13 @@ struct Candidates<'a> {
 }
 impl<'a> Candidates<'a> {
     fn visit(&mut self, p: &'a LogicalPlan, inside: bool) -> u64 {
-        use std::hash::DefaultHasher;
         use std::hash::Hash;
         use std::hash::Hasher;
+
+        use goose_ir::hash::Xxh3_64;
         let pos = self.ends.len();
         self.ends.push(pos);
-        let mut hash = DefaultHasher::new();
+        let mut hash = Xxh3_64::new();
         std::mem::discriminant(p).hash(&mut hash);
         let inside = match p {
             LogicalPlan::TableScan(s) => {

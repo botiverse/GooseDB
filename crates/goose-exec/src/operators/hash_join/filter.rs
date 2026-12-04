@@ -120,11 +120,10 @@ impl HashJoinTable {
                     .map(|i| views[i].as_str(buffers))
             };
             let mut sketch = DistinctSketch::new();
-            let state = ahash::RandomState::with_seeds(31, 17, 41, 23);
             let mut min = None::<&str>;
             let mut max = None::<&str>;
             for v in strings() {
-                sketch.add(state.hash_one(v.as_bytes()));
+                sketch.add(goose_ir::hash::hash_bytes(v.as_bytes()));
                 min = Some(min.map_or(v, |m| m.min(v)));
                 max = Some(max.map_or(v, |m| m.max(v)));
             }
@@ -185,7 +184,7 @@ impl HashJoinTable {
             for v in (0..key.len()).filter_map(value) {
                 lo = lo.min(v);
                 hi = hi.max(v);
-                sketch.add(goose_vector::splitmix64(v as u64));
+                sketch.add(goose_ir::hash::hash_u64(v as u64));
             }
             (lo, hi, sketch.count())
         });

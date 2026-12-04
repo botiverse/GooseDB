@@ -281,7 +281,7 @@ impl SortRunCursor {
                 .collect::<Result<Vec<_>, _>>()?;
             self.num_rows = compact.num_rows;
             self.flat_cols = compact.columns.iter().map(|c| c.to_flat()).collect();
-            let mut seen = ahash::AHashSet::default();
+            let mut seen = goose_ir::hash::TableSet::default();
             self.batch_bytes = 0;
             for col in self.flat_cols.iter().chain(&self.key_cols) {
                 col.visit_allocations(&mut |id, bytes| {
@@ -464,7 +464,7 @@ pub struct LocalSortState {
     sort_exprs: Arc<Vec<SortExpr>>,
     spill_batch_size: usize,
     buffered: Vec<RowVector>,
-    seen_allocs: ahash::AHashSet<usize>,
+    seen_allocs: goose_ir::hash::TableSet<usize>,
     spilled_runs: Vec<Box<dyn SpillFileReader>>,
     deferred: Option<Box<dyn SpillFileWriter>>,
     can_defer: bool,
@@ -489,7 +489,7 @@ impl LocalSortState {
             sort_exprs,
             spill_batch_size,
             buffered: Vec::new(),
-            seen_allocs: ahash::AHashSet::default(),
+            seen_allocs: goose_ir::hash::TableSet::default(),
             spilled_runs: Vec::new(),
             deferred: None,
             can_defer: true,

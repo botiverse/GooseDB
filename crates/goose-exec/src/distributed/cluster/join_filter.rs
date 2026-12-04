@@ -648,8 +648,8 @@ mod tests {
         let set = wide.into_scan_set(0).unwrap();
         let bits = goose_vector::BloomFilter::from_blocks(set.words);
         for key in [i64::MIN, -65, -1, 0, i64::MAX] {
-            assert!(bits.might_contain_hash(goose_vector::runtime_filter::splitmix64(key as u64)));
+            assert!(bits.might_contain_hash(goose_ir::hash::hash_u64(key as u64)));
         }
-        assert!(!bits.might_contain_hash(goose_vector::runtime_filter::splitmix64(1)));
+        assert!(!bits.might_contain_hash(goose_ir::hash::hash_u64(1)));
     }
 }
