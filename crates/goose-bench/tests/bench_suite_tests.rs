@@ -126,10 +126,13 @@ fn deterministic_dataset_manifest_caching_and_eight_workloads_verify_checksums()
     assert!(!compare_reports(&partial, &r1, 15.0).passed);
     assert!(allowed(&partial, &r1));
 
-    // Simulated 50% slower current median triggers REGRESSION failure
-    let mut regressed = r1.clone();
-    regressed.workloads[0].median_ms = loaded.workloads[0].median_ms * 1.50 + 1.0;
-    let reg_cmp = compare_reports(&loaded, &regressed, 15.0);
+    // The simulated timing and noise are independent of CI runner load.
+    let mut quiet = loaded.clone();
+    quiet.workloads[0].median_ms = 100.0;
+    quiet.workloads[0].mad_ms = 1.0;
+    let mut regressed = quiet.clone();
+    regressed.workloads[0].median_ms = 150.0;
+    let reg_cmp = compare_reports(&quiet, &regressed, 15.0);
     assert!(!reg_cmp.passed);
     assert_eq!(reg_cmp.rows[0].verdict, ComparisonVerdict::Regression);
 
@@ -251,4 +254,66 @@ fn bench_cli_save_and_compare_baseline_exit_codes() {
     assert!(String::from_utf8_lossy(&fail_out.stdout).contains("REGRESSION"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_query_manifest_validates_input_identity_results_and_regression_limit() {
+    use goose_bench::suite::DEFAULT_MAX_REGRESSION_PCT;
+    let dir = temp_bench_dir("manifest");
+    let ds = generate_or_load_dataset(&dir, DEFAULT_BENCH_SEED, 1024, 256).unwrap();
+    let path = dir.join("suite.json");
+    let mut suite = serde_json::json!({
+        "dataset": "fixture-v1", "input_rows": 1024, "input_bytes": ds.total_bytes,
+        "memory_limit_bytes": 64 << 20,
+        "tables": {"events": {"format": "parquet", "files": ["fact_events.parquet"]}},
+        "queries": {"all": "SELECT COUNT(*) FROM events"}
+    });
+    std::fs::write(&path, suite.to_string()).unwrap();
+    let cfg = BenchConfig {
+        query_suite: Some(path.clone()),
+        threads: 1,
+        iterations: 1,
+        warmup: 0,
+        ..Default::default()
+    };
+    let (mut base, _) = run_benchmark(&cfg).unwrap();
+    assert_eq!(base.rows, 1024);
+    assert_eq!(base.workloads[0].rows_out, 1);
+    assert_eq!(base.workloads[0].name, "all");
+    base.workloads[0].median_ms = 100.0;
+    let mut current = base.clone();
+    current.workloads[0].median_ms = 110.0;
+    assert!(compare_reports(&base, &current, DEFAULT_MAX_REGRESSION_PCT).passed);
+    current.workloads[0].median_ms = 110.001;
+    assert!(!compare_reports(&base, &current, DEFAULT_MAX_REGRESSION_PCT).passed);
+    let clear = compare_reports(&base, &current, DEFAULT_MAX_REGRESSION_PCT);
+    assert!(clear.repeats_regression(&clear));
+    current.workloads[0].mad_ms = 4.0;
+    let noisy = compare_reports(&base, &current, DEFAULT_MAX_REGRESSION_PCT);
+    assert_eq!(noisy.rows[0].verdict, ComparisonVerdict::WithinNoise);
+    assert!(noisy.passed);
+    assert!(!noisy.repeats_regression(&clear));
+    current.workloads[0].rows_out += 1;
+    assert!(compare_reports(&base, &current, 10.0).has_hard_failure(false));
+
+    suite["tables"]["events"]["file_sizes"] = serde_json::json!({"fact_events.parquet":1});
+    std::fs::write(&path, suite.to_string()).unwrap();
+    assert!(run_benchmark(&cfg).is_err());
+    suite["tables"]["events"]["file_sizes"]["fact_events.parquet"] =
+        std::fs::metadata(dir.join("fact_events.parquet"))
+            .unwrap()
+            .len()
+            .into();
+    suite["dataset"] = "fixture-v2".into();
+    std::fs::write(&path, suite.to_string()).unwrap();
+    let (other, _) = run_benchmark(&cfg).unwrap();
+    assert!(!compare_reports(&base, &other, 1000.0)
+        .config_mismatches
+        .is_empty());
+    assert!(run_benchmark(&BenchConfig {
+        filter: Some("missing".into()),
+        ..cfg
+    })
+    .is_err());
+    std::fs::remove_dir_all(dir).unwrap();
 }
