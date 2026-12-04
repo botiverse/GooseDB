@@ -88,7 +88,8 @@ pub(super) fn load_remote_files<'a>(
         crate::ObjectStoreScanMode::NaiveSerial => 1,
         _ => options.io_concurrency.min(capacity / initial_read).max(1),
     };
-    crate::block_on_io(crate::object_store::before_deadline(
+    crate::block_on_io(crate::object_store::query_read(
+        &brisk_vector::ScanByteBudget::current(),
         crate::object_store::io_deadline(),
         async {
             if width == 1 || keys.len() <= 1 {

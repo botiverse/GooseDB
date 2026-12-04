@@ -49,7 +49,8 @@ struct StageSpec {
 
 impl StageSpec {
     fn can_pipeline(&self) -> bool {
-        self.exchange & SHARED_EXCHANGE == 0
+        !matches!(self.plan, PhysicalPlan::OrderedProducer { .. })
+            && self.exchange & SHARED_EXCHANGE == 0
             && self.promote_from.is_none()
             && self.key_slot.is_none()
             && self.observed_limit.is_none()
@@ -183,6 +184,7 @@ impl StageDag {
     #[stacksafe::stacksafe]
     fn bind(&mut self, node: &mut PhysicalPlan, scope: &HashMap<u64, u64>) -> bool {
         match node {
+            PhysicalPlan::OrderedProducer { .. } => false,
             PhysicalPlan::WithCtes { .. } => {
                 let PhysicalPlan::WithCtes { ctes, body } = node.take() else {
                     unreachable!()
@@ -255,6 +257,7 @@ impl StageDag {
         build: &Build<'_>,
     ) -> Result<(), DistributedError> {
         match node {
+            PhysicalPlan::OrderedProducer { .. } => {}
             PhysicalPlan::Exchange { .. } => {
                 self.emit(node, inputs, None, None, None, None, false, build)?;
             }

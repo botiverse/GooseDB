@@ -136,6 +136,11 @@ pub enum PhysicalPlan {
         input: Box<PhysicalPlan>,
         partitioning: Partitioning,
     },
+    /// Complete, locally planned input whose original row order is observable.
+    /// Its exchange has one producer and one writer, regardless of the target layout.
+    OrderedProducer {
+        input: Box<Self>,
+    },
     /// Synthetic source representing pre-shuffled batches delivered to a distributed stage.
     ExchangeSource {
         has_filter_or_reduction: bool,
@@ -166,6 +171,7 @@ macro_rules! physical_inputs {
                 | Self::TopN { input, .. }
                 | Self::Limit { input, .. }
                 | Self::Distinct { input, .. }
+                | Self::OrderedProducer { input }
                 | Self::Exchange { input, .. }
                 | Self::Sink { input, .. } => Some(input),
                 Self::WithCtes { .. } | Self::HashJoin { .. } | Self::AsofJoin { .. }
@@ -290,6 +296,7 @@ impl PhysicalPlan {
             | PhysicalPlan::TopN { input, .. }
             | PhysicalPlan::Limit { input, .. }
             | PhysicalPlan::Distinct { input, .. }
+            | PhysicalPlan::OrderedProducer { input }
             | PhysicalPlan::Exchange { input, .. } => input.schema_ref(),
             PhysicalPlan::Sink { .. } => Cow::Owned(SinkSpec::output_schema()),
         }
