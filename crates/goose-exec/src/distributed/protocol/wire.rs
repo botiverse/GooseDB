@@ -981,8 +981,12 @@ fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedE
     })
 }
 
-/// Packed attempt replay requires readers that understand its durable index.
+/// Current worker RPC envelope version.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Exchange keys use XXH3-64 over canonical key bytes and high-bit Bloom probes.
+/// A peer must agree before reporting itself ready or admitting the job.
+const EXCHANGE_HASH_CONTRACT: u32 = u32::from_le_bytes(*b"X3H1");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -998,6 +1002,13 @@ fn read_stage_snapshot(r: &mut BufReader<'_>) -> exn::Result<[u64; 5], Distribut
 }
 
 impl WireMessage {
+    fn carries_hash_contract(&self) -> bool {
+        matches!(
+            self,
+            Self::Ping { .. } | Self::Pong { .. } | Self::OpenJob { .. }
+        )
+    }
+
     pub fn ping() -> Self {
         Self::Ping {
             version: PROTOCOL_VERSION,
@@ -1525,6 +1536,9 @@ impl WireMessage {
                 w.u32(*retry_micros);
             }
         }
+        if self.carries_hash_contract() {
+            w.u32(EXCHANGE_HASH_CONTRACT);
+        }
         w.buf
     }
 
@@ -1741,11 +1755,9 @@ impl WireMessage {
                     },
                 })
             }
-            Self::PING_TAG => Ok(WireMessage::Ping {
-                version: if r.remaining() == 0 { 0 } else { r.u32()? },
-            }),
+            Self::PING_TAG => Ok(WireMessage::Ping { version: r.u32()? }),
             Self::PONG_TAG => {
-                let version = if r.remaining() >= 20 { r.u32()? } else { 0 };
+                let version = r.u32()?;
                 if version != PROTOCOL_VERSION {
                     return Err(incompatible_version(version).into());
                 }
@@ -1851,6 +1863,13 @@ impl WireMessage {
                 "Unknown WireMessage tag {t}"
             )))),
         }?;
+        if message.carries_hash_contract()
+            && (r.remaining() < size_of::<u32>() || r.u32()? != EXCHANGE_HASH_CONTRACT)
+        {
+            exn::bail!(DistributedError::data_corruption(
+                "Incompatible exchange hash contract"
+            ));
+        }
         if r.remaining() != 0 {
             return Err(exn::Exn::new(DistributedError::data_corruption(
                 "Unexpected bytes after the wire message",

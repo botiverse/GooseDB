@@ -1323,7 +1323,7 @@ pub fn load_baseline(path: &Path) -> exn::Result<BenchReport, BenchError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| BenchError::internal(format!("Failed to read {}: {e}", path.display())))?;
     let report: BenchReport = serde_json::from_str(&raw).map_err(|e| {
-        BenchError::internal(format!("Invalid baseline JSON {}: {e}", path.display()))
+        BenchError::internal(format!("Invalid baseline JSON in {}: {e}. Regenerate the baseline with this version of goose-bench.", path.display()))
     })?;
     if report.version != MANIFEST_VERSION {
         exn::bail!(BenchError::internal(format!(
