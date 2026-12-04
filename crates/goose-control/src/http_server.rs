@@ -727,28 +727,38 @@ mod deadline_tests {
                 Arc::new(crate::MemoryJobStore::new(4)),
                 crate::JobOptions {
                     auth: Some(crate::BearerToken::new("fixture".into()).unwrap()),
+                    cluster_auth: Some(crate::BearerToken::new("worker-fixture".into()).unwrap()),
                     ..Default::default()
                 },
             )
             .unwrap();
-        for (method, path, extra, status) in [
-            ("POST", "/api/v1/jobs", None, 415),
+        for (method, path, credential, extra, status) in [
+            ("POST", "/api/v1/jobs", "fixture", None, 415),
             (
                 "DELETE",
                 "/api/v1/jobs/1",
+                "fixture",
                 Some(("origin", "https://ui.invalid")),
                 403,
             ),
             (
                 "POST",
                 "/api/v1/internal/worker/test/drain",
+                "worker-fixture",
                 Some(("content-type", "text/plain")),
                 415,
+            ),
+            (
+                "POST",
+                "/api/v1/internal/worker/test/drain",
+                "fixture",
+                None,
+                401,
             ),
         ] {
             let mut headers = HashMap::from([
                 ("host".into(), "localhost".into()),
-                ("authorization".into(), "Bearer fixture".into()),
+                ("authorization".into(), format!("Bearer {credential}")),
             ]);
             if let Some((key, value)) = extra {
                 headers.insert(key.into(), value.into());
