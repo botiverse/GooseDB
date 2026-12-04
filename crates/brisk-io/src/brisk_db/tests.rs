@@ -189,6 +189,8 @@ fn projected_remote_ranges_and_stage_pruning() {
 
 #[test]
 fn torn_tail_slot_fallback_and_append_recovery() {
+    let context = brisk_ir::GlobalContext::builder_from_host().build();
+    let _guard = context.enter();
     let dir = TestDir::new();
     let path = dir.0.join("recovery.brisk");
     let first = ints(&[1, 2]);
@@ -204,6 +206,10 @@ fn torn_tail_slot_fallback_and_append_recovery() {
     assert_eq!(inspect(&path).root, latest);
     file.seek(SeekFrom::Start(latest.slot())).unwrap();
     file.write_all(&[0; ROOT_BYTES]).unwrap();
+    // Model a filesystem where both writes landed in the same timestamp tick.
+    let cache = context.extension_or_init(|_| CatalogCache::default());
+    cache.0.lock().unwrap().as_mut().unwrap().version =
+        crate::caching::metadata_version(&file.metadata().unwrap()).unwrap();
     assert_eq!(inspect(&path).root, before);
     let replacement = ints(&[9]);
     BriskDb::append_batches(

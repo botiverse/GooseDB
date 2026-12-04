@@ -458,7 +458,16 @@ fn decompress(compressed: &[u8], len: usize) -> Result<Vec<u8>, IoError> {
 }
 
 fn read_local_root(file: &PreadFile, len: u64) -> Result<CatalogRead, IoError> {
+    read_local_catalog(file, len, &[])
+}
+
+fn read_local_catalog(file: &PreadFile, len: u64, slots: &[u8]) -> Result<CatalogRead, IoError> {
     read_committed_catalog(len, None, |offset, len| {
+        if offset < slots.len() as u64 {
+            if let Some(bytes) = slots.get(offset as usize..offset as usize + len) {
+                return Ok(Bytes::copy_from_slice(bytes));
+            }
+        }
         let mut bytes = vec![0; len];
         file.read_exact_at(offset, &mut bytes)?;
         Ok(Bytes::from(bytes))
@@ -700,6 +709,7 @@ impl From<CatalogRead> for ParsedCatalog {
 struct CachedCatalog {
     path: String,
     version: (u64, u64),
+    slots: [u8; 2 * ROOT_BYTES],
     parsed: ParsedCatalog,
 }
 
@@ -712,27 +722,31 @@ impl CatalogCache {
         reader: &LocationReader,
         len: Option<u64>,
     ) -> Result<ParsedCatalog, IoError> {
-        let version = || match reader {
-            LocationReader::Local(file) => file
-                .metadata()
-                .ok()
-                .and_then(|meta| crate::caching::metadata_version(&meta).ok()),
-            LocationReader::Remote(_) => None,
-        };
-        let Some(key) = version().filter(|k| Some(k.0) == len) else {
+        let (LocationReader::Local(file), Some(len)) = (reader, len) else {
             return reader.root(location, len).map(Into::into);
         };
+        let version = || {
+            file.metadata()
+                .ok()
+                .and_then(|m| crate::caching::metadata_version(&m).ok())
+        };
+        let Some(key) = version().filter(|k| k.0 == len && len >= (2 * ROOT_BYTES) as u64) else {
+            return read_local_root(file, len).map(Into::into);
+        };
+        // An equal-length slot rewrite can share both filesystem timestamps with the prior write.
+        let mut slots = [0; 2 * ROOT_BYTES];
+        file.read_exact_at(0, &mut slots)?;
         let cache = brisk_ir::GlobalContext::current().extension_or_init(|_| Self::default());
         if let Some(entry) = cache
             .0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .filter(|entry| entry.path == location && entry.version == key)
+            .filter(|entry| entry.path == location && entry.version == key && entry.slots == slots)
         {
             return Ok(entry.parsed.clone());
         }
-        let parsed = ParsedCatalog::from(reader.root(location, len)?);
+        let parsed = ParsedCatalog::from(read_local_catalog(file, len, &slots)?);
         if parsed.chain.uncompressed_bytes <= 1024 * 1024
             && version() == Some(key)
             && brisk_vector::ContainerMemory::current().is_none()
@@ -740,6 +754,7 @@ impl CatalogCache {
             *cache.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(CachedCatalog {
                 path: location.into(),
                 version: key,
+                slots,
                 parsed: parsed.clone(),
             });
         }
