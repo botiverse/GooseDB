@@ -51,6 +51,61 @@ mod tests {
 
     use crate::test_utils::MockStats;
     #[test]
+    fn groups_from_a_join_are_bounded_by_the_source_domain_and_padding() {
+        use goose_ir::col_ref;
+        use goose_ir::TableStatistics;
+
+        use crate::test_utils::join;
+        use crate::test_utils::scan;
+
+        struct Inputs(Option<u64>);
+        impl StatisticsProvider for Inputs {
+            fn table_stats(&self, table: &str) -> Option<TableStatistics> {
+                use goose_ir::stats::Estimate;
+                use goose_ir::stats::Provenance;
+                let count = match (table, self.0) {
+                    ("labels", Some(limit)) => Estimate::Upper {
+                        limit,
+                        source: Provenance::Catalog,
+                    },
+                    _ => Estimate::Point {
+                        value: if table == "labels" { 25 } else { 1_000_000 },
+                        source: Provenance::Catalog,
+                    },
+                };
+                Some(TableStatistics {
+                    num_rows: Some(count),
+                    total_byte_size: None,
+                })
+            }
+            fn column_distinct_count(&self, _: &str, _: &str) -> Option<u64> {
+                None
+            }
+        }
+        let grouped = |kind, bound| {
+            let labels = scan("labels", &["label_key", "label"]);
+            let events = scan("events", &["event_key"]);
+            let key = col_ref(labels.schema_ref().field(1));
+            let on = vec![(
+                col_ref(events.schema_ref().field(0)),
+                col_ref(labels.schema_ref().field(0)),
+            )];
+            let input = join(events, labels, kind, on, None);
+            let plan = LogicalPlan::Aggregate {
+                schema: Schema::new(vec![key.to_field(&input.schema()).unwrap()]),
+                input: Box::new(input),
+                group_exprs: vec![key],
+                aggr_exprs: vec![],
+                default_groups: vec![],
+            };
+            estimate_cardinality(&plan, Some(&Inputs(bound))).est_rows
+        };
+        assert_eq!(grouped(JoinType::Inner, Some(25)), 25.);
+        assert_eq!(grouped(JoinType::Left, Some(25)), 26.);
+        assert!(grouped(JoinType::Inner, None) > 25.);
+    }
+
+    #[test]
     fn bounded_stats_apply_to_stacked_scan_filters_and_projected_cte_columns() {
         use goose_ir::col_ref;
         use goose_ir::lit;
