@@ -1118,11 +1118,12 @@ mod tests {
     #[test]
     fn cpu_service_converges_with_many_connections_for_one_tenant() {
         use std::sync::atomic::AtomicBool;
-        let pool = MorselThreadPool::new(1);
+        let pool = MorselThreadPool::for_worker(1);
         let (gate_tx, gate_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let finished = AtomicBool::new(false);
-        // Keep both test tenants on the sole persistent worker from their first quantum.
+        // Hold the sole worker until every connection has registered. No tenant
+        // can accrue service while the host is still spawning its competitors.
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let _tag = goose_ir::TenantTag::new("gate", 100).unwrap().enter();
@@ -1155,25 +1156,30 @@ mod tests {
                 });
             }
             let deadline = fastant::Instant::now() + Duration::from_secs(10);
-            let mut baseline = None;
-            let (light, heavy) = loop {
+            let service = || {
                 let rows = pool.snapshot();
-                let light = rows.iter().find(|s| s.tenant_id == "light");
-                let heavy = rows.iter().find(|s| s.tenant_id == "heavy");
-                let mut delta = (0, 0);
-                if let (Some(l), Some(h)) = (light, heavy) {
-                    if l.active_refs == 10 && h.active_refs == 1 {
-                        let (l0, h0) = *baseline.get_or_insert((l.total_cost, h.total_cost));
-                        delta = (l.total_cost - l0, h.total_cost - h0);
-                    }
-                }
-                if delta.0 >= 60_000_000 || fastant::Instant::now() >= deadline {
-                    break delta;
+                let light = rows
+                    .iter()
+                    .find(|s| s.tenant_id == "light" && s.active_refs == 10)?;
+                let heavy = rows
+                    .iter()
+                    .find(|s| s.tenant_id == "heavy" && s.active_refs == 1)?;
+                Some((light.total_cost, heavy.total_cost))
+            };
+            while service().is_none() && fastant::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let initial = service();
+            release_tx.send(()).unwrap();
+            let (light, heavy) = loop {
+                let amounts = service().unwrap_or_default();
+                if amounts.0 >= 60_000_000 || fastant::Instant::now() >= deadline {
+                    break amounts;
                 }
                 std::thread::sleep(Duration::from_millis(1));
             };
             finished.store(true, Ordering::Release);
-            release_tx.send(()).unwrap();
+            assert_eq!(initial, Some((0, 0)));
             assert!(
                 light >= 60_000_000 && heavy >= light * 2 && heavy <= light * 4,
                 "light={light}, heavy={heavy}"

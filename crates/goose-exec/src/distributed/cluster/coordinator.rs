@@ -1426,7 +1426,8 @@ impl Coordinator {
         // Inbox partitions and overlapped streams may be consumed once. Stages with such
         // assigned input cannot be retried independently of their producers.
         let mut inputs = input_plan.per_worker_specs.iter().flatten();
-        let retained_output = env.config.stage_execution_mode != StageExecutionMode::Interactive
+        let retained_output = matches!(stage_plan, PhysicalPlan::OrderedProducer { .. })
+            || env.config.stage_execution_mode != StageExecutionMode::Interactive
             || env.shuffle_spec.is_some()
             || outgoing
                 .as_ref()

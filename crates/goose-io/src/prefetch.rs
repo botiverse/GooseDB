@@ -172,6 +172,7 @@ impl RgSlot {
 }
 
 struct MorselPrefetchHubInner {
+    scan_budget: goose_vector::ScanByteBudget,
     tenant: goose_ir::TenantTag,
     memory: Option<goose_vector::ContainerMemory>,
     io: Arc<crate::IoGlobalContext>,
@@ -258,7 +259,8 @@ impl MorselPrefetchHubInner {
         let _tenant = self.tenant.enter();
         let task = spawn_io(async move {
             let mut safety = safety;
-            let result = crate::object_store::before_deadline(
+            let result = crate::object_store::query_read(
+                &safety.inner.scan_budget,
                 safety.inner.deadline,
                 safety.inner.fetch(slot_id, charge),
             )
@@ -479,6 +481,7 @@ impl MorselPrefetchHub {
             .clamp(1, MAX_SEMAPHORE_PERMITS);
 
         let inner = Arc::new(MorselPrefetchHubInner {
+            scan_budget: goose_vector::ScanByteBudget::current(),
             tenant: goose_ir::TenantTag::current(),
             memory: goose_vector::ContainerMemory::current(),
             io: crate::IoGlobalContext::current(),

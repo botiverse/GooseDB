@@ -82,11 +82,7 @@ impl OpenDalShuffleStore {
         tokio::select! {
             biased;
             result = future => result,
-            () = async {
-                while !cancelled.load(Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            } => Err(error().into()),
+            () = crate::object_store::wait_for_cancellation(cancelled) => Err(error().into()),
         }
     }
 

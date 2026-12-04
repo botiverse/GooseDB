@@ -332,11 +332,12 @@ struct QueryState {
 
 impl Default for QueryState {
     fn default() -> Self {
+        let cancel = Arc::<AtomicBool>::default();
         Self {
             stream: Mutex::new(None),
             phase: 0.into(),
-            cancel: Arc::default(),
-            scans: ScanByteBudget::tracked(None),
+            scans: ScanByteBudget::tracked_with_cancellation(None, Some(cancel.clone())),
+            cancel,
             spilled: 0.into(),
             stages: 0.into(),
         }

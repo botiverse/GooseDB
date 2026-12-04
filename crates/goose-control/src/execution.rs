@@ -211,7 +211,11 @@ impl ControlPlane {
                     && (max_scan_bytes.is_none() || budget.remaining().is_some())
             })
             .unwrap_or_else(|| {
-                goose_vector::ScanByteBudget::tracked(max_scan_bytes).with_ambient_limit()
+                goose_vector::ScanByteBudget::tracked_with_cancellation(
+                    max_scan_bytes,
+                    cancel.clone(),
+                )
+                .with_ambient_limit()
             });
         let _scan_scope = scan_budget.enter();
         let started_at_ms = now_epoch_ms();

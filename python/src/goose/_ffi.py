@@ -108,6 +108,8 @@ class BindingProgress(Progress):
 
 def _library_path() -> Path:
     override = os.environ.get("GOOSE_LIB_PATH")
+    if override is None and os.environ.get("BRISK_LIB_PATH"):
+        raise GooseError("Replace BRISK_LIB_PATH with GOOSE_LIB_PATH pointing to the new Goose shared library")
     if override is not None:
         if not override:
             raise GooseError("GOOSE_LIB_PATH is empty")

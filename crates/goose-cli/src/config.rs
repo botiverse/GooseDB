@@ -427,15 +427,7 @@ fn resolve_config_path(p: &Path, base_dir: &Path) -> exn::Result<PathBuf, CliErr
 }
 
 pub fn non_empty_env(key: &str) -> Option<String> {
-    let context = goose_ir::GlobalContext::current();
-    context
-        .env_var_os(key)
-        .or_else(|| {
-            let suffix = key.strip_prefix("GOOSE_")?;
-            context.env_var_os(format!("BRISK_{suffix}"))
-        })
-        .and_then(|value| value.into_string().ok())
-        .filter(|value| !value.trim().is_empty())
+    goose_ir::GlobalContext::current().non_empty_env_with_legacy(key)
 }
 
 pub(crate) fn insecure_no_auth(flag: bool) -> exn::Result<bool, CliError> {

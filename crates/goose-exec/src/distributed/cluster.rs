@@ -274,6 +274,7 @@ impl FragmentSources {
     #[stacksafe::stacksafe]
     fn collect(&mut self, plan: &PhysicalPlan, singles: &HashSet<u64>) -> bool {
         match plan {
+            PhysicalPlan::OrderedProducer { .. } => true,
             PhysicalPlan::ExchangeSource { exchange_id, .. } => {
                 if !self.exchanges.contains(exchange_id) {
                     self.exchanges.push(*exchange_id);
