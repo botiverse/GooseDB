@@ -1,12 +1,12 @@
 # GooseDB
 
-**One SQL engine from your laptop to a cluster.** GooseDB is an open-source analytical database built from scratch in Rust. Query a file in your Python process, then run the same SQL on a cluster. Both use the same operators and SQL semantics.
+GooseDB is an analytical SQL engine built from scratch in Rust. It runs inside an application process or as a cluster of coordinators and workers. Local and distributed queries use the same operators and SQL semantics.
 
-- **Embedded first.** Run your first local query with zero configuration or server processes. The Python package declares `dependencies = []` and exposes query results through Apache Arrow C Streams.
-- **Scale out without a rewrite.** The binary runs three commands, `sql`, `serve` and `worker`. Add coordinators and workers as needed. Workers exchange data directly over TCP by default, with credits bounding the data in flight. Object-storage exchange is also available.
-- **Query data where it lives.** Read Parquet, JSONL, CSV and Iceberg on local disk or object storage. Keep working sets in a `.goose` file.
-- **Bound query costs.** Set memory and scan budgets and deadlines per query. Operators can spill to scratch under memory pressure, and weighted scheduling shares resources across tenants.
-- **Scope access by default.** A `Goosefile` binds credentials to individual mounts. Catalog names and file paths resolve in separate scopes.
+- The `goose` binary has three subcommands. Use `sql` to query files or connect to a coordinator, `serve` to start a coordinator, and `worker` to join one.
+- The Python package runs queries in process, declares `dependencies = []`, and exposes results through the Apache Arrow C Stream interface.
+- The engine reads Parquet, JSONL, CSV and Iceberg on local disk or object storage. Native tables can be stored in a `.goose` file.
+- Workers exchange partitions directly over TCP by default. Credits bound the number of bytes in flight. Jobs can also exchange partitions through object storage.
+- A query can have a memory limit, a scan-byte budget and a deadline. Operators can spill to a scratch directory under memory pressure. A `Goosefile` associates storage credentials with individual mounts.
 
 GooseDB is pre-1.0. Its native format and wire protocol are at version 1 and may change before release.
 
@@ -86,13 +86,13 @@ mount raw  directory "./events" { read_only = true }
 
 Run `goose sql --init-workspace` for a starter `Goosefile`, or pass `-w path/to/Goosefile`. [Quickstart](docs/guide/quickstart.md) · [CLI & REPL](docs/guide/cli-and-repl.md) · [Workspace DSL](docs/guide/workspace-dsl.md) · [DDL & DML](docs/sql/dml-and-ddl.md)
 
-## Why From Scratch
+## Execution and Testing
 
-GooseDB implements the SQL binder, optimizer, vectorized execution engine, native file format, scheduler and exchange protocol in one Rust workspace. The local executor and the cluster workers use the same operator implementations.
+The Rust workspace contains the SQL binder, optimizer, vectorized execution engine, native file format, scheduler and exchange protocol.
 
-- **Inspect a plan.** Use `EXPLAIN` to see the plan and `EXPLAIN ANALYZE` to see what happened during execution.
-- **Review optimizer changes.** Text fixtures check filter pushdown, join rewrites and properties of the generated plans. [Optimizer tests](tests/sqllogictest/rbo.slt)
-- **Compare execution modes.** The SQL test suite runs queries locally, in parallel, with forced spill and over TCP. Differential tests compare values against a reference evaluator. [SQL test harness](crates/goose-test-utils/tests/sql_logic.rs)
+- Use `EXPLAIN` to see the plan and `EXPLAIN ANALYZE` to see what happened during execution.
+- Text fixtures check filter pushdown, join rewrites and properties of the generated plans. [Optimizer tests](tests/sqllogictest/rbo.slt)
+- The SQL test suite runs queries locally, in parallel, with forced spill and over TCP. Differential tests compare values against a reference evaluator. [SQL test harness](crates/goose-test-utils/tests/sql_logic.rs)
 
 For performance work, track bytes read, exchange traffic, intermediate row counts and elapsed time. [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md)
 
