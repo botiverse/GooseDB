@@ -871,7 +871,7 @@ fn uniform_join_estimate(ei: CardinalityEstimate, ej: CardinalityEstimate) -> f6
     (ei.base_rows.max(ej.base_rows) * uniform_sel).max(1.)
 }
 
-/// Select a single-key model from the same NDVs that will be reported with its factor.
+/// Select a single-key model from the distinct counts reported with its factor.
 fn single_key_factor(
     ei: CardinalityEstimate,
     ej: CardinalityEstimate,
