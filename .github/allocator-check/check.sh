@@ -35,6 +35,12 @@ END
     cargo build --release --locked --bin goose
     cp target/release/goose "$RUNNER_TEMP/goose-$variant"
 done
-for variant in "${settings[@]}"; do
-    "$py" "$probe/run.py" "$root" "$RUNNER_TEMP/goose-$variant" | tee -a allocator-results.jsonl
+uname -m
+getconf PAGESIZE
+for block in 1 2 3; do
+    order=(page-4k page-64k)
+    if [[ $block == 2 ]]; then order=(page-64k page-4k); fi
+    for variant in "${order[@]}"; do
+        "$py" "$probe/run.py" "$root" "$RUNNER_TEMP/goose-$variant" | tee -a allocator-results.jsonl
+    done
 done
