@@ -54,6 +54,7 @@ struct ThroughputProfile {
     total: Option<u64>,
     last_advance: ScanPoint,
     buckets: [Bucket; BUCKETS],
+    display_scale: Option<f64>,
 }
 
 impl ThroughputProfile {
@@ -93,16 +94,16 @@ impl ThroughputProfile {
         let width = u128::from(total);
         let first = (start / width) as usize;
         let last = end.div_ceil(width) as usize;
-        for index in first..last {
+        for (index, bucket) in self.buckets.iter_mut().enumerate().take(last).skip(first) {
             let left = start.max(index as u128 * width);
             let right = end.min((index + 1) as u128 * width);
             let fraction = (right - left) as f64 / (end - start) as f64;
-            self.buckets[index].bytes += (now.decoded - previous.decoded) as f64 * fraction;
-            self.buckets[index].seconds += seconds * fraction;
+            bucket.bytes += (now.decoded - previous.decoded) as f64 * fraction;
+            bucket.seconds += seconds * fraction;
         }
     }
 
-    fn dots(&self) -> String {
+    fn dots(&mut self) -> String {
         const LEFT: [u32; 5] = [0, 0x40, 0x44, 0x46, 0x47];
         const RIGHT: [u32; 5] = [0, 0x80, 0xa0, 0xb0, 0xb8];
         let rates = self.buckets.map(|bucket| {
@@ -112,16 +113,26 @@ impl ThroughputProfile {
                 0.0
             }
         });
-        let peak = rates.iter().copied().fold(0.0, f64::max);
+        // Calibrate once when the profile first becomes visible. Leave one dot
+        // of headroom for faster ranges without ever rescaling completed columns.
+        if self.display_scale.is_none() {
+            let peak = rates.iter().copied().fold(0.0, f64::max);
+            if peak > 0.0 {
+                self.display_scale = Some(peak / 3.0);
+            }
+        }
+        let unit = self.display_scale.unwrap_or(1.0);
         let level = |rate: f64| {
             if rate > 0.0 {
-                (4.0 * rate / peak).ceil().min(4.0) as usize
+                (rate / unit).round().clamp(1.0, 4.0) as usize
             } else {
                 0
             }
         };
         rates
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let mask = LEFT[level(pair[0])] | RIGHT[level(pair[1])];
                 if mask == 0 {
@@ -262,7 +273,10 @@ fn paint_line(visible: &str, finished: bool, frontier: Option<usize>) -> String 
     .unwrap_or(visible.len());
     let color = if finished { "\x1b[32m" } else { "\x1b[36m" };
     let prefix = &visible[..end];
-    if let Some((start, cell)) = frontier.and_then(|i| prefix.char_indices().nth(i + 1)) {
+    if let Some((start, cell)) = frontier
+        .filter(|_| visible.starts_with('['))
+        .and_then(|i| prefix.char_indices().nth(i + 1))
+    {
         let stop = start + cell.len_utf8();
         return format!(
             "{color}{}\x1b[4m{cell}\x1b[24m{}\x1b[0m{}",
@@ -418,16 +432,18 @@ mod tests {
         profile.observe(Some(3200), point(400, 400, 4000), false);
         profile.observe(Some(3200), point(500, 400, 4000), false);
         profile.observe(Some(3200), point(1200, 600, 6000), false);
-        assert_eq!(profile.dots(), format!("⣿⣿⣀{}", " ".repeat(13)));
+        assert_eq!(profile.dots(), format!("⣶⣶⣀{}", " ".repeat(13)));
         profile.observe(Some(3200), point(1400, 800, 8000), false);
-        assert_eq!(profile.dots(), format!("⣿⣿⣀⣿{}", " ".repeat(12)));
+        assert_eq!(profile.dots(), format!("⣶⣶⣀⣶{}", " ".repeat(12)));
         // Finishing a join after the scan stops cannot change earlier rates.
         profile.observe(Some(3200), point(2400, 800, 8000), false);
-        assert_eq!(profile.dots(), format!("⣿⣿⣀⣿{}", " ".repeat(12)));
+        assert_eq!(profile.dots(), format!("⣶⣶⣀⣶{}", " ".repeat(12)));
+        profile.observe(Some(3200), point(2410, 1000, 108000), false);
+        assert_eq!(profile.dots(), format!("⣶⣶⣀⣶⣿{}", " ".repeat(11)));
         profile.observe(Some(6400), point(2500, 800, 8000), false);
         assert_eq!(profile.dots().trim(), "");
         profile.observe(Some(6400), point(2600, 1000, 9000), false);
-        assert_eq!(profile.dots().trim_end(), "  ⡇");
+        assert_eq!(profile.dots().trim_end(), "  ⡆");
         profile.observe(Some(6400), point(2700, 10, 1), true);
         assert_eq!(profile.dots().trim(), "");
     }
@@ -455,6 +471,7 @@ mod tests {
             paint_line("[⣿ ⣀]", false, Some(1)),
             "\x1b[36m[⣿\x1b[4m \x1b[24m⣀]\x1b[0m"
         );
+        assert!(!paint_line("12.3 GiB read · stage 1/2", false, Some(2)).contains("\x1b[4m"));
         assert!(paint_line(&done, true, None).starts_with("\x1b[32m"));
     }
 
