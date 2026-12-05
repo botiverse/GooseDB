@@ -275,7 +275,7 @@ CSV, TSV, JSON, line, and `--profile` runs emit `ETL Sink Commit` on `stderr`. S
 
 ## Interactive REPL
 
-Prompts show `goose (local:.../...)> ` or `goose (remote:.../...)> ` with `   ..> ` multiline continuation, a one-line greeting with mounted catalogs, help and exit instructions, and single-line `stderr` progress for queries over `150 ms`. Enter [Workspace DSL](/guide/workspace-dsl) statements inline or switch endpoints with `.connect <target> [--token <tok> | --token-file <path>]`.
+Prompts show `goose (local:.../...)> ` or `goose (remote:.../...)> ` with `   ..> ` multiline continuation, a one-line greeting with mounted catalogs, help and exit instructions, and query progress on an interactive stderr after two seconds. A pipe on stdout can consume the results. Once all scans have planned their ranges, the bar shows the share of selected storage bytes accounted for by completed ranges. For Parquet and Iceberg, the weights use the compressed chunks of the selected columns. A query can keep running joins or aggregates after its scan finishes. When the input size is unknown, the line shows the decoded bytes read so far. Rows/s and MB/s use decoded scan output over the last second. A successful query with a known nonzero total shows 100% and the average rates for the whole run. A join with an empty build side can skip its probe scan, so the last running update may still show a partial percentage or only the byte count. Cancellation clears the line. Enter [Workspace DSL](/guide/workspace-dsl) statements inline or switch endpoints with `.connect <target> [--token <tok> | --token-file <path>]`.
 
 | Group | Command | Aliases | Behavior |
 | --- | --- | --- | --- |

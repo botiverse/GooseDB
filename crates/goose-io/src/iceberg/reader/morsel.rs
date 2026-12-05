@@ -132,6 +132,8 @@ pub struct IcebergAdaptedMorsel {
     pub(crate) start_row_in_rg: usize,
     pub(crate) num_rows: usize,
     pub(crate) rg_file_row_offset: u64,
+    pub(crate) rg_rows: usize,
+    pub(crate) rg_planned_bytes: u64,
     pub(crate) projection: Option<Vec<usize>>,
     pub(crate) full_schema: Schema,
     pub(crate) column_sources: Arc<Vec<FileColumnSource>>,
@@ -220,6 +222,15 @@ impl crate::table_source::CustomMorsel for IcebergAdaptedMorsel {
 
     fn estimated_rows(&self) -> usize {
         self.num_rows
+    }
+
+    fn planned_scan_bytes(&self) -> Option<u64> {
+        Some(crate::table_source::ParquetMorsel::projected_range_bytes(
+            self.rg_planned_bytes,
+            self.rg_rows,
+            self.start_row_in_rg,
+            self.num_rows,
+        ))
     }
 
     fn estimated_storage_bytes(&self) -> Option<u64> {

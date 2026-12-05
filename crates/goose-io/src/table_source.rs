@@ -200,6 +200,8 @@ pub struct ParquetMorsel {
     pub start_row_in_rg: usize,
     pub num_rows: usize,
     pub rg_file_row_offset: u64,
+    pub rg_planned_bytes: u64,
+    pub rg_rows: usize,
     pub projection: Option<Vec<usize>>,
     /// Explicit projection paths by file root ordinal. A path omits the root name.
     /// A projected root with no entry supplies its complete Variant value.
@@ -262,6 +264,18 @@ impl ParquetMorsel {
             })
             .collect::<std::collections::HashMap<_, _>>();
         self.struct_leaf_paths = (!paths.is_empty()).then(|| Arc::new(paths));
+    }
+
+    pub(crate) fn projected_range_bytes(
+        bytes: u64,
+        total_rows: usize,
+        start: usize,
+        rows: usize,
+    ) -> u64 {
+        let prefix = |row: usize| {
+            u128::from(bytes) * row.min(total_rows) as u128 / total_rows.max(1) as u128
+        };
+        (prefix(start.saturating_add(rows)) - prefix(start)) as u64
     }
 
     pub(crate) fn range_bytes(meta: &ParquetMetaData, rg: usize, rows: usize) -> Option<u64> {
@@ -344,6 +358,15 @@ impl CustomMorsel for ParquetMorsel {
 
     fn estimated_rows(&self) -> usize {
         self.num_rows
+    }
+
+    fn planned_scan_bytes(&self) -> Option<u64> {
+        Some(Self::projected_range_bytes(
+            self.rg_planned_bytes,
+            self.rg_rows,
+            self.start_row_in_rg,
+            self.num_rows,
+        ))
     }
 
     fn estimated_storage_bytes(&self) -> Option<u64> {

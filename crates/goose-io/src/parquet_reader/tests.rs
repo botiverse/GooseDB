@@ -472,6 +472,13 @@ fn on_disk_bloom_skips_absent_equalities_with_overlapping_bounds() {
     };
     assert_eq!(input(101i32), 0);
     let full = table.estimated_scan_input_bytes(Some(&[0]), &[]).unwrap();
+    let (ranges, stats) = table.plan_morsels(Some(&[0]), &[], 1).unwrap();
+    let completed = ranges
+        .iter()
+        .map(|m| m.planned_scan_bytes().unwrap())
+        .sum::<u64>();
+    assert_eq!(completed, stats.bytes_scanned);
+    assert_eq!(completed, full);
     assert!(input(0i32) > 0 && input(0i32) < full);
     assert_eq!(input(50i32), full);
     for (val, groups) in [(50i32, 2usize), (1i32, 1usize)] {

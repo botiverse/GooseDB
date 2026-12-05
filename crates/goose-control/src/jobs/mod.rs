@@ -249,6 +249,10 @@ pub struct JobProgressDto {
     /// Bytes accepted by the source reader under this job's scan limit, across all statements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charged_scan_bytes: Option<u64>,
+    #[serde(default)]
+    pub completed_scan_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_scan_bytes: Option<u64>,
     pub estimated_scan_bytes: Option<u64>,
     pub spilled_bytes: u64,
     pub active_workers: usize,
@@ -347,6 +351,10 @@ impl JobRecord {
             self.progress.splits_done = done;
             self.progress.rows_scanned = rows;
             self.progress.bytes_scanned = bytes;
+            (
+                self.progress.completed_scan_bytes,
+                self.progress.planned_scan_bytes,
+            ) = budget.scan_bytes();
             self.progress.charged_scan_bytes = budget.charged_bytes();
         }
     }
@@ -1179,6 +1187,9 @@ impl JobManager {
                 .split_last()
                 .ok_or_else(|| ControlError::invalid_sql("SQL is empty"))?;
             let limit = ceiling(req.max_scan_bytes, self.options.default_max_scan_bytes);
+            if !prelude.is_empty() {
+                budget.register_scan_plan(|| None);
+            }
             let _scan = budget.enter();
             let execute = |&(offset, statement): &(usize, &str), rows| {
                 control
