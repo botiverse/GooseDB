@@ -1633,6 +1633,14 @@ impl TableSource for ParquetTableSource {
         Some(bytes)
     }
 
+    fn integer_bounds(&self, name: &str) -> Option<(i128, i128)> {
+        let stats = self.column_stats(name)?;
+        Some((
+            stats.min_value?.as_integer()?,
+            stats.max_value?.as_integer()?,
+        ))
+    }
+
     fn column_stats(&self, name: &str) -> Option<goose_ir::ColumnStatistics> {
         let index = self.physical_schema.index_of(name)?;
         if !self.lazy_files.is_empty() {

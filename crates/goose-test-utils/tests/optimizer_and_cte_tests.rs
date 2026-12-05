@@ -2369,3 +2369,95 @@ fn independent_quantified_comparison_avoids_all_probe_value_pairs() {
         pending.extend(&node.children);
     }
 }
+
+#[test]
+fn offset_equality_uses_only_certified_domains_for_early_evaluation() {
+    let dir = TestDir::new("checked_join_offset");
+    let mut ctx = SessionContext::new();
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    for (name, values) in [("bounded", [2, 3]), ("extreme", [2, i64::MAX])] {
+        let file = dir.join(format!("{name}.parquet"));
+        let batch = row_batch(
+            &schema,
+            &[
+                vec![ScalarValue::Int64(1), ScalarValue::Int64(1)],
+                values.map(ScalarValue::Int64).to_vec(),
+            ],
+        );
+        write_parquet_file(&file, &schema, &[batch], 1).unwrap();
+        ctx.register_parquet(name, vec![file]).unwrap();
+    }
+    fn has_pair(plan: &LogicalPlan) -> bool {
+        matches!(plan, LogicalPlan::Join { on, .. } if on.len() >= 2)
+            || plan.children().into_iter().any(has_pair)
+    }
+    let sql = |source| format!("SELECT a.v FROM bounded a, {source} b WHERE a.k=b.k AND a.v=b.v+1");
+    let safe = ctx
+        .fixture_query(&sql("bounded"))
+        .unwrap()
+        .optimized_plan()
+        .unwrap();
+    assert!(has_pair(&safe), "{}", safe.display_tree());
+    assert_eq!(
+        collect_formatted(&ctx, &sql("bounded")),
+        vec![vec!["3".to_owned()]]
+    );
+    let unsafe_query = ctx.fixture_query(&sql("extreme")).unwrap();
+    let fallback = unsafe_query.optimized_plan().unwrap();
+    fn has_offset_filter(plan: &LogicalPlan) -> bool {
+        matches!(plan, LogicalPlan::Filter { predicate, .. } if predicate.to_string().contains(" + "))
+            || plan.children().into_iter().any(has_offset_filter)
+    }
+    assert!(
+        !has_pair(&fallback) && has_offset_filter(&fallback),
+        "{}",
+        fallback.display_tree()
+    );
+    let error = unsafe_query.collect().unwrap_err();
+    assert!(
+        format!("{error:?}").to_lowercase().contains("overflow"),
+        "{error:?}"
+    );
+    assert!(collect_formatted(
+        &ctx,
+        "SELECT a.v FROM (VALUES (9, 1)) a(k,v), extreme b
+         WHERE a.k=b.k AND a.v=b.v+1",
+    )
+    .is_empty());
+    let ranks = "WITH r AS (SELECT k, RANK() OVER (PARTITION BY k ORDER BY v) AS rn FROM bounded)
+        SELECT a.rn FROM r a, r b WHERE a.k=b.k AND a.rn=b.rn+1";
+    let plan = ctx.fixture_query(ranks).unwrap().optimized_plan().unwrap();
+    assert!(has_pair(&plan), "{}", plan.display_tree());
+    assert_eq!(collect_formatted(&ctx, ranks), vec![vec!["2".to_owned()]]);
+
+    struct PointOnly;
+    impl goose_ir::StatisticsProvider for PointOnly {
+        fn table_stats(&self, _: &str) -> Option<goose_ir::TableStatistics> {
+            Some(goose_ir::TableStatistics {
+                num_rows: Some(goose_ir::stats::Estimate::Point {
+                    value: 1,
+                    source: goose_ir::stats::Provenance::Catalog,
+                }),
+                total_byte_size: None,
+            })
+        }
+    }
+    // A point estimate of one would make this addition appear safe, but the
+    // actual second rank overflows. Neither missing stats nor a point is a cap.
+    let near_max = ranks.replace("b.rn+1", "b.rn+9223372036854775806");
+    let query = ctx.fixture_query(&near_max).unwrap();
+    for stats in [None, Some(&PointOnly as &dyn goose_ir::StatisticsProvider)] {
+        let plan = goose_optimizer::Optimizer::new()
+            .optimize_with_stats(query.logical_plan().clone(), stats)
+            .unwrap();
+        assert!(
+            !has_pair(&plan) && has_offset_filter(&plan),
+            "{}",
+            plan.display_tree()
+        );
+    }
+    assert!(query.collect().is_err());
+}
