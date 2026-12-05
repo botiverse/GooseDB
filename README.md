@@ -101,6 +101,8 @@ mount work goose "./app.goose"
 mount raw  directory "./events" { read_only = true }
 ```
 
+For an Iceberg directory catalog with registered tables, mount its warehouse in the Goosefile and query a table by name. For example, `mount lake iceberg "./warehouse"` makes a registered `sales.events` table available as `lake.sales.events`. A named query reads the metadata revision published for that table. To inspect an unregistered table directly, use `iceberg_scan('path/to/table')`.
+
 Run `goose sql --init-workspace` for a starter `Goosefile`, or pass `-w path/to/Goosefile`. [Quickstart](docs/guide/quickstart.md) · [CLI & REPL](docs/guide/cli-and-repl.md) · [Workspace DSL](docs/guide/workspace-dsl.md) · [DDL & DML](docs/sql/dml-and-ddl.md)
 
 ## Execution and Testing

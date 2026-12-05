@@ -7,6 +7,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Add LEFT and RIGHT for taking a Unicode prefix or suffix by character count.
 - Submit remote SQL in the background with `goose sql --detach` and use `goose job` to list jobs, inspect status, wait, cancel or read results.
 - Load layered TOML settings for SQL and serve. Select named coordinator connections with `--connection` and inspect client settings with `goose config show`. Bare `goose` shows usage; `goose sql` opens a terminal session or reads piped SQL. Use `goose sql` for piped input. Query timing (including `.timer`) goes to stderr in every output format. The REPL accepts `?` for help, and an invalid statement start points to the offending SQL. Shared deployment files keep the SQL database and workspace under `[client]` and server defaults under `[server]`.
+- SQL queries can read a registered Iceberg table by name from a local or object-store warehouse. Each query reads the table revision selected when it was planned.
+
 - Report ambiguous scalar function overloads as T0202 with their candidate signatures. Text, byte and JSON accessors preserve NULL results for untyped NULL arguments.
 
 - Treat all NaN values as equal and greater than positive infinity in SQL comparisons, membership tests and joins. Floating-point range filters can retain more row groups and files when their NaN counts are unknown.
