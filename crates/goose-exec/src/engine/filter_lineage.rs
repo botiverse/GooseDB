@@ -517,6 +517,85 @@ pub(super) fn keys(
     joins
 }
 
+/// A later inner join may constrain a column supplied by the preceding join's
+/// build scan. Bind the destination by output slot so aliases and repeated scans
+/// cannot route a filter to another occurrence of the same column.
+pub(super) fn preceding_build_key<'a>(
+    consumer: &'a PhysicalPlan,
+    producer: &'a PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+) -> Option<(&'a goose_ir::Field, &'a PhysicalPlan)> {
+    let PhysicalPlan::HashJoin {
+        left,
+        right,
+        on,
+        null_equals_null,
+        filter: None,
+        join_type: JoinType::Inner,
+        ..
+    } = producer
+    else {
+        return None;
+    };
+    let [(probe, build)] = on.as_slice() else {
+        return None;
+    };
+    if !std::ptr::eq(left.as_ref(), consumer)
+        || null_equals_null.contains(&true)
+        || !plan_has_filter_or_reduction(right)
+    {
+        return None;
+    }
+    let PhysicalPlan::HashJoin {
+        left: fact,
+        right: input,
+        output_projection,
+        on: input_keys,
+        filter: None,
+        join_type: JoinType::Inner,
+        ..
+    } = consumer
+    else {
+        return None;
+    };
+    let PhysicalPlan::Scan { spec } = input.as_ref() else {
+        return None;
+    };
+    if !join_exprs_are_infallible(input_keys, None, &fact.schema_ref(), &input.schema_ref()) {
+        return None;
+    }
+    let probe_schema = fact.schema_ref();
+    let input_schema = input.schema_ref();
+    if !input_keys.iter().all(|(l, r)| {
+        l.data_type(&probe_schema)
+            .ok()
+            .zip(r.data_type(&input_schema).ok())
+            .is_some_and(|(l, r)| l == r)
+    }) {
+        return None;
+    }
+    let slot = column_index(probe, &consumer.schema_ref())?;
+    let (_, input_slot) = crate::planner::properties::join_input_slots(
+        slot,
+        fact.schema_ref().len(),
+        output_projection.as_ref(),
+    );
+    let raw_slot = LineageUse::Filter.scan_slot(spec, input_slot?)?;
+    let field = spec.schema.fields.get(raw_slot)?;
+    let build_schema = right.schema_ref();
+    let key = build_schema
+        .fields
+        .get(column_index(build, &build_schema)?)?;
+    // Price both reductions before changing build order. Only publish a
+    // smaller dimension when it can prune a substantially larger build scan.
+    let producer_rows = super::estimated_filter_rows(right, ctx.catalog)?;
+    let receiver_rows = super::estimated_filter_rows(input, ctx.catalog)?;
+    (field.data_type == key.data_type
+        && matches!(field.data_type, DataType::Int32 | DataType::Int64)
+        && producer_rows * 2.0 < receiver_rows)
+        .then_some((field, right))
+}
+
 /// A sibling build consumes advisory filters in the scan's namespace or, for
 /// a grouped source, in the aggregate's own group-key namespace. Trace aliases
 /// above the group without pushing a restriction past a fallible expression.
