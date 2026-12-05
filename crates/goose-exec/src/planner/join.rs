@@ -169,16 +169,16 @@ impl PhysicalPlanner<'_> {
         num_workers: usize,
         sizes: &mut size::PlanSizer,
     ) -> exn::Result<PhysicalPlan, ExecError> {
-        let same_key_types = || {
-            let (ls, rs) = (left.schema(), right.schema());
-            on.iter().all(|(l, r)| {
-                l.data_type(&ls)
-                    .is_ok_and(|t| r.data_type(&rs).ok() == Some(t))
+        let input_keys = distribution_keys(join_type, on);
+        let same_key_types = |keys: &[(Expr, Expr)], ls: &Schema, rs: &Schema| {
+            keys.iter().all(|(l, r)| {
+                l.data_type(ls)
+                    .is_ok_and(|t| r.data_type(rs).ok() == Some(t))
             })
         };
         let (left_keys, right_keys): (Vec<_>, Vec<_>) =
-            if num_workers > 1 && !on.is_empty() && same_key_types() {
-                on.iter().cloned().unzip()
+            if num_workers > 1 && same_key_types(input_keys, &left.schema(), &right.schema()) {
+                input_keys.iter().cloned().unzip()
             } else {
                 Default::default()
             };
@@ -209,8 +209,22 @@ impl PhysicalPlanner<'_> {
             let r_est = sizes.size(right);
             let lbytes = l_est.est_bytes;
             let rbytes = r_est.est_bytes;
-            let alignment = (!on.is_empty() && !has_int64_float_key).then(|| {
-                properties::JoinAlignment::new(&p_left, &p_right, on, num_workers, lbytes, rbytes)
+            let exchange_keys = distribution_keys(join_type, on);
+            let can_hash = !exchange_keys.is_empty()
+                && if join_type == JoinType::LeftMarkIn {
+                    same_key_types(exchange_keys, &l_schema, &r_schema)
+                } else {
+                    !has_int64_float_key
+                };
+            let alignment = can_hash.then(|| {
+                properties::JoinAlignment::new(
+                    &p_left,
+                    &p_right,
+                    exchange_keys,
+                    num_workers,
+                    lbytes,
+                    rbytes,
+                )
             });
             let hash_bytes = alignment.as_ref().map(|a| a.shuffle_bytes(lbytes, rbytes));
             let broadcast_cost = |build: u64, probe: u64| {
@@ -244,9 +258,8 @@ impl PhysicalPlanner<'_> {
                         num_workers,
                     )
                 });
-            let strategy = if join_type == JoinType::LeftMarkIn {
-                // Every probe partition needs the same empty-set and NULL state,
-                // including NULLs with a different hash from the probe key.
+            let strategy = if join_type == JoinType::LeftMarkIn && !can_hash {
+                // Without a hashable correlation key, every probe needs the full domain.
                 Some(size::Strategy::BroadcastRight)
             } else {
                 sizes.choose_cost(
@@ -271,14 +284,12 @@ impl PhysicalPlanner<'_> {
                 return Ok(flipped);
             }
             let can_broadcast = strategy == Some(size::Strategy::BroadcastRight);
-            if (has_int64_float_key || on.is_empty())
-                && matches!(join_type, JoinType::Right | JoinType::Full)
-            {
+            if !can_hash && matches!(join_type, JoinType::Right | JoinType::Full) {
                 p_left =
                     Required::partition(Partitioning::Single, num_workers, false).enforce(p_left);
                 p_right =
                     Required::partition(Partitioning::Single, num_workers, false).enforce(p_right);
-            } else if has_int64_float_key || can_broadcast || on.is_empty() {
+            } else if !can_hash || can_broadcast {
                 p_right = Required::partition(Partitioning::Broadcast, num_workers, false)
                     .enforce(p_right);
             } else if let Some(alignment) = alignment {
@@ -402,6 +413,16 @@ fn extract_null_join_keys(
         combine_conjunction(residual),
         flags,
     ))
+}
+
+/// The final IN key tests membership. Rows with different values, including NULL,
+/// must still meet on the same worker when they belong to the same outer binding.
+fn distribution_keys(join_type: JoinType, on: &[(Expr, Expr)]) -> &[(Expr, Expr)] {
+    if join_type == JoinType::LeftMarkIn {
+        on.split_last().map_or(&[], |(_, domain)| domain)
+    } else {
+        on
+    }
 }
 
 fn coerce_join_keys(

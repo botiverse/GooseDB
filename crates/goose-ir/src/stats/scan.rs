@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use super::estimate_filter_selectivity;
 use super::estimate_predicate_selectivity;
 use super::scan_bounds;
 use super::Estimate;
@@ -76,6 +75,7 @@ pub fn filter_selectivity(
         scan,
         |name| stats?.column_stats(&scan?.0.table_name, name),
         ndv,
+        stats,
     )
     .0
 }
@@ -85,6 +85,7 @@ fn filter_domains(
     scan: Option<(&TableScanSpec, f64)>,
     column: impl Fn(&str) -> Option<crate::ColumnStatistics>,
     ndv: impl Fn(&str) -> Option<u64>,
+    stats: Option<&dyn StatisticsProvider>,
 ) -> (f64, Provenance) {
     if filters.is_empty() {
         return (1.0, Provenance::Unfiltered);
@@ -134,10 +135,14 @@ fn filter_domains(
         (Some(name), fraction)
     };
     if let Some((spec, base)) = scan {
-        if let Some(sel) = estimate_filter_selectivity(
+        if let Some(sel) = super::range_selectivity::with_frequency(
             &terms,
             &spec.schema,
             |field| Some((column(&field.name)?, base)),
+            |field, literal| {
+                (base > 0.0).then_some(())?;
+                Some(stats?.equality_rows(&spec.table_name, &field.name, literal)? / base)
+            },
             |e| fallback(e).1,
         ) {
             return (sel, label(true));
@@ -261,6 +266,7 @@ pub fn scan_cardinality(
                     .or_else(|| column(name))
             },
             |name| ndv(name).or_else(|| stats?.column_distinct_count(table, name)),
+            stats,
         );
         if origin == Provenance::Unfiltered {
             base
