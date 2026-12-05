@@ -17,7 +17,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [griller/windowed-scan-checks]
 
 env:
   CARGO_INCREMENTAL: "0"
