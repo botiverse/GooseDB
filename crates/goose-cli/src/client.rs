@@ -339,6 +339,29 @@ impl Remote {
                 Ok(())
             },
         )? {
+            if let Some(key) = sql
+                .trim()
+                .trim_end_matches(';')
+                .trim_end()
+                .strip_prefix(".settings")
+            {
+                if matches!(key.trim(), "" | "stage_execution_mode")
+                    && !current.settings.contains_key("stage_execution_mode")
+                {
+                    let validated = self
+                        .call(
+                            Method::POST,
+                            "/api/v1/jobs/validate-workspace",
+                            Some(&json!(&current)),
+                        )
+                        .await?;
+                    let mode = validated["default_stage_execution_mode"]
+                        .as_str()
+                        .unwrap_or("(unspecified)");
+                    writeln!(out, "stage_execution_mode = {mode} (coordinator)")
+                        .map_err(crate::repl::output_error)?;
+                }
+            }
             if let Some(spec) = proposed {
                 self.call(
                     Method::POST,
@@ -616,5 +639,111 @@ mod tests {
         let _ctx = t2.enter();
         assert_eq!(cache.snapshot().tables, ["c1.orders"]);
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[cfg(test)]
+mod workspace_edits {
+    use tokio::io::AsyncBufReadExt;
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::io::BufReader;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn remote_submissions_snapshot_settings_and_rejected_edits_leave_no_trace() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut submissions = Vec::new();
+            for _ in 0..6 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut first = String::new();
+                stream.read_line(&mut first).await.unwrap();
+                let mut size = None;
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((key, value)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("content-length") {
+                            size = Some(value.trim().parse::<usize>().unwrap());
+                        }
+                    }
+                }
+                let mut body = vec![0; size.unwrap()];
+                stream.read_exact(&mut body).await.unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                let (status, response) = if first.contains("/validate-workspace ") {
+                    if body["settings"]["stage_execution_mode"] == "auto" {
+                        (
+                            "400 Bad Request",
+                            json!({"error":"stage_execution_mode rejected by coordinator"}),
+                        )
+                    } else {
+                        ("200 OK", json!({"declarations":0}))
+                    }
+                } else {
+                    assert!(first.starts_with("POST /api/v1/jobs "));
+                    submissions.push(body["workspace"]["settings"]["stage_execution_mode"].clone());
+                    ("200 OK", json!({"job_id":submissions.len()}))
+                };
+                let reply = response.to_string();
+                let wire=format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",reply.len());
+                stream.get_mut().write_all(wire.as_bytes()).await.unwrap();
+            }
+            submissions
+        });
+        let mut base = WorkspaceSpec::default();
+        base.settings
+            .insert("stage_execution_mode".into(), json!("interactive"));
+        let mut remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None)
+            .unwrap()
+            .with_workspace(base)
+            .unwrap();
+        let settings =
+            repl::ReplSettings::new(crate::cli::OutputFormat::Table, false, false, false);
+        let mut out = Vec::new();
+        remote.submit("select 1").await.unwrap();
+        assert!(remote
+            .query_timed(
+                "set stage_execution_mode = \"auto\"",
+                &settings,
+                &mut out,
+                None
+            )
+            .await
+            .is_err());
+        remote
+            .query_timed(".settings stage_execution_mode", &settings, &mut out, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.clone()).unwrap(),
+            "stage_execution_mode = \"interactive\" (Goosefile)\n"
+        );
+        remote
+            .query_timed(
+                "set stage_execution_mode = \"batch\"",
+                &settings,
+                &mut out,
+                None,
+            )
+            .await
+            .unwrap();
+        remote.submit("select 2").await.unwrap();
+        remote
+            .query_timed("unset stage_execution_mode", &settings, &mut out, None)
+            .await
+            .unwrap();
+        remote.submit("select 3").await.unwrap();
+        assert_eq!(
+            server.await.unwrap(),
+            vec![json!("interactive"), json!("batch"), json!("interactive")]
+        );
     }
 }

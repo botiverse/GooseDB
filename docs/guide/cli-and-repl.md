@@ -285,6 +285,7 @@ Prompts show `goose (local:.../...)> ` or `goose (remote:.../...)> ` with `   ..
 | **Catalog** | `.schema [table]` | `\d` | List tables or run `DESCRIBE <table>` |
 | **Catalog** | `.describe <table>` | — | Run `DESCRIBE <table>` |
 | **Catalog** | `.summarize <table>` | — | Run `SUMMARIZE <table>` |
+| **Session settings** | `.settings [key]` | — | Show effective SQL session settings and sources. Use `set key = value;` or `unset key;` for subsequent submissions. |
 | **Workspace** | `.workspace [show\|init [path]\|load <file>\|reset]` | — | Inspect redacted workspace, scaffold `Goosefile`, load file, or reset overrides |
 | **Display** | `.mode [format]` | `.format` | Show or set output mode |
 | **Display** | `.maxrows [N\|off]` | — | Row cap in human modes (`40` TTY, unlimited piped) |

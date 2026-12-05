@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use serde_json::json;
+use serde::Serialize;
 use serde_json::Value;
 
 use super::parser;
@@ -45,13 +45,40 @@ pub(super) fn deferred_value(field: &str) -> &'static str {
         "url_style" => "virtual",
         "refresh_before" | "duration" => "1h",
         "read_only" => "true",
-        "max_inflight_reads" | "scale_factor" => "1",
+        "max_inflight_reads" | "scale_factor" | "sf" | "seed" => "1",
         _ => "deferred",
     }
 }
 
+#[derive(Serialize)]
+pub struct Plan {
+    pub database: Option<String>,
+    pub mounts: Vec<PlannedMount>,
+    pub secrets: Vec<PlannedSecret>,
+}
+
+#[derive(Serialize)]
+pub struct PlannedMount {
+    pub name: String,
+    pub kind: String,
+    pub uri: String,
+    pub auth: String,
+    /// None means the mount must be opened to discover its tables.
+    pub tables: Option<Vec<String>>,
+    pub deferred_fields: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct PlannedSecret {
+    pub name: String,
+    pub kind: String,
+    pub scope: Option<String>,
+    pub sources: Vec<String>,
+    pub deferred_fields: Vec<String>,
+}
+
 pub struct Inspection {
-    pub plan: Value,
+    pub plan: Plan,
     pub formatted: String,
 }
 
@@ -69,6 +96,8 @@ impl Document {
         )?;
         let mut scopes = BTreeMap::new();
         let mut secrets = Vec::new();
+        let mut registry = crate::secrets::SecretRegistry::default();
+        let mut dynamic_scopes = false;
         for (name, secret) in &spec.secrets {
             let expressions = doc.sources.get(&(false, name.clone()));
             let deferred = |key: &str| expressions.is_some_and(|fields| fields.contains_key(key));
@@ -90,21 +119,82 @@ impl Document {
                     exn::bail!(IoError::invalid_sql(format!("Workspace line {}, column 1: scope of secret '{name}' conflicts with '{previous}' on line {}",line(name),line(previous))));
                 }
             }
-            secrets.push(json!({"name":name,"kind":secret.kind,"scope":if deferred("scope") {Some("runtime determined")}else{scope},
-                "sources":secret.options.get("sources"), "host_expressions":expressions,
-                "deferred_fields":expressions.into_iter().flat_map(|m|m.keys()).collect::<Vec<_>>() }));
+            let mut sources: Vec<String> = secret
+                .options
+                .get("sources")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            for source in expressions.into_iter().flat_map(|m| m.values()) {
+                if !sources.contains(source)
+                    && (source != "aws_chain" || !secret.options.contains_key("sources"))
+                {
+                    sources.push(source.clone());
+                }
+            }
+            if sources.is_empty() {
+                sources.push("config".into());
+            }
+            if deferred("scope") {
+                dynamic_scopes = true;
+            } else {
+                registry.insert(secret.compile(name, posture)?);
+            }
+            secrets.push(PlannedSecret {
+                name: name.clone(),
+                kind: secret.kind.clone(),
+                scope: if deferred("scope") {
+                    Some("runtime determined".into())
+                } else {
+                    scope.map(str::to_owned)
+                },
+                sources,
+                deferred_fields: expressions
+                    .into_iter()
+                    .flat_map(|m| m.keys().cloned())
+                    .collect(),
+            });
         }
-        let mounts: Vec<_> = spec.mounts.iter().map(|(name,mount)| {
-            let auth=match &mount.auth {
-                Some(AuthMode::SecretRef{name})=>format!("secret.{name}"),
-                Some(AuthMode::Passthrough)=>"auth.passthrough".into(),
-                Some(AuthMode::OidcSts)=>"auth.oidc_sts".into(),
-                None=>"scoped lookup".into(),
+        let mut mounts = Vec::new();
+        for (name, mount) in &spec.mounts {
+            let auth = match &mount.auth {
+                Some(AuthMode::SecretRef { name }) => format!("secret.{name}"),
+                Some(AuthMode::Passthrough) => "auth.passthrough".into(),
+                Some(AuthMode::OidcSts) => "auth.oidc_sts".into(),
+                None if dynamic_scopes => "runtime determined".into(),
+                None => registry
+                    .for_object_location(&mount.uri, posture == WorkspacePosture::RemoteUntrusted)
+                    .map_or_else(
+                        || "default".into(),
+                        |secret| format!("secret.{}", secret.metadata().name),
+                    ),
             };
-            json!({"name":name,"kind":mount.kind,"uri":crate::redact_uri(&mount.uri),"auth":auth,"tables":"runtime discovery","deferred_fields":doc.sources.get(&(true,name.clone())).into_iter().flat_map(|v|v.keys()).collect::<Vec<_>>()})
-        }).collect();
+            let compiled = mount.compile(name, posture, &crate::LocationPolicy::default())?;
+            mounts.push(PlannedMount {
+                name: name.clone(),
+                kind: mount.kind.clone(),
+                uri: crate::redact_uri(&mount.uri),
+                auth,
+                tables: compiled
+                    .sample()
+                    .map(|s| s.dataset.tables().iter().map(|s| s.to_string()).collect()),
+                deferred_fields: doc
+                    .sources
+                    .get(&(true, name.clone()))
+                    .into_iter()
+                    .flat_map(|m| m.keys().cloned())
+                    .collect(),
+            });
+        }
         Ok(Inspection {
-            plan: json!({"database":spec.database,"mounts":mounts,"secrets":secrets}),
+            plan: Plan {
+                database: spec.database,
+                mounts,
+                secrets,
+            },
             formatted: doc.format(input),
         })
     }

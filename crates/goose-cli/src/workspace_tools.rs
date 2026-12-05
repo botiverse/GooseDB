@@ -119,8 +119,8 @@ pub fn run(args: &Tools) -> i32 {
             Format::Json => format!("{}\n", json!({"file":file,"valid":true,"diagnostics":[]})),
         },
         Tools::Plan(_) => match format {
-            Format::Json => format!("{}\n", inspection.plan),
-            Format::Text => serde_json::to_string_pretty(&inspection.plan).unwrap() + "\n",
+            Format::Json => format!("{}\n", json!(inspection.plan)),
+            Format::Text => plan_text(&inspection.plan),
         },
     };
     match io::stdout().lock().write_all(output.as_bytes()) {
@@ -131,4 +131,60 @@ pub fn run(args: &Tools) -> i32 {
             2
         }
     }
+}
+
+fn plan_text(plan: &goose_io::workspace::document::Plan) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    writeln!(
+        text,
+        "Default database: {}",
+        plan.database.as_deref().unwrap_or("(session default)")
+    )
+    .unwrap();
+    for mount in &plan.mounts {
+        writeln!(
+            text,
+            "mount {}  {}  {}  auth={}",
+            mount.name, mount.kind, mount.uri, mount.auth
+        )
+        .unwrap();
+        writeln!(
+            text,
+            "  tables: {}",
+            mount
+                .tables
+                .as_ref()
+                .map_or_else(|| "runtime discovery".into(), |names| names.join(", "))
+        )
+        .unwrap();
+        if !mount.deferred_fields.is_empty() {
+            writeln!(
+                text,
+                "  runtime determined: {}",
+                mount.deferred_fields.join(", ")
+            )
+            .unwrap();
+        }
+    }
+    for secret in &plan.secrets {
+        writeln!(
+            text,
+            "secret {}  {}  scope={}  sources={}",
+            secret.name,
+            secret.kind,
+            secret.scope.as_deref().unwrap_or("(unscoped)"),
+            secret.sources.join(" -> ")
+        )
+        .unwrap();
+        if !secret.deferred_fields.is_empty() {
+            writeln!(
+                text,
+                "  runtime determined: {}",
+                secret.deferred_fields.join(", ")
+            )
+            .unwrap();
+        }
+    }
+    text
 }

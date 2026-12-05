@@ -163,12 +163,17 @@ pub fn edit(
                 writeln!(out, "{k} = {v} ({source})").map_err(crate::repl::output_error)?;
             }
         }
-        if key.is_empty() || key == "stage_execution_mode" {
+        if (key.is_empty() || key == "stage_execution_mode")
+            && posture == WorkspacePosture::TrustedHost
+        {
             if !current.settings.contains_key("stage_execution_mode") {
                 writeln!(out, "stage_execution_mode = auto (engine default)")
                     .map_err(crate::repl::output_error)?;
             }
-        } else if !current.settings.contains_key(key) {
+        } else if !key.is_empty()
+            && key != "stage_execution_mode"
+            && !current.settings.contains_key(key)
+        {
             writeln!(out, "{key} (no workspace value)").map_err(crate::repl::output_error)?;
         }
     } else if is_declaration(text) {

@@ -228,7 +228,7 @@ pub(super) async fn route(
         return match crate::jobs::parse_remote_workspace(value) {
             Ok(spec) => HttpOut::json(
                 200,
-                &serde_json::json!({"declarations": spec.mounts.len() + spec.secrets.len()}),
+                &serde_json::json!({"declarations": spec.mounts.len() + spec.secrets.len(), "default_stage_execution_mode":control.catalog.read_session().config().stage_execution_mode.as_str()}),
             ),
             Err(e) => HttpOut::error(&e),
         };
@@ -240,9 +240,8 @@ pub(super) async fn route(
                     Ok(q) => q,
                     Err(reason) => {
                         let details = reason.to_string();
-                        if let Some(start) = details.strip_prefix("Invalid workspace: ").map(|_| 0)
-                        {
-                            return error(400, &details[start..]);
+                        if let Some(detail) = details.strip_prefix("Invalid workspace: ") {
+                            return error(400, detail);
                         }
                         return error(400, "Invalid job request");
                     }
