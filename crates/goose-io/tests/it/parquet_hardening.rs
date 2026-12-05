@@ -1300,6 +1300,58 @@ fn native_boolean_column_decodes_plain_and_rle_with_nulls() {
 mod decoder;
 
 #[test]
+fn dense_selected_decimal_dictionary_uses_page_relative_rows() {
+    let fixture = Fixture::new("decimal-page-offset.parquet");
+    let mut file = writer(
+        &fixture.0,
+        "message t { REQUIRED INT64 x (DECIMAL(15,2)); }",
+        WriterProperties::builder()
+            .set_dictionary_enabled(true)
+            .set_write_batch_size(128)
+            .set_data_page_row_count_limit(128)
+            .build(),
+    );
+    let values = (0..512).map(|i| (i % 13) as i64 - 6).collect::<Vec<_>>();
+    let mut rg = file.next_row_group().unwrap();
+    let mut col = rg.next_column().unwrap().unwrap();
+    let ColumnWriter::Int64ColumnWriter(w) = col.untyped() else {
+        unreachable!()
+    };
+    w.write_batch(&values, None, None).unwrap();
+    col.close().unwrap();
+    rg.close().unwrap();
+    file.close().unwrap();
+
+    let reader = SerializedFileReader::new(File::open(&fixture.0).unwrap()).unwrap();
+    let pread = PreadFile::open(&fixture.0).unwrap();
+    let meta = reader.metadata().row_group(0);
+    assert!(meta.column(0).dictionary_page_offset().is_some());
+    // Exercise a selection inside a later page, then one that spans two pages.
+    for start in [136, 224] {
+        let selected: Vec<u32> = (0..96).filter(|i| i % 8 != 0).collect();
+        let column = gather_payload_column(
+            &pread,
+            meta,
+            0,
+            &DataType::Decimal(15, 2),
+            start,
+            96,
+            Some(&selected),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(&column, Vector::Dictionary(_)));
+        assert_eq!(column.len(), selected.len());
+        for (i, offset) in selected.iter().enumerate() {
+            assert_eq!(
+                column.get_scalar(i),
+                ScalarValue::Decimal128(i128::from(values[start + *offset as usize]), 15, 2),
+            );
+        }
+    }
+}
+
+#[test]
 fn projected_decimal_dictionary_validates_selected_coefficients() {
     let fixture = Fixture::new("decimal-precision.parquet");
     let mut file = writer(
