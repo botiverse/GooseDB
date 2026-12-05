@@ -4,6 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Remove implicit catalog and cloud credential fallbacks from secret definitions, including the env, file and credential_chain providers. Trusted remote Goosefile loading accepts a scoped secret in a local file selected with GOOSE_WORKSPACE_AUTH_FILE.
 - Distributed stages default to each worker’s memory budget. A job or session can impose a lower limit. The job profile reports the dispatched and effective limits by stage. Upgrade coordinators and workers together for the new stage reply format.
 - Resolve bare date units in `DATE_ADD` the same way as in `DATEADD`, even when a column has the same name.
 - Evaluate `AND` and `OR` with untyped NULL operands using SQL three-valued logic.
