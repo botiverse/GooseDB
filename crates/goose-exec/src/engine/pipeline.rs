@@ -1804,30 +1804,35 @@ fn decompose_for_sink<'plan>(
         let mut incoming = None;
         // Grace can drop an upper table and rebuild it after replay. Only reuse
         // its membership when the original table will also check the final join.
-        let following = pending
-            .peek()
-            .filter(|next| ctx.spill_runtime.is_none() && next.keys.is_empty());
-        if let Some((next, (field, source))) = following.and_then(|&next| {
-            filter_lineage::preceding_build_key(
-                rev_nodes[spec.rev_idx],
-                rev_nodes[next.rev_idx],
-                ctx,
-            )
-            .map(|key| (next, key))
-        }) {
-            pending.next();
-            let producer = build(next, &built_joins, None)?;
-            if let BuiltJoin::Full { table, .. } = &producer {
-                let base = plan_base_rows(source, ctx.catalog);
-                let selectivity =
-                    base.map_or(1.0, |n| table.build_batch.num_rows as f64 / n.max(1) as f64);
-                if selectivity < 0.9 {
-                    incoming = table
-                        .build_runtime_filter_at(0, &field.name, &field.data_type, selectivity)
-                        .map(|f| f.with_producer_join_id(table.metrics.join_id).advisory());
-                }
+        let next_idx = spec.rev_idx + 1;
+        let target = rev_nodes
+            .get(next_idx)
+            .filter(|_| ctx.spill_runtime.is_none())
+            .and_then(|next| {
+                filter_lineage::preceding_build_key(rev_nodes[spec.rev_idx], next, ctx)
+            });
+        if let Some((field, source)) = target {
+            if let Some(next) = pending.next_if(|next| next.rev_idx == next_idx) {
+                built_joins[next_idx] = Some(build(next, &built_joins, None)?);
             }
-            built_joins[next.rev_idx] = Some(producer);
+            match &built_joins[next_idx] {
+                Some(BuiltJoin::Full { table, .. }) => {
+                    let base = plan_base_rows(source, ctx.catalog);
+                    let selectivity =
+                        base.map_or(1.0, |n| table.build_batch.num_rows as f64 / n.max(1) as f64);
+                    if selectivity < 0.9 {
+                        incoming = table
+                            .build_runtime_filter_at(0, &field.name, &field.data_type, selectivity)
+                            .map(|f| f.with_producer_join_id(table.metrics.join_id).advisory());
+                    }
+                }
+                Some(BuiltJoin::ElidedExactRf { rf, .. }) => {
+                    let mut filter = rf.clone().advisory();
+                    filter.column_name = field.name;
+                    incoming = Some(filter);
+                }
+                _ => {}
+            }
         }
         built_joins[spec.rev_idx] = Some(build(spec, &built_joins, incoming)?);
     }

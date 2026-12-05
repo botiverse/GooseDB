@@ -18,9 +18,9 @@ pub(crate) use goose_ir::properties::direct_slot as column_index;
 
 use super::*;
 use crate::error::ExecError;
+use crate::planner::properties::LineageUse;
 use crate::planner::properties::filter_origin;
 use crate::planner::properties::join_exprs_are_infallible;
-use crate::planner::properties::LineageUse;
 
 // Equality membership survives an injective widening. Reverse/union propagation
 // still requires an identical physical type because those paths reuse a built filter.
@@ -198,6 +198,28 @@ pub(crate) fn published_group_key(
         .then(|| column_index(key, &input.schema_ref()))?
 }
 
+// A join can repeat either input. Only a proved bound on *all* row pairs
+// can certify a grouped SUM across it, including intermediate accumulations.
+#[stacksafe::stacksafe]
+fn input_row_bound(
+    plan: &PhysicalPlan,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+) -> Option<u64> {
+    match plan {
+        PhysicalPlan::Scan { spec } => catalog.get(&spec.table_name)?.row_count_upper_bound(),
+        PhysicalPlan::Project { input, .. } | PhysicalPlan::Filter { input, .. } => {
+            input_row_bound(input, catalog)
+        }
+        PhysicalPlan::HashJoin {
+            join_type: JoinType::Inner,
+            left,
+            right,
+            ..
+        } => input_row_bound(left, catalog)?.checked_mul(input_row_bound(right, catalog)?),
+        _ => None,
+    }
+}
+
 fn grouped_layout(
     plan: &PhysicalPlan,
     expected_mode: HashAggMode,
@@ -223,16 +245,7 @@ fn grouped_layout(
         return None;
     }
     let raw = input.schema();
-    // Filter and Project cannot multiply input rows. Stop at joins, whose
-    // fanout can exceed the actual source row bound used to prove SUM safe.
-    let mut source = input.as_ref();
-    while let PhysicalPlan::Project { input, .. } | PhysicalPlan::Filter { input, .. } = source {
-        source = input;
-    }
-    let rows = match source {
-        PhysicalPlan::Scan { spec } => catalog.get(&spec.table_name)?.row_count_upper_bound(),
-        _ => None,
-    };
+    let rows = input_row_bound(input, catalog);
     let mut decimal_bounds = HashMap::new();
     for (index, e) in aggr_exprs.iter().enumerate() {
         let expr = match e {
@@ -249,8 +262,10 @@ fn grouped_layout(
         else {
             return None;
         };
-        if !args.iter().all(Expr::is_infallible)
-            || !filter.as_deref().is_none_or(Expr::is_infallible)
+        if !args.iter().all(|e| {
+            goose_function::expr_is_infallible(e, Some(&raw))
+                || goose_ir::decimal::expression_bound(e, &raw, &|_| None).is_some()
+        }) || !filter.as_deref().is_none_or(Expr::is_infallible)
             || !order_by.is_empty()
         {
             return None;
@@ -403,6 +418,25 @@ fn safe_group_project(exprs: &[Expr], schema: &Schema, bounds: Option<&GroupedCo
     })
 }
 
+fn safe_group_filter(e: &Expr, schema: &Schema, bounds: Option<&GroupedColumns>) -> bool {
+    if goose_function::expr_is_infallible(e, Some(schema)) {
+        return true;
+    }
+    let Expr::BinaryExpr {
+        left, op, right, ..
+    } = e
+    else {
+        return false;
+    };
+    let Some(bounds) = bounds else { return false };
+    let bound = |slot| bounds.decimal_bounds.get(&slot).copied();
+    op.is_comparison()
+        && [left, right].iter().all(|operand| {
+            matches!(operand.data_type(schema), Ok(DataType::Decimal(..)))
+                && goose_ir::decimal::expression_bound(operand, schema, &bound).is_some()
+        })
+}
+
 pub(super) fn keys(
     source: &PhysicalPlan,
     nodes: &[&PhysicalPlan],
@@ -439,7 +473,11 @@ pub(super) fn keys(
                 // Fusing the mark does not authorize new scan-side pruning
                 // across the subquery boundary or its other probe expressions.
                 if super::not_in::Spec::new(node).is_some()
-                    || !goose_function::expr_is_infallible(predicate, Some(&input.schema()))
+                    || !safe_group_filter(
+                        predicate,
+                        &input.schema_ref(),
+                        grouped.filter(|_| std::ptr::eq(input.as_ref(), source)),
+                    )
                 {
                     columns = vec![None; node.schema().len()];
                 }
@@ -524,7 +562,7 @@ pub(super) fn preceding_build_key<'a>(
     consumer: &'a PhysicalPlan,
     producer: &'a PhysicalPlan,
     ctx: &ExecutionContext<'_>,
-) -> Option<(&'a goose_ir::Field, &'a PhysicalPlan)> {
+) -> Option<(goose_ir::Field, &'a PhysicalPlan)> {
     let PhysicalPlan::HashJoin {
         left,
         right,
@@ -558,9 +596,6 @@ pub(super) fn preceding_build_key<'a>(
     else {
         return None;
     };
-    let PhysicalPlan::Scan { spec } = input.as_ref() else {
-        return None;
-    };
     if !join_exprs_are_infallible(input_keys, None, &fact.schema_ref(), &input.schema_ref()) {
         return None;
     }
@@ -575,13 +610,40 @@ pub(super) fn preceding_build_key<'a>(
         return None;
     }
     let slot = column_index(probe, &consumer.schema_ref())?;
-    let (_, input_slot) = crate::planner::properties::join_input_slots(
+    let (fact_slot, input_slot) = crate::planner::properties::join_input_slots(
         slot,
         fact.schema_ref().len(),
         output_projection.as_ref(),
     );
-    let raw_slot = LineageUse::Filter.scan_slot(spec, input_slot?)?;
-    let field = spec.schema.fields.get(raw_slot)?;
+    let field = if let (Some(slot), PhysicalPlan::Scan { spec }) = (input_slot, input.as_ref()) {
+        spec.schema
+            .fields
+            .get(LineageUse::Filter.scan_slot(spec, slot)?)?
+            .clone()
+    } else {
+        // A subsequent lookup on a preserved fact key can also prune the
+        // same key on an inner grouped build. Keep both original joins.
+        let [(l, r)] = input_keys.as_slice() else {
+            return None;
+        };
+        let (left_slot, right_slot) =
+            goose_ir::properties::equal_slots(l, r, &probe_schema, &input_schema)?;
+        if Some(left_slot) != fact_slot {
+            return None;
+        }
+        let mut source = input.as_ref();
+        while let PhysicalPlan::Project { input, .. } | PhysicalPlan::Filter { input, .. } = source
+        {
+            source = input;
+        }
+        if !matches!(source, PhysicalPlan::HashAgg { .. }) {
+            return None;
+        }
+        let name = sibling_column(input, right_slot, ctx)?;
+        let mut field = input_schema.fields.get(right_slot)?.clone();
+        field.name = name;
+        field
+    };
     let build_schema = right.schema_ref();
     let key = build_schema
         .fields
@@ -589,7 +651,11 @@ pub(super) fn preceding_build_key<'a>(
     // Price both reductions before changing build order. Only publish a
     // smaller dimension when it can prune a substantially larger build scan.
     let producer_rows = super::estimated_filter_rows(right, ctx.catalog)?;
-    let receiver_rows = super::estimated_filter_rows(input, ctx.catalog)?;
+    let receiver_rows = if matches!(input.as_ref(), PhysicalPlan::Scan { .. }) {
+        super::estimated_filter_rows(input, ctx.catalog)?
+    } else {
+        super::plan_base_rows(input, ctx.catalog)? as f64
+    };
     (field.data_type == key.data_type
         && matches!(field.data_type, DataType::Int32 | DataType::Int64)
         && producer_rows * 2.0 < receiver_rows)
@@ -623,7 +689,11 @@ pub(super) fn sibling_column(
                 plan = input;
             }
             PhysicalPlan::Filter { predicate, input }
-                if goose_function::expr_is_infallible(predicate, Some(&input.schema_ref())) =>
+                if safe_group_filter(
+                    predicate,
+                    &input.schema_ref(),
+                    grouped_columns(input, ctx).as_ref(),
+                ) =>
             {
                 plan = input;
             }
@@ -715,9 +785,9 @@ pub(super) fn union(
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::col;
     use goose_ir::Field;
     use goose_ir::TableScanSpec;
+    use goose_ir::col;
 
     use super::*;
     #[test]
@@ -754,6 +824,19 @@ mod tests {
 
         let almost_full = decimal_sum_bound(38, 2, 38, 1).unwrap();
         assert!(decimal_sum_bound(38, 2, 38, 2).is_none());
+        let compare =
+            goose_ir::col_typed(None, "quantity", DataType::Decimal(38, 2)).gt(times_half.clone());
+        let groups = |bound| GroupedColumns {
+            names: HashMap::new(),
+            decimal_bounds: HashMap::from([(0, bound)]),
+        };
+        assert!(safe_group_filter(&compare, &schema, Some(&groups(bound))));
+        assert!(!safe_group_filter(
+            &compare,
+            &schema,
+            Some(&groups(almost_full))
+        ));
+        assert!(!safe_group_filter(&compare, &schema, None));
         // A zero result is no guarantee: the inner product can overflow first.
         let times_zero = times_half * Expr::Literal(ScalarValue::Decimal128(0, 1, 0));
         assert!(
@@ -861,7 +944,11 @@ mod tests {
             output_projection: Some((vec![0, 1], vec![])),
             schema: schema.clone(),
         };
-        assert!(agg(fanout).is_none());
+        let proven = agg(fanout).unwrap();
+        assert_eq!(
+            proven.decimal_bounds[&1],
+            decimal_sum_bound(15, 2, 38, 4).unwrap()
+        );
     }
 
     #[test]
@@ -929,10 +1016,10 @@ mod tests {
                 panic!("missing preserved-side filters")
             };
             assert_eq!(keys.as_slice(), [(0, "text".into()), (1, "ts".into())]);
-            use crate::distributed::protocol::decode_physical_plan;
-            use crate::distributed::protocol::encode_physical_plan;
             use crate::distributed::protocol::BufReader;
             use crate::distributed::protocol::BufWriter;
+            use crate::distributed::protocol::decode_physical_plan;
+            use crate::distributed::protocol::encode_physical_plan;
             let mut wire = BufWriter::new();
             encode_physical_plan(&mut wire, &plan);
             let mut restored = decode_physical_plan(&mut BufReader::new(&wire.buf)).unwrap();
