@@ -315,7 +315,7 @@ impl Rewrite {
         })
     }
 
-    fn mark_lateral_presence(&mut self, plan: LogicalPlan) -> (LogicalPlan, Field) {
+    pub(super) fn mark_lateral_presence(&mut self, plan: LogicalPlan) -> (LogicalPlan, Field) {
         let present = Field::new(self.fresh(), DataType::Boolean, false).with_id(next_column_id());
         let mut fields = plan.schema().fields;
         let mut exprs: Vec<_> = fields.iter().map(col_ref).collect();
@@ -482,10 +482,13 @@ impl Rewrite {
             _ => Vec::new(),
         };
         let mut pulled = self.pull(input)?;
-        let schema = pulled.plan.schema();
         if pulled.empty.is_some() {
             // A global scalar aggregate supplies at most one row for each outer row.
-            return Ok(if skip == 0 { pulled } else { empty(schema) });
+            return Ok(if skip == 0 {
+                pulled
+            } else {
+                empty(pulled.plan.schema())
+            });
         }
         self.ensure_binding_keys(&mut pulled)?;
         let partition_by = pulled
@@ -503,6 +506,25 @@ impl Rewrite {
             return Err(IrError::invalid_sql(
                 "Outer references in a correlated LIMIT sort key are unsupported",
             ));
+        }
+        pulled.plan = self.rank_limit(pulled.plan, partition_by, order_by, skip, fetch)?;
+        Ok(pulled)
+    }
+
+    pub(super) fn rank_limit(
+        &mut self,
+        plan: LogicalPlan,
+        partition_by: Vec<Expr>,
+        order_by: Vec<goose_ir::SortExpr>,
+        skip: usize,
+        fetch: Option<usize>,
+    ) -> Result<LogicalPlan, IrError> {
+        let schema = plan.schema();
+        if fetch == Some(0) || skip >= i64::MAX as usize {
+            return Ok(LogicalPlan::EmptyRelation {
+                schema,
+                produce_one_row: false,
+            });
         }
         let window = goose_ir::WindowExpr {
             func: goose_ir::WindowFunc::RowNumber,
@@ -530,13 +552,12 @@ impl Rewrite {
             bounds.push(rank.lte(lit(n as i64)));
         }
         let ranked = LogicalPlan::Window {
-            input: Box::new(pulled.plan),
+            input: Box::new(plan),
             window_exprs,
             partition_limit: top,
             schema: ranked_schema,
         };
-        pulled.plan = restore(wrap_filter(ranked, bounds), schema);
-        Ok(pulled)
+        Ok(restore(wrap_filter(ranked, bounds), schema))
     }
 
     fn pull_filter(

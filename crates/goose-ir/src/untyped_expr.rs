@@ -73,6 +73,7 @@ pub enum UntypedExpr {
         negated: bool,
     },
     InSubquery {
+        comparison: BinaryOp,
         expr: Box<UntypedExpr>,
         subquery: Box<LogicalPlan>,
         negated: bool,
@@ -247,10 +248,12 @@ impl From<Expr> for UntypedExpr {
                 negated: *negated,
             },
             Expr::InSubquery {
+                comparison,
                 expr,
                 subquery,
                 negated,
             } => UntypedExpr::InSubquery {
+                comparison: *comparison,
                 expr: Box::new(UntypedExpr::from(expr.take())),
                 subquery: Box::new(subquery.take()),
                 negated: *negated,
