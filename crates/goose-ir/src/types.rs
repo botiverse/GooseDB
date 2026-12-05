@@ -1095,13 +1095,20 @@ pub fn float_to_bool(value: f64) -> Result<bool, IrError> {
     Ok(value != 0.0)
 }
 
-fn cast_float_integer(value: f64, target: &DataType) -> Result<ScalarValue, IrError> {
+/// Round a finite floating-point value to the nearest integer, with ties away from zero.
+pub fn rounded_integer(value: f64, target: &DataType) -> Result<i128, IrError> {
     if !value.is_finite() {
         return Err(IrError::overflow(format!(
             "Float {value} overflows {target}"
         )));
     }
-    ScalarValue::from_integer(value.trunc() as i128, target)
+    // All SQL integer targets are at most 64 bits. Saturation to an i128 endpoint
+    // still lies outside every target and is rejected by the checked narrowing.
+    Ok(value.round() as i128)
+}
+
+fn cast_float_integer(value: f64, target: &DataType) -> Result<ScalarValue, IrError> {
+    ScalarValue::from_integer(rounded_integer(value, target)?, target)
 }
 
 fn parse_integer(s: &str, src: &str, target: &DataType) -> Result<ScalarValue, IrError> {
@@ -1246,15 +1253,7 @@ pub fn cast_variant_ref(
             VariantRef::UInt(u) => i32::try_from(u)
                 .map(ScalarValue::Int32)
                 .map_err(|_| IrError::overflow(format!("Variant uint {u} overflows Int32"))),
-            VariantRef::Float(f) if f.is_finite() => {
-                let t = f.trunc();
-                if t < f64::from(i32::MIN) || t > f64::from(i32::MAX) {
-                    return Err(IrError::overflow(format!(
-                        "Variant float {f} overflows Int32"
-                    )));
-                }
-                Ok(ScalarValue::Int32(t as i32))
-            }
+            VariantRef::Float(f) => cast_float_integer(f, target),
             VariantRef::Decimal(d, s) => crate::decimal::rescale(d, s, 0)?
                 .try_into()
                 .map(ScalarValue::Int32)
@@ -1271,15 +1270,7 @@ pub fn cast_variant_ref(
             VariantRef::UInt(u) => i64::try_from(u)
                 .map(ScalarValue::Int64)
                 .map_err(|_| IrError::overflow(format!("Variant uint {u} overflows Int64"))),
-            VariantRef::Float(f) if f.is_finite() => {
-                let t = f.trunc();
-                if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&t) {
-                    return Err(IrError::overflow(format!(
-                        "Variant float {f} overflows Int64"
-                    )));
-                }
-                Ok(ScalarValue::Int64(t as i64))
-            }
+            VariantRef::Float(f) => cast_float_integer(f, target),
             VariantRef::Decimal(d, s) => crate::decimal::rescale(d, s, 0)?
                 .try_into()
                 .map(ScalarValue::Int64)

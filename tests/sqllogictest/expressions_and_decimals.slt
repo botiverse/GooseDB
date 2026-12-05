@@ -385,3 +385,18 @@ SELECT COUNT(*) FROM (SELECT 562949953421311.9375 AS x UNION ALL SELECT 5.629499
 WHERE x = 5.629499534213119375e14
 ----
 2
+
+# Float and decimal casts round to the nearest integer; ties round away from zero.
+query IIIII
+SELECT n, CAST(x::REAL AS INT), CAST(x AS BIGINT), CAST(x::DECIMAL(4,2) AS INT), CAST(x::VARIANT AS BIGINT)
+FROM (VALUES (1, 2.5e0), (2, -2.5e0), (3, -2.49e0)) AS t(n, x) ORDER BY n
+----
+1 3 3 3 3
+2 -3 -3 -3 -3
+3 -2 -2 -2 -2
+
+query IIII
+SELECT TRY_CAST(127.5e0 AS TINYINT), TRY_CAST(-0.5e0 AS UTINYINT),
+       TRY_CAST('NaN'::DOUBLE AS INT), TRY_CAST('Infinity'::DOUBLE AS BIGINT)
+----
+NULL NULL NULL NULL
