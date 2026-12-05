@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::rle_bitpack::append_dense_dict_ids;
 use super::*;
 
 /// Fused dense RLE/Bit-Packing unpack + raw fixed-width dictionary gather (`valid_bm.is_none()`,
@@ -1034,6 +1035,19 @@ fn gather_payload_column_from_chunk(
                                     rows,
                                     *dict_len,
                                     |_, id| gathered_dict_ids.push(id),
+                                )?;
+                            } else if let Some(rows) = selected.filter(|s| {
+                                s.len() >= parsed.non_null_count - parsed.non_null_count / 4
+                            }) {
+                                append_dense_dict_ids(
+                                    rle_data,
+                                    bit_width,
+                                    parsed.non_null_count,
+                                    *dict_len,
+                                    rows,
+                                    morsel_start,
+                                    page_row_base,
+                                    &mut gathered_dict_ids,
                                 )?;
                             } else {
                                 decode_dict_ids(
