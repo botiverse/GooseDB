@@ -2461,3 +2461,59 @@ fn offset_equality_uses_only_certified_domains_for_early_evaluation() {
     }
     assert!(query.collect().is_err());
 }
+
+#[test]
+fn eager_case_subtraction_preserves_overflow_on_matched_and_unmatched_rows() {
+    let dir = TestDir::new("bounded_subtraction");
+    let mut ctx = SessionContext::new();
+    let dims = Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("label", DataType::Int64, false),
+    ]);
+    let dim = row_batch(
+        &dims,
+        &[vec![ScalarValue::Int64(1)], vec![ScalarValue::Int64(8)]],
+    );
+    let dp = dir.join("d.parquet");
+    write_parquet_file(&dp, &dims, &[dim], 64).unwrap();
+    ctx.register_parquet("d", vec![dp]).unwrap();
+    for (name, risky) in [("safe", false), ("unmatched", true), ("matched", true)] {
+        let schema = Schema::new(
+            ["fk", "a", "b"]
+                .map(|c| Field::new(c, DataType::Int64, false))
+                .to_vec(),
+        );
+        let rows = row_batch(
+            &schema,
+            &[
+                (0..1024)
+                    .map(|i| ScalarValue::Int64(if i == 0 && name == "unmatched" { 2 } else { 1 }))
+                    .collect(),
+                (0..1024)
+                    .map(|i| ScalarValue::Int64(if risky && i == 0 { i64::MAX } else { 2 }))
+                    .collect(),
+                vec![ScalarValue::Int64(-1); 1024],
+            ],
+        );
+        let p = dir.join(format!("{name}.parquet"));
+        write_parquet_file(&p, &schema, &[rows], 64).unwrap();
+        ctx.register_parquet(name, vec![p]).unwrap();
+        let sql=format!("SELECT label,SUM(CASE WHEN a-b>1 THEN 1 ELSE 0 END) FROM {name} JOIN d ON fk=dk GROUP BY label");
+        let df = ctx.fixture_query(&sql).unwrap();
+        if name == "matched" {
+            assert!(df.collect().is_err());
+            continue;
+        }
+        let (_, profile) = df.collect_with_profile().unwrap();
+        assert_eq!(
+            profile.format_tree().contains("(Partial)"),
+            !risky,
+            "{}",
+            profile.format_tree()
+        );
+        assert_eq!(
+            collect_formatted(&ctx, &sql),
+            [["8", if risky { "1023" } else { "1024" }]]
+        );
+    }
+}
