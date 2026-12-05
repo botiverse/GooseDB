@@ -376,3 +376,9 @@ query IT nosort
 SELECT k,label FROM ledger_b4 ORDER BY k
 ----
 4 received
+
+# Averaging signed endpoints must preserve their unit difference.
+query R
+SELECT AVG(v) FROM (VALUES (CAST('9223372036854775807' AS BIGINT)), (CAST('-9223372036854775808' AS BIGINT))) t(v)
+----
+-0.5
