@@ -148,16 +148,17 @@ impl DependentJoin {
             else {
                 unreachable!()
             };
-            let slot = outer_schema
-                .resolve_column(*id, qualifier.as_deref(), name)
-                .ok_or_else(|| IrError::invalid_sql("Unresolved dependent join binding"))?;
+            let Some(slot) = outer_schema.resolve_column(*id, qualifier.as_deref(), name) else {
+                // A LATERAL right input has its own binding at the same depth.
+                continue;
+            };
             let expr = col_ref(outer_schema.field(slot)).alias(rewrite.fresh());
             let field = expr.to_field(&outer_schema)?.with_id(next_column_id());
             exprs.push(expr);
             bindings.push((reference, field));
         }
         if bindings.is_empty() {
-            return Err(IrError::invalid_sql("Missing dependent join bindings"));
+            return Err(IrError::invalid_sql("Unresolved dependent join binding"));
         }
         let schema = Schema::new(bindings.iter().map(|(_, f)| f.clone()).collect());
         let domain = LogicalPlan::Distinct {
@@ -199,12 +200,18 @@ impl DependentJoin {
     fn rebind(&self, expr: Expr, level: usize) -> Result<Transformed<Expr>, IrError> {
         transform_expr_up(expr, &mut |mut node| match &mut node {
             Expr::OuterColumn { depth, .. } if *depth == level => {
+                let original_depth = *depth;
                 *depth = 1;
-                let field = self
+                let Some(field) = self
                     .bindings
                     .iter()
                     .find_map(|(reference, f)| (reference == &node).then_some(f))
-                    .ok_or_else(|| IrError::invalid_plan("Unknown dependent join binding"))?;
+                else {
+                    if let Expr::OuterColumn { depth, .. } = &mut node {
+                        *depth = original_depth;
+                    }
+                    return Ok(Transformed::no(node));
+                };
                 if level == 1 {
                     return Ok(Transformed::yes(col_ref(field)));
                 }
@@ -234,7 +241,12 @@ impl DependentJoin {
     #[stacksafe::stacksafe]
     fn push(&self, plan: LogicalPlan, rewrite: &mut Rewrite) -> Result<LogicalPlan, IrError> {
         let original = plan.schema();
-        if !has_parent_reference(&plan) {
+        let mut references = Vec::new();
+        collect_bindings(&plan, 1, &mut references);
+        if !references
+            .iter()
+            .any(|r| self.bindings.iter().any(|(binding, _)| binding == r))
+        {
             return Ok(LogicalPlan::Join {
                 left: Box::new(plan),
                 right: Box::new(self.domain.clone()),
