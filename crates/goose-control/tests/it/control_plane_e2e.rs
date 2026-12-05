@@ -1162,7 +1162,8 @@ fn remote_stage_budget_uses_worker_capacity_and_clamps_explicit_job_limits() {
             .unwrap();
     }
     for (requested, effective) in [(None, 64), (Some(48), 48), (Some(96), 64), (None, 64)] {
-        let mut req = goose_control::JobRequest::sql("SELECT COUNT(*) FROM orders WHERE o_id % 2 = 0");
+        let mut req =
+            goose_control::JobRequest::sql("SELECT COUNT(*) FROM orders WHERE o_id % 2 = 0");
         req.limits.memory_limit = requested.map(|mb| mb * MIB as u64);
         let dispatched = req.limits.memory_limit;
         let submitted = control.jobs.submit(control.clone(), req).unwrap();
