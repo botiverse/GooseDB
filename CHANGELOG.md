@@ -4,6 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Distributed stages default to each worker’s memory budget. A job or session can impose a lower limit. The job profile reports the dispatched and effective limits by stage. Upgrade coordinators and workers together for the new stage reply format.
 - Resolve bare date units in `DATE_ADD` the same way as in `DATEADD`, even when a column has the same name.
 - Evaluate `AND` and `OR` with untyped NULL operands using SQL three-valued logic.
 - Add LEFT and RIGHT for taking a Unicode prefix or suffix by character count.
