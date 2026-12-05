@@ -535,7 +535,7 @@ impl Rewrite {
             _ => inner,
         };
         let original = inner.schema();
-        let (inner, deep_keys) = if super::dependent::has_deep_binding(&inner) {
+        let (inner, deep_keys) = if super::dependent::has_deep_binding(&inner, &left.schema()) {
             self.share_outer(&mut left);
             let source = wrap_filter(left.clone(), guard.cloned().into_iter().collect());
             let binding = super::dependent::DependentJoin::new(source, &inner, self)?;

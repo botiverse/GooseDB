@@ -66,14 +66,20 @@ fn collect_bindings(plan: &LogicalPlan, level: usize, out: &mut Vec<Expr>) {
     });
 }
 
-pub(super) fn has_deep_binding(plan: &LogicalPlan) -> bool {
+pub(super) fn has_deep_binding(plan: &LogicalPlan, source: &Schema) -> bool {
     plan.any_expr(&mut |expr| match expr {
+        Expr::InSubquery { expr: probe, .. } if super::has_outer(probe) => {
+            probe.any_expr(&mut |e| {
+                matches!(e, Expr::OuterColumn { id, qualifier, name, depth: 1, .. }
+                if source.resolve_column(*id, qualifier.as_deref(), name).is_some())
+            })
+        }
         Expr::ScalarSubquery(q)
         | Expr::Exists { subquery: q, .. }
         | Expr::InSubquery { subquery: q, .. } => {
             let mut refs = std::collections::HashSet::new();
-            q.outer_references(2, &mut refs);
-            !refs.is_empty()
+            q.outer_reference_keys_in(2, source, &mut refs);
+            refs.iter().any(|key| source.index_of_key(key).is_some())
         }
         _ => false,
     })
