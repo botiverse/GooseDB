@@ -364,6 +364,10 @@ fn original_subquery_shapes_match_sample_tpch_answers() {
         rows.sort_unstable();
         Ok::<_, String>(rows)
     };
+    // DuckDB 1.4.3 evaluated the five SQL files on the Parquet output of
+    // CALL dbgen(0.01, format = 'parquet', location = './reference_input').
+    let reference: std::collections::BTreeMap<String, Vec<Vec<serde_json::Value>>> =
+        serde_json::from_str(include_str!("subqueries/sf001-reference.json")).unwrap();
     let mut errors = Vec::new();
     for (number, original) in [
         (2, include_str!("subqueries/q02.sql")),
@@ -376,6 +380,27 @@ fn original_subquery_shapes_match_sample_tpch_answers() {
         assert!(!expected.is_empty(), "empty reference for Q{number}");
         match answer(original) {
             Ok(actual) if actual == expected => {
+                let rows = &reference[&format!("q{number:02}")];
+                if number == 17 {
+                    // The yearly average divides an exact decimal total by seven.
+                    let row: Vec<serde_json::Value> = serde_json::from_str(&actual[0]).unwrap();
+                    assert_eq!((actual.len(), row.len()), (1, 1));
+                    let value = row[0]
+                        .as_f64()
+                        .or_else(|| row[0].as_str()?.parse().ok())
+                        .unwrap();
+                    assert!(
+                        (value - rows[0][0].as_f64().unwrap()).abs() < 0.000001,
+                        "Q17: {value}"
+                    );
+                } else {
+                    let mut independent: Vec<_> = rows
+                        .iter()
+                        .map(|row| serde_json::to_string(row).unwrap())
+                        .collect();
+                    independent.sort_unstable();
+                    assert_eq!(actual, independent, "Q{number} independent reference");
+                }
                 eprintln!("Q{number}: matched {} rows", actual.len())
             }
             Ok(actual) => errors.push(format!("Q{number}: expected {expected:?}, got {actual:?}")),
