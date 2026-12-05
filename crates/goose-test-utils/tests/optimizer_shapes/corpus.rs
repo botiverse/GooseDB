@@ -252,8 +252,19 @@ fn compare_random_and_coverage_guided_planning() {
                 })
                 .collect(),
         };
-        for query in corpus {
-            input.compare(&ctx, &query.sql(), 4, 0, &mut super::Coverage::default());
+        for mut query in corpus {
+            let compare = |query: &Query| {
+                input.compare(&ctx, &query.sql(), 4, 0, &mut super::Coverage::default())
+            };
+            if let Err(failure) = compare(&query) {
+                let original = query.sql();
+                query.reduce(|q| matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compare(q))), Ok(Err(ref diff)) if *diff == failure));
+                panic!(
+                    "guided={guided} {failure:?}\n{}\noriginal: {original}\nreduced: {}",
+                    input.setup,
+                    query.sql()
+                );
+            }
         }
     }
 }

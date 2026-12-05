@@ -91,6 +91,60 @@ fn shape_hash(plan: &LogicalPlan) -> u64 {
     h.finish()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RowDifference {
+    Missing(Vec<ScalarValue>),
+    Extra(Vec<ScalarValue>),
+    Order {
+        expected: Vec<ScalarValue>,
+        actual: Vec<ScalarValue>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Mismatch {
+    stage: &'static str,
+    difference: RowDifference,
+}
+
+impl Mismatch {
+    fn check(
+        stage: &'static str,
+        expected: &[Vec<ScalarValue>],
+        actual: &[Vec<ScalarValue>],
+    ) -> Result<(), Self> {
+        if expected == actual {
+            return Ok(());
+        }
+        let mut counts = BTreeMap::new();
+        for row in expected {
+            *counts.entry(row).or_insert(0i64) += 1;
+        }
+        for row in actual {
+            *counts.entry(row).or_insert(0i64) -= 1;
+        }
+        let difference =
+            if let Some((row, count)) = counts.into_iter().find(|(_, count)| *count != 0) {
+                if count > 0 {
+                    RowDifference::Missing(row.clone())
+                } else {
+                    RowDifference::Extra(row.clone())
+                }
+            } else {
+                let (a, b) = expected
+                    .iter()
+                    .zip(actual)
+                    .find(|(a, b)| a != b)
+                    .expect("different permutation");
+                RowDifference::Order {
+                    expected: a.clone(),
+                    actual: b.clone(),
+                }
+            };
+        Err(Self { stage, difference })
+    }
+}
+
 struct Input {
     direction: &'static str,
     seed: u64,
@@ -136,7 +190,7 @@ impl Input {
         workers: usize,
         threshold: u64,
         coverage: &mut Coverage,
-    ) {
+    ) -> Result<(), Mismatch> {
         let query = self.checked(ctx.fixture_query(sql), sql, "bind");
         let bound = query.logical_plan();
         let mut expected = self.checked(eval_oracle(bound, ctx), sql, "bound oracle");
@@ -168,11 +222,7 @@ impl Input {
         if !ordered {
             actual.sort();
         }
-        assert_eq!(
-            actual, expected,
-            "{} seed {} workers {workers} threshold {threshold}\n{}\n{sql}",
-            self.direction, self.seed, self.setup
-        );
+        Mismatch::check("default rules", &expected, &actual)?;
         coverage.shapes.insert(shape_hash(&optimized.plan));
         for step in optimized.trace.iter().filter(|step| step.changed) {
             *coverage.rewrites.entry(step.rule_name).or_default() += 1;
@@ -197,12 +247,9 @@ impl Input {
             if !ordered {
                 rows.sort();
             }
-            assert_eq!(
-                rows, expected,
-                "{} seed {} without {rule}, workers {workers}, threshold {threshold}\n{}\n{sql}",
-                self.direction, self.seed, self.setup
-            );
+            Mismatch::check(rule, &expected, &rows)?;
         }
+        Ok(())
     }
 
     fn check_filter(&self, ctx: &SessionContext, source: &str, limit: u64) -> usize {
@@ -385,7 +432,8 @@ fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshol
         }
         let mut coverage = Coverage::default();
         for sql in generator::queries(direction, &mut rng) {
-            input.compare(&ctx, &sql, workers, threshold, &mut coverage);
+            input.compare(&ctx, &sql, workers, threshold, &mut coverage)
+                .unwrap_or_else(|diff| panic!("{direction} seed {seed} workers {workers} broadcast {threshold} {diff:?}\n{}\n{sql}",input.setup));
         }
         let probe = match direction {
             "joins" => "SELECT a.v AS probe FROM t0 a LEFT JOIN t1 b ON a.k=b.k",
