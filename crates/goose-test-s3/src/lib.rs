@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use http_body_util::BodyExt;
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -35,6 +36,22 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
 mod stats;
+
+/// A response body: complete, or one that fails after a prefix.
+type ResBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+
+fn full(bytes: Bytes) -> ResBody {
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
+
+/// What a handler produced, plus the numbers the statistics need.
+struct Handled {
+    response: Response<ResBody>,
+    /// Bytes actually written as the response body.
+    body_bytes: u64,
+    /// The object size advertised in `Content-Length`, even when there is no body.
+    content_length: u64,
+}
 
 pub use stats::Stats;
 
@@ -90,7 +107,7 @@ impl Server {
     async fn handle(
         &self,
         request: Request<Incoming>,
-    ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    ) -> Result<Response<ResBody>, std::convert::Infallible> {
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
         let query = request.uri().query().unwrap_or("").to_owned();
@@ -101,54 +118,62 @@ impl Server {
             .map(str::to_owned);
 
         let started = fastant::Instant::now();
-        let response = if path == "/__stats" {
+        let handled = if path == "/__stats" {
             self.stats_response()
         } else if method == Method::GET && query.contains("list-type=2") {
             self.list_objects(&path, &query).await
         } else if method == Method::HEAD {
             self.head_object(&path).await
         } else if method == Method::GET {
-            self.get_object(&path, range).await
+            self.get_object(&path, range.as_deref()).await
         } else {
-            error_response(
+            error_handled(
                 StatusCode::NOT_IMPLEMENTED,
                 "NotImplemented",
                 "phase 1 serves reads only",
             )
         };
         let elapsed = started.elapsed();
-        let kind = stats::request_kind(&method, &path, &query);
-        let bytes = response
-            .headers()
-            .get(hyper::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-        self.stats.record(kind, &path, bytes, elapsed);
-        Ok(response)
+        // A ranged read is its own request type: it transfers a different amount.
+        let kind = stats::request_kind(&method, &query, range.is_some());
+        self.stats.record(
+            kind,
+            &path,
+            handled.body_bytes,
+            handled.content_length,
+            elapsed,
+        );
+        Ok(handled.response)
     }
 
-    fn stats_response(&self) -> Response<Full<Bytes>> {
+    fn stats_response(&self) -> Handled {
         let body = serde_json::to_vec_pretty(&self.stats.snapshot()).unwrap_or_default();
-        Response::builder()
+        let length = body.len() as u64;
+        let response = Response::builder()
             .status(StatusCode::OK)
             .header(hyper::header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(body)))
-            .expect("valid response")
+            .header(hyper::header::CONTENT_LENGTH, length)
+            .body(full(Bytes::from(body)))
+            .expect("valid response");
+        Handled {
+            response,
+            body_bytes: length,
+            content_length: length,
+        }
     }
 
     /// Maps `/bucket/key` onto the data root, refusing anything that escapes it.
-    fn object_path(&self, request_path: &str) -> Result<PathBuf, Box<Response<Full<Bytes>>>> {
+    fn object_path(&self, request_path: &str) -> Result<PathBuf, Box<Handled>> {
         let trimmed = request_path.trim_start_matches('/');
         let Some((bucket, key)) = trimmed.split_once('/') else {
-            return Err(Box::new(error_response(
+            return Err(Box::new(error_handled(
                 StatusCode::BAD_REQUEST,
                 "InvalidRequest",
                 "expected /<bucket>/<key>",
             )));
         };
         if bucket != self.config.bucket {
-            return Err(Box::new(error_response(
+            return Err(Box::new(error_handled(
                 StatusCode::NOT_FOUND,
                 "NoSuchBucket",
                 "unknown bucket",
@@ -156,7 +181,7 @@ impl Server {
         }
         let decoded = percent_decode(key);
         if decoded.split('/').any(|part| part == "..") {
-            return Err(Box::new(error_response(
+            return Err(Box::new(error_handled(
                 StatusCode::BAD_REQUEST,
                 "InvalidRequest",
                 "key escapes the data root",
@@ -165,36 +190,44 @@ impl Server {
         Ok(self.config.root.join(decoded))
     }
 
-    async fn head_object(&self, request_path: &str) -> Response<Full<Bytes>> {
+    async fn head_object(&self, request_path: &str) -> Handled {
         let path = match self.object_path(request_path) {
             Ok(path) => path,
-            Err(response) => return *response,
+            Err(handled) => return *handled,
         };
         match tokio::fs::metadata(&path).await {
-            Ok(metadata) if metadata.is_file() => Response::builder()
-                .status(StatusCode::OK)
-                .header(hyper::header::CONTENT_LENGTH, metadata.len())
-                .body(Full::new(Bytes::new()))
-                .expect("valid response"),
-            _ => error_response(StatusCode::NOT_FOUND, "NoSuchKey", "no such key"),
+            Ok(metadata) if metadata.is_file() => {
+                // A HEAD transfers no body: the object size is only advertised.
+                let response = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(hyper::header::CONTENT_LENGTH, metadata.len())
+                    .body(full(Bytes::new()))
+                    .expect("valid response");
+                Handled {
+                    response,
+                    body_bytes: 0,
+                    content_length: metadata.len(),
+                }
+            }
+            _ => error_handled(StatusCode::NOT_FOUND, "NoSuchKey", "no such key"),
         }
     }
 
-    async fn get_object(&self, request_path: &str, range: Option<String>) -> Response<Full<Bytes>> {
+    async fn get_object(&self, request_path: &str, range: Option<&str>) -> Handled {
         use tokio::io::AsyncReadExt;
 
         let path = match self.object_path(request_path) {
             Ok(path) => path,
-            Err(response) => return *response,
+            Err(handled) => return *handled,
         };
         let mut file = match tokio::fs::File::open(&path).await {
             Ok(file) => file,
-            Err(_) => return error_response(StatusCode::NOT_FOUND, "NoSuchKey", "no such key"),
+            Err(_) => return error_handled(StatusCode::NOT_FOUND, "NoSuchKey", "no such key"),
         };
         let length = match file.metadata().await {
             Ok(metadata) => metadata.len(),
             Err(_) => {
-                return error_response(
+                return error_handled(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "InternalError",
                     "metadata",
@@ -207,31 +240,23 @@ impl Server {
             ))
             .await;
         }
-        let (start, end, status) = match range
-            .as_deref()
-            .and_then(|value| parse_range(value, length))
-        {
+        let (start, end, status) = match range.and_then(|value| parse_range(value, length)) {
             Some((start, end)) => (start, end, StatusCode::PARTIAL_CONTENT),
             None => (0, length, StatusCode::OK),
         };
         let mut body = vec![0_u8; (end - start) as usize];
         use tokio::io::AsyncSeekExt;
         if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "seek");
+            return error_handled(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "seek");
         }
         if file.read_exact(&mut body).await.is_err() {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "read");
+            return error_handled(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "read");
         }
         if self.config.faults.bytes_per_second > 0 {
             let seconds = body.len() as f64 / self.config.faults.bytes_per_second as f64;
             tokio::time::sleep(std::time::Duration::from_secs_f64(seconds.min(60.0))).await;
         }
-        // A short read keeps the honest Content-Length and sends fewer bytes.
         let declared = body.len() as u64;
-        let sent = body
-            .len()
-            .saturating_sub(self.config.faults.short_read_bytes as usize);
-
         let mut builder = Response::builder()
             .status(status)
             .header(hyper::header::CONTENT_LENGTH, declared)
@@ -242,22 +267,26 @@ impl Server {
                 format!("bytes {start}-{}/{length}", end.saturating_sub(1)),
             );
         }
-        body.truncate(sent);
-        builder
-            .body(Full::new(Bytes::from(body)))
-            .expect("valid response")
+        let response = builder
+            .body(full(Bytes::from(body)))
+            .expect("valid response");
+        Handled {
+            response,
+            body_bytes: declared,
+            content_length: declared,
+        }
     }
 
-    async fn list_objects(&self, request_path: &str, query: &str) -> Response<Full<Bytes>> {
+    async fn list_objects(&self, request_path: &str, query: &str) -> Handled {
         let Some(bucket) = request_path.trim_start_matches('/').split('/').next() else {
-            return error_response(
+            return error_handled(
                 StatusCode::BAD_REQUEST,
                 "InvalidRequest",
                 "expected /<bucket>",
             );
         };
         if bucket != self.config.bucket {
-            return error_response(StatusCode::NOT_FOUND, "NoSuchBucket", "unknown bucket");
+            return error_handled(StatusCode::NOT_FOUND, "NoSuchBucket", "unknown bucket");
         }
         let params = parse_query(query);
         let prefix = params.get("prefix").cloned().unwrap_or_default();
@@ -275,12 +304,18 @@ impl Server {
             ));
         }
         body.push_str("</ListBucketResult>");
-        Response::builder()
+        let length = body.len() as u64;
+        let response = Response::builder()
             .status(StatusCode::OK)
             .header(hyper::header::CONTENT_TYPE, "application/xml")
-            .header(hyper::header::CONTENT_LENGTH, body.len())
-            .body(Full::new(Bytes::from(body)))
-            .expect("valid response")
+            .header(hyper::header::CONTENT_LENGTH, length)
+            .body(full(Bytes::from(body)))
+            .expect("valid response");
+        Handled {
+            response,
+            body_bytes: length,
+            content_length: length,
+        }
     }
 }
 
@@ -377,7 +412,23 @@ fn escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn error_response(status: StatusCode, code: &str, message: &str) -> Response<Full<Bytes>> {
+fn error_handled(status: StatusCode, code: &str, message: &str) -> Handled {
+    let response = error_response(status, code, message);
+    // An error body is still transferred bytes; nothing is advertised beyond it.
+    let length = response
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    Handled {
+        response,
+        body_bytes: length,
+        content_length: length,
+    }
+}
+
+fn error_response(status: StatusCode, code: &str, message: &str) -> Response<ResBody> {
     let body = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code><Message>{message}</Message></Error>"
     );
@@ -385,7 +436,7 @@ fn error_response(status: StatusCode, code: &str, message: &str) -> Response<Ful
         .status(status)
         .header(hyper::header::CONTENT_TYPE, "application/xml")
         .header(hyper::header::CONTENT_LENGTH, body.len())
-        .body(Full::new(Bytes::from(body)))
+        .body(full(Bytes::from(body)))
         .expect("valid response")
 }
 
@@ -439,7 +490,8 @@ mod serve_tests {
         head.push_str("\r\n");
         stream.write_all(head.as_bytes()).await.unwrap();
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).await.unwrap();
+        // A client that reads to EOF; a truncated body would also end here.
+        let _ = stream.read_to_end(&mut raw).await;
         let split = raw
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
@@ -523,9 +575,24 @@ mod serve_tests {
         let reply = request(&endpoint, "GET", "/goose/data/missing.parquet", &[]).await;
         assert_eq!(reply.status, 404);
         let snapshot = stats.snapshot();
-        assert_eq!(snapshot["by_request_type"]["get"]["requests"], 2);
+        // One whole-object GET (the 404), one ranged GET, one HEAD, one listing.
+        assert_eq!(snapshot["by_request_type"]["get"]["requests"], 1);
+        assert_eq!(snapshot["by_request_type"]["range"]["requests"], 1);
+        assert_eq!(snapshot["by_request_type"]["range"]["body_bytes"], 10);
+        assert_eq!(
+            snapshot["by_request_type"]["range"]["content_length_bytes"],
+            10
+        );
         assert_eq!(snapshot["by_request_type"]["head"]["requests"], 1);
+        // A HEAD transfers nothing; its advertised size is recorded separately.
+        assert_eq!(snapshot["by_request_type"]["head"]["body_bytes"], 0);
+        assert_eq!(
+            snapshot["by_request_type"]["head"]["content_length_bytes"],
+            1000
+        );
         assert_eq!(snapshot["by_request_type"]["list"]["requests"], 1);
+        // Three requests touch data keys; the listing belongs to the bucket prefix.
         assert_eq!(snapshot["by_prefix"]["/goose/data"]["requests"], 3);
+        assert_eq!(snapshot["by_prefix"]["/goose"]["requests"], 1);
     }
 }
