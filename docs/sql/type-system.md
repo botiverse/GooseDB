@@ -18,6 +18,8 @@ For the common-type expressions in this section, a literal can adopt a numeric i
 
 A missing common type raises `T0101`. Decimal precision above 38 raises `T0203` at the input that makes the required width exceed 38. Both errors arise during binding. The date-to-timestamp conversion can fail during execution because `Date32` supports a wider range of days. Optimizer rewrites must preserve that overflow check.
 
+Floating-point comparisons treat every NaN as equal to every other NaN and greater than positive infinity. Negative and positive zero compare equal. Joins, grouping, DISTINCT, sorting and set operations use this same ordering. NULL retains its usual SQL semantics.
+
 ## 3.3 Arithmetic and string operators
 
 | Expression | Result type | Example |

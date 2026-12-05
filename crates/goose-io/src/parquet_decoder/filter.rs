@@ -296,19 +296,19 @@ macro_rules! dispatch_int_compiled {
 }
 
 macro_rules! dispatch_float_compiled {
-    ($c:expr, $s:expr, $on_false:expr, $run:ident) => {
+    ($c:expr, $s:expr, $key:path, $on_false:expr, $run:ident) => {
         match $c {
             CompiledFloat::AlwaysFalse => $on_false,
             CompiledFloat::AlwaysTrue => $run!($s, |_| true),
             CompiledFloat::SingleBetween { lo, hi } => {
                 let (lo, hi) = (*lo, *hi);
-                $run!($s, move |v| v >= lo && v <= hi)
+                $run!($s, move |v| (lo..=hi).contains(&$key(v)))
             }
             CompiledFloat::SingleCmp { op, lit } => {
                 let (op, lit) = (*op, *lit);
-                $run!($s, move |v| cmp_ord(v, op, lit))
+                $run!($s, move |v| cmp_ord($key(v), op, lit))
             }
-            CompiledFloat::Multi(atoms) => $run!($s, |v| atoms.iter().all(|a| a.matches(v))),
+            CompiledFloat::Multi(atoms) => $run!($s, |v| atoms.iter().all(|a| a.matches($key(v)))),
         }
     };
 }
@@ -335,10 +335,10 @@ macro_rules! dispatch_compiled_preds {
                 $run
             ),
             (CompiledPreds::F32(c), TypedSink::F32(s)) => {
-                dispatch_float_compiled!(c, s, $on_false, $run)
+                dispatch_float_compiled!(c, s, goose_vector::OrderedF32, $on_false, $run)
             }
             (CompiledPreds::F64(c), TypedSink::F64(s)) => {
-                dispatch_float_compiled!(c, s, $on_false, $run)
+                dispatch_float_compiled!(c, s, goose_vector::OrderedF64, $on_false, $run)
             }
             _ => unreachable!(),
         }

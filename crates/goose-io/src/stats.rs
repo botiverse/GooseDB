@@ -64,12 +64,14 @@ impl ColumnStats {
         if self.min.is_none() && self.max.is_none() {
             return None;
         }
-        DataRange::from_min_max(
-            data_type,
-            self.min.as_ref(),
-            self.max.as_ref(),
-            contains_null,
-        )
+        // Parquet and Iceberg can omit NaNs from physical upper bounds. SQL orders
+        // NaN last, so a finite maximum alone cannot exclude it during pruning.
+        let max = match (data_type, self.max.as_ref()) {
+            (DataType::Float32, Some(_)) => Some(&ScalarValue::Float32(f32::NAN)),
+            (DataType::Float64, Some(_)) => Some(&ScalarValue::Float64(f64::NAN)),
+            (_, max) => max,
+        };
+        DataRange::from_min_max(data_type, self.min.as_ref(), max, contains_null)
     }
 }
 

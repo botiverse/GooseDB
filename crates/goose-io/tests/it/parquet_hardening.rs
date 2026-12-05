@@ -446,46 +446,50 @@ fn exact_filter_on_unprojected_column_survives_parquet_fallback() {
 }
 
 #[test]
-fn parquet_statistics_keep_nan_for_not_equal_predicate() {
-    let fixture = Fixture::new("nan.parquet");
-    let mut file = writer(
-        &fixture.0,
-        "message r { REQUIRED DOUBLE x; }",
-        WriterProperties::builder()
-            .set_dictionary_enabled(false)
-            .build(),
-    );
-    let mut group = file.next_row_group().unwrap();
-    let mut column = group.next_column().unwrap().unwrap();
-    let ColumnWriter::DoubleColumnWriter(w) = column.untyped() else {
-        unreachable!()
-    };
-    w.write_batch(&[1.0, f64::NAN, 1.0], None, None).unwrap();
-    column.close().unwrap();
-    group.close().unwrap();
-    file.close().unwrap();
+fn parquet_float_predicates_keep_nan_above_numeric_bounds() {
+    for dictionary in [false, true] {
+        let fixture = Fixture::new("nan.parquet");
+        let mut file = writer(
+            &fixture.0,
+            "message r { REQUIRED DOUBLE x; }",
+            WriterProperties::builder()
+                .set_dictionary_enabled(dictionary)
+                .build(),
+        );
+        let mut group = file.next_row_group().unwrap();
+        let mut column = group.next_column().unwrap().unwrap();
+        let ColumnWriter::DoubleColumnWriter(w) = column.untyped() else {
+            unreachable!()
+        };
+        w.write_batch(&[1.0, f64::NAN, 1.0], None, None).unwrap();
+        column.close().unwrap();
+        group.close().unwrap();
+        file.close().unwrap();
 
-    let source = ParquetTableSource::open("test", vec![fixture.0.clone()]).unwrap();
-    let filter = Expr::BinaryExpr {
-        left: Box::new(col("x")),
-        op: BinaryOp::NotEq,
-        right: Box::new(lit(ScalarValue::Float64(1.0))),
-        data_type: DataType::Boolean,
-    };
-    let (morsels, _) = source.plan_morsels(None, &[filter], 2).unwrap();
-    let mut count = 0;
-    for morsel in morsels {
-        for batch in source.read_morsel(&morsel, 2).unwrap() {
-            let compact = batch.compact();
-            for row in 0..compact.num_rows {
-                assert!(
-                    matches!(compact.column(0).get_scalar(row), ScalarValue::Float64(v) if v.is_nan())
-                );
-                count += 1;
+        let source = ParquetTableSource::open("test", vec![fixture.0.clone()]).unwrap();
+        for op in [BinaryOp::NotEq, BinaryOp::Gt] {
+            let filter = Expr::BinaryExpr {
+                left: Box::new(col("x")),
+                op,
+                right: Box::new(lit(ScalarValue::Float64(1.0))),
+                data_type: DataType::Boolean,
+            };
+            let (morsels, _) = source.plan_morsels(None, &[filter], 2).unwrap();
+            let mut count = 0;
+            for morsel in morsels {
+                for batch in source.read_morsel(&morsel, 2).unwrap() {
+                    let compact = batch.compact();
+                    for row in 0..compact.num_rows {
+                        assert!(
+                            matches!(compact.column(0).get_scalar(row), ScalarValue::Float64(v) if v.is_nan())
+                        );
+                        count += 1;
+                    }
+                }
             }
+            assert_eq!(count, 1, "dictionary={dictionary}, op={op}");
         }
     }
-    assert_eq!(count, 1);
 }
 
 #[test]
@@ -694,7 +698,7 @@ fn float_dictionary_and_plain_predicates_agree_at_special_values() {
                         literal(-0.0),
                         literal(f64::INFINITY),
                     ]),
-                    vec![0, 1, 3, 6, 8, 10],
+                    vec![0, 1, 3, 4, 6, 8, 9, 10],
                 ),
             ];
             for (predicate, expected) in predicates {

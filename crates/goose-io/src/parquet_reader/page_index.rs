@@ -527,17 +527,35 @@ fn page_may_match(
     let Some((min, max)) = bounds else {
         return true;
     };
+    if bounds_may_match(predicate, dt, min, max) {
+        return true;
+    }
+    // The column index describes the non-NaN interval. When a writer omits
+    // nan_counts, include the NaN singleton as a second possible interval.
+    if nan_count == Some(0) {
+        return false;
+    }
+    let nan = match dt {
+        DataType::Float32 => ScalarValue::Float32(f32::NAN),
+        DataType::Float64 => ScalarValue::Float64(f64::NAN),
+        _ => return false,
+    };
+    bounds_may_match(predicate, dt, &nan, &nan)
+}
+
+fn bounds_may_match(
+    predicate: &EarlyPredicate,
+    dt: &DataType,
+    min: &ScalarValue,
+    max: &ScalarValue,
+) -> bool {
     match predicate {
         EarlyPredicate::Cmp { op, lit } => {
             let lo = min.sql_partial_cmp(lit);
             let hi = max.sql_partial_cmp(lit);
             match op {
                 BinaryOp::Eq => lo != Some(Ordering::Greater) && hi != Some(Ordering::Less),
-                BinaryOp::NotEq => {
-                    let maybe_nan =
-                        matches!(dt, DataType::Float32 | DataType::Float64) && nan_count != Some(0);
-                    maybe_nan || lo != Some(Ordering::Equal) || hi != Some(Ordering::Equal)
-                }
+                BinaryOp::NotEq => lo != Some(Ordering::Equal) || hi != Some(Ordering::Equal),
                 BinaryOp::Lt => !matches!(lo, Some(Ordering::Equal | Ordering::Greater)),
                 BinaryOp::LtEq => lo != Some(Ordering::Greater),
                 BinaryOp::Gt => !matches!(hi, Some(Ordering::Equal | Ordering::Less)),
@@ -792,6 +810,41 @@ mod tests {
             &DataType::Float32,
             None,
         ));
+    }
+
+    #[test]
+    fn floating_page_bounds_include_nan_only_if_possible() {
+        let bounds = (ScalarValue::Float64(1.0), ScalarValue::Float64(2.0));
+        let nan = ScalarValue::Float64(f64::NAN);
+        for predicate in [
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Gt,
+                lit: ScalarValue::Float64(f64::INFINITY),
+            },
+            EarlyPredicate::Cmp {
+                op: BinaryOp::Eq,
+                lit: nan.clone(),
+            },
+            EarlyPredicate::InSet(vec![nan.clone()]),
+            EarlyPredicate::Between {
+                low: nan.clone(),
+                high: nan.clone(),
+            },
+        ] {
+            for count in [None, Some(0), Some(1)] {
+                assert_eq!(
+                    page_may_match(
+                        &predicate,
+                        false,
+                        Some(0),
+                        count,
+                        &DataType::Float64,
+                        Some(&bounds)
+                    ),
+                    count != Some(0)
+                );
+            }
+        }
     }
 
     #[test]

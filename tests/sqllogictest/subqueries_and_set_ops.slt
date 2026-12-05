@@ -209,14 +209,14 @@ SELECT o.id, (SELECT DISTINCT u.v FROM corr_u u WHERE u.k1 + u.k2 = o.s) FROM co
 2 NULL
 3 NULL
 
-# Guard: existential.rs must not rewrite IEEE float equijoins into GROUP BY (NaN != NaN, preserve -0.0)
-query R
+# Both NaNs and signed zeroes match in equality joins and form one group each.
+query I
 WITH float_edge(f, v) AS (
   VALUES (CAST('NaN' AS DOUBLE), 1), (CAST('NaN' AS DOUBLE), 2), (CAST('-0' AS DOUBLE), 10), (CAST('0' AS DOUBLE), 20)
 )
-SELECT DISTINCT a.f FROM float_edge a JOIN float_edge b ON a.f = b.f WHERE a.v < b.v;
+SELECT COUNT(*) FROM (SELECT DISTINCT a.f FROM float_edge a JOIN float_edge b ON a.f = b.f WHERE a.v < b.v) d;
 ----
-0.0000
+2
 
 # Before DISTINCT groups equivalent zero keys, the join retains the left operand's sign.
 query T

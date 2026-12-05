@@ -149,7 +149,7 @@ fn all_asof_directions_and_join_types_match_the_oracle() {
             vec!["1", "101"],
             vec!["2", "NULL"],
             vec!["3", "103"],
-            vec!["4", "NULL"],
+            vec!["4", "102"], // Matching NaN timestamps in partition 1.
             vec!["5", "NULL"],
             vec!["6", "NULL"],
             vec!["7", "108"],
