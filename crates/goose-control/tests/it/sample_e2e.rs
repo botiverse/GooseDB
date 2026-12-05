@@ -336,3 +336,76 @@ fn sample_coordinator_preflights_all_conflicts_before_writing() {
     assert_eq!(report.rows[1][4], json!("skipped"));
     assert!(dir.join("region/metadata").is_dir());
 }
+
+#[test]
+fn original_subquery_shapes_match_sample_tpch_answers() {
+    let mut ctx = SessionContext::new();
+    ctx.apply_workspace(
+        &crate::common::workspace(MOUNT_TPCH),
+        goose_io::workspace::WorkspacePosture::TrustedHost,
+    )
+    .unwrap();
+    let answer = |sql: &str| {
+        let SqlOutput::Rows {
+            schema, batches, ..
+        } = ctx
+            .fork()
+            .execute_etl_sql(sql)
+            .map_err(|error| format!("{error:?}"))?
+        else {
+            panic!("expected rows for {sql}");
+        };
+        let (_, rows, _, truncated) = batches_to_json_rows(&schema, &batches, usize::MAX);
+        assert!(!truncated);
+        let mut rows: Vec<_> = rows
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect();
+        rows.sort_unstable();
+        Ok::<_, String>(rows)
+    };
+    // DuckDB evaluated these queries against GooseDB’s deterministic sample data.
+    // See subqueries/README.md for the input identity and reproduction steps.
+    let reference: std::collections::BTreeMap<String, Vec<Vec<serde_json::Value>>> =
+        serde_json::from_str(include_str!("subqueries/sf001-reference.json")).unwrap();
+    let mut errors = Vec::new();
+    for (number, original) in [
+        (2, include_str!("subqueries/q02.sql")),
+        (17, include_str!("subqueries/q17.sql")),
+        (18, include_str!("subqueries/q18.sql")),
+        (20, include_str!("subqueries/q20.sql")),
+        (22, include_str!("subqueries/q22.sql")),
+    ] {
+        let expected = answer(&format!("CALL tpch({number})")).unwrap();
+        assert!(!expected.is_empty(), "empty reference for Q{number}");
+        match answer(original) {
+            Ok(actual) if actual == expected => {
+                let rows = &reference[&format!("q{number:02}")];
+                if number == 17 {
+                    // The yearly average divides an exact decimal total by seven.
+                    let row: Vec<serde_json::Value> = serde_json::from_str(&actual[0]).unwrap();
+                    assert_eq!((actual.len(), row.len()), (1, 1));
+                    let value = row[0]
+                        .as_f64()
+                        .or_else(|| row[0].as_str()?.parse().ok())
+                        .unwrap();
+                    assert!(
+                        (value - rows[0][0].as_f64().unwrap()).abs() < 0.000001,
+                        "Q17: {value}"
+                    );
+                } else {
+                    let mut independent: Vec<_> = rows
+                        .iter()
+                        .map(|row| serde_json::to_string(row).unwrap())
+                        .collect();
+                    independent.sort_unstable();
+                    assert_eq!(actual, independent, "Q{number} independent reference");
+                }
+                eprintln!("Q{number}: matched {} rows", actual.len())
+            }
+            Ok(actual) => errors.push(format!("Q{number}: expected {expected:?}, got {actual:?}")),
+            Err(error) => errors.push(format!("Q{number}: {error}")),
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
