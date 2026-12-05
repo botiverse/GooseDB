@@ -262,7 +262,10 @@ fn paint_line(visible: &str, finished: bool, frontier: Option<usize>) -> String 
     .unwrap_or(visible.len());
     let color = if finished { "\x1b[32m" } else { "\x1b[36m" };
     let prefix = &visible[..end];
-    if let Some((start, cell)) = frontier.and_then(|i| prefix.char_indices().nth(i + 1)) {
+    if let Some((start, cell)) = frontier
+        .filter(|_| visible.starts_with('['))
+        .and_then(|i| prefix.char_indices().nth(i + 1))
+    {
         let stop = start + cell.len_utf8();
         return format!(
             "{color}{}\x1b[4m{cell}\x1b[24m{}\x1b[0m{}",
@@ -455,6 +458,7 @@ mod tests {
             paint_line("[⣿ ⣀]", false, Some(1)),
             "\x1b[36m[⣿\x1b[4m \x1b[24m⣀]\x1b[0m"
         );
+        assert!(!paint_line("12.3 GiB read · stage 1/2", false, Some(2)).contains("\x1b[4m"));
         assert!(paint_line(&done, true, None).starts_with("\x1b[32m"));
     }
 
