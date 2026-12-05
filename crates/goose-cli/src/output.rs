@@ -73,6 +73,7 @@ pub(crate) struct RenderOptions {
     pub(crate) max_width: usize,
     pub(crate) headers: bool,
     pub(crate) terminal: bool,
+    pub(crate) color: bool,
     pub(crate) null_value: Option<String>,
     pub(crate) table_pattern: Option<String>,
 }
@@ -85,6 +86,7 @@ impl RenderOptions {
             max_width: 0,
             headers: true,
             terminal: false,
+            color: true,
             null_value: None,
             table_pattern: None,
         }
@@ -721,7 +723,7 @@ pub(crate) fn render_human(
     let is_box = format == OutputFormat::Box;
     let markdown = format == OutputFormat::Markdown;
     let limit = terminal_width(options);
-    let color = options.terminal && !markdown && crate::repl::color_enabled();
+    let color = options.terminal && options.color && !markdown && crate::repl::color_enabled();
     let bold = if color { "\x1b[1m" } else { "" };
     let dim = if color { "\x1b[2m" } else { "" };
     let null = options.human_null();

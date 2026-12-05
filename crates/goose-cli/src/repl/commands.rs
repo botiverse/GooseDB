@@ -69,10 +69,12 @@ const HELP: &[(&str, &str)] = &[
     ),
     (".cd [path]", "Change the working directory"),
     (".clear", "Clear the terminal screen"),
+    (".set key value", "Change a REPL setting for this session"),
     (".quit", "Exit the session (.exit is an alias)"),
 ];
 
 const ALIASES: &[(&str, &str)] = &[
+    ("\\?", ".help"),
     ("\\dt", ".tables"),
     ("\\d", ".schema"),
     ("\\l", ".databases"),
@@ -91,7 +93,7 @@ pub(super) fn names() -> impl Iterator<Item = &'static str> {
 pub(super) fn canonical(command: &str) -> &str {
     match command {
         "quit" | "exit" | ".exit" => ".quit",
-        "help" => ".help",
+        "help" | "?" => ".help",
         "clear" => ".clear",
         ".format" => ".mode",
         value => ALIASES
@@ -107,7 +109,7 @@ pub(super) fn is_meta(line: &str) -> bool {
     }
     let value = trim_command(line);
     value.starts_with(['.', '\\'])
-        || ["quit", "exit", "help", "clear"]
+        || ["quit", "exit", "help", "?", "clear"]
             .iter()
             .any(|command| value.eq_ignore_ascii_case(command))
 }

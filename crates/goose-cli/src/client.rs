@@ -24,7 +24,6 @@ use reqwest::Url;
 use serde_json::json;
 use serde_json::Value;
 
-use crate::cli::OutputFormat;
 use crate::config::CoordinatorTarget;
 use crate::error::CliError;
 use crate::repl;
@@ -284,19 +283,18 @@ impl Remote {
     pub async fn query(
         &mut self,
         sql: &str,
-        fmt: OutputFormat,
-        explain: bool,
-        profile: bool,
+        options: &repl::ReplSettings,
     ) -> exn::Result<(), CliError> {
         let mut interrupt = repl::Interrupt::new()?;
         let stdout = io::stdout();
-        let mut settings = repl::ReplSettings::new(fmt, explain, profile, false);
+        let mut settings = options.clone();
         settings.render.terminal = stdout.is_terminal();
         let mut out = io::BufWriter::with_capacity(64 * 1024, stdout);
-        self.query_timed(sql, &settings, &mut out, Some(&mut interrupt))
+        let elapsed = self
+            .query_timed(sql, &settings, &mut out, Some(&mut interrupt))
             .await?;
         out.flush().map_err(repl::output_error)?;
-        Ok(())
+        options.report_time(elapsed)
     }
 
     pub(crate) async fn query_timed(

@@ -4,6 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Load layered TOML settings for SQL and serve. Select named coordinator connections with `--connection` and inspect client settings with `goose config show`. Bare `goose` shows usage; `goose sql` opens a terminal session or reads piped SQL. Query timing is available on stderr in every output format.
 - Report ambiguous scalar function overloads as T0202 with their candidate signatures. Text, byte and JSON accessors preserve NULL results for untyped NULL arguments.
 
 - Read an Iceberg manifest with the length the manifest list records, so a scan no longer probes each manifest before reading it; the manifest list itself has no size source in the table metadata and keeps its probe.

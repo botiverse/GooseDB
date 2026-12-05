@@ -27,7 +27,7 @@ File diagnostics use the original filename and line number, including earlier st
 | `serve` | Run a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and Web Console |
 | `worker` | Join a coordinator as a stateless direct-TCP worker |
 
-All subcommands (plus `goose help [subcommand]`, exiting `0`) accept `-h`/`--help` and `-V`/`--version`. When the first argument is not a subcommand, `help`, `--help`, or `--version`, `goose` inserts `sql` and hoists leading `--endpoint`, `--token`, and `--token-file`:
+Running `goose` prints usage and examples. Use `goose sql` for an interactive session, or pipe SQL into `goose sql`. All subcommands (plus `goose help [subcommand]`, exiting `0`) accept `-h`/`--help` and `-V`/`--version`. When the first argument is not a subcommand, `help`, `--help`, or `--version`, `goose` inserts `sql` and hoists leading `--endpoint`, `--token`, and `--token-file`:
 
 ```sh
 goose "<SQL>"
@@ -89,7 +89,36 @@ counters over the same execution window.
 
 ## Configuration Precedence & Sizes
 
-Resolution order: **CLI flags** → **`GOOSE_*` env vars** → **TOML (`--config <FILE>` / `GOOSE_SERVER_CONFIG`, `serve`/`worker` only; unknown keys fail)** → **defaults**. Byte sizes accept integers with `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB` or `Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`, `Ti`/`TiB` (no decimals or negatives).
+SQL and serve load `/etc/goose/config.toml`, `$XDG_CONFIG_HOME/goose/config.toml` (default `~/.config/goose/config.toml`), `./goose.toml`, then `--config FILE` or `GOOSE_CONFIG`. Later layers override individual options. Environment variables override TOML and command-line flags override the environment. Use `--no-config` or `GOOSE_NO_CONFIG=1` to skip the three implicit files. Workers accept an explicit deployment file. Existing server and worker deployments can use `GOOSE_SERVER_CONFIG`.
+
+```toml
+[execution]
+threads = 4
+
+[client]
+connection = "dev"
+
+[connection.dev]
+endpoint = "https://dev.example.org"
+token_file = "dev.token"
+
+[output]
+timing = true
+
+[repl]
+format = "box"
+history_hints = true
+edit_mode = "emacs"
+history_file = "history"
+history_size = 2000
+color = true
+```
+
+Select a coordinator with `goose sql --connection dev` or `GOOSE_CONNECTION`. A higher-layer connection entry replaces the whole entry, including its credential. Connection token files and history paths resolve relative to the declaring file. Keep authenticated defaults and history-file paths in user or explicit configuration. An implicit project file can define and select anonymous connections and change display or execution limits. It cannot redefine or silently select an authenticated connection. Existing explicit server files still accept `[auth].token`; prefer `token_file`. Unknown TOML options produce an error.
+
+`goose config show` displays effective client values and their sources, including connection name and endpoint, without loading token contents. `goose --no-config config show --config my.toml` inspects a single file with the current environment. `--timing`, `GOOSE_TIMING=1`, or `[output] timing = true` prints each completed query's elapsed milliseconds to stderr for all result formats.
+
+Byte sizes accept integers with `B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB` or `Ki`/`KiB`, `Mi`/`MiB`, `Gi`/`GiB`, `Ti`/`TiB` (no decimals or negatives).
 
 **Linux cgroup defaults (when limit `L` is set)**: `--memory-limit` = `L / 2` for `sql` and `L / 8` per slot (`4` slots) for `serve`/`worker`, worker shuffle inbox = `15%` of `L` (`2GiB` outside cgroup), `--cache-memory` = `min(256MiB, L / 4)` (`L1 = cache_memory / 8`), `--cache-disk` = `min(1GiB, L / 8)`.
 
@@ -200,7 +229,7 @@ CSV, TSV, JSON, line, and `--profile` runs emit `ETL Sink Commit` on `stderr`. S
 
 ## Interactive REPL
 
-Prompts show `goose (local:.../...)> ` or `goose (remote:.../...)> ` with `   ..> ` multiline continuation, a 3-line starter guide when empty, and single-line `stderr` progress for queries over `150 ms`. Enter [Workspace DSL](/guide/workspace-dsl) statements inline or switch endpoints with `.connect <target> [--token <tok> | --token-file <path>]`.
+Prompts show `goose (local:.../...)> ` or `goose (remote:.../...)> ` with `   ..> ` multiline continuation, a one-line greeting with mounted catalogs, help and exit instructions, and single-line `stderr` progress for queries over `150 ms`. Enter [Workspace DSL](/guide/workspace-dsl) statements inline or switch endpoints with `.connect <target> [--token <tok> | --token-file <path>]`.
 
 | Group | Command | Aliases | Behavior |
 | --- | --- | --- | --- |
@@ -228,5 +257,7 @@ Prompts show `goose (local:.../...)> ` or `goose (remote:.../...)> ` with `   ..
 | **Session** | `.cd [path]` | — | Change working directory |
 | **Session** | `.clear` | `clear` | Clear terminal screen |
 | **Session** | `.quit` | `.exit`, `\q`, `quit`, `exit` | Exit REPL |
+
+Type `?`, `help`, `\?` or `.help` on its own line for commands and sample queries. Change session preferences with `.set key value`, for example `.set edit_mode vi`, `.set history_hints off`, `.set history_file ./session.history`, `.set history_size 500`, `.set color off`, `.set format csv` or `.set timing on`. A nonempty `NO_COLOR` disables colors. These changes last until the session exits.
 
 History saves to `$GOOSE_HISTORY` (default `~/.goose_history`, `2,000` entries, mode `0600`) and skips leading-space lines, `secret ...` blocks, URIs with userinfo/`?`/`#`, and credential keywords (`PASSWORD`, `ACCESS_KEY`, `SECRET_KEY`, `KEY_ID`, `CLIENT_SECRET`, `SAS_TOKEN`, `SESSION_TOKEN`, `REFRESH_TOKEN`, `API_KEY`, `PRIVATE_KEY`, `BEARER`, `AUTHORIZATION`, `X-AMZ-SIGNATURE`, `X-AMZ-CREDENTIAL`, `X-GOOG-SIGNATURE`).

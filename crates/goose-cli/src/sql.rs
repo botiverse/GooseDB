@@ -29,9 +29,6 @@ use goose_dataframe::Session;
 use goose_io::workspace::WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
 
-use crate::cli::ExecutionArgs;
-use crate::cli::ObjectCacheArgs;
-use crate::cli::OutputFormat;
 use crate::cli::SqlArgs;
 use crate::client;
 use crate::config;
@@ -39,10 +36,6 @@ use crate::error::CliError;
 use crate::output::render_sql_output;
 use crate::output::QueryOutput;
 use crate::platform::prepare_local_warehouse;
-use crate::platform::resolve_cache_settings;
-use crate::platform::resolve_memory_limit_bytes;
-use crate::platform::resolve_scratch_dir;
-use crate::platform::resolve_threads;
 use crate::repl;
 use crate::workspace;
 
@@ -50,6 +43,17 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     if let Some(path) = args.init_workspace {
         workspace::init(&path)?;
         return crate::output::stderr_line(format_args!("Created {}", path.display()));
+    }
+    if args.shorthand_directory && !io::stdin().is_terminal() {
+        use std::io::BufRead;
+        if io::stdin()
+            .lock()
+            .fill_buf()
+            .map_err(repl::output_error)?
+            .is_empty()
+        {
+            exn::bail!(CliError::invalid_arg("A warehouse directory needs SQL input. Use goose sql <directory> -c 'SELECT …' or pipe SQL into goose sql <directory>."));
+        }
     }
     let sql_from_stdin = args
         .file
@@ -65,51 +69,43 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         Some(ref path) => Some(repl::read_script_input(path, sql_from_stdin)?),
         None => args.command.or(args.sql),
     };
-    let format = args.format.unwrap_or_else(|| {
-        if script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
-            OutputFormat::Box
-        } else {
-            OutputFormat::Table
-        }
-    });
-    let warehouse = args
-        .warehouse
-        .or_else(|| config::non_empty_env("GOOSE_WAREHOUSE"));
-    let is_remote = args.endpoint.is_some()
-        || (warehouse.is_none() && config::non_empty_env("GOOSE_ENDPOINT").is_some());
-    let location = workspace::location(args.workspace, None, !is_remote && !args.no_workspace);
-    if is_remote {
-        if args.endpoint.is_none() {
+    let interactive = script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
+    let mut mode =
+        repl::ReplSettings::new(settings.format, args.explain, args.profile, interactive);
+    mode.timer = settings.timing;
+    mode.editor = settings.editor.clone();
+    mode.render.color = mode.editor.color;
+    if let Some(target) = settings.target()? {
+        if settings.connection_label == "endpoint (environment)" && !interactive {
             crate::output::stderr_line(format_args!("Using the remote coordinator selected by GOOSE_ENDPOINT. Unset GOOSE_ENDPOINT to run locally."))?;
         }
-        let target = config::resolve_default_remote(
-            args.endpoint.as_deref(),
-            args.token.as_deref(),
-            args.token_file.as_deref(),
-        )?;
         return run_remote_sql(
             &target,
-            workspace::load(location.as_deref(), WorkspacePosture::RemoteUntrusted).await?,
+            workspace::load(
+                settings.workspace.as_deref(),
+                WorkspacePosture::RemoteUntrusted,
+            )
+            .await?,
             script.as_deref(),
             &source_name,
-            format,
-            args.explain,
-            args.profile,
+            settings.connection_label,
+            mode,
         )
         .await;
     }
 
     run_local_sql(LocalSqlConfig {
-        warehouse,
-        spec: workspace::load(location.as_deref(), WorkspacePosture::TrustedHost).await?,
+        warehouse: settings.warehouse,
+        spec: workspace::load(settings.workspace.as_deref(), WorkspacePosture::TrustedHost).await?,
         script,
         sql_from_stdin,
         source_name,
-        common: args.common,
-        cache: args.cache,
-        format,
-        explain: args.explain,
-        profile: args.profile,
+        scratch: settings.scratch,
+        threads: settings.threads,
+        memory_limit: settings.memory_limit,
+        cache: settings.cache,
+        mode,
     })
     .await
 }
@@ -119,15 +115,14 @@ async fn run_remote_sql(
     spec: WorkspaceSpec,
     script: Option<&str>,
     source_name: &str,
-    format: OutputFormat,
-    explain: bool,
-    profile: bool,
+    connection_label: String,
+    mode: repl::ReplSettings,
 ) -> exn::Result<(), CliError> {
     let mut remote = client::Remote::from_target(target)?.with_workspace(spec)?;
     if let Some(script) = script {
         for range in split_sql_statement_ranges(script) {
             remote
-                .query(&script[range.clone()], format, explain, profile)
+                .query(&script[range.clone()], &mode)
                 .await
                 .map_err(|e| CliError::at_source(e, script, range, source_name))?;
         }
@@ -136,7 +131,7 @@ async fn run_remote_sql(
     let global = goose_ir::GlobalContext::current();
     tokio::task::spawn_blocking(move || {
         let _context = global.enter();
-        run_interactive_repl(Connection::remote(remote), format, explain, profile)
+        run_interactive_repl(Connection::remote(remote), &connection_label, mode)
     })
     .await
     .map_err(|e| CliError::internal(format!("Remote REPL failed: {e}")))?
@@ -148,23 +143,19 @@ struct LocalSqlConfig {
     script: Option<String>,
     sql_from_stdin: bool,
     source_name: String,
-    common: ExecutionArgs,
-    cache: ObjectCacheArgs,
-    format: OutputFormat,
-    explain: bool,
-    profile: bool,
+    scratch: Option<std::path::PathBuf>,
+    threads: usize,
+    memory_limit: Option<usize>,
+    cache: goose_io::CacheSettings,
+    mode: repl::ReplSettings,
 }
 
 async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
-    let memory_limit_bytes = resolve_memory_limit_bytes(cfg.common.memory_limit, None, 1)?;
-    let scratch_dir = resolve_scratch_dir(cfg.common.scratch_dir.as_deref(), None);
-    let num_threads = resolve_threads(cfg.common.threads, None)?;
+    let memory_limit_bytes = cfg.memory_limit;
+    let scratch_dir = cfg.scratch;
+    let num_threads = cfg.threads;
     prepare_local_warehouse(cfg.warehouse.as_deref(), true)?;
-    let mut cache = resolve_cache_settings(
-        &cfg.cache,
-        &config::CacheSection::default(),
-        scratch_dir.as_deref(),
-    )?;
+    let mut cache = cfg.cache;
     if cache
         .cache_dir
         .as_ref()
@@ -196,7 +187,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             let stdout = io::stdout();
             let options = crate::output::RenderOptions {
                 terminal: stdout.is_terminal(),
-                ..crate::output::RenderOptions::new(cfg.format)
+                ..cfg.mode.render.clone()
             };
             let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
             let mut interrupt = repl::Interrupt::new()?;
@@ -215,7 +206,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 if capture.is_some() {
                     crate::profile::start().map_err(CliError::internal)?;
                 }
-                let result = local.execute_interruptible(sql, cfg.explain, &mut interrupt);
+                let result = local.execute_interruptible(sql, cfg.mode.explain, &mut interrupt);
                 if let Some(path) = &capture {
                     crate::profile::finish(path)
                         .map_err(|error| CliError::internal(error.to_string()))?;
@@ -225,21 +216,21 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 render_sql_output(
                     &result,
                     &options,
-                    cfg.explain,
-                    cfg.profile,
+                    cfg.mode.explain,
+                    cfg.mode.profile,
                     &mut out,
                     &mut io::stderr().lock(),
                 )
                 .map_err(repl::output_error)?;
                 out.flush().map_err(repl::output_error)?;
+                cfg.mode.report_time(Some(result.wall_ms))?;
             }
             Ok(())
         } else {
             run_interactive_repl(
                 Connection::local(local, cfg.warehouse.as_deref()),
-                cfg.format,
-                cfg.explain,
-                cfg.profile,
+                "local",
+                cfg.mode,
             )
         }
     })
@@ -445,7 +436,7 @@ impl Connection {
         )))
     }
 
-    fn prompt(&self) -> String {
+    fn label(&self) -> String {
         let (label, db) = match self {
             Self::Local { sql, label } => (label.clone(), sql.session.workspace().database),
             Self::Remote(cache) => (
@@ -453,17 +444,10 @@ impl Connection {
                 cache.remote.workspace().database.clone(),
             ),
         };
-        format!("goose ({label}/{})> ", db.as_deref().unwrap_or("default"))
+        format!("{label}/{}", db.as_deref().unwrap_or("default"))
             .chars()
             .filter(|c| !c.is_control())
             .collect()
-    }
-
-    fn workspace_empty(&self) -> bool {
-        match self {
-            Self::Local { sql, .. } => sql.session.workspace() == WorkspaceSpec::default(),
-            Self::Remote(_) => false,
-        }
     }
 
     fn catalog(&self) -> repl::CatalogSnapshot {
@@ -614,22 +598,36 @@ fn connection_words(input: &str) -> exn::Result<Vec<String>, CliError> {
 
 fn run_interactive_repl(
     connection: Connection,
-    format: OutputFormat,
-    explain: bool,
-    profile: bool,
+    connection_label: &str,
+    settings: repl::ReplSettings,
 ) -> exn::Result<(), CliError> {
     let stdin = io::stdin();
     let tty = stdin.is_terminal() && io::stdout().is_terminal();
-    let settings = repl::ReplSettings::new(format, explain, profile, tty);
-    if tty && io::stderr().is_terminal() && connection.workspace_empty() {
-        crate::output::stderr_line(format_args!("Try the samples: CALL tpch(6); SELECT * FROM sample.market.trades LIMIT 5;\nQuery a file: SELECT COUNT(*) FROM './data/*.parquet';\nSave a workspace: .workspace init"))?;
+    if tty {
+        let workspace = match &connection {
+            Connection::Local { sql, .. } => sql.session.workspace(),
+            Connection::Remote(cache) => cache.remote.workspace().clone(),
+        };
+        let mut names = workspace
+            .mounts
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !workspace.mounts.contains_key("sample") {
+            names.push("sample");
+        }
+        crate::output::stderr_line(format_args!(
+            "{} [{connection_label}]  catalogs: {}  .help for commands, .quit to exit",
+            connection.label(),
+            names.join(", ")
+        ))?;
     }
     let connection = std::cell::RefCell::new(connection);
     if tty {
         repl::run_tty(
             settings,
             || connection.borrow().catalog(),
-            || connection.borrow().prompt(),
+            || format!("goose ({})> ", connection.borrow().label()),
             |text, mode, out, interrupt| {
                 connection.borrow_mut().execute(text, mode, out, interrupt)
             },

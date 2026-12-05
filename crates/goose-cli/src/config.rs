@@ -17,6 +17,11 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+pub(crate) mod client;
+pub(crate) mod layers;
+
+use std::collections::BTreeMap;
+
 use serde::de;
 use serde::Deserialize;
 use serde::Deserializer;
@@ -178,33 +183,88 @@ impl<'de> Deserialize<'de> for ByteSize {
     }
 }
 
-/// Client-only configuration stored in `~/.config/goose/config.toml` (or `$GOOSE_CONFIG` /
-/// `$XDG_CONFIG_HOME/goose/config.toml`). Strictly decoupled from server configuration.
+/// Resolved coordinator URL and bearer credential.
 pub struct CoordinatorTarget {
     pub endpoint: String,
     pub token: Option<String>,
 }
 
-/// Options for resolving a remote coordinator endpoint and endpoint-isolated bearer credential.
-#[derive(Default)]
-pub struct RemoteResolveOptions<'a> {
-    pub explicit_endpoint: Option<&'a str>,
-    pub explicit_token: Option<&'a str>,
-    pub explicit_token_file: Option<&'a Path>,
-    pub use_env_endpoint: bool,
-    pub missing_url_msg: &'a str,
-}
-
-/// Strongly typed server/worker configuration loaded ONLY via explicit `--config <FILE>` or
-/// `GOOSE_SERVER_CONFIG`. Unknown keys fail startup immediately.
+/// TOML settings shared by SQL clients and coordinators.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfigFile {
+    pub client: ClientSection,
+    pub repl: ReplSection,
+    pub output: OutputSection,
+    pub connection: BTreeMap<String, NamedConnection>,
     pub server: ServerSection,
     pub auth: AuthSection,
     pub execution: ExecutionSection,
     pub cache: CacheSection,
     pub pool: PoolSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClientSection {
+    pub connection: Option<String>,
+    pub format: Option<crate::cli::OutputFormat>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReplSection {
+    pub history_hints: Option<bool>,
+    pub edit_mode: Option<EditMode>,
+    pub history_file: Option<PathBuf>,
+    pub history_size: Option<usize>,
+    pub format: Option<crate::cli::OutputFormat>,
+    pub color: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EditMode {
+    #[default]
+    Emacs,
+    Vi,
+}
+
+impl EditMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Emacs => "emacs",
+            Self::Vi => "vi",
+        }
+    }
+    pub fn editor(self) -> rustyline::EditMode {
+        match self {
+            Self::Emacs => rustyline::EditMode::Emacs,
+            Self::Vi => rustyline::EditMode::Vi,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutputSection {
+    pub timing: Option<bool>,
+}
+
+/// Each endpoint and its credential path are replaced together across layers.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedConnection {
+    pub endpoint: String,
+    pub token_file: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for NamedConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NamedConnection")
+            .field("endpoint", &goose_io::redact_uri(&self.endpoint))
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -328,18 +388,6 @@ impl std::fmt::Debug for ServerSection {
     }
 }
 
-impl std::fmt::Debug for RemoteResolveOptions<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteResolveOptions")
-            .field(
-                "explicit_endpoint",
-                &(self.explicit_endpoint.map(goose_io::redact_uri)),
-            )
-            .field("use_env_endpoint", &(self.use_env_endpoint))
-            .finish_non_exhaustive()
-    }
-}
-
 impl ServerConfigFile {
     /// Loads server configuration strictly when `--config <FILE>` or `GOOSE_SERVER_CONFIG` is
     /// provided; returns empty defaults when neither is set (never silently reads CWD files).
@@ -355,57 +403,7 @@ impl ServerConfigFile {
     }
 
     pub fn load_from_path(path: &Path) -> exn::Result<Self, CliError> {
-        if !goose_ir::GlobalContext::current().host_file_is_regular(path) {
-            return Err(CliError::invalid_arg(format!(
-                "Server configuration file not found: {}",
-                path.display()
-            ))
-            .into());
-        }
-        let text = goose_ir::GlobalContext::current()
-            .read_host_to_string(path)
-            .map_err(|e| {
-                CliError::invalid_arg(format!(
-                    "Failed to read server configuration file {}: {e}",
-                    path.display()
-                ))
-            })?;
-        let mut cfg: Self = toml::from_str(&text).map_err(|e| {
-            CliError::invalid_arg(format!(
-                "Invalid server configuration in {}: {}",
-                path.display(),
-                if e.message().starts_with("unknown field") {
-                    "unknown field"
-                } else {
-                    "invalid field or value"
-                }
-            ))
-        })?;
-        if cfg.auth.token.is_some() && cfg.auth.token_file.is_some() {
-            return Err(CliError::invalid_arg(
-                "Server configuration [auth] cannot set both 'token' and 'token_file'",
-            )
-            .into());
-        }
-        let dir = path.parent().unwrap_or(Path::new("."));
-        for tf in [
-            &mut cfg.auth.token_file,
-            &mut cfg.auth.cluster_token_file,
-            &mut cfg.auth.hmac_secret_file,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            *tf = resolve_config_path(tf, dir)?;
-        }
-        if let Some(script) = &mut cfg.server.workspace {
-            if !goose_io::is_remote_uri(script)
-                && !script.to_ascii_lowercase().starts_with("file://")
-            {
-                *script = dir.join(&*script).to_string_lossy().into_owned();
-            }
-        }
-        Ok(cfg)
+        Ok(layers::Settings::from_paths(vec![(layers::Layer::Explicit, path.to_owned())])?.file)
     }
 
     pub fn auth_credential(&self) -> exn::Result<Option<String>, CliError> {
@@ -413,7 +411,7 @@ impl ServerConfigFile {
     }
 }
 
-fn resolve_config_path(p: &Path, base_dir: &Path) -> exn::Result<PathBuf, CliError> {
+pub(super) fn resolve_config_path(p: &Path, base_dir: &Path) -> exn::Result<PathBuf, CliError> {
     if let Ok(tail) = p.strip_prefix("~") {
         let home = goose_ir::GlobalContext::current()
             .home_dir()
@@ -495,43 +493,6 @@ pub fn parse_env_provisioner(key: &str) -> exn::Result<Option<ProvisionerKind>, 
         },
         None => Ok(None),
     }
-}
-
-pub fn resolve_remote_with_fallback(
-    opts: RemoteResolveOptions<'_>,
-    fallback: impl FnOnce() -> exn::Result<Option<String>, CliError>,
-) -> exn::Result<CoordinatorTarget, CliError> {
-    let endpoint = opts
-        .explicit_endpoint
-        .map(str::to_owned)
-        .or_else(|| {
-            opts.use_env_endpoint
-                .then(|| non_empty_env("GOOSE_ENDPOINT"))
-                .flatten()
-        })
-        .ok_or_else(|| CliError::invalid_arg(opts.missing_url_msg))?;
-    let token = resolve_bearer_credential(opts.explicit_token, opts.explicit_token_file, fallback)?;
-    Ok(CoordinatorTarget {
-        endpoint: endpoint.trim_end_matches('/').to_owned(),
-        token,
-    })
-}
-
-pub fn resolve_default_remote(
-    endpoint: Option<&str>,
-    token: Option<&str>,
-    token_file: Option<&Path>,
-) -> exn::Result<CoordinatorTarget, CliError> {
-    resolve_remote_with_fallback(
-        RemoteResolveOptions {
-            explicit_endpoint: endpoint,
-            explicit_token: token,
-            explicit_token_file: token_file,
-            use_env_endpoint: true,
-            missing_url_msg: "Missing remote endpoint",
-        },
-        || Ok(None),
-    )
 }
 
 pub fn resolve_bearer_credential(

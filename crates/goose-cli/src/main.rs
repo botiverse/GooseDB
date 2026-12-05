@@ -28,7 +28,10 @@ mod sql;
 mod worker;
 mod workspace;
 
+use std::io::IsTerminal;
+
 use crate::cli::Command;
+use crate::cli::ConfigCommand;
 
 fn main() {
     let cli = match cli::parse_cli_from(std::env::args_os()) {
@@ -56,6 +59,12 @@ fn main() {
             Command::Sql(args) => sql::run(args).await,
             Command::Serve(args) => serve::run(*args).await,
             Command::Worker(args) => worker::run(args).await,
+            Command::Config(ConfigCommand::Show(opts)) => config::client::ClientSettings::resolve(
+                &opts,
+                std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+                true,
+            )
+            .and_then(|settings| settings.show(std::io::stdout().lock())),
         };
         match res {
             Ok(()) => 0,

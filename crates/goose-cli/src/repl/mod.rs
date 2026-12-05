@@ -18,7 +18,30 @@ mod commands;
 pub(crate) use commands::expand_path;
 mod helper;
 mod history;
+pub(crate) use history::path as history_path;
 pub(crate) use history::safe_to_echo_sql;
+pub(crate) const DEFAULT_HISTORY_SIZE: usize = 2_000;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct EditorSettings {
+    pub hints: bool,
+    pub edit_mode: crate::config::EditMode,
+    pub history_file: Option<PathBuf>,
+    pub history_size: usize,
+    pub color: bool,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self {
+            hints: true,
+            edit_mode: Default::default(),
+            history_file: history_path(),
+            history_size: DEFAULT_HISTORY_SIZE,
+            color: color_enabled(),
+        }
+    }
+}
 mod progress;
 use std::fs::File;
 use std::io;
@@ -48,11 +71,19 @@ pub(crate) struct ReplSettings {
     pub(crate) render: RenderOptions,
     pub(crate) explain: bool,
     pub(crate) profile: bool,
-    timer: bool,
+    pub(crate) timer: bool,
+    pub(crate) editor: EditorSettings,
     echo: bool,
 }
 
 impl ReplSettings {
+    pub(crate) fn report_time(&self, elapsed: Option<f64>) -> exn::Result<(), CliError> {
+        if let Some(ms) = elapsed.filter(|_| self.timer) {
+            crate::output::stderr_line(format_args!("Time: {ms:.3} ms"))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(format: OutputFormat, explain: bool, profile: bool, is_tty: bool) -> Self {
         let mut render = RenderOptions::new(format);
         render.max_rows = if is_tty { 40 } else { 0 };
@@ -62,6 +93,7 @@ impl ReplSettings {
             explain,
             profile,
             timer: false,
+            editor: Default::default(),
             echo: false,
         }
     }
@@ -158,12 +190,15 @@ pub(crate) fn run_tty(
     ) -> exn::Result<Option<f64>, CliError>,
 ) -> exn::Result<(), CliError> {
     use std::io::IsTerminal;
-    let color = io::stdout().is_terminal() && color_enabled();
-    let config = history::config(color).map_err(input_error)?;
+
+    use rustyline::config::Configurer;
+    let color = io::stdout().is_terminal() && settings.editor.color && color_enabled();
+    let config = history::config(color, settings.editor.history_size).map_err(input_error)?;
     let repl_history = history::ReplHistory::with_config(&config);
     let mut editor = Editor::with_history(config, repl_history).map_err(input_error)?;
     editor.set_helper(Some(helper::GooseReplHelper::new(catalog, color)));
-    let mut session = Session::new(settings, history::path());
+    let path = settings.editor.history_file.clone();
+    let mut session = Session::new(settings, path);
     if let Some(path) = &session.history_path {
         if let Err(error) = history::load(editor.history_mut(), path) {
             crate::output::stderr_line(format_args!("warning: {}", history::error("load", error)))?;
@@ -179,7 +214,26 @@ pub(crate) fn run_tty(
     };
     let mut pending = String::new();
     let mut interrupted_empty = false;
+    let mut previous_editor = None;
     let result = loop {
+        let prefs = &session.settings.editor;
+        if previous_editor.as_ref() != Some(prefs) {
+            editor.set_edit_mode(prefs.edit_mode.editor());
+            editor
+                .set_max_history_size(prefs.history_size)
+                .map_err(input_error)?;
+            let color = prefs.color && color_enabled() && io::stdout().is_terminal();
+            editor.set_color_mode(if color {
+                rustyline::ColorMode::Enabled
+            } else {
+                rustyline::ColorMode::Disabled
+            });
+            if let Some(helper) = editor.helper_mut() {
+                helper.hints_enabled = prefs.hints;
+                helper.color = color;
+            }
+            previous_editor = Some(prefs.clone());
+        }
         let prompt = if pending.is_empty() {
             prompt()
         } else {
@@ -249,7 +303,8 @@ pub(crate) fn run(
     let mut pending = String::new();
     let mut line = String::new();
     let mut session = Session::new(settings, None);
-    let config = history::config(false).map_err(input_error)?;
+    let config =
+        history::config(false, session.settings.editor.history_size).map_err(input_error)?;
     let mut history = history::ReplHistory::with_config(&config);
     let mut first_error = None;
     let mut output = Destination::Stream(&mut out);
@@ -401,10 +456,8 @@ impl Session {
                 writeln!(out, "{sql}").map_err(output_error)?;
                 out.flush().map_err(output_error)?;
             }
-            if let Some(ms) = execute(sql, &mode, out)?.filter(|_| mode.timer) {
-                writeln!(out, "Time: {ms:.3} ms").map_err(output_error)?;
-            }
-            Ok(())
+            let elapsed = execute(sql, &mode, out)?;
+            mode.report_time(elapsed)
         };
         if let Some(file) = file {
             with_buffer(&mut file.file, write).map_err(|error| {
@@ -520,6 +573,57 @@ impl Session {
                 self.settings.render.null_value = Some(commands::unquote(value).to_owned())
             }
             ".headers" => toggle(value, &mut self.settings.render.headers, output)?,
+            ".set" => {
+                let (key, raw) = value.split_once('=').or_else(||value.split_once(char::is_whitespace))
+                    .ok_or_else(|| CliError::invalid_arg("Usage: .set history_hints|edit_mode|history_file|history_size|format|timing|color VALUE"))?;
+                let value = commands::unquote(raw.trim());
+                match key.trim() {
+                    "format" => self.settings.render.format = OutputFormat::parse(value)?,
+                    "timing" => toggle(value, &mut self.settings.timer, output)?,
+                    "color" => {
+                        toggle(value, &mut self.settings.editor.color, output)?;
+                        self.settings.editor.color &= color_enabled();
+                        self.settings.render.color = self.settings.editor.color;
+                    }
+                    "history_hints" => toggle(value, &mut self.settings.editor.hints, output)?,
+                    "edit_mode" => {
+                        self.settings.editor.edit_mode = match value {
+                            "emacs" => crate::config::EditMode::Emacs,
+                            "vi" => crate::config::EditMode::Vi,
+                            _ => exn::bail!(CliError::invalid_arg("edit_mode expects emacs or vi")),
+                        }
+                    }
+                    "history_size" => {
+                        let size = parse_limit(value, &[])?;
+                        history.set_max_len(size).map_err(input_error)?;
+                        self.settings.editor.history_size = size;
+                    }
+                    "history_file" if self.settings.render.terminal && !value.is_empty() => {
+                        let path = std::path::absolute(commands::expand_path(value))
+                            .map_err(input_error)?;
+                        if self.history_path.as_ref() != Some(&path) {
+                            let config = history::config(false, self.settings.editor.history_size)
+                                .map_err(input_error)?;
+                            let mut next = history::ReplHistory::with_config(&config);
+                            history::load(&mut next, &path)
+                                .map_err(|e| history::error("load", e))?;
+                            if let Some(old) = &self.history_path {
+                                history::save(history, old)
+                                    .map_err(|e| history::error("save", e))?;
+                            }
+                            *history = next;
+                            self.settings.editor.history_file = Some(path.clone());
+                            self.history_path = Some(path);
+                        }
+                    }
+                    "history_file" => exn::bail!(CliError::invalid_arg(
+                        "history_file requires an interactive terminal and a path"
+                    )),
+                    _ => exn::bail!(CliError::invalid_arg(format!(
+                        "Unknown REPL setting '{key}'"
+                    ))),
+                }
+            }
             ".timer" => toggle(value, &mut self.settings.timer, output)?,
             ".profile" => toggle(value, &mut self.settings.profile, output)?,
             ".explain" => toggle(value, &mut self.settings.explain, output)?,
@@ -597,8 +701,8 @@ fn toggle(value: &str, flag: &mut bool, output: &mut Destination<'_>) -> exn::Re
         return output.message(format_args!("{}\n", if *flag { "on" } else { "off" }));
     }
     *flag = match value.to_ascii_lowercase().as_str() {
-        "on" => true,
-        "off" => false,
+        "on" | "true" => true,
+        "off" | "false" => false,
         _ => return Err(CliError::invalid_arg("Expected 'on' or 'off'").into()),
     };
     Ok(())
@@ -707,7 +811,7 @@ mod tests {
                 "/*\ncomment ; */ SELECT 3"
             ]
         );
-        assert_eq!(out, b"Time: 1.250 ms\n".repeat(5));
+        assert!(out.is_empty());
     }
 
     #[test]

@@ -41,6 +41,7 @@ const FILE_VERSION: &str = "#GOOSE_HISTORY_1";
 pub(super) struct ReplHistory {
     mem: MemHistory,
     new_entries: usize,
+    limit: usize,
 }
 
 impl ReplHistory {
@@ -48,6 +49,7 @@ impl ReplHistory {
         Self {
             mem: MemHistory::with_config(config),
             new_entries: 0,
+            limit: config.max_history_size(),
         }
     }
 
@@ -93,6 +95,7 @@ impl History for ReplHistory {
 
     fn set_max_len(&mut self, len: usize) -> rustyline::Result<()> {
         self.mem.set_max_len(len)?;
+        self.limit = len;
         self.new_entries = self.new_entries.min(self.len());
         Ok(())
     }
@@ -141,9 +144,9 @@ impl History for ReplHistory {
     }
 }
 
-pub(super) fn config(color: bool) -> rustyline::Result<Config> {
+pub(super) fn config(color: bool, limit: usize) -> rustyline::Result<Config> {
     Ok(Config::builder()
-        .max_history_size(2_000)?
+        .max_history_size(limit)?
         .history_ignore_dups(true)?
         .history_ignore_space(true)
         .auto_add_history(false)
@@ -155,7 +158,7 @@ pub(super) fn config(color: bool) -> rustyline::Result<Config> {
         .build())
 }
 
-pub(super) fn path() -> Option<PathBuf> {
+pub(crate) fn path() -> Option<PathBuf> {
     let global = goose_ir::GlobalContext::current();
     let path = crate::config::non_empty_env("GOOSE_HISTORY")
         .map(PathBuf::from)
@@ -391,7 +394,7 @@ pub(super) fn save(history: &mut ReplHistory, path: &Path) -> rustyline::Result<
     file.lock()?;
     restrict_permissions(&file)?;
     file.seek(SeekFrom::Start(0))?;
-    let mut merged = MemHistory::with_config(&config(false)?);
+    let mut merged = MemHistory::with_config(&config(false, history.limit)?);
     load_into(&mut merged, &file)?;
     let first_new = history.mem.len().saturating_sub(history.new_entries);
     for entry in (&history.mem).into_iter().skip(first_new) {
@@ -500,7 +503,7 @@ mod tests {
         let _context = global.enter();
         assert_eq!(path(), Some(explicit.clone()));
 
-        let config = config(false).unwrap();
+        let config = config(false, super::super::DEFAULT_HISTORY_SIZE).unwrap();
         let mut history = ReplHistory::with_config(&config);
         load(&mut history, &explicit).unwrap();
         let entry = "SELECT\n  1; -- one entry";
@@ -542,7 +545,7 @@ mod tests {
             for worker in 0..8 {
                 let dir = root.join(format!("worker_{worker}"));
                 scope.spawn(move || {
-                    let config = config(false).unwrap();
+                    let config = config(false, super::super::DEFAULT_HISTORY_SIZE).unwrap();
                     let hist_path = dir.join("history");
                     for iter in 0..15 {
                         let mut hist = ReplHistory::with_config(&config);

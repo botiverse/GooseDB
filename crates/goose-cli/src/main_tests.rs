@@ -57,7 +57,7 @@ fn clap_command_tree_exposes_the_supported_subcommands() {
     let cmd = Cli::command();
     cmd.clone().debug_assert();
     let names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
-    assert_eq!(names, vec!["sql", "profile", "serve", "worker"]);
+    assert_eq!(names, vec!["sql", "profile", "serve", "worker", "config"]);
 }
 
 #[test]
@@ -651,7 +651,7 @@ fn token_flags_accept_leading_hyphen_values() {
     else {
         panic!("expected sql");
     };
-    assert_eq!(sql_bare.token.as_deref(), Some("-I_secret"));
+    assert_eq!(sql_bare.options.token.as_deref(), Some("-I_secret"));
     assert_eq!(sql_bare.sql.as_deref(), Some("SELECT 1"));
 
     let Command::Sql(sql_cmd) =
@@ -661,7 +661,7 @@ fn token_flags_accept_leading_hyphen_values() {
     else {
         panic!("expected sql");
     };
-    assert_eq!(sql_cmd.token.as_deref(), Some("-I_secret"));
+    assert_eq!(sql_cmd.options.token.as_deref(), Some("-I_secret"));
     assert_eq!(sql_cmd.sql.as_deref(), Some("SELECT 1"));
 
     let Command::Serve(serve_cmd) =

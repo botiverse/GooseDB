@@ -339,7 +339,8 @@ pub(super) struct GooseReplHelper<'a> {
     pub(super) editing: std::cell::Cell<bool>,
     catalog: Box<dyn Fn() -> CatalogSnapshot + 'a>,
     hints: HistoryHinter,
-    color: bool,
+    pub(super) hints_enabled: bool,
+    pub(super) color: bool,
 }
 
 impl<'a> GooseReplHelper<'a> {
@@ -348,6 +349,7 @@ impl<'a> GooseReplHelper<'a> {
             catalog: Box::new(catalog),
             editing: Default::default(),
             hints: HistoryHinter::new(),
+            hints_enabled: true,
             color,
         }
     }
@@ -360,7 +362,11 @@ impl Hinter for GooseReplHelper<'_> {
 
     fn hint(&self, line: &str, pos: usize, context: &Context<'_>) -> Option<Self::Hint> {
         self.editing.set(!line.is_empty());
-        self.hints.hint(line, pos, context)
+        if self.hints_enabled {
+            self.hints.hint(line, pos, context)
+        } else {
+            None
+        }
     }
 }
 
