@@ -17,7 +17,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [griller/optimizer-shape-full-validation]
 
 env:
   CARGO_INCREMENTAL: "0"
