@@ -902,3 +902,11 @@ SELECT (SELECT o.k > ANY (SELECT 0)) FROM (VALUES (1),(0)) o(k) ORDER BY k DESC
 ----
 true
 false
+
+query II nosort
+SELECT a.k,b.v FROM (VALUES (1),(2)) a(k)
+LEFT JOIN LATERAL (SELECT a.k + 1 AS v) b
+ON b.v=(SELECT MAX(x) FROM (VALUES (2)) seq(x)) ORDER BY a.k
+----
+1 2
+2 NULL
