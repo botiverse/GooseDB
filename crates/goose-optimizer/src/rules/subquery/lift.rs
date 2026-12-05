@@ -482,6 +482,10 @@ impl Rewrite {
 
     fn lift_subquery_ctes(&mut self, mut plan: LogicalPlan) -> Result<LogicalPlan, IrError> {
         match &mut plan {
+            LogicalPlan::Project { input, .. } => {
+                **input = self.lift_subquery_ctes(input.take())?;
+                Ok(plan)
+            }
             LogicalPlan::WithCtes { ctes, body } => {
                 for cte in std::mem::take(ctes) {
                     if cte
