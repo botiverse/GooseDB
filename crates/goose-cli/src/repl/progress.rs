@@ -100,22 +100,18 @@ impl CpuWindow {
             .collect()
     }
 
-    fn label(&self, styled: bool) -> Option<String> {
+    fn reading(&self) -> Option<String> {
         let latest = self
             .edges
             .len()
             .checked_sub(2)
             .and_then(|i| self.interval(i));
         let reading = match (latest, self.last) {
-            (Some((used, cores)), Some((_, Some(_)))) => format!("{used:.1}/{cores} cores"),
+            (Some((used, cores)), Some((_, Some(_)))) => format!("{used:.1}/{cores}"),
             _ if self.edges.iter().any(Option::is_some) => "—".to_owned(),
             _ => return None,
         };
-        Some(if styled {
-            format!("CPU [{}] {reading}", self.dots())
-        } else {
-            format!("CPU {reading}")
-        })
+        Some(reading)
     }
 }
 
@@ -132,6 +128,7 @@ impl DisplayState {
         p: &ExecutionProgressSnapshot,
         finished: bool,
         styled: bool,
+        width: usize,
     ) -> Option<String> {
         if !finished
             && self
@@ -178,53 +175,151 @@ impl DisplayState {
         if elapsed <= FIRST {
             return None;
         }
-        let rate_label = if finished { "avg " } else { "" };
-        let rates = format!(
-            "{rate_label}{} rows/s · {:.1} MB/s",
-            crate::output::rows_count(rate(|s| s.rows).round() as u64),
-            bytes_per_second / 1e6
-        );
-        let stage = format!("stage {}/{}", p.current_stage, p.total_stages);
-        let percent = scan_percent(p, finished);
-        let position = if let Some(percent) = percent {
-            if finished {
-                format!("done {percent}%")
-            } else if p
-                .planned_scan_bytes
-                .is_some_and(|n| p.completed_scan_bytes >= n)
-            {
-                format!("scan {percent}% · finishing")
-            } else {
-                format!("scan {percent}%")
-            }
+        let secs = elapsed.as_secs();
+        let time = if secs >= 3600 {
+            format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
         } else {
-            let status = if finished { "done · " } else { "" };
-            format!("{status}{} read", crate::output::bytes(p.bytes_scanned))
+            format!("{:2}:{:02}", secs / 60, secs % 60)
         };
-        let cpu = self
-            .cpu
-            .label(styled)
-            .map_or_else(String::new, |s| format!(" · {s}"));
-        Some(format!("{position}{cpu} · {stage} · {rates}"))
+        let finishing = p
+            .planned_scan_bytes
+            .is_some_and(|n| n > 0 && p.completed_scan_bytes >= n);
+        let position = if finished {
+            format!(
+                "✓ {time}  scanned {}",
+                crate::output::bytes(p.bytes_scanned)
+            )
+        } else if finishing {
+            format!("{time}  finishing")
+        } else if let Some(percent) = scan_percent(p) {
+            format!("{time}  scan {percent:>3}%")
+        } else {
+            format!("{time}  read {}", crate::output::bytes(p.bytes_scanned))
+        };
+        let stage = format!("stage {}/{}", p.current_stage, p.total_stages);
+        let speed = if finishing && !finished {
+            "—".to_owned()
+        } else {
+            let speed = decimal_rate(bytes_per_second / 1e6);
+            if finished {
+                format!("avg {speed:>4} MB/s")
+            } else {
+                format!("{speed:>4} MB/s")
+            }
+        };
+        let rows = (!finishing && !finished).then(|| {
+            let rows = row_rate(rate(|s| s.rows));
+            format!("{rows:>5} rows/s")
+        });
+        let cpu = if finished {
+            p.cpu.filter(|&(_, cores)| cores > 0).map(|(ns, cores)| {
+                format!(
+                    "cpu avg {:.1}/{cores}",
+                    ns as f64 / elapsed.as_nanos() as f64
+                )
+            })
+        } else {
+            self.cpu.reading().map(|reading| format!("cpu {reading}"))
+        };
+        let dots = (styled && !finished && cpu.is_some()).then(|| self.cpu.dots());
+        Some(render_line(
+            &position,
+            &stage,
+            cpu.as_deref(),
+            dots.as_deref(),
+            &speed,
+            rows.as_deref(),
+            width,
+            styled,
+            finished,
+        ))
     }
 }
 
-fn scan_percent(p: &ExecutionProgressSnapshot, finished: bool) -> Option<u64> {
+fn scan_percent(p: &ExecutionProgressSnapshot) -> Option<u64> {
     let total = p.planned_scan_bytes.filter(|&n| n > 0)?;
-    Some(if finished {
-        100
-    } else {
-        ((u128::from(p.completed_scan_bytes) * 100 / u128::from(total)).min(99)) as u64
-    })
+    Some(((u128::from(p.completed_scan_bytes) * 100 / u128::from(total)).min(99)) as u64)
 }
 
-fn paint_line(visible: &str, finished: bool) -> String {
-    let end = visible
-        .find(" · stage ")
-        .or_else(|| visible.find(" · "))
-        .unwrap_or(visible.len());
-    let color = if finished { "\x1b[32m" } else { "\x1b[36m" };
-    format!("{color}{}\x1b[0m{}", &visible[..end], &visible[end..])
+fn decimal_rate(n: f64) -> String {
+    let precision = if n >= 100.0 {
+        0
+    } else if n >= 10.0 {
+        1
+    } else {
+        2
+    };
+    format!("{n:.precision$}")
+}
+
+fn row_rate(mut n: f64) -> String {
+    for unit in ["", "k", "M", "G", "T"] {
+        if n < 1000.0 || unit == "T" {
+            return format!("{}{unit}", decimal_rate(n));
+        }
+        n /= 1000.0;
+    }
+    unreachable!()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_line(
+    position: &str,
+    stage: &str,
+    cpu: Option<&str>,
+    dots: Option<&str>,
+    speed: &str,
+    rows: Option<&str>,
+    width: usize,
+    styled: bool,
+    finished: bool,
+) -> String {
+    // Build and measure plain text first. ANSI escapes take no terminal columns.
+    let cpu_dots = cpu
+        .zip(dots)
+        .map(|(cpu, dots)| format!("cpu {dots} {}", &cpu[4..]));
+    let mut parts = if finished {
+        [Some(position), Some(speed), cpu, Some(stage), None]
+    } else {
+        [
+            Some(position),
+            Some(stage),
+            cpu_dots.as_deref().or(cpu),
+            Some(speed),
+            rows,
+        ]
+    };
+    let visible_width = |parts: &[Option<&str>]| {
+        let fields = parts.iter().flatten();
+        fields.clone().map(|s| s.chars().count()).sum::<usize>()
+            + 2 * fields.count().saturating_sub(1)
+    };
+    let order = if finished { [4, 3, 2, 1] } else { [4, 1, 2, 3] };
+    for i in order {
+        if visible_width(&parts) <= width {
+            break;
+        }
+        parts[i] = if i == 2 && !finished { cpu } else { None };
+    }
+    if visible_width(&parts) > width {
+        parts[2] = None;
+    }
+    let plain = parts.into_iter().flatten().collect::<Vec<_>>().join("  ");
+    let visible: String = plain.chars().take(width).collect();
+    if !styled {
+        return visible;
+    }
+    if finished {
+        return format!("\x1b[32m{visible}\x1b[0m");
+    }
+    let mut painted = visible.replace("finishing", "\x1b[33mfinishing\x1b[0m");
+    for label in ["scan", "read", "stage", "cpu", "—"] {
+        painted = painted.replace(label, &format!("\x1b[2m{label}\x1b[0m"));
+    }
+    if let Some(dots) = dots.filter(|s| !s.trim().is_empty()) {
+        painted = painted.replace(dots, &format!("\x1b[36m{dots}\x1b[0m"));
+    }
+    painted
 }
 
 pub(crate) struct ProgressLine {
@@ -268,23 +363,15 @@ impl ProgressLine {
             return;
         }
         let elapsed = self.started.elapsed();
-        let Some(line) = self.display.line(elapsed, progress, finished, self.styled) else {
+        let width = crate::output::tty_columns(true, true, 80).saturating_sub(1);
+        let Some(line) = self
+            .display
+            .line(elapsed, progress, finished, self.styled, width)
+        else {
             return;
         };
-        let width = crate::output::tty_columns(true, true, 80).saturating_sub(3);
-        let end = line
-            .char_indices()
-            .nth(width)
-            .map_or(line.len(), |(i, _)| i);
         let mut stderr = io::stderr().lock();
-        let visible = &line[..end];
-        let _ = write!(stderr, "{CLEAR}");
-        if self.styled {
-            let painted = paint_line(visible, finished);
-            let _ = stderr.write_all(painted.as_bytes());
-        } else {
-            let _ = write!(stderr, "{visible}");
-        }
+        let _ = write!(stderr, "{CLEAR}{line}");
         if finished {
             let _ = writeln!(stderr);
         }
@@ -333,12 +420,16 @@ mod tests {
                 &snapshot(bytes, total),
                 finished,
                 false,
+                120,
             )
         };
         assert!(line(&mut state, 2000, 2_000_000, false).is_none());
         let first = line(&mut state, 3000, 5_000_000, false).unwrap();
         assert!(
-            first.starts_with("scan 50% · stage 2/3 · 3.0k rows/s · 3.0 MB/s"),
+            first.contains("scan  50%")
+                && first.contains("stage 2/3")
+                && first.contains("3.00 MB/s")
+                && first.contains("3.00k rows/s"),
             "{first}"
         );
         assert!(line(&mut state, 4000, 4_000_000, false)
@@ -346,10 +437,10 @@ mod tests {
             .contains("40%"));
         assert!(line(&mut state, 5000, 10_000_000, false)
             .unwrap()
-            .contains("99%"));
+            .contains("finishing"));
         assert!(line(&mut state, 5000, 10_000_000, true)
             .unwrap()
-            .starts_with("done 100% · stage 2/3 · avg 2.0k rows/s · 2.0 MB/s"));
+            .contains("avg 2.00 MB/s"));
     }
 
     #[test]
@@ -359,13 +450,13 @@ mod tests {
             window.observe(CPU_STEP * i, Some((u64::from(i) * 1_000_000_000, 4)));
         }
         assert_eq!(window.dots(), "⣤".repeat(8));
-        assert_eq!(window.label(false).as_deref(), Some("CPU 2.0/4 cores"));
+        assert_eq!(window.reading().as_deref(), Some("2.0/4"));
         window.observe(CPU_STEP * 19, None);
-        assert!(window.label(true).unwrap().ends_with("—"));
+        assert!(window.reading().unwrap().ends_with("—"));
         window.observe(CPU_STEP * 20, Some((30, 2)));
         window.observe(CPU_STEP * 21, Some((30, 2)));
         window.observe(CPU_STEP * 22, Some((30, 2)));
-        assert_eq!(window.label(false).as_deref(), Some("CPU 0.0/2 cores"));
+        assert_eq!(window.reading().as_deref(), Some("0.0/2"));
         window.observe(CPU_STEP * 43, Some((30, 2)));
         assert!(window.dots().trim().is_empty());
     }
@@ -374,14 +465,43 @@ mod tests {
     fn finishing_starts_with_the_last_range_and_success_stops_the_pulse() {
         let mut state = DisplayState::default();
         let mut p = snapshot(9_990_000, Some(100_000));
-        let first = state.line(Duration::from_secs(3), &p, false, true).unwrap();
+        let first = state
+            .line(Duration::from_secs(3), &p, false, true, 120)
+            .unwrap();
         assert!(first.contains("99%") && !first.contains("finishing"));
         p.completed_scan_bytes = 100_000;
-        let tail = state.line(Duration::from_secs(4), &p, false, true).unwrap();
-        assert!(tail.starts_with("scan 99% · finishing · stage 2/3"));
-        let done = state.line(Duration::from_secs(5), &p, true, true).unwrap();
-        assert!(done.contains("100%") && done.ends_with("MB/s"));
+        let tail = state
+            .line(Duration::from_secs(4), &p, false, true, 120)
+            .unwrap();
+        assert!(tail.contains("finishing") && !tail.contains("MB/s"));
+        let done = state
+            .line(Duration::from_secs(5), &p, true, true, 120)
+            .unwrap();
+        assert!(done.contains("✓") && done.contains("avg ") && !done.contains('%'));
         assert!(!done.contains("finishing"));
+    }
+
+    #[test]
+    fn narrow_terminals_drop_optional_fields_before_clipping() {
+        let line = |width| {
+            render_line(
+                " 0:12  scan  57%",
+                "stage 3/7",
+                Some("cpu 6.4/8"),
+                None,
+                "86.7 MB/s",
+                Some("1.20M rows/s"),
+                width,
+                false,
+                false,
+            )
+        };
+        assert!(line(120).contains("rows/s"));
+        assert!(!line(55).contains("rows/s"));
+        assert!(line(29).contains("cpu 6.4/8"));
+        for w in 1..80 {
+            assert!(line(w).chars().count() <= w);
+        }
     }
 
     #[test]
@@ -389,12 +509,15 @@ mod tests {
         for total in [None, Some(0)] {
             let mut state = DisplayState::default();
             let final_line = state
-                .line(Duration::from_secs(3), &snapshot(0, total), true, false)
+                .line(
+                    Duration::from_secs(3),
+                    &snapshot(0, total),
+                    true,
+                    false,
+                    120,
+                )
                 .unwrap();
-            assert_eq!(
-                final_line,
-                "done · 0 B read · stage 2/3 · avg 0 rows/s · 0.0 MB/s"
-            );
+            assert_eq!(final_line, "✓  0:03  scanned 0 B  avg 0.00 MB/s  stage 2/3");
         }
     }
 }
