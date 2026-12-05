@@ -18,8 +18,6 @@ on:
   schedule:
     - cron: "40 2 * * *"
   workflow_dispatch:
-  push:
-    branches: [griller/optimizer-shape-validation]
 
 permissions:
   contents: read
@@ -36,15 +34,9 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - id: range
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            echo 'shards=[0]' >> "$GITHUB_OUTPUT"
-            echo 'count=4' >> "$GITHUB_OUTPUT"
-            echo 'start=0' >> "$GITHUB_OUTPUT"
-          else
-            python3 -c 'import json; print("shards="+json.dumps(list(range(32))))' >> "$GITHUB_OUTPUT"
-            echo 'count=3125' >> "$GITHUB_OUTPUT"
-            echo "start=$(( GITHUB_RUN_NUMBER * 100000 ))" >> "$GITHUB_OUTPUT"
-          fi
+          python3 -c 'import json; print("shards="+json.dumps(list(range(32))))' >> "$GITHUB_OUTPUT"
+          echo 'count=3125' >> "$GITHUB_OUTPUT"
+          echo "start=$(( GITHUB_RUN_NUMBER * 100000 ))" >> "$GITHUB_OUTPUT"
       - name: Build both test executables
         run: |
           cargo test --locked --release -p goose-test-utils --test seeded_sql --test optimizer_shapes --no-run --message-format=json-render-diagnostics > build.jsonl
