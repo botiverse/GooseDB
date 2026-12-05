@@ -136,7 +136,7 @@ def repl(binary, endpoint):
         capture = re.findall(rb"\r\x1b\[2K([^\r\n]+)", data[start:])
         Path(os.environ["RUNNER_TEMP"], "cpu-distributed.json").write_text(
             json.dumps({"route": job["routing_mode"], "workers": workers, "frames": [f.decode(errors="replace") for f in capture if b" cores" in f]}))
-        assert re.search(rb"\r\x1b\[2K\x1b\[36m[0-9]+%", data[start:])
+        assert re.search(rb"\r\x1b\[2K\x1b\[36mscan [0-9]+%", data[start:])
         offset = len(data)
         os.write(fd, b"\x03")
         wait_prompt(remote, offset)
