@@ -103,6 +103,14 @@ pub(super) fn render(
     out.push_str(
         "Timing is summed per operator across threads. A dash marks an unmeasured field.\n",
     );
+    if !profile.missing_shuffle_workers.is_empty() {
+        writeln!(
+            out,
+            "Shuffle profile incomplete: {} worker(s) did not return counters.",
+            profile.missing_shuffle_workers.len()
+        )
+        .unwrap();
+    }
     if let Some(root) = &profile.root {
         let mut tree = Tree {
             profile,
@@ -285,6 +293,9 @@ impl Tree<'_, '_> {
             }
         }
         self.estimate(&prefix, estimate, m.rows_out);
+        if let ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind {
+            self.exchange(exchange_id, &prefix, true);
+        }
         let stage = match node.kind {
             ProfileOperatorKind::ExchangeSource { exchange_id }
                 if self.stages.insert(exchange_id) =>
@@ -300,7 +311,47 @@ impl Tree<'_, '_> {
             } else {
                 ("├── ", "│   ")
             };
+            if i == node.children.len() && self.profile.shuffle.is_some() {
+                if let ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind {
+                    writeln!(
+                        self.out,
+                        "{prefix}{branch}ShuffleExchange (exchange {exchange_id})"
+                    )
+                    .unwrap();
+                    let stage_prefix = format!("{prefix}{continuation}");
+                    self.exchange(exchange_id, &stage_prefix, false);
+                    self.node(child, &stage_prefix, "└── ", "    ");
+                    continue;
+                }
+            }
             self.node(child, &prefix, branch, continuation);
+        }
+    }
+    fn exchange(&mut self, id: u64, prefix: &str, receiver: bool) {
+        let Some(profile) = &self.profile.shuffle else {
+            return;
+        };
+        for (edge, counters) in profile.iter().filter(|(edge, _)| edge.exchange == id) {
+            let mut values = counters
+                .iter()
+                .filter(|(metric, _)| metric.receiver_side() == receiver)
+                .peekable();
+            if values.peek().is_none() {
+                continue;
+            }
+            let label =
+                |worker: Option<u32>| worker.map_or_else(|| "shared".to_owned(), |n| n.to_string());
+            write!(
+                self.out,
+                "{prefix}    exchange {id} worker {} → {}",
+                label(edge.sender),
+                label(edge.receiver)
+            )
+            .unwrap();
+            for (metric, value) in values {
+                write!(self.out, " {}={value}", metric.label()).unwrap();
+            }
+            writeln!(self.out).unwrap();
         }
     }
 }

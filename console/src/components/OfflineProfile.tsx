@@ -218,6 +218,22 @@ export function OfflineProfile({ report }: { report: OfflineReport }) {
     <h1>Query {report.query_id} profile</h1>
     <p>Query wall time · {number(report.wall_ms)} ms</p>
     {report.sql && <details className="offline-sql"><summary>SQL statement</summary><pre>{report.sql}</pre></details>}
+    {report.profile?.shuffle && <section>
+      <h2>Shuffle exchanges</h2>
+      {report.profile.shuffle.missing_workers.length > 0 && <p>Missing measurements from {report.profile.shuffle.missing_workers.length} workers.</p>}
+      {report.profile.shuffle.edges.length === 0 && <p>No shuffle measurements recorded.</p>}
+      {report.profile.shuffle.edges.map(({exchange, sender, receiver, counters}) =>
+        <details key={`${exchange}/${sender}/${receiver}`}>
+          <summary>Exchange {exchange} · worker {sender ?? "shared"} → {receiver ?? "shared"}</summary>
+          <table className="goose-table"><thead><tr><th>Measurement</th><th>Value</th></tr></thead>
+            <tbody>{Object.entries(counters).map(([metric, value]) => {
+              const duration = metric.endsWith("_ns");
+              const label = (duration ? metric.slice(0, -3) : metric).replaceAll("_", " ");
+              return <tr key={metric}><th scope="row">{label}</th><td>{duration ? number(value / 1e6) + " ms" : number(value)}</td></tr>;
+            })}</tbody>
+          </table>
+        </details>)}
+    </section>}
     <h2>Operators</h2>
     {report.profile && <ProfileDag profile={report.profile} unknownAttributionLabel={unknownAttribution} onSelect={node => choose({label: node.operator, ids: node.local_operator_ids})} />}
     {report.groups.length > 0 && <label className="offline-picker">Recorded operator groups

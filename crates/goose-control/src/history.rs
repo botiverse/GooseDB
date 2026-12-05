@@ -59,6 +59,10 @@ pub struct MetricsDto {
     pub wall_time_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_timing: Option<ScanTimingDto>,
+    #[serde(default)]
+    pub spilled_bytes: u64,
+    #[serde(default)]
+    pub spill_files: u64,
     pub rows_in: u64,
     pub rows_out: u64,
     pub batches_in: u64,
@@ -82,7 +86,23 @@ pub struct ScanTimingDto {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShuffleEdgeDto {
+    pub exchange: String,
+    pub sender: Option<u32>,
+    pub receiver: Option<u32>,
+    pub counters: std::collections::BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShuffleProfileDto {
+    pub edges: Vec<ShuffleEdgeDto>,
+    pub missing_workers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileNodeDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuffle: Option<ShuffleProfileDto>,
     /// Process-local recorder identities. Strings preserve all 64 bits in JSON viewers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_operator_ids: Vec<String>,
@@ -201,6 +221,8 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
                 claim_ms: t.claim_ns as f64 / 1e6,
             }
         }),
+        spilled_bytes: m.spilled_bytes,
+        spill_files: m.spill_files,
         rows_in: m.rows_in,
         rows_out: m.rows_out,
         batches_in: m.batches_in,
@@ -212,8 +234,47 @@ pub fn metrics_to_dto(m: &MetricsSnapshot) -> MetricsDto {
     }
 }
 
+pub fn execution_profile_to_dto(profile: &ExecutionProfile) -> Option<ProfileNodeDto> {
+    let mut stages: std::collections::HashMap<_, _> = profile.exchange_profiles.iter().collect();
+    let mut root = build_profile_tree(profile.root.as_ref()?, &mut stages);
+    root.shuffle = profile.shuffle.as_ref().map(|edges| ShuffleProfileDto {
+        edges: edges
+            .iter()
+            .map(|(edge, counters)| ShuffleEdgeDto {
+                exchange: edge.exchange.to_string(),
+                sender: edge.sender,
+                receiver: edge.receiver,
+                counters: counters
+                    .iter()
+                    .map(|(metric, n)| (metric.label().to_owned(), *n))
+                    .collect(),
+            })
+            .collect(),
+        missing_workers: profile.missing_shuffle_workers.clone(),
+    });
+    Some(root)
+}
+
 pub fn profile_node_to_dto(node: &ExecutionProfileNode) -> ProfileNodeDto {
+    build_profile_tree(node, &mut Default::default())
+}
+
+fn build_profile_tree(
+    node: &ExecutionProfileNode,
+    stages: &mut std::collections::HashMap<&u64, &ExecutionProfileNode>,
+) -> ProfileNodeDto {
+    let mut children: Vec<_> = node
+        .children
+        .iter()
+        .map(|child| build_profile_tree(child, stages))
+        .collect();
+    if let goose_exec::ProfileOperatorKind::ExchangeSource { exchange_id } = node.kind {
+        if let Some(stage) = stages.remove(&exchange_id) {
+            children.push(build_profile_tree(stage, stages));
+        }
+    }
     ProfileNodeDto {
+        shuffle: None,
         local_operator_ids: if node.metrics.incomplete_local_cost {
             Vec::new()
         } else {
@@ -225,7 +286,7 @@ pub fn profile_node_to_dto(node: &ExecutionProfileNode) -> ProfileNodeDto {
         },
         operator: goose_io::redact_uri_in_text(&node.operator),
         metrics: metrics_to_dto(&node.metrics),
-        children: node.children.iter().map(profile_node_to_dto).collect(),
+        children,
     }
 }
 

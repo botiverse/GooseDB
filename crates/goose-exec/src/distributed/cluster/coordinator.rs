@@ -353,6 +353,8 @@ fn finalize_execution_profile(
     stages: StageExchanges<'_>,
 ) -> ExecutionProfile {
     let mut profile = ExecutionProfile {
+        shuffle: None,
+        missing_shuffle_workers: Vec::new(),
         total_wall_ns: t0.elapsed().as_nanos() as u64,
         root: Some(root),
         sink_summary,
@@ -544,6 +546,7 @@ pub(super) fn send_tracked_stage(
                 match send_rpc_typed(
                     addr,
                     &WireMessage::ReadCommittedChunk {
+                        route: None,
                         job: env.job_id,
                         attempt,
                         bucket,
@@ -583,14 +586,6 @@ impl Coordinator {
     ) -> Self {
         self.worker_activity = Some(observer);
         self
-    }
-
-    pub(super) fn clear_job(&self, peers: &[String], job_id: u64) {
-        super::broadcast_job_control_observed(
-            peers,
-            &WireMessage::ClearJob { job_id },
-            self.worker_activity.as_deref(),
-        );
     }
 
     /// Sets the host advertised to direct workers for coordinator-owned split jobs.
@@ -1003,9 +998,26 @@ impl Coordinator {
                     run()
                 };
                 drop(credit_server);
-                // Clean up job inbox state on all workers unless CancelJob already cleared it.
+                let collect_shuffle = res.is_ok() && crate::metrics::shuffle::enabled();
+                let totals =
+                    parking_lot::Mutex::new(crate::metrics::shuffle::ShuffleProfile::new());
+                let missing = parking_lot::Mutex::new(Vec::new());
                 if !cancelled_broadcast.load(Ordering::Acquire) {
-                    self.clear_job(&roster.opened(), job_id);
+                    super::broadcast_job_control_observed(
+                        &roster.opened(),
+                        &WireMessage::ClearJob { job_id },
+                        self.worker_activity.as_deref(),
+                        |addr, edges| {
+                            if collect_shuffle {
+                                match edges {
+                                    Some(edges) => {
+                                        crate::metrics::shuffle::merge(&mut totals.lock(), edges)
+                                    }
+                                    None => missing.lock().push(addr.to_owned()),
+                                }
+                            }
+                        },
+                    );
                 }
                 // Both participants and the progress sampler have joined. Discard
                 // all exchange state before restarting this unpublished root pair.
@@ -1058,10 +1070,13 @@ impl Coordinator {
                     }
                 }
                 let (batches, prof_root, sink_summary) = res.map_err(Exn::new)?;
-                Ok((
-                    batches,
-                    finalize_execution_profile(t0, prof_root, sink_summary, stages),
-                ))
+                let mut profile = finalize_execution_profile(t0, prof_root, sink_summary, stages);
+                if collect_shuffle {
+                    profile.shuffle = Some(totals.into_inner());
+                    profile.missing_shuffle_workers = missing.into_inner();
+                    profile.missing_shuffle_workers.sort();
+                }
+                Ok((batches, profile))
             }
         }
     }

@@ -158,7 +158,15 @@ export interface MetricsDto {
   scan_timing?: ScanTimingDto | null;
 }
 
+export interface ShuffleEdge {
+  exchange: string;
+  sender: number | null;
+  receiver: number | null;
+  counters: Record<string, number>;
+}
+
 export interface ProfileNodeDto {
+  shuffle?: { edges: ShuffleEdge[]; missing_workers: string[] };
   local_operator_ids?: string[];
   operator: string;
   metrics: MetricsDto;

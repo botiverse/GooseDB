@@ -612,6 +612,7 @@ mod scan_projection_tests {
             OpenShuffleMux,
             OpenShuffleMuxAck,
             MuxStreamOpen {
+                receiver: 0,
                 stream,
                 producers: 3,
             },
@@ -896,6 +897,7 @@ fn worker_open_encodes_read_caps_only_when_configured() {
             )),
         ] {
             let message = WireMessage::OpenJob {
+                profile_shuffle: false,
                 job_id: 19,
                 read_limits: limits.clone(),
                 scan_credit,

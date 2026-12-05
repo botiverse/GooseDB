@@ -350,6 +350,9 @@ pub struct StageExecutionSummary {
 
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionProfile {
+    /// None if the query did not request a distributed shuffle profile.
+    pub shuffle: Option<shuffle::ShuffleProfile>,
+    pub missing_shuffle_workers: Vec<String>,
     pub total_wall_ns: u64,
     pub root: Option<ExecutionProfileNode>,
     pub sink_summary: Option<goose_vector::SinkCommitInfo>,
@@ -362,6 +365,9 @@ pub struct ExecutionProfile {
 
 impl ExecutionProfile {
     pub fn format_tree(&self) -> String {
+        if self.shuffle.is_some() {
+            return analysis_tree::render(self, &Default::default(), false, &mut HashMap::new());
+        }
         let mut out = format!(
             "Execution Profile (total_wall_ms={:.3}, peak_reserved_bytes={}, spilled_bytes={}, spill_files={}):\n",
             self.total_wall_ns as f64 / 1_000_000.0, self.peak_memory_bytes, self.spilled_bytes, self.spill_files
@@ -474,5 +480,6 @@ impl ExecutionProfile {
 
 mod analysis_tree;
 mod cardinality;
+pub mod shuffle;
 pub use cardinality::CardinalityProfile;
 pub use cardinality::CardinalitySummary;
