@@ -836,6 +836,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
                 children: vec![],
             },
             peak_memory_bytes: 0,
+            effective_memory_limit_bytes: Some(128 << 20),
             bucket_stats: stats,
         };
         let encoded = msg.encode();
@@ -844,6 +845,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
         }
         let WireMessage::StageResult {
             mut bucket_stats,
+            effective_memory_limit_bytes,
             task_path,
             ..
         } = WireMessage::decode(&encoded).unwrap()
@@ -851,6 +853,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
             unreachable!()
         };
         assert_eq!(task_path, Some([7, 3, 2, 1]));
+        assert_eq!(effective_memory_limit_bytes, Some(128 << 20));
         let range = bucket_stats[0].key_range.take().unwrap();
         assert_eq!(range, key);
         let Some(last) = last else { continue };

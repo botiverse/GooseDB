@@ -758,6 +758,11 @@ impl SessionContext {
 
     /// Applies a per-request ceiling to the session and each of its scheduled stages.
     pub fn clamp_memory_limit(&mut self, ceiling: usize) {
+        self.config.remote_stage_memory_limit_bytes = Some(
+            self.config
+                .remote_stage_memory_limit_bytes
+                .map_or(ceiling, |current| current.min(ceiling)),
+        );
         self.config.memory_limit_bytes = Some(
             self.config
                 .memory_limit_bytes
