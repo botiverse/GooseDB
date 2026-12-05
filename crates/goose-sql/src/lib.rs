@@ -115,6 +115,18 @@ mod tests {
                 Some("'x'"),
                 Some("T0104"),
             ),
+            (
+                "SELECT CAST(1 AS DECIMAL(9,2)) + 1e0",
+                "CAST(1 AS DECIMAL(9,2))",
+                Some("1e0"),
+                Some("T0105"),
+            ),
+            (
+                "SELECT 1e0 + 9007199254740993",
+                "9007199254740993",
+                Some("1e0"),
+                Some("T0105"),
+            ),
             ("SELECT TIME '12:00'", "TIME", None, Some("T0103")),
             (
                 "SELECT TIME(3) WITHOUT TIME ZONE '12:00:01.123'",

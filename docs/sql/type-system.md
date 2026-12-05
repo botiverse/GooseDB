@@ -18,7 +18,7 @@ A literal can adopt a numeric input type when the value fits exactly. A string l
 
 A missing common type raises `T0101`. Decimal precision above 38 raises `T0203` at the input that makes the required width exceed 38. Both errors arise during binding. The date-to-timestamp conversion can fail during execution because `Date32` supports a wider range of days. Optimizer rewrites must preserve that overflow check.
 
-## 3.3 Division and remainder
+## 3.3 Arithmetic and string operators
 
 | Expression | Result type | Example |
 | --- | --- | --- |
@@ -32,5 +32,7 @@ Integer `/` converts both inputs to DOUBLE. Above 2^53, some integers round to t
 Fixed-point division treats integers as having scale zero and rounds to the nearest representable value with ties away from zero. A result with scale `s` has room for `38 - s` integer digits. The scale stays fixed. If the rounded coefficient exceeds 38 digits, the operation raises an overflow error. The reference comparison uses exact rational quotients and the same tie rule.
 
 Integer and fixed-point division by zero raise a division-by-zero error. `TRY(1 / 0)` returns NULL. Floating-point division follows IEEE 754 for signed infinity and NaN.
+
+An integer or decimal column requires an explicit cast to participate in floating-point arithmetic. A numeric literal can take the floating-point type if the conversion preserves its exact value. For example, `1e0 + 9007199254740992` succeeds and `1e0 + 9007199254740993` raises `T0105`.
 
 The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Use `->>` to extract text from a VARIANT.

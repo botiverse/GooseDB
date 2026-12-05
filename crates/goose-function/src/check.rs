@@ -286,9 +286,10 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             ScalarValue::Null(DataType::Null),
         ))),
         UntypedExpr::BinaryExpr { left, op, right } => {
+            let sites = [InputSite::of(left), InputSite::of(right)];
             let l = type_check(left.take(), schema)?;
             let r = type_check(right.take(), schema)?;
-            check_binary(l, *op, r)
+            check_binary(l, *op, r, sites)
         }
         UntypedExpr::UnaryExpr { op, expr } => {
             let inner = type_check(expr.take(), schema)?;
@@ -658,7 +659,12 @@ fn widen_float32_for_exact_cmp(expr: Expr) -> Expr {
     }
 }
 
-fn check_binary(l: Expr, op: BinaryOp, r: Expr) -> exn::Result<Expr, FunctionError> {
+fn check_binary(
+    l: Expr,
+    op: BinaryOp,
+    r: Expr,
+    sites: [InputSite; 2],
+) -> exn::Result<Expr, FunctionError> {
     let lt = l.get_type();
     let rt = r.get_type();
 
@@ -720,6 +726,37 @@ fn check_binary(l: Expr, op: BinaryOp, r: Expr) -> exn::Result<Expr, FunctionErr
                     data_type: DataType::Int64,
                 });
             }
+        }
+        // The floating-point domain can absorb an exact numeric literal.
+        // Converting a typed integer or decimal to a float requires a SQL cast.
+        if !matches!(op, BinaryOp::IntDiv)
+            && op.is_arithmetic()
+            && lt.is_numeric()
+            && rt.is_numeric()
+            && lt.is_float() != rt.is_float()
+        {
+            let (exact, float, exact_site, float_site) = if lt.is_float() {
+                (&r, &lt, sites[1], sites[0])
+            } else {
+                (&l, &rt, sites[0], sites[1])
+            };
+            if exact_site.literal && try_coerce_literal(exact, float).is_some() {
+                return Ok(Expr::BinaryExpr {
+                    left: Box::new(coerce_to(l, float)),
+                    op,
+                    right: Box::new(coerce_to(r, float)),
+                    data_type: float.clone(),
+                });
+            }
+            let exact_type = exact.get_type();
+            let mut error = FunctionError::type_mismatch(format!(
+                "Cannot implicitly convert {exact_type} to {float} for {op}. Use an explicit CAST."
+            ));
+            error.diagnostic = Some(goose_ir::TypeDiagnostic::LossyCastRequired);
+            error.span = exact_site.span;
+            error.related_span = float_site.span;
+            error.conflicting_types = Some(Box::new([exact_type, float.clone()]));
+            exn::bail!(error);
         }
         if lt == DataType::Null || rt == DataType::Null {
             let non_null = if lt == DataType::Null { &rt } else { &lt };

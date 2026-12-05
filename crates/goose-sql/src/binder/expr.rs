@@ -430,8 +430,8 @@ impl SqlBinder<'_> {
                 })
             }
             _ => {
-                let l = self.lower_expr(left, scope, aliases)?;
-                let r = self.lower_expr(right, scope, aliases)?;
+                let l = self.lower_type_operand(left, scope, aliases)?;
+                let r = self.lower_type_operand(right, scope, aliases)?;
                 let bop = match op {
                     BinaryOperator::Plus => BinaryOp::Add,
                     BinaryOperator::Minus => BinaryOp::Sub,
