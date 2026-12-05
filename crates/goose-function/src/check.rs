@@ -248,8 +248,12 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                     "Subquery requires exactly one output column"
                 ));
             }
-            check_binary(
-                typed_expr.clone(),
+            let Expr::BinaryExpr {
+                left: probe,
+                right: value,
+                ..
+            } = check_binary(
+                typed_expr,
                 *comparison,
                 goose_ir::col_ref(right.field(0)),
                 [
@@ -259,11 +263,26 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                         literal: false,
                     },
                 ],
-            )?;
+            )?
+            else {
+                unreachable!("comparison produces a binary expression")
+            };
+            let field = right.field(0);
+            let mut plan = subquery.take();
+            if value.get_type() != field.data_type {
+                let name = field.name.clone();
+                let output = goose_ir::Field::new(&name, value.get_type(), field.nullable)
+                    .with_id(goose_ir::next_column_id());
+                plan = goose_ir::LogicalPlan::Project {
+                    input: Box::new(plan),
+                    exprs: vec![value.alias(name)],
+                    schema: Schema::new(vec![output]),
+                };
+            }
             Ok(Expr::InSubquery {
                 comparison: *comparison,
-                expr: Box::new(typed_expr),
-                subquery: Box::new(subquery.take()),
+                expr: probe,
+                subquery: Box::new(plan),
                 negated: *negated,
             })
         }
