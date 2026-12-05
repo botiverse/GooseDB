@@ -16,6 +16,8 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use goose_ir::ErrorCode;
@@ -56,7 +58,49 @@ struct Fragment {
     output: Vec<BucketStat>,
 }
 
+impl Fragment {
+    /// Whole-bucket row digests cannot validate a replacement for a striped
+    /// read, or guarantee that an order-sensitive producer chose the same rows.
+    fn permits_local_replay(&self) -> bool {
+        use goose_ir::Expr;
+        use goose_ir::Partitioning;
+
+        use crate::planner::PhysicalPlan;
+
+        let WireMessage::RunStage {
+            plan,
+            outgoing: Some(out),
+            ..
+        } = &self.request
+        else {
+            return false;
+        };
+        let simple = |expr: &Expr| matches!(expr, Expr::Column { .. } | Expr::Literal(_));
+        let mut stable = match &out.partitioning {
+            Partitioning::RoundRobin(_) => false,
+            Partitioning::Hash(keys, _) => keys.iter().all(simple),
+            Partitioning::Single | Partitioning::Broadcast => true,
+        };
+        plan.visit(&mut |node| {
+            stable &= match node {
+                PhysicalPlan::Values { .. }
+                | PhysicalPlan::EmptyRelation { .. }
+                | PhysicalPlan::ExchangeSource { .. } => true,
+                PhysicalPlan::Scan { spec } => spec.limit.is_none() && spec.filters.is_empty(),
+                PhysicalPlan::Project { exprs, .. } => exprs.iter().all(simple),
+                _ => false,
+            };
+        });
+        stable
+            && self
+                .output
+                .iter()
+                .all(|s| s.output.is_none_or(|run| run.count <= 1))
+    }
+}
+
 pub(super) struct StageRoster<'a> {
+    pub(super) restart_required: AtomicBool,
     membership: Option<StageMembership<'a>>,
     members: Mutex<Members>,
     fragments: Mutex<HashMap<u64, Arc<Mutex<Fragment>>>>,
@@ -65,6 +109,7 @@ pub(super) struct StageRoster<'a> {
 impl<'a> StageRoster<'a> {
     pub(super) fn new(initial: &[String], membership: Option<StageMembership<'a>>) -> Self {
         Self {
+            restart_required: AtomicBool::new(false),
             membership,
             members: Mutex::new(Members {
                 pinned_ring: None,
@@ -269,6 +314,12 @@ impl<'a> StageRoster<'a> {
                             .is_some_and(|id| *id != source.instance)
                 };
                 if env.shuffle_spec.is_none() && lost {
+                    if !source.permits_local_replay() {
+                        self.restart_required.store(true, Ordering::Release);
+                        return Err(DistributedError::transport(
+                            "Lost a committed fragment that requires a fresh execution",
+                        ));
+                    }
                     // Acyclic exchange dependencies permit different consumers to share this
                     // repair.
                     let (holder, instance, response) = self.dispatch(
@@ -290,7 +341,12 @@ impl<'a> StageRoster<'a> {
                             .map(|s| (s.bucket_id, s.rows, s.digest))
                             .collect::<BTreeSet<_>>()
                     };
-                    if bag(&bucket_stats) != bag(&source.output) {
+                    if bag(&bucket_stats) != bag(&source.output)
+                        || bucket_stats
+                            .iter()
+                            .any(|s| s.output.is_some_and(|r| r.count > 1))
+                    {
+                        self.restart_required.store(true, Ordering::Release);
                         return Err(DistributedError::new(
                             ErrorCode::CasConflict,
                             format!("Replayed stage {} fragment {} differs from its committed contents (rows {} -> {}, first differing buckets {:?})", source.stage, attempt, source.output.iter().map(|s|s.rows).sum::<u64>(),bucket_stats.iter().map(|s|s.rows).sum::<u64>(),bag(&source.output).symmetric_difference(&bag(&bucket_stats)).take(2).collect::<Vec<_>>()),
