@@ -947,3 +947,22 @@ SELECT k,(WITH c AS (SELECT o.k AS v) SELECT (SELECT v FROM c)) FROM o ORDER BY 
 1 1
 2 2
 NULL NULL
+
+# Inner WITH names shadow outer definitions without capturing their values.
+query II nosort
+WITH o(k) AS (VALUES (1),(2)), c AS (SELECT 90 AS v)
+SELECT k,(WITH c AS MATERIALIZED (SELECT o.k+3 AS v)
+          SELECT c.v+(WITH c AS (SELECT 7 AS v) SELECT v FROM c) FROM c)
+FROM o ORDER BY k
+----
+1 11
+2 12
+
+# Only selected outer bindings may evaluate the definition's fallible expression.
+query II nosort
+WITH o(k) AS (VALUES (0),(2))
+SELECT k,CASE WHEN k<>0 THEN (WITH c AS MATERIALIZED (SELECT 12/o.k AS v)
+                              SELECT v FROM c) ELSE 0 END FROM o ORDER BY k
+----
+0 0
+2 6
