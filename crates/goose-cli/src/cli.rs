@@ -28,7 +28,7 @@ use crate::error::CliError;
 #[command(
     name = "goose",
     version,
-    about = "Zero-Trust SQL Sandbox & Serverless Open-Data Compute Engine",
+    about = "Analytical SQL engine: run queries in-process or on a coordinator/worker cluster",
     propagate_version = true,
     after_help = r#"Shorthands:
   goose "<SQL>"
