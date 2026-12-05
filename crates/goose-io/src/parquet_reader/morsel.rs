@@ -176,6 +176,7 @@ fn native_window_column(
     dt: &DataType,
     active: Option<&[u32]>,
     column_budget: usize,
+    scratch_budget: usize,
     batch_size: usize,
 ) -> exn::Result<Option<PayloadColumn>, IoError> {
     let meta = native.group.column(col);
@@ -203,16 +204,12 @@ fn native_window_column(
         return Ok(None);
     }
     let chunk = native.load(col, active, start, len as usize)?;
-    let rows = if *dt == DataType::Utf8 {
-        let Some((storage, max_value)) =
-            crate::parquet_decoder::dictionary_window_bounds(chunk.data())
-        else {
-            return Ok(None);
-        };
-        share.saturating_sub(storage) / row_width.saturating_add(max_value)
-    } else {
-        share / row_width
+    let Some((storage, max_value)) =
+        crate::parquet_decoder::window_decode_bounds(chunk.data(), dt, scratch_budget)
+    else {
+        return Ok(None);
     };
+    let rows = share.saturating_sub(storage) / row_width.saturating_add(max_value);
     if !usable(rows) {
         return Ok(None);
     }
@@ -257,6 +254,7 @@ fn emit_payload_windows(
             dt,
             active,
             output.max_bytes / indices.len().max(1),
+            output.max_bytes / 3,
             batch_size,
         )? {
             column
