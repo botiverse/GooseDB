@@ -381,6 +381,8 @@ pub(super) fn append_dense_dict_ids(
         }
         IdBlock::Values(ids) => {
             let end = at + ids.len();
+            // Remaining rows are strictly increasing and start at or after `at`.
+            // If the nth row is the block's last, all n rows must be selected.
             if rows
                 .get(ids.len() - 1)
                 .is_some_and(|&r| physical(r) == end - 1)
@@ -1330,6 +1332,9 @@ mod tests {
             assert_eq!(decoded, expected);
             // Padding in the last group is optional.
             let required = 1 + (expected.len() * usize::from(width)).div_ceil(8);
+            decode_rle_hybrid_u32(&packed[..required], width, expected.len(), &mut decoded)
+                .unwrap();
+            assert_eq!(decoded, expected);
             for size in 0..required {
                 assert!(decode_rle_hybrid_u32(
                     &packed[..size],
