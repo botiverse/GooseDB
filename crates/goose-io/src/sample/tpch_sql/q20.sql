@@ -1,6 +1,7 @@
 SELECT s_name, s_address
-FROM supplier JOIN nation ON s_nationkey = n_nationkey
-WHERE n_name = 'CANADA' AND s_suppkey IN (
+FROM supplier, nation
+WHERE s_nationkey = n_nationkey
+    AND n_name = 'CANADA' AND s_suppkey IN (
   SELECT ps_suppkey FROM partsupp
   WHERE ps_partkey IN (SELECT p_partkey FROM part WHERE p_name LIKE 'forest%')
     AND ps_availqty > (
