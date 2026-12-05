@@ -128,11 +128,23 @@ impl Document {
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
-            for source in expressions.into_iter().flat_map(|m| m.values()) {
-                if !sources.contains(source)
-                    && (source != "aws_chain" || !secret.options.contains_key("sources"))
-                {
-                    sources.push(source.clone());
+            if !secret.options.contains_key("sources") {
+                if deferred("auth") {
+                    sources.push("aws_chain".into());
+                }
+                for key in secret.options.keys() {
+                    let source = match key.as_str() {
+                        "token_file" | "credential_path" => "file",
+                        "key_id" | "secret" | "session_token" | "token" | "client_id"
+                        | "client_secret" | "account_name" | "sas_token" => expressions
+                            .and_then(|fields| fields.get(key))
+                            .map(String::as_str)
+                            .unwrap_or("config"),
+                        _ => continue,
+                    };
+                    if !sources.iter().any(|existing| existing == source) {
+                        sources.push(source.into());
+                    }
                 }
             }
             if sources.is_empty() {
@@ -298,6 +310,19 @@ mount other directory "s3://logs/d/v10""#;
         let input = r#"secret analytics s3 {auth=aws_chain() sources=["aliyun_ecs"] endpoint="https://s3.oss-cn-hangzhou.aliyuncs.com"}"#;
         let plan = Document::inspect(input, TrustedHost).unwrap().plan;
         assert_eq!(plan.secrets[0].sources, ["aliyun_ecs"]);
+        let dynamic = input.replace(
+            r#""https://s3.oss-cn-hangzhou.aliyuncs.com""#,
+            r#"env("OFFLINE_ENDPOINT")"#,
+        );
+        let plan = Document::inspect(&dynamic, TrustedHost).unwrap().plan;
+        assert_eq!(plan.secrets[0].sources, ["aliyun_ecs"]);
+        assert!(plan.secrets[0]
+            .deferred_fields
+            .iter()
+            .any(|field| field == "endpoint"));
+        assert!(!serde_json::to_string(&plan)
+            .unwrap()
+            .contains("OFFLINE_ENDPOINT"));
         assert!(Document::inspect(input, RemoteUntrusted).is_err());
         assert!(Document::inspect(&input.replace("s3.oss-", "oss-"), TrustedHost).is_err());
     }
