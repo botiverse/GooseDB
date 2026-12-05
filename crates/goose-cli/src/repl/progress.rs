@@ -253,7 +253,7 @@ fn scan_percent(p: &ExecutionProgressSnapshot, finished: bool) -> Option<u64> {
     })
 }
 
-fn paint_line(visible: &str, finished: bool) -> String {
+fn paint_line(visible: &str, finished: bool, frontier: Option<usize>) -> String {
     let end = if visible.starts_with('[') {
         visible.find(']').map(|i| i + 1)
     } else {
@@ -261,7 +261,17 @@ fn paint_line(visible: &str, finished: bool) -> String {
     }
     .unwrap_or(visible.len());
     let color = if finished { "\x1b[32m" } else { "\x1b[36m" };
-    format!("{color}{}\x1b[0m{}", &visible[..end], &visible[end..])
+    let prefix = &visible[..end];
+    if let Some((start, cell)) = frontier.and_then(|i| prefix.char_indices().nth(i + 1)) {
+        let stop = start + cell.len_utf8();
+        return format!(
+            "{color}{}\x1b[4m{cell}\x1b[24m{}\x1b[0m{}",
+            &prefix[..start],
+            &prefix[stop..],
+            &visible[end..]
+        );
+    }
+    format!("{color}{prefix}\x1b[0m{}", &visible[end..])
 }
 
 pub(crate) struct ProgressLine {
@@ -317,7 +327,16 @@ impl ProgressLine {
         let visible = &line[..end];
         let _ = write!(stderr, "{CLEAR}");
         if self.styled {
-            let painted = paint_line(visible, finished);
+            let frontier = if !finished && elapsed.as_millis() % 1000 < 500 {
+                progress.planned_scan_bytes.filter(|&n| n > 0).map(|n| {
+                    ((u128::from(progress.completed_scan_bytes) * (BUCKETS / 2) as u128
+                        / u128::from(n))
+                    .min((BUCKETS / 2 - 1) as u128)) as usize
+                })
+            } else {
+                None
+            };
+            let painted = paint_line(visible, finished, frontier);
             let _ = stderr.write_all(painted.as_bytes());
         } else {
             let _ = write!(stderr, "{visible}");
@@ -431,8 +450,12 @@ mod tests {
             .line(Duration::from_secs(5), &p, true, true)
             .unwrap();
         assert!(done.starts_with(&format!("[{}] 100%", " ".repeat(16))));
-        assert_eq!(paint_line("[⣿⣀", false), "\x1b[36m[⣿⣀\x1b[0m");
-        assert!(paint_line(&done, true).starts_with("\x1b[32m"));
+        assert_eq!(paint_line("[⣿⣀", false, None), "\x1b[36m[⣿⣀\x1b[0m");
+        assert_eq!(
+            paint_line("[⣿ ⣀]", false, Some(1)),
+            "\x1b[36m[⣿\x1b[4m \x1b[24m⣀]\x1b[0m"
+        );
+        assert!(paint_line(&done, true, None).starts_with("\x1b[32m"));
     }
 
     #[test]
