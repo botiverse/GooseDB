@@ -479,10 +479,14 @@ function JobDiagnosticsStrip({ job }: { job?: JobRecord | null }) {
 
 export function ProfileDag({
   profile,
+  onSelect,
+  unknownAttributionLabel,
   job,
   running = false,
 }: {
   profile: ProfileNodeDto | null | undefined;
+  onSelect?: (node: ProfileNodeDto) => void;
+  unknownAttributionLabel?: string;
   job?: JobRecord | null;
   running?: boolean;
 }) {
@@ -588,7 +592,7 @@ export function ProfileDag({
           {hotspot && (
             <button
               className="pill err cursor-pointer"
-              onClick={() => setSelectedId(hotspot.id)}
+              onClick={() => { setSelectedId(hotspot.id); onSelect?.(hotspot.node); }}
               title="Click to inspect hotspot operator"
             >
               Hotspot: {hotspot.node.operator.slice(0, 26)} ({fmtMs(hotspot.selfMs)})
@@ -778,7 +782,7 @@ export function ProfileDag({
                       <button
                         key={en.id}
                         type="button"
-                        onClick={() => setSelectedId(en.id)}
+                        onClick={() => { setSelectedId(en.id); onSelect?.(en.node); }}
                         style={{
                           position: "absolute",
                           left: en.x,
@@ -817,6 +821,7 @@ export function ProfileDag({
                           </span>
                         </div>
 
+                        {unknownAttributionLabel && !en.node.local_operator_ids?.length && <span className="text-[10px]">{unknownAttributionLabel}</span>}
                         <div className="flex flex-col gap-1">
                           <div className="bar-track" style={{ height: 5 }}>
                             <div
@@ -878,7 +883,7 @@ export function ProfileDag({
                     <tr
                       key={en.id}
                       className={`cursor-pointer ${effectiveSelectedId === en.id ? "selected" : ""}`}
-                      onClick={() => setSelectedId(en.id)}
+                      onClick={() => { setSelectedId(en.id); onSelect?.(en.node); }}
                     >
                       <td>
                         <div
@@ -892,6 +897,7 @@ export function ProfileDag({
                           <span className="mono font-semibold" style={{ color: "var(--ink)" }}>
                             {en.node.operator}
                           </span>
+                          {unknownAttributionLabel && !en.node.local_operator_ids?.length && <span>{unknownAttributionLabel}</span>}
                           {en.isHotspot && <span className="pill err !py-0">HOTSPOT</span>}
                         </div>
                       </td>
