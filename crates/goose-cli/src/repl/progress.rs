@@ -187,13 +187,15 @@ impl DisplayState {
         let stage = format!("stage {}/{}", p.current_stage, p.total_stages);
         let percent = scan_percent(p, finished);
         let position = if let Some(percent) = percent {
-            if !finished
-                && p.planned_scan_bytes
-                    .is_some_and(|n| p.completed_scan_bytes >= n)
+            if finished {
+                format!("done {percent}%")
+            } else if p
+                .planned_scan_bytes
+                .is_some_and(|n| p.completed_scan_bytes >= n)
             {
-                format!("{percent}% · finishing")
+                format!("scan {percent}% · finishing")
             } else {
-                format!("{percent}%")
+                format!("scan {percent}%")
             }
         } else {
             let status = if finished { "done · " } else { "" };
@@ -336,7 +338,7 @@ mod tests {
         assert!(line(&mut state, 2000, 2_000_000, false).is_none());
         let first = line(&mut state, 3000, 5_000_000, false).unwrap();
         assert!(
-            first.contains("50% · stage 2/3 · 3.0k rows/s · 3.0 MB/s"),
+            first.starts_with("scan 50% · stage 2/3 · 3.0k rows/s · 3.0 MB/s"),
             "{first}"
         );
         assert!(line(&mut state, 4000, 4_000_000, false)
@@ -347,7 +349,7 @@ mod tests {
             .contains("99%"));
         assert!(line(&mut state, 5000, 10_000_000, true)
             .unwrap()
-            .contains("100% · stage 2/3 · avg 2.0k rows/s · 2.0 MB/s"));
+            .starts_with("done 100% · stage 2/3 · avg 2.0k rows/s · 2.0 MB/s"));
     }
 
     #[test]
@@ -376,7 +378,7 @@ mod tests {
         assert!(first.contains("99%") && !first.contains("finishing"));
         p.completed_scan_bytes = 100_000;
         let tail = state.line(Duration::from_secs(4), &p, false, true).unwrap();
-        assert!(tail.contains("99% · finishing · stage 2/3"));
+        assert!(tail.starts_with("scan 99% · finishing · stage 2/3"));
         let done = state.line(Duration::from_secs(5), &p, true, true).unwrap();
         assert!(done.contains("100%") && done.ends_with("MB/s"));
         assert!(!done.contains("finishing"));

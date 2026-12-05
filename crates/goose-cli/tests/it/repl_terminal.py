@@ -133,7 +133,7 @@ def repl(binary, endpoint):
             offset = len(data)
         else:
             raise AssertionError(f"Missing active worker CPU in {data[start:][-1000:]!r}")
-        assert re.search(rb"\r\x1b\[2K\x1b\[36m[0-9]+%", data[start:])
+        assert re.search(rb"\r\x1b\[2K\x1b\[36mscan [0-9]+%", data[start:])
         offset = len(data)
         os.write(fd, b"\x03")
         wait_prompt(remote, offset)
