@@ -343,7 +343,7 @@ impl Remote {
         tokio::pin!(submitted);
         let Some(interrupt) = interrupt else {
             let id = submitted.await?;
-            return self.render_waited_job(id, settings, out).await;
+            return self.render_waited_job(id, Some(sql), settings, out).await;
         };
         let id = tokio::select! {
             biased;
@@ -368,7 +368,7 @@ impl Remote {
                 self.cancel_interrupted_job(id).await;
                 exn::bail!(CliError::interrupted());
             }
-            result = self.render_waited_job(id, settings, out) => result,
+            result = self.render_waited_job(id, Some(sql), settings, out) => result,
         }
     }
 
@@ -384,10 +384,11 @@ impl Remote {
     pub(crate) async fn render_waited_job(
         &self,
         id: u64,
+        submitted_sql: Option<&str>,
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
     ) -> exn::Result<Option<f64>, CliError> {
-        let job: goose_control::JobRecord = serde_json::from_value(self.wait(id).await?)
+        let mut job: goose_control::JobRecord = serde_json::from_value(self.wait(id).await?)
             .map_err(|e| CliError::transport(format!("Invalid job metadata: {e}")))?;
         let mut request = self
             .http
@@ -429,6 +430,7 @@ impl Remote {
             .await
             .map_err(|e| CliError::internal(e.to_string()))?
             .map_err(CliError::from_io)?;
+        let stored_sql = std::mem::take(&mut job.sql);
         let result = crate::output::QueryOutput::from(job.into_query_response(schema, batches));
         crate::output::render_sql_output(
             &result,
@@ -439,6 +441,14 @@ impl Remote {
             &mut io::stderr().lock(),
         )
         .map_err(repl::output_error)?;
+        settings
+            .render
+            .export_profile(
+                &result,
+                submitted_sql.unwrap_or(&stored_sql),
+                settings.profile,
+            )
+            .map_err(repl::output_error)?;
         Ok(Some(result.wall_ms))
     }
 

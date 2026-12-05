@@ -507,6 +507,17 @@ pub struct SqlArgs {
     /// Print white-box operator execution profile
     #[arg(help_heading = "Execution & Output", long)]
     pub profile: bool,
+    /// Save the operator profile of the last completed query as an offline HTML file.
+    #[arg(
+        help_heading = "Execution & Output",
+        long,
+        requires = "profile",
+        value_name = "FILE"
+    )]
+    pub export: Option<PathBuf>,
+    /// Omit SQL text and SQL details in the offline operator report.
+    #[arg(long, requires = "export")]
+    pub no_sql: bool,
     /// Execute SQL non-interactively and exit
     #[arg(
         help_heading = "Execution & Output",

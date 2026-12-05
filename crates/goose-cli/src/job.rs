@@ -61,7 +61,9 @@ pub(crate) async fn run(args: JobArgs) -> exn::Result<(), CliError> {
             settings.render.terminal = io::stdout().is_terminal();
             settings.timer = client.timing;
             let mut out = io::BufWriter::new(io::stdout());
-            let elapsed = remote.render_waited_job(id, &settings, &mut out).await?;
+            let elapsed = remote
+                .render_waited_job(id, None, &settings, &mut out)
+                .await?;
             out.flush().map_err(CliError::from_output)?;
             return settings.report_time(elapsed);
         }
