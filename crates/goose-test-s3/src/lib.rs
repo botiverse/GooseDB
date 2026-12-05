@@ -132,6 +132,8 @@ struct Handled {
     /// The bucket key these numbers belong to: the decoded key a client asked for, or
     /// the prefix a listing covered. Empty for a request that never reached one.
     stats_key: String,
+    /// Set when the handler knows a more precise request type than the method implies.
+    kind_override: Option<&'static str>,
 }
 
 impl Handled {
@@ -143,6 +145,7 @@ impl Handled {
             injected: std::time::Duration::ZERO,
             accounted: None,
             stats_key: String::new(),
+            kind_override: None,
         }
     }
 }
@@ -155,12 +158,18 @@ pub use stats::Stats;
 pub struct ReadFaults {
     /// Milliseconds to sleep before answering a read.
     pub delay_ms: u64,
-    /// Bytes per second cap; 0 means unlimited.
+    /// Bytes per second cap for reads; 0 means unlimited.
     pub bytes_per_second: u64,
-    /// Reserved for the truncated-object fault. Not implemented yet: hyper rejects a
-    /// body shorter than its declared `Content-Length`, so this needs either a chunked
-    /// response that stops early or a raw socket wrapper in front of hyper.
+    /// Bytes per second cap for writes; 0 means unlimited. A store that limits one side
+    /// and not the other flatters whichever design moves more bytes that way, so the
+    /// binary defaults this to the read rate.
+    pub write_bytes_per_second: u64,
+    /// Serve at most this many bytes of an object body, then stop, so a client's length
+    /// check can be exercised. 0 serves the whole object.
     pub short_read_bytes: u64,
+    /// Fail an upload after this many bytes, leaving no object behind, so a client's
+    /// cleanup and retry can be exercised. 0 accepts the whole body.
+    pub put_fail_after_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +182,13 @@ pub struct Config {
 struct Server {
     config: Config,
     stats: Arc<Stats>,
+    /// The tag each object was written with, so a read reports the same value the write
+    /// did. The first read of an object placed from outside the server records one too.
+    etags: std::sync::Mutex<BTreeMap<String, String>>,
+    /// One lock per key, held while a write decides whether it may replace the object.
+    /// A conditional write compares the current state and renames inside this lock, so
+    /// two requests racing for one key cannot both succeed.
+    key_locks: std::sync::Mutex<BTreeMap<String, Arc<std::sync::Mutex<()>>>>,
 }
 
 pub async fn serve(
@@ -180,20 +196,174 @@ pub async fn serve(
     listener: TcpListener,
     stats: Arc<Stats>,
 ) -> std::io::Result<()> {
-    let server = Arc::new(Server { config, stats });
+    let server = Arc::new(Server {
+        config,
+        stats,
+        etags: std::sync::Mutex::default(),
+        key_locks: std::sync::Mutex::default(),
+    });
     loop {
         let (stream, _peer) = listener.accept().await?;
-        let io = TokioIo::new(stream);
+        let budget = server.config.faults.short_read_bytes;
         let server = Arc::clone(&server);
         tokio::spawn(async move {
             let service = service_fn(move |request| {
                 let server = Arc::clone(&server);
                 async move { server.handle(request).await }
             });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
+            let builder = hyper::server::conn::http1::Builder::new();
+            if budget > 0 {
+                // Truncation has to happen at the socket: a body that stops short inside
+                // hyper is converted into a connection abort before any byte is sent.
+                let _ = builder
+                    .serve_connection(TruncatingIo::new(stream, budget), service)
+                    .await;
+            } else {
+                let _ = builder
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            }
         });
+    }
+}
+
+/// Passes traffic through, but stops writing a response body after a fixed number of
+/// bytes and reports an I/O error, so a client sees fewer bytes than the response
+/// advertised. Only installed when a truncated read is asked for.
+struct TruncatingIo {
+    inner: tokio::net::TcpStream,
+    budget: u64,
+    written_body: u64,
+    /// The last three bytes written, so a header boundary split across writes is found.
+    tail: Vec<u8>,
+    header_done: bool,
+    exhausted: bool,
+}
+
+impl TruncatingIo {
+    fn new(inner: tokio::net::TcpStream, budget: u64) -> Self {
+        Self {
+            inner,
+            budget,
+            written_body: 0,
+            tail: Vec::new(),
+            header_done: false,
+            exhausted: false,
+        }
+    }
+
+    /// How many bytes of `buf` belong to the body, and where the header ends.
+    fn split_body(&mut self, buf: &[u8]) -> usize {
+        if self.header_done {
+            return 0;
+        }
+        let mut window = self.tail.clone();
+        window.extend_from_slice(buf);
+        match find_header_end(&window) {
+            Some(end) => {
+                self.header_done = true;
+                // `end` counts from the start of the window, which began with the bytes
+                // already written before this buffer.
+                end.saturating_sub(self.tail.len())
+            }
+            None => {
+                // Keep only enough to recognise a boundary split across two writes.
+                let keep = window.len().saturating_sub(3);
+                self.tail = window[keep..].to_vec();
+                buf.len()
+            }
+        }
+    }
+}
+
+/// The index just past a `\r\n\r\n` sequence, if the buffer holds one.
+fn find_header_end(window: &[u8]) -> Option<usize> {
+    window
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .map(|index| index + 4)
+}
+
+impl hyper::rt::Read for TruncatingIo {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        mut cursor: hyper::rt::ReadBufCursor<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use tokio::io::AsyncRead as _;
+
+        let this = self.get_mut();
+        // The read side is untouched: build the buffer hyper offered and hand it over.
+        // SAFETY: the buffer is only exposed as uninitialised memory, and the number of
+        // bytes actually filled is reported back through `advance`.
+        let mut buffer = tokio::io::ReadBuf::uninit(unsafe { cursor.as_mut() });
+        let before = buffer.filled().len();
+        let result = std::pin::Pin::new(&mut this.inner).poll_read(context, &mut buffer);
+        if result.is_ready() {
+            let filled = buffer.filled().len() - before;
+            unsafe { cursor.advance(filled) };
+        }
+        result
+    }
+}
+
+impl hyper::rt::Write for TruncatingIo {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use tokio::io::AsyncWrite as _;
+
+        let this = self.get_mut();
+        if this.exhausted {
+            // The client has been served its allowed share; drop the connection.
+            return std::task::Poll::Ready(Err(std::io::Error::other("injected truncation")));
+        }
+        let body_start = this.split_body(buf);
+        let header_bytes = &buf[..body_start];
+        let body_bytes = &buf[body_start..];
+        let remaining = this.budget.saturating_sub(this.written_body) as usize;
+        if body_bytes.len() > remaining {
+            // Write the part that is still allowed, then stop on the next call.
+            let allowed = remaining;
+            let mut written = 0;
+            if !header_bytes.is_empty() {
+                match std::pin::Pin::new(&mut this.inner).poll_write(context, header_bytes) {
+                    std::task::Poll::Ready(Ok(count)) => written += count,
+                    other => return other,
+                }
+            }
+            if allowed > 0 {
+                match std::pin::Pin::new(&mut this.inner)
+                    .poll_write(context, &body_bytes[..allowed])
+                {
+                    std::task::Poll::Ready(Ok(count)) => written += count,
+                    other => return other,
+                }
+            }
+            this.written_body += allowed as u64;
+            this.exhausted = true;
+            return std::task::Poll::Ready(Ok(written));
+        }
+        this.written_body += body_bytes.len() as u64;
+        std::pin::Pin::new(&mut this.inner).poll_write(context, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use tokio::io::AsyncWrite as _;
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use tokio::io::AsyncWrite as _;
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
     }
 }
 
@@ -228,6 +398,11 @@ impl Server {
         } else if method == Method::GET {
             self.get_object(&path, range.as_deref(), started, request_kind)
                 .await
+        } else if method == Method::PUT {
+            let (parts, body) = request.into_parts();
+            self.put_object(&path, &parts.headers, body).await
+        } else if method == Method::DELETE {
+            self.delete_object(&path).await
         } else {
             error_handled(
                 StatusCode::NOT_IMPLEMENTED,
@@ -241,7 +416,7 @@ impl Server {
             let elapsed = started.elapsed();
             let processing = elapsed.saturating_sub(handled.injected);
             self.stats.record(
-                request_kind,
+                handled.kind_override.unwrap_or(request_kind),
                 &handled.stats_key,
                 handled.body_bytes,
                 handled.content_length,
@@ -250,6 +425,218 @@ impl Server {
             );
         }
         Ok(handled.response)
+    }
+
+    /// Creates or replaces an object. The body streams to a temporary file next to the
+    /// target; the decision to publish it, and the rename, happen under the key's lock,
+    /// so a conditional write that loses the race never becomes visible.
+    async fn put_object(
+        &self,
+        request_path: &str,
+        headers: &hyper::HeaderMap,
+        body: Incoming,
+    ) -> Handled {
+        let (path, key) = match self.object_path(request_path) {
+            Ok(found) => found,
+            Err(handled) => return *handled,
+        };
+        let injected = self.inject_latency().await;
+        let if_none_match = headers
+            .get(hyper::header::IF_NONE_MATCH)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let if_match = headers
+            .get(hyper::header::IF_MATCH)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        // Only `*` is understood here; silently treating another value as `*` would
+        // create an object a caller expected to be refused.
+        if if_none_match
+            .as_deref()
+            .is_some_and(|value| value.trim() != "*")
+        {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "If-None-Match supports only *",
+            );
+        }
+        let conditional = if_none_match.is_some() || if_match.is_some();
+
+        // The temporary file lives in the target directory so the rename stays on one
+        // file system and is atomic.
+        let Some(parent) = path.parent() else {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "key has no parent directory",
+            );
+        };
+        if let Err(error) = tokio::fs::create_dir_all(parent).await {
+            return io_error_handled(&error);
+        }
+        let temporary = parent.join(format!(".tmp-{}", next_temporary_name()));
+        let (written, tag, write_injected) = match write_body_to(
+            body,
+            &temporary,
+            self.config.faults.put_fail_after_bytes,
+            self.config.faults.write_bytes_per_second,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err((handled, received, waited)) => {
+                // A write that is refused or fails still moved bytes into the store, and
+                // whoever measures a race needs those bytes counted.
+                let mut handled = *handled;
+                handled.stats_key = key;
+                handled.injected = injected + waited;
+                handled.body_bytes = received;
+                handled.content_length = received;
+                return handled;
+            }
+        };
+
+        // Publish, or answer 412 without touching the object that is already there.
+        let lock = self.key_lock(&key);
+        let outcome = {
+            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Compare against what a read would report for the object in place; an empty
+            // tag means there is no object there.
+            let existing = match std::fs::metadata(&path) {
+                Ok(_) => Some(self.etag_for(&key, &path)),
+                Err(_) => None,
+            };
+            let allowed = match (&if_none_match, &if_match) {
+                // `If-None-Match: *` means "only if nothing is there".
+                (Some(_), _) => existing.is_none(),
+                (None, Some(expected)) => existing.as_deref() == Some(expected.as_str()),
+                (None, None) => true,
+            };
+            if allowed {
+                match std::fs::rename(&temporary, &path) {
+                    Ok(()) => {
+                        // Recorded inside the lock, so the tag cannot belong to a version
+                        // other than the one that is visible.
+                        self.set_etag(&key, &tag);
+                        Some(tag.clone())
+                    }
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&temporary);
+                        return io_error_handled(&error);
+                    }
+                }
+            } else {
+                let _ = std::fs::remove_file(&temporary);
+                None
+            }
+        };
+
+        let Some(etag) = outcome else {
+            let response = Response::builder()
+                .status(StatusCode::PRECONDITION_FAILED)
+                .header(hyper::header::CONTENT_LENGTH, 0)
+                .body(full(Bytes::new()))
+                .expect("valid response");
+            // The loser uploaded its whole body before it could be refused, so those
+            // bytes are reported: they are traffic the store really served.
+            let mut handled = Handled::plain(response, written, written);
+            // A lost race is its own request type, so the number of conflicts is visible
+            // without reading through the successes.
+            handled.stats_key = key;
+            handled.injected = injected + write_injected;
+            handled.kind_override = Some("put_rejected");
+            return handled;
+        };
+
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(hyper::header::ETAG, &etag)
+            .header(hyper::header::CONTENT_LENGTH, 0)
+            .body(full(Bytes::new()))
+            .expect("valid response");
+        let mut handled = Handled::plain(response, written, written);
+        handled.stats_key = key;
+        handled.injected = injected + write_injected;
+        if conditional {
+            handled.kind_override = Some("put_conditional");
+        }
+        handled
+    }
+
+    /// Removes an object. Deleting something that is not there succeeds, as in S3, so a
+    /// caller retrying a delete does not fail on its own success.
+    async fn delete_object(&self, request_path: &str) -> Handled {
+        let (path, key) = match self.object_path(request_path) {
+            Ok(found) => found,
+            Err(handled) => return *handled,
+        };
+        let injected = self.inject_latency().await;
+        let lock = self.key_lock(&key);
+        {
+            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    self.set_etag(&key, "");
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return io_error_handled(&error),
+            }
+        }
+        let response = Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(hyper::header::CONTENT_LENGTH, 0)
+            .body(full(Bytes::new()))
+            .expect("valid response");
+        let mut handled = Handled::plain(response, 0, 0);
+        handled.stats_key = key;
+        handled.injected = injected;
+        handled
+    }
+
+    /// The tag for `key`, reading the object once if it was placed from outside the
+    /// server, so a caller sees a stable value for the object it is looking at.
+    fn etag_for(&self, key: &str, path: &std::path::Path) -> String {
+        if let Some(tag) = self.etag_of_key(key) {
+            return tag;
+        }
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return String::new();
+        };
+        let tag = tag_of_path(path, &metadata);
+        self.set_etag(key, &tag);
+        tag
+    }
+
+    fn etag_of_key(&self, key: &str) -> Option<String> {
+        self.etags
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .filter(|tag| !tag.is_empty())
+            .cloned()
+    }
+
+    fn set_etag(&self, key: &str, tag: &str) {
+        let mut etags = self
+            .etags
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if tag.is_empty() {
+            etags.remove(key);
+        } else {
+            etags.insert(key.to_owned(), tag.to_owned());
+        }
+    }
+
+    /// The lock for one key, created on first use. A poisoned lock is recovered: the
+    /// critical section only renames, so nothing is left half written.
+    fn key_lock(&self, key: &str) -> Arc<std::sync::Mutex<()>> {
+        let mut locks = self
+            .key_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(locks.entry(key.to_owned()).or_default())
     }
 
     fn stats_response(&self, query: &str) -> Handled {
@@ -314,6 +701,7 @@ impl Server {
                 let response = Response::builder()
                     .status(StatusCode::OK)
                     .header(hyper::header::CONTENT_LENGTH, metadata.len())
+                    .header(hyper::header::ETAG, self.etag_for(&key, &path))
                     .body(full(Bytes::new()))
                     .expect("valid response");
                 Handled {
@@ -323,6 +711,7 @@ impl Server {
                     injected,
                     accounted: None,
                     stats_key: key,
+                    kind_override: None,
                 }
             }
             _ => {
@@ -394,6 +783,7 @@ impl Server {
             injected,
             accounted: None,
             stats_key: prefix.clone(),
+            kind_override: None,
         }
     }
 
@@ -414,8 +804,8 @@ impl Server {
             Ok(file) => file,
             Err(_) => return error_handled(StatusCode::NOT_FOUND, "NoSuchKey", "no such key"),
         };
-        let length = match file.metadata().await {
-            Ok(metadata) => metadata.len(),
+        let metadata = match file.metadata().await {
+            Ok(metadata) => metadata,
             Err(_) => {
                 return error_handled(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -424,6 +814,7 @@ impl Server {
                 )
             }
         };
+        let length = metadata.len();
         let injected_started = fastant::Instant::now();
         if self.config.faults.delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(
@@ -466,7 +857,8 @@ impl Server {
         let mut builder = Response::builder()
             .status(status)
             .header(hyper::header::CONTENT_LENGTH, body_len)
-            .header(hyper::header::ACCEPT_RANGES, "bytes");
+            .header(hyper::header::ACCEPT_RANGES, "bytes")
+            .header(hyper::header::ETAG, self.etag_for(&key, &path));
         if status == StatusCode::PARTIAL_CONTENT {
             builder = builder.header(
                 hyper::header::CONTENT_RANGE,
@@ -490,6 +882,9 @@ impl Server {
             started_at,
             delay_injected,
         );
+        // A truncated read is produced at the socket (see `TruncatingIo`): the body
+        // streams whole here, because hyper converts a body that stops short into an
+        // aborted connection before a single byte of it is written.
         let body = stream_file(
             file,
             body_len,
@@ -504,8 +899,142 @@ impl Server {
             injected: delay_injected,
             accounted: Some(accounting),
             stats_key: key,
+            kind_override: None,
         }
     }
+}
+
+/// Streams a request body into `temporary`, returning the number of bytes written.
+async fn write_body_to(
+    mut body: Incoming,
+    temporary: &std::path::Path,
+    fail_after_bytes: u64,
+    bytes_per_second: u64,
+) -> Result<(u64, String, std::time::Duration), (Box<Handled>, u64, std::time::Duration)> {
+    use http_body_util::BodyExt as _;
+
+    let mut injected = std::time::Duration::ZERO;
+    let mut file = match tokio::fs::File::create(temporary).await {
+        Ok(file) => file,
+        Err(error) => return Err((Box::new(io_error_handled(&error)), 0, injected)),
+    };
+    let mut written = 0_u64;
+    // The tag is a hash of the bytes as they arrive, so two writes of the same length
+    // still differ: a length and a modification time do not.
+    let mut tag = ContentTag::new();
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(_) => {
+                // The client went away mid-upload: keep nothing of a partial object.
+                let _ = tokio::fs::remove_file(temporary).await;
+                return Err((
+                    Box::new(error_handled(
+                        StatusCode::BAD_REQUEST,
+                        "IncompleteBody",
+                        "the request body ended early",
+                    )),
+                    written,
+                    injected,
+                ));
+            }
+        };
+        let Some(chunk) = frame.data_ref() else {
+            continue;
+        };
+        if let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut file, chunk).await {
+            let _ = tokio::fs::remove_file(temporary).await;
+            return Err((Box::new(io_error_handled(&error)), written, injected));
+        }
+        written += chunk.len() as u64;
+        tag.update(chunk);
+        // A rate limit on the write side, paced per chunk so the wait is spread over the
+        // upload rather than applied once at the end.
+        if bytes_per_second > 0 {
+            let wait =
+                std::time::Duration::from_secs_f64(chunk.len() as f64 / bytes_per_second as f64);
+            tokio::time::sleep(wait).await;
+            injected += wait;
+        }
+        if fail_after_bytes > 0 && written >= fail_after_bytes {
+            // A storage failure part-way through: nothing of the object may remain, so
+            // the client's retry starts from a known state.
+            let _ = tokio::fs::remove_file(temporary).await;
+            return Err((
+                Box::new(error_handled(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InjectedWriteFailure",
+                    "the upload was failed on purpose",
+                )),
+                written,
+                injected,
+            ));
+        }
+    }
+    if let Err(error) = file.sync_all().await {
+        let _ = tokio::fs::remove_file(temporary).await;
+        return Err((Box::new(io_error_handled(&error)), written, injected));
+    }
+    Ok((written, tag.finish(), injected))
+}
+
+/// A 128-bit content tag, accumulated as bytes stream past. FNV-1a is enough here: the
+/// tag only has to tell one version of an object from another, and it costs one pass
+/// over bytes already in hand.
+struct ContentTag(u128);
+
+impl ContentTag {
+    const OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+
+    fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for byte in bytes {
+            hash ^= u128::from(*byte);
+            hash = hash.wrapping_mul(Self::PRIME);
+        }
+        self.0 = hash;
+    }
+
+    fn finish(&self) -> String {
+        format!("\"{:032x}\"", self.0)
+    }
+}
+
+/// A name no other in-flight upload will pick.
+fn next_temporary_name() -> String {
+    use std::sync::atomic::AtomicU64;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let ticket = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Monotonic since process start, which with the counter is enough to separate
+    // two uploads that begin in the same tick.
+    let nanos = fastant::Instant::now().elapsed().as_nanos();
+    format!("{}-{nanos}-{ticket}", std::process::id())
+}
+
+/// A tag for an object the server did not write. The whole object is hashed once, so the
+/// value depends on the content rather than on when the file happened to change.
+fn tag_of_path(path: &std::path::Path, metadata: &std::fs::Metadata) -> String {
+    let _ = metadata;
+    let mut tag = ContentTag::new();
+    match std::fs::File::open(path) {
+        Ok(mut file) => {
+            use std::io::Read as _;
+            let mut buffer = vec![0_u8; 64 * 1024];
+            while let Ok(count) = file.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                tag.update(&buffer[..count]);
+            }
+        }
+        Err(_) => return String::new(),
+    }
+    tag.finish()
 }
 
 /// Streams `len` bytes of `file` as a response body, reading one chunk at a time so a
@@ -635,6 +1164,11 @@ fn collect<'a>(
                 continue;
             };
             let key = relative.to_string_lossy().replace('\\', "/");
+            // An upload in progress is a `.tmp-` file beside its target; it is not an
+            // object yet and must not appear in a listing.
+            if key.split('/').any(|part| part.starts_with(".tmp-")) {
+                continue;
+            }
             if !key.starts_with(prefix) {
                 continue;
             }
@@ -739,6 +1273,17 @@ fn error_handled(status: StatusCode, code: &str, message: &str) -> Handled {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
     Handled::plain(response, length, length)
+}
+
+/// Reports a file-system failure the way a storage service would.
+fn io_error_handled(error: &std::io::Error) -> Handled {
+    let status = match error.kind() {
+        std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    let message = error.to_string();
+    error_handled(status, "IoError", &message)
 }
 
 fn error_response(status: StatusCode, code: &str, message: &str) -> Response<ResBody> {
@@ -851,6 +1396,52 @@ mod serve_tests {
         (format!("http://{address}"), stats)
     }
 
+    async fn request_with_body(
+        endpoint: &str,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Reply {
+        let address = endpoint.trim_start_matches("http://");
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
+        let mut raw = Vec::new();
+        let _ = stream.read_to_end(&mut raw).await;
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|index| index + 4)
+            .unwrap_or(raw.len());
+        let head_text = String::from_utf8_lossy(&raw[..split]).into_owned();
+        let status = head_text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap();
+        let mut parsed = BTreeMap::new();
+        for line in head_text.lines().skip(1) {
+            if let Some((name, value)) = line.split_once(':') {
+                parsed.insert(name.trim().to_lowercase(), value.trim().to_owned());
+            }
+        }
+        Reply {
+            status,
+            headers: parsed,
+            body: raw[split..].to_vec(),
+        }
+    }
+
     async fn write_file(root: &std::path::Path, name: &str, bytes: &[u8]) {
         let path = root.join(name);
         tokio::fs::create_dir_all(path.parent().unwrap())
@@ -931,6 +1522,153 @@ mod serve_tests {
     }
 
     #[tokio::test]
+    async fn writes_read_back_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
+
+        let reply = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/runs/one/data.parquet",
+            &[],
+            b"payload",
+        )
+        .await;
+        assert_eq!(reply.status, 200);
+        assert!(reply.headers.contains_key("etag"));
+
+        let read = request(&endpoint, "GET", "/goose/runs/one/data.parquet", &[]).await;
+        assert_eq!(read.status, 200);
+        assert_eq!(read.body, b"payload");
+        assert!(
+            !dir.path()
+                .join("runs/one")
+                .join(".tmp-placeholder")
+                .exists(),
+            "no temporary file is left behind"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("runs/one"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "only the object remains: {leftovers:?}");
+
+        let deleted = request(&endpoint, "DELETE", "/goose/runs/one/data.parquet", &[]).await;
+        assert_eq!(deleted.status, 204);
+        let gone = request(&endpoint, "GET", "/goose/runs/one/data.parquet", &[]).await;
+        assert_eq!(gone.status, 404);
+        // Deleting what is not there still succeeds, so a retry is not an error.
+        let again = request(&endpoint, "DELETE", "/goose/runs/one/data.parquet", &[]).await;
+        assert_eq!(again.status, 204);
+
+        let totals = &stats.snapshot(Some("runs/one"))["by_request_type"];
+        assert_eq!(totals["put"]["requests"], 1);
+        assert_eq!(totals["delete"]["requests"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_conditional_write_answers_412_when_the_object_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
+
+        // `If-None-Match: *` creates only when nothing is there.
+        let created = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/table/metadata.json",
+            &[("If-None-Match", "*")],
+            b"first",
+        )
+        .await;
+        assert_eq!(created.status, 200);
+        let etag = created.headers["etag"].clone();
+        let duplicate = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/table/metadata.json",
+            &[("If-None-Match", "*")],
+            b"second",
+        )
+        .await;
+        assert_eq!(duplicate.status, 412);
+        let read = request(&endpoint, "GET", "/goose/table/metadata.json", &[]).await;
+        assert_eq!(
+            read.body, b"first",
+            "the loser must not overwrite the winner"
+        );
+
+        // `If-Match` replaces only when the caller saw the current state.
+        let stale = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/table/metadata.json",
+            &[("If-Match", "\"stale-tag\"")],
+            b"third",
+        )
+        .await;
+        assert_eq!(stale.status, 412);
+        let replacing = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/table/metadata.json",
+            &[("If-Match", &etag)],
+            b"fourth",
+        )
+        .await;
+        assert_eq!(replacing.status, 200);
+        let read = request(&endpoint, "GET", "/goose/table/metadata.json", &[]).await;
+        assert_eq!(read.body, b"fourth");
+
+        let totals = &stats.snapshot(Some("table/metadata.json"))["by_request_type"];
+        assert_eq!(totals["put_conditional"]["requests"], 2);
+        assert_eq!(totals["put_rejected"]["requests"], 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_conditional_writes_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
+
+        // Both requests want to create the same key with `If-None-Match: *`; exactly one
+        // may win, whichever order they run in.
+        let first = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/race/metadata.json",
+            &[("If-None-Match", "*")],
+            b"one",
+        );
+        let second = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/race/metadata.json",
+            &[("If-None-Match", "*")],
+            b"two",
+        );
+        let (first, second) = tokio::join!(first, second);
+        let statuses = [first.status, second.status];
+        assert!(
+            statuses.contains(&200),
+            "one write must succeed, saw {statuses:?}"
+        );
+        assert_eq!(
+            statuses.iter().filter(|status| **status == 412).count(),
+            1,
+            "and exactly one must lose, saw {statuses:?}"
+        );
+        let stored = std::fs::read(dir.path().join("race/metadata.json")).unwrap();
+        let winner = if first.status == 200 {
+            b"one".to_vec()
+        } else {
+            b"two".to_vec()
+        };
+        assert_eq!(stored, winner, "the object holds the winner's bytes");
+        let totals = &stats.snapshot(Some("race/metadata.json"))["by_request_type"];
+        assert_eq!(totals["put_conditional"]["requests"], 1);
+        assert_eq!(totals["put_rejected"]["requests"], 1);
+    }
+
+    #[tokio::test]
     async fn a_streamed_body_is_accounted_when_it_finishes() {
         let dir = tempfile::tempdir().unwrap();
         // 512 KiB at 512 KiB/s: the pacing is about one second and the transfer is real.
@@ -958,6 +1696,214 @@ mod serve_tests {
         assert!(
             (800_000..1_400_000).contains(&injected),
             "pacing should be about one second, saw {injected} us"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_write_still_counts_the_bytes_it_received() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
+
+        // One winner and then a loser, both 32 bytes: the loser's upload really happened,
+        // so its bytes belong in the totals.
+        let first = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/race/meta.json",
+            &[("If-None-Match", "*")],
+            &[b'a'; 32],
+        )
+        .await;
+        assert_eq!(first.status, 200);
+        let loser = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/race/meta.json",
+            &[("If-None-Match", "*")],
+            &[b'b'; 32],
+        )
+        .await;
+        assert_eq!(loser.status, 412);
+
+        let totals = &stats.snapshot(Some("race/meta.json"))["by_request_type"];
+        assert_eq!(totals["put_conditional"]["body_bytes"], 32);
+        assert_eq!(totals["put_rejected"]["body_bytes"], 32);
+    }
+
+    #[tokio::test]
+    async fn a_write_rate_limit_is_reported_as_injected_write_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let faults = ReadFaults {
+            write_bytes_per_second: 64 * 1024,
+            ..Default::default()
+        };
+        let (endpoint, stats) = start(dir.path(), faults).await;
+
+        // 128 KiB at 64 KiB/s: about two seconds of pacing, none of it server work.
+        let started = fastant::Instant::now();
+        let reply = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/slow/data.bin",
+            &[],
+            &[7_u8; 128 * 1024],
+        )
+        .await;
+        let wall = started.elapsed();
+        assert_eq!(reply.status, 200);
+        assert!(
+            wall.as_secs_f64() > 1.5,
+            "the upload should have been paced, took {wall:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let totals = &stats.snapshot(Some("slow/data.bin"))["by_request_type"];
+        let write_wait = totals["put"]["injected_write_us_total"].as_u64().unwrap();
+        let read_wait = totals["put"]["injected_read_us_total"].as_u64().unwrap();
+        assert!(
+            write_wait > 1_500_000,
+            "the pacing should be reported as injected write time, saw {write_wait} us"
+        );
+        assert_eq!(read_wait, 0, "and not as read time");
+    }
+
+    #[tokio::test]
+    async fn two_writes_of_one_length_get_different_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, _stats) = start(dir.path(), ReadFaults::default()).await;
+
+        // Same length, different content, back to back: a tag derived from length and
+        // modification time would not change here, and a stale If-Match would be let in.
+        let first = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/tbl/meta.json",
+            &[],
+            b"version-one",
+        )
+        .await;
+        assert_eq!(first.status, 200);
+        let first_tag = first.headers["etag"].clone();
+        let second = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/tbl/meta.json",
+            &[],
+            b"version-two",
+        )
+        .await;
+        assert_eq!(second.status, 200);
+        let second_tag = second.headers["etag"].clone();
+        assert_ne!(first_tag, second_tag, "a same-length rewrite must re-tag");
+
+        // The read agrees with the write, and the old tag is refused.
+        let read = request(&endpoint, "HEAD", "/goose/tbl/meta.json", &[]).await;
+        assert_eq!(read.headers["etag"], second_tag);
+        let stale = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/tbl/meta.json",
+            &[("If-Match", &first_tag)],
+            b"version-one",
+        )
+        .await;
+        assert_eq!(stale.status, 412);
+    }
+
+    #[tokio::test]
+    async fn a_listing_hides_uploads_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, _stats) = start(dir.path(), ReadFaults::default()).await;
+        write_file(dir.path(), "runs/one/data.parquet", b"done").await;
+        // An upload in flight, which sits beside its target until it is published.
+        write_file(dir.path(), "runs/one/.tmp-in-flight", b"half").await;
+
+        let listing = request(&endpoint, "GET", "/goose?list-type=2&prefix=runs/", &[]).await;
+        let body = String::from_utf8_lossy(&listing.body).into_owned();
+        assert!(body.contains("runs/one/data.parquet"));
+        assert!(
+            !body.contains(".tmp-"),
+            "a listing must not show an upload in progress: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_wildcard_if_none_match_is_understood() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, _stats) = start(dir.path(), ReadFaults::default()).await;
+
+        let refused = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/tbl/meta.json",
+            &[("If-None-Match", "\"some-tag\"")],
+            b"payload",
+        )
+        .await;
+        assert_eq!(
+            refused.status, 400,
+            "a value other than * must not be read as *"
+        );
+        assert!(
+            std::fs::metadata(dir.path().join("tbl/meta.json")).is_err(),
+            "and must not create the object"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_leaves_no_object_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let faults = ReadFaults {
+            put_fail_after_bytes: 8,
+            ..Default::default()
+        };
+        let (endpoint, _stats) = start(dir.path(), faults).await;
+
+        let reply = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/runs/failed/data.parquet",
+            &[],
+            b"0123456789abcdef",
+        )
+        .await;
+        assert_eq!(reply.status, 500);
+        assert!(
+            std::fs::metadata(dir.path().join("runs/failed/data.parquet")).is_err(),
+            "a failed upload must not publish an object"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("runs/failed"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "and must not leave its temporary file: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_truncated_read_stops_short_of_the_advertised_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..4096_u32).map(|value| value as u8).collect();
+        write_file(dir.path(), "data/big.parquet", &payload).await;
+        let faults = ReadFaults {
+            short_read_bytes: 100,
+            ..Default::default()
+        };
+        let (endpoint, _stats) = start(dir.path(), faults).await;
+
+        let reply = request(&endpoint, "GET", "/goose/data/big.parquet", &[]).await;
+        let advertised = reply
+            .headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap();
+        assert_eq!(advertised, payload.len(), "the length is the whole object");
+        assert_eq!(
+            reply.body.len(),
+            100,
+            "but the body stops where it was told to"
         );
     }
 

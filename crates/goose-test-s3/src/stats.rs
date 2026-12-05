@@ -23,7 +23,28 @@ use hyper::Method;
 use serde_json::json;
 
 /// The kinds of request the store reports separately.
-pub const KINDS: [&str; 5] = ["head", "get", "range", "list", "other"];
+/// Every request type a caller can select in the statistics. `put_conditional` is a
+/// write that carried a precondition and succeeded; `put_rejected` is one that lost and
+/// answered 412.
+pub const KINDS: [&str; 9] = [
+    "head",
+    "get",
+    "range",
+    "list",
+    "put",
+    "put_conditional",
+    "put_rejected",
+    "delete",
+    "other",
+];
+
+/// Whether a request type carries data into the store rather than out of it.
+pub fn is_write(kind: &str) -> bool {
+    matches!(
+        kind,
+        "put" | "put_conditional" | "put_rejected" | "delete" | "upload_part" | "multipart"
+    )
+}
 
 #[derive(Default, Debug, Clone)]
 pub struct Totals {
@@ -39,6 +60,10 @@ pub struct Totals {
     /// Cumulative injected delay (latency and rate limiting), timed on its own so the
     /// two can be reported apart.
     pub injected_us: u64,
+    /// The injected delay of reads and of writes, kept apart: a store that limits reads
+    /// but not writes would otherwise flatter whichever side writes more.
+    pub injected_read_us: u64,
+    pub injected_write_us: u64,
     /// Fixed-bucket histogram of processing time, in microseconds.
     pub histogram_us: BTreeMap<u64, u64>,
 }
@@ -46,6 +71,7 @@ pub struct Totals {
 impl Totals {
     fn record(
         &mut self,
+        kind: &str,
         body_bytes: u64,
         content_length: u64,
         processing: Duration,
@@ -56,6 +82,11 @@ impl Totals {
         self.content_length_bytes += content_length;
         self.server_elapsed_us += processing.as_micros() as u64;
         self.injected_us += injected.as_micros() as u64;
+        if is_write(kind) {
+            self.injected_write_us += injected.as_micros() as u64;
+        } else {
+            self.injected_read_us += injected.as_micros() as u64;
+        }
         *self.histogram_us.entry(bucket_us(processing)).or_default() += 1;
     }
 
@@ -65,6 +96,8 @@ impl Totals {
         self.content_length_bytes += other.content_length_bytes;
         self.server_elapsed_us += other.server_elapsed_us;
         self.injected_us += other.injected_us;
+        self.injected_read_us += other.injected_read_us;
+        self.injected_write_us += other.injected_write_us;
         for (bucket, count) in &other.histogram_us {
             *self.histogram_us.entry(*bucket).or_default() += count;
         }
@@ -93,6 +126,8 @@ impl Totals {
             "content_length_bytes": self.content_length_bytes,
             "server_elapsed_us_total": self.server_elapsed_us,
             "injected_us_total": self.injected_us,
+            "injected_read_us_total": self.injected_read_us,
+            "injected_write_us_total": self.injected_write_us,
             "server_elapsed_us_mean": if self.requests == 0 {
                 0.0
             } else {
@@ -132,6 +167,10 @@ pub fn request_kind(method: &Method, query: &str, ranged: bool) -> &'static str 
         } else {
             "get"
         }
+    } else if *method == Method::PUT {
+        "put"
+    } else if *method == Method::DELETE {
+        "delete"
     } else {
         "other"
     }
@@ -167,7 +206,7 @@ impl Stats {
                 .or_default()
                 .entry(kind)
                 .or_default()
-                .record(body_bytes, content_length, processing, injected);
+                .record(kind, body_bytes, content_length, processing, injected);
         }
     }
 
