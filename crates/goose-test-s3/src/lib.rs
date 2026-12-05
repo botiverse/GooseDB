@@ -38,10 +38,12 @@ use tokio::net::TcpListener;
 mod stats;
 
 /// A response body: complete, or one that fails after a prefix.
-type ResBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
+type ResBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
 
 fn full(bytes: Bytes) -> ResBody {
-    Full::new(bytes).map_err(|never| match never {}).boxed()
+    Full::new(bytes)
+        .map_err(|never| match never {})
+        .boxed_unsync()
 }
 
 /// What a handler produced, plus the numbers the statistics need.
@@ -51,6 +53,20 @@ struct Handled {
     body_bytes: u64,
     /// The object size advertised in `Content-Length`, even when there is no body.
     content_length: u64,
+    /// Time spent in deliberately injected latency or rate limiting, timed apart from
+    /// the real processing time.
+    injected: std::time::Duration,
+}
+
+impl Handled {
+    fn plain(response: Response<ResBody>, body_bytes: u64, content_length: u64) -> Self {
+        Self {
+            response,
+            body_bytes,
+            content_length,
+            injected: std::time::Duration::ZERO,
+        }
+    }
 }
 
 pub use stats::Stats;
@@ -117,9 +133,14 @@ impl Server {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
 
+        if path == "/__stats" {
+            // Statistics lookups are not object traffic: they are answered directly and
+            // never counted, so a client cannot pollute its own numbers.
+            return Ok(self.stats_response(&query).response);
+        }
         let started = fastant::Instant::now();
-        let handled = if path == "/__stats" {
-            self.stats_response()
+        let handled = if false {
+            unreachable!()
         } else if method == Method::GET && query.contains("list-type=2") {
             self.list_objects(&path, &query).await
         } else if method == Method::HEAD {
@@ -134,6 +155,8 @@ impl Server {
             )
         };
         let elapsed = started.elapsed();
+        // The injected part of the wall time is reported apart from real processing.
+        let processing = elapsed.saturating_sub(handled.injected);
         // A ranged read is its own request type: it transfers a different amount.
         let kind = stats::request_kind(&method, &query, range.is_some());
         self.stats.record(
@@ -141,13 +164,16 @@ impl Server {
             &path,
             handled.body_bytes,
             handled.content_length,
-            elapsed,
+            processing,
+            handled.injected,
         );
         Ok(handled.response)
     }
 
-    fn stats_response(&self) -> Handled {
-        let body = serde_json::to_vec_pretty(&self.stats.snapshot()).unwrap_or_default();
+    fn stats_response(&self, query: &str) -> Handled {
+        let prefix = parse_query(query).get("prefix").cloned();
+        let body =
+            serde_json::to_vec_pretty(&self.stats.snapshot(prefix.as_deref())).unwrap_or_default();
         let length = body.len() as u64;
         let response = Response::builder()
             .status(StatusCode::OK)
@@ -155,11 +181,7 @@ impl Server {
             .header(hyper::header::CONTENT_LENGTH, length)
             .body(full(Bytes::from(body)))
             .expect("valid response");
-        Handled {
-            response,
-            body_bytes: length,
-            content_length: length,
-        }
+        Handled::plain(response, length, length)
     }
 
     /// Maps `/bucket/key` onto the data root, refusing anything that escapes it.
@@ -180,7 +202,15 @@ impl Server {
             )));
         }
         let decoded = percent_decode(key);
-        if decoded.split('/').any(|part| part == "..") {
+        // A key must be relative: an empty segment, a `..` segment or a leading slash
+        // would let `root.join` escape the data directory (an absolute path replaces
+        // the root outright).
+        if decoded.is_empty()
+            || decoded.starts_with('/')
+            || decoded
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
             return Err(Box::new(error_handled(
                 StatusCode::BAD_REQUEST,
                 "InvalidRequest",
@@ -195,6 +225,7 @@ impl Server {
             Ok(path) => path,
             Err(handled) => return *handled,
         };
+        let injected = self.inject_latency().await;
         match tokio::fs::metadata(&path).await {
             Ok(metadata) if metadata.is_file() => {
                 // A HEAD transfers no body: the object size is only advertised.
@@ -207,14 +238,81 @@ impl Server {
                     response,
                     body_bytes: 0,
                     content_length: metadata.len(),
+                    injected,
                 }
             }
-            _ => error_handled(StatusCode::NOT_FOUND, "NoSuchKey", "no such key"),
+            _ => {
+                let mut handled = error_handled(StatusCode::NOT_FOUND, "NoSuchKey", "no such key");
+                handled.injected = injected;
+                handled
+            }
+        }
+    }
+
+    /// The latency every object request pays, as a real store's round trip does. The
+    /// wait is returned so the statistics can report it apart from processing time.
+    async fn inject_latency(&self) -> std::time::Duration {
+        if self.config.faults.delay_ms == 0 {
+            return std::time::Duration::ZERO;
+        }
+        let started = fastant::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_millis(
+            self.config.faults.delay_ms,
+        ))
+        .await;
+        started.elapsed()
+    }
+
+    async fn list_objects(&self, request_path: &str, query: &str) -> Handled {
+        let Some(bucket) = request_path.trim_start_matches('/').split('/').next() else {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "expected /<bucket>",
+            );
+        };
+        if bucket != self.config.bucket {
+            return error_handled(StatusCode::NOT_FOUND, "NoSuchBucket", "unknown bucket");
+        }
+        let injected = self.inject_latency().await;
+        let params = parse_query(query);
+        let prefix = params.get("prefix").cloned().unwrap_or_default();
+        let mut entries = Vec::new();
+        collect(&self.config.root, &self.config.root, &prefix, &mut entries).await;
+        entries.sort();
+        let mut body = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
+        );
+        body.push_str(&format!(
+            "<Name>{}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><IsTruncated>false</IsTruncated>",
+            self.config.bucket,
+            escape(&prefix),
+            entries.len()
+        ));
+        for (key, size) in entries {
+            body.push_str(&format!(
+                "<Contents><Key>{}</Key><Size>{size}</Size></Contents>",
+                escape(&key)
+            ));
+        }
+        body.push_str("</ListBucketResult>");
+        let length = body.len() as u64;
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(hyper::header::CONTENT_TYPE, "application/xml")
+            .header(hyper::header::CONTENT_LENGTH, length)
+            .body(full(Bytes::from(body)))
+            .expect("valid response");
+        Handled {
+            response,
+            body_bytes: length,
+            content_length: length,
+            injected,
         }
     }
 
     async fn get_object(&self, request_path: &str, range: Option<&str>) -> Handled {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncSeekExt;
 
         let path = match self.object_path(request_path) {
             Ok(path) => path,
@@ -234,87 +332,167 @@ impl Server {
                 )
             }
         };
+        let injected_started = fastant::Instant::now();
         if self.config.faults.delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(
                 self.config.faults.delay_ms,
             ))
             .await;
         }
-        let (start, end, status) = match range.and_then(|value| parse_range(value, length)) {
-            Some((start, end)) => (start, end, StatusCode::PARTIAL_CONTENT),
+        let delay_injected = injected_started.elapsed();
+
+        let (start_byte, end_byte, status) = match range {
             None => (0, length, StatusCode::OK),
+            Some(value) => match parse_range(value, length) {
+                RangeOutcome::Satisfiable(start, end) => (start, end, StatusCode::PARTIAL_CONTENT),
+                RangeOutcome::Unsatisfiable => {
+                    let mut handled = error_handled(
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        "InvalidRange",
+                        "the requested range cannot be satisfied",
+                    );
+                    handled.response.headers_mut().insert(
+                        hyper::header::CONTENT_RANGE,
+                        format!("bytes */{length}").parse().expect("valid header"),
+                    );
+                    handled.injected = delay_injected;
+                    return handled;
+                }
+                // A malformed range is ignored, as a real store does.
+                RangeOutcome::Ignore => (0, length, StatusCode::OK),
+            },
         };
-        let mut body = vec![0_u8; (end - start) as usize];
-        use tokio::io::AsyncSeekExt;
-        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        if file
+            .seek(std::io::SeekFrom::Start(start_byte))
+            .await
+            .is_err()
+        {
             return error_handled(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "seek");
         }
-        if file.read_exact(&mut body).await.is_err() {
-            return error_handled(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "read");
-        }
-        if self.config.faults.bytes_per_second > 0 {
-            let seconds = body.len() as f64 / self.config.faults.bytes_per_second as f64;
-            tokio::time::sleep(std::time::Duration::from_secs_f64(seconds.min(60.0))).await;
-        }
-        let declared = body.len() as u64;
+
+        let body_len = (end_byte - start_byte) as usize;
         let mut builder = Response::builder()
             .status(status)
-            .header(hyper::header::CONTENT_LENGTH, declared)
+            .header(hyper::header::CONTENT_LENGTH, body_len)
             .header(hyper::header::ACCEPT_RANGES, "bytes");
         if status == StatusCode::PARTIAL_CONTENT {
             builder = builder.header(
                 hyper::header::CONTENT_RANGE,
-                format!("bytes {start}-{}/{length}", end.saturating_sub(1)),
+                format!(
+                    "bytes {}-{}/{length}",
+                    start_byte,
+                    end_byte.saturating_sub(1)
+                ),
             );
         }
-        let response = builder
-            .body(full(Bytes::from(body)))
-            .expect("valid response");
+        // Stream the body instead of buffering it: a whole-object GET of a large file
+        // must not be allocated in memory. The rate limit paces the chunks as they go,
+        // so the first byte is not delayed by the whole transfer.
+        // The pacing time a rate limit adds is deterministic: length over rate.
+        let paced = if self.config.faults.bytes_per_second > 0 {
+            std::time::Duration::from_secs_f64(
+                body_len as f64 / self.config.faults.bytes_per_second as f64,
+            )
+        } else {
+            std::time::Duration::ZERO
+        };
+        let body = stream_file(file, body_len, self.config.faults.bytes_per_second);
+        let response = builder.body(body).expect("valid response");
         Handled {
             response,
-            body_bytes: declared,
-            content_length: declared,
+            body_bytes: body_len as u64,
+            content_length: body_len as u64,
+            injected: delay_injected + paced,
         }
     }
+}
 
-    async fn list_objects(&self, request_path: &str, query: &str) -> Handled {
-        let Some(bucket) = request_path.trim_start_matches('/').split('/').next() else {
-            return error_handled(
-                StatusCode::BAD_REQUEST,
-                "InvalidRequest",
-                "expected /<bucket>",
-            );
-        };
-        if bucket != self.config.bucket {
-            return error_handled(StatusCode::NOT_FOUND, "NoSuchBucket", "unknown bucket");
-        }
-        let params = parse_query(query);
-        let prefix = params.get("prefix").cloned().unwrap_or_default();
-        let mut entries = Vec::new();
-        collect(&self.config.root, &self.config.root, &prefix, &mut entries).await;
-        entries.sort();
-        let mut body = String::from(
-            r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
-        );
-        body.push_str(&format!("<Name>{}</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><IsTruncated>false</IsTruncated>", self.config.bucket, escape(&prefix), entries.len()));
-        for (key, size) in entries {
-            body.push_str(&format!(
-                "<Contents><Key>{}</Key><Size>{size}</Size></Contents>",
-                escape(&key)
-            ));
-        }
-        body.push_str("</ListBucketResult>");
-        let length = body.len() as u64;
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(hyper::header::CONTENT_TYPE, "application/xml")
-            .header(hyper::header::CONTENT_LENGTH, length)
-            .body(full(Bytes::from(body)))
-            .expect("valid response");
-        Handled {
-            response,
-            body_bytes: length,
-            content_length: length,
+/// Streams `len` bytes of `file` as a response body, reading one chunk at a time so a
+/// whole-object read of a large file is never buffered, and pacing the chunks when a
+/// rate limit is set so the first byte is not delayed by the whole transfer.
+///
+/// The rate is **per request**: two concurrent transfers each get the full rate, which
+/// a caller comparing engines records as `bandwidth-scope=request`.
+fn stream_file(file: tokio::fs::File, len: usize, bytes_per_second: u64) -> ResBody {
+    FileBody {
+        file: Some(file),
+        remaining: len,
+        bytes_per_second,
+        pending: None,
+    }
+    .boxed_unsync()
+}
+
+type ChunkFuture = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = (tokio::fs::File, Result<Bytes, std::io::Error>)>
+            + Send
+            + 'static,
+    >,
+>;
+
+/// A body that reads the next chunk of a file each time it is polled.
+struct FileBody {
+    file: Option<tokio::fs::File>,
+    remaining: usize,
+    bytes_per_second: u64,
+    pending: Option<ChunkFuture>,
+}
+
+impl hyper::body::Body for FileBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+        use tokio::io::AsyncReadExt;
+
+        const CHUNK: usize = 64 * 1024;
+        loop {
+            if let Some(pending) = self.pending.take() {
+                let mut pending = pending;
+                match pending.as_mut().poll(cx) {
+                    std::task::Poll::Ready((file, result)) => {
+                        self.file = Some(file);
+                        match result {
+                            Ok(bytes) => {
+                                self.remaining = self.remaining.saturating_sub(bytes.len());
+                                return std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(
+                                    bytes,
+                                ))));
+                            }
+                            Err(error) => return std::task::Poll::Ready(Some(Err(error))),
+                        }
+                    }
+                    std::task::Poll::Pending => {
+                        self.pending = Some(pending);
+                        return std::task::Poll::Pending;
+                    }
+                }
+            }
+            if self.remaining == 0 {
+                return std::task::Poll::Ready(None);
+            }
+            let mut file = self.file.take().expect("file is present between chunks");
+            let take = self.remaining.min(CHUNK);
+            let rate = self.bytes_per_second;
+            self.pending = Some(Box::pin(async move {
+                let mut buffer = vec![0_u8; take];
+                match file.read_exact(&mut buffer).await {
+                    Ok(_) => {
+                        if rate > 0 {
+                            tokio::time::sleep(std::time::Duration::from_secs_f64(
+                                take as f64 / rate as f64,
+                            ))
+                            .await;
+                        }
+                        (file, Ok(Bytes::from(buffer)))
+                    }
+                    Err(error) => (file, Err(error)),
+                }
+            }));
         }
     }
 }
@@ -364,26 +542,47 @@ fn parse_query(query: &str) -> BTreeMap<String, String> {
     params
 }
 
+/// The outcome of a `Range` header: RFC 7233 ignores a syntactically invalid one but
+/// answers 416 when a valid one cannot be satisfied.
+#[derive(Debug, PartialEq, Eq)]
+enum RangeOutcome {
+    Ignore,
+    Satisfiable(u64, u64),
+    Unsatisfiable,
+}
+
 /// `bytes=start-end`, `bytes=start-` and suffix `bytes=-n`, clamped to the object.
-fn parse_range(value: &str, length: u64) -> Option<(u64, u64)> {
-    let spec = value.strip_prefix("bytes=")?;
-    let (start, end) = spec.split_once('-')?;
+fn parse_range(value: &str, length: u64) -> RangeOutcome {
+    let Some(spec) = value.strip_prefix("bytes=") else {
+        return RangeOutcome::Ignore;
+    };
+    let Some((start, end)) = spec.split_once('-') else {
+        return RangeOutcome::Ignore;
+    };
     if start.is_empty() {
-        let suffix: u64 = end.parse().ok()?;
-        let start = length.saturating_sub(suffix);
-        return Some((start, length));
+        let Ok(suffix) = end.parse::<u64>() else {
+            return RangeOutcome::Ignore;
+        };
+        if suffix == 0 {
+            return RangeOutcome::Unsatisfiable;
+        }
+        return RangeOutcome::Satisfiable(length.saturating_sub(suffix), length);
     }
-    let start: u64 = start.parse().ok()?;
+    let Ok(start) = start.parse::<u64>() else {
+        return RangeOutcome::Ignore;
+    };
     if start >= length {
-        return Some((length, length));
+        return RangeOutcome::Unsatisfiable;
     }
     let end = if end.is_empty() {
         length
     } else {
-        let end: u64 = end.parse().ok()?;
-        (end + 1).min(length)
+        match end.parse::<u64>() {
+            Ok(end) => (end + 1).min(length),
+            Err(_) => return RangeOutcome::Ignore,
+        }
     };
-    Some((start, end.max(start)))
+    RangeOutcome::Satisfiable(start, end.max(start))
 }
 
 fn percent_decode(value: &str) -> String {
@@ -421,11 +620,7 @@ fn error_handled(status: StatusCode, code: &str, message: &str) -> Handled {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
-    Handled {
-        response,
-        body_bytes: length,
-        content_length: length,
-    }
+    Handled::plain(response, length, length)
 }
 
 fn error_response(status: StatusCode, code: &str, message: &str) -> Response<ResBody> {
@@ -446,12 +641,19 @@ mod tests {
 
     #[test]
     fn ranges_cover_prefix_suffix_and_whole_object() {
-        assert_eq!(parse_range("bytes=0-9", 100), Some((0, 10)));
-        assert_eq!(parse_range("bytes=90-", 100), Some((90, 100)));
-        assert_eq!(parse_range("bytes=-10", 100), Some((90, 100)));
-        assert_eq!(parse_range("bytes=0-1000", 100), Some((0, 100)));
-        assert_eq!(parse_range("bytes=200-300", 100), Some((100, 100)));
-        assert_eq!(parse_range("items=0-9", 100), None);
+        use RangeOutcome::Ignore;
+        use RangeOutcome::Satisfiable;
+        use RangeOutcome::Unsatisfiable;
+        assert_eq!(parse_range("bytes=0-9", 100), Satisfiable(0, 10));
+        assert_eq!(parse_range("bytes=90-", 100), Satisfiable(90, 100));
+        assert_eq!(parse_range("bytes=-10", 100), Satisfiable(90, 100));
+        assert_eq!(parse_range("bytes=0-1000", 100), Satisfiable(0, 100));
+        // A valid range beyond the object is unsatisfiable, which answers 416.
+        assert_eq!(parse_range("bytes=200-300", 100), Unsatisfiable);
+        assert_eq!(parse_range("bytes=-0", 100), Unsatisfiable);
+        // A malformed or absent range is ignored, as a real store does.
+        assert_eq!(parse_range("items=0-9", 100), Ignore);
+        assert_eq!(parse_range("bytes=abc-", 100), Ignore);
     }
 
     #[test]
@@ -574,8 +776,9 @@ mod serve_tests {
         // A missing key is a 404, and the stats separate the request kinds.
         let reply = request(&endpoint, "GET", "/goose/data/missing.parquet", &[]).await;
         assert_eq!(reply.status, 404);
-        let snapshot = stats.snapshot();
-        // One whole-object GET (the 404), one ranged GET, one HEAD, one listing.
+        let snapshot = stats.snapshot(None);
+        // One whole-object GET (the 404), one ranged GET, one HEAD, one listing; the
+        // statistics lookup itself is not counted.
         assert_eq!(snapshot["by_request_type"]["get"]["requests"], 1);
         assert_eq!(snapshot["by_request_type"]["range"]["requests"], 1);
         assert_eq!(snapshot["by_request_type"]["range"]["body_bytes"], 10);
@@ -591,8 +794,18 @@ mod serve_tests {
             1000
         );
         assert_eq!(snapshot["by_request_type"]["list"]["requests"], 1);
-        // Three requests touch data keys; the listing belongs to the bucket prefix.
-        assert_eq!(snapshot["by_prefix"]["/goose/data"]["requests"], 3);
-        assert_eq!(snapshot["by_prefix"]["/goose"]["requests"], 1);
+        // The prefix selector sums the keys under it.
+        let keys = stats.snapshot(Some("/goose/data"));
+        assert_eq!(keys["by_prefix"]["requests"], 3);
+        // 10 bytes of range data, no HEAD body, plus the small 404 error document.
+        let body_bytes = keys["by_prefix"]["body_bytes"].as_u64().unwrap();
+        assert!(
+            (100..200).contains(&body_bytes),
+            "expected the range data plus the error document, saw {body_bytes}"
+        );
+        assert_eq!(
+            stats.snapshot(Some("/goose/nothing"))["by_prefix"]["requests"],
+            0
+        );
     }
 }

@@ -34,17 +34,38 @@ pub struct Totals {
     pub content_length_bytes: u64,
     /// Cumulative server processing time, excluding any injected delay.
     pub processing_us: u64,
+    /// Cumulative injected delay (latency and rate limiting), timed on its own so the
+    /// two can be reported apart.
+    pub injected_us: u64,
     /// Fixed-bucket histogram of processing time, in microseconds.
     pub histogram_us: BTreeMap<u64, u64>,
 }
 
 impl Totals {
-    fn record(&mut self, body_bytes: u64, content_length: u64, processing: Duration) {
+    fn record(
+        &mut self,
+        body_bytes: u64,
+        content_length: u64,
+        processing: Duration,
+        injected: Duration,
+    ) {
         self.requests += 1;
         self.body_bytes += body_bytes;
         self.content_length_bytes += content_length;
         self.processing_us += processing.as_micros() as u64;
+        self.injected_us += injected.as_micros() as u64;
         *self.histogram_us.entry(bucket_us(processing)).or_default() += 1;
+    }
+
+    fn merge(&mut self, other: &Totals) {
+        self.requests += other.requests;
+        self.body_bytes += other.body_bytes;
+        self.content_length_bytes += other.content_length_bytes;
+        self.processing_us += other.processing_us;
+        self.injected_us += other.injected_us;
+        for (bucket, count) in &other.histogram_us {
+            *self.histogram_us.entry(*bucket).or_default() += count;
+        }
     }
 
     fn quantile(&self, fraction: f64) -> u64 {
@@ -69,6 +90,7 @@ impl Totals {
             "body_bytes": self.body_bytes,
             "content_length_bytes": self.content_length_bytes,
             "processing_us_total": self.processing_us,
+            "injected_us_total": self.injected_us,
             "processing_us_mean": if self.requests == 0 {
                 0.0
             } else {
@@ -116,7 +138,9 @@ pub fn request_kind(method: &Method, query: &str, ranged: bool) -> &'static str 
 #[derive(Default, Debug)]
 pub struct Stats {
     by_kind: Mutex<BTreeMap<&'static str, Totals>>,
-    by_prefix: Mutex<BTreeMap<String, Totals>>,
+    /// One entry per object path so a caller can ask for any prefix and receive the
+    /// sum of the keys under it; one matrix run corresponds to one run prefix.
+    by_key: Mutex<BTreeMap<String, Totals>>,
 }
 
 impl Stats {
@@ -124,8 +148,8 @@ impl Stats {
         Self::default()
     }
 
-    /// Records one served request. The prefix is the first two path segments, which
-    /// is what a single query run writes under.
+    /// Records one served request. Processing time excludes the injected delay, which
+    /// is passed separately.
     pub fn record(
         &self,
         kind: &'static str,
@@ -133,51 +157,57 @@ impl Stats {
         body_bytes: u64,
         content_length: u64,
         processing: Duration,
+        injected: Duration,
     ) {
         if let Ok(mut map) = self.by_kind.lock() {
             map.entry(kind)
                 .or_default()
-                .record(body_bytes, content_length, processing);
+                .record(body_bytes, content_length, processing, injected);
         }
-        let prefix = prefix_of(path);
-        if let Ok(mut map) = self.by_prefix.lock() {
-            map.entry(prefix)
-                .or_default()
-                .record(body_bytes, content_length, processing);
+        if let Ok(mut map) = self.by_key.lock() {
+            map.entry(path.to_owned()).or_default().record(
+                body_bytes,
+                content_length,
+                processing,
+                injected,
+            );
         }
     }
 
-    pub fn snapshot(&self) -> serde_json::Value {
+    /// Totals for every key under `prefix`, or for the whole bucket when it is empty.
+    pub fn snapshot(&self, prefix: Option<&str>) -> serde_json::Value {
         let by_kind = self
             .by_kind
             .lock()
             .map(|map| map.clone())
             .unwrap_or_default();
-        let by_prefix = self
-            .by_prefix
+        let by_key = self
+            .by_key
             .lock()
             .map(|map| map.clone())
             .unwrap_or_default();
+
         let mut kinds = serde_json::Map::new();
         for kind in KINDS {
             let totals = by_kind.get(kind).cloned().unwrap_or_default();
             kinds.insert(kind.to_owned(), totals.to_json());
         }
-        let mut prefixes = serde_json::Map::new();
-        for (prefix, totals) in by_prefix {
-            prefixes.insert(prefix, totals.to_json());
-        }
-        json!({ "by_request_type": kinds, "by_prefix": prefixes })
-    }
-}
 
-/// `/<bucket>/<first>/<second>` becomes `/bucket/first`, the granularity of one run.
-fn prefix_of(path: &str) -> String {
-    let mut parts = path.trim_start_matches('/').split('/');
-    let bucket = parts.next().unwrap_or("");
-    match parts.next() {
-        Some(first) if !first.is_empty() => format!("/{bucket}/{first}"),
-        _ => format!("/{bucket}"),
+        let prefix = prefix.unwrap_or("/");
+        let mut matched = Totals::default();
+        let mut keys = serde_json::Map::new();
+        for (key, totals) in &by_key {
+            if key.starts_with(prefix) {
+                matched.merge(totals);
+                keys.insert(key.clone(), totals.to_json());
+            }
+        }
+        json!({
+            "prefix": prefix,
+            "by_request_type": kinds,
+            "by_prefix": matched.to_json(),
+            "by_key": keys,
+        })
     }
 }
 
@@ -186,52 +216,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kinds_and_prefixes_are_counted_separately() {
+    fn kinds_prefixes_and_injected_time_are_counted_separately() {
         let stats = Stats::new();
         stats.record(
             "get",
-            "/b/data/one.parquet",
+            "/b/runs/one/data/a.parquet",
             100,
             100,
             Duration::from_millis(3),
+            Duration::from_millis(10),
         );
         stats.record(
             "range",
-            "/b/data/two.parquet",
+            "/b/runs/one/data/b.parquet",
             50,
             4000,
             Duration::from_millis(5),
+            Duration::ZERO,
         );
         stats.record(
             "head",
-            "/b/data/one.parquet",
+            "/b/runs/two/data/c.parquet",
             0,
             4000,
             Duration::from_millis(1),
+            Duration::from_millis(10),
         );
-        let snapshot = stats.snapshot();
-        assert_eq!(snapshot["by_request_type"]["get"]["requests"], 1);
-        assert_eq!(snapshot["by_request_type"]["get"]["body_bytes"], 100);
-        assert_eq!(snapshot["by_request_type"]["range"]["requests"], 1);
-        assert_eq!(snapshot["by_request_type"]["range"]["body_bytes"], 50);
+
+        // Processing time is reported without the injected delay.
+        let all = stats.snapshot(None);
+        assert_eq!(all["by_request_type"]["get"]["requests"], 1);
+        assert_eq!(all["by_request_type"]["get"]["body_bytes"], 100);
+        assert_eq!(all["by_request_type"]["get"]["injected_us_total"], 10_000);
+        assert_eq!(all["by_request_type"]["range"]["body_bytes"], 50);
         assert_eq!(
-            snapshot["by_request_type"]["range"]["content_length_bytes"],
+            all["by_request_type"]["range"]["content_length_bytes"],
             4000
         );
         // A HEAD transfers no body; only the advertised object size is recorded.
-        assert_eq!(snapshot["by_request_type"]["head"]["requests"], 1);
-        assert_eq!(snapshot["by_request_type"]["head"]["body_bytes"], 0);
-        assert_eq!(
-            snapshot["by_request_type"]["head"]["content_length_bytes"],
-            4000
-        );
-        assert_eq!(snapshot["by_prefix"]["/b/data"]["requests"], 3);
+        assert_eq!(all["by_request_type"]["head"]["requests"], 1);
+        assert_eq!(all["by_request_type"]["head"]["body_bytes"], 0);
+        assert_eq!(all["by_request_type"]["head"]["content_length_bytes"], 4000);
         assert!(
-            snapshot["by_request_type"]["get"]["processing_us_p50"]
+            all["by_request_type"]["get"]["processing_us_p50"]
                 .as_u64()
                 .unwrap()
                 >= 1000
         );
+
+        // A prefix selects one run's keys, which is how a matrix cell is measured.
+        let run_one = stats.snapshot(Some("/b/runs/one"));
+        assert_eq!(run_one["by_prefix"]["requests"], 2);
+        assert_eq!(run_one["by_prefix"]["body_bytes"], 150);
+        assert_eq!(run_one["by_key"].as_object().unwrap().len(), 2);
+        let run_two = stats.snapshot(Some("/b/runs/two"));
+        assert_eq!(run_two["by_prefix"]["requests"], 1);
+        assert_eq!(run_two["by_prefix"]["body_bytes"], 0);
     }
 
     #[test]
