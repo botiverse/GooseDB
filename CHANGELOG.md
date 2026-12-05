@@ -4,6 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Read an Iceberg manifest with the length the manifest list records, so a scan no longer probes each manifest before reading it; the manifest list itself has no size source in the table metadata and keeps its probe.
 - Apply backpressure when another live shuffle stream holds worker memory needed by an incoming frame. After 15 seconds without additional capacity, an unfunded input reports the memory error and the exchanges holding bytes.
 
 - Let a local session use AWS credentials that are already in the environment (`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`/`AWS_REGION`/`AWS_ENDPOINT_URL`, or the profile named by `AWS_PROFILE`) without a `Goosefile`, when you set `GOOSE_AMBIENT_CREDENTIALS=1` in your own shell. A matched scoped secret always wins and is never merged with the environment; an untrusted or remote posture never reads it; the opt-in is not part of any wire format, so a worker cannot obtain it from a coordinator; and when these credentials are used the endpoint comes from `AWS_ENDPOINT_URL` only, so a workspace cannot redirect the user's keys to another host.
