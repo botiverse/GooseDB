@@ -906,6 +906,7 @@ impl HashJoinTable {
         if !exact_rf_bitset_allowed(span, valid_cnt, budget) {
             // Elision replaces the entire lookup. Its buckets and row links alone
             // can cost more than an exact bitmap on a moderately sparse key.
+            // If the bucket count overflows, no lookup savings can be credited.
             let lookup_bytes = super::hash_bucket_count(valid_cnt).ok().map_or(0, |slots| {
                 slots
                     .saturating_add(valid_cnt)

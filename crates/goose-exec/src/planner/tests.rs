@@ -518,23 +518,44 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         spec: TableScanSpec::new("orders", order_schema),
     };
     let fact_orders = inner(scan_plan("fk"), orders, "fk", "order_id");
-    let eligible = PhysicalPlan::Filter {
-        input: Box::new(scan_plan("dk")),
-        predicate: col("dk").lt(lit(4i64)),
-    };
-    let mut chain = inner(fact_orders, eligible, "customer_id", "dk");
-    for (kind, count, routed) in [(JoinType::Inner, 24, true), (JoinType::Left, 512, false)] {
+    let few = col("dk").lt(lit(4i64));
+    for (kind, predicate, estimated_small, count, routed) in [
+        (JoinType::Inner, few.clone(), true, 24, true),
+        (JoinType::Left, few.clone(), true, 512, false),
+        // The estimate allows reordering, but 500 of the 512 build rows survive.
+        (JoinType::Inner, col("dk").lt(lit(500i64)), true, 512, false),
+        // Only four survive, but the estimated union covers over half the input.
+        (
+            JoinType::Inner,
+            few.or(col("dk").lt(lit(2i64))),
+            false,
+            24,
+            false,
+        ),
+    ] {
+        let dimension = PhysicalPlan::Filter {
+            input: Box::new(scan_plan("dk")),
+            predicate,
+        };
+        assert_eq!(
+            cardinality::estimated_filter_rows(&dimension, &catalog).unwrap() < 256.0,
+            estimated_small
+        );
+        let mut chain = inner(fact_orders.clone(), dimension, "customer_id", "dk");
         if let PhysicalPlan::HashJoin { join_type, .. } = &mut chain {
             *join_type = kind;
         }
         let (out, profile) = Coordinator::execute(&chain, &local, &catalog).unwrap();
         assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), count);
         let tree = profile.format_tree();
-        assert_eq!(
-            tree.lines().any(|l| l.contains("MorselScanExec (orders)")
-                && l.contains("customer_id exact")
-                && l.contains("rows_out=24,")),
-            routed,
+        let scan = tree
+            .lines()
+            .find(|l| l.contains("MorselScanExec (orders)"))
+            .unwrap();
+        assert_eq!(scan.contains("customer_id exact"), routed, "{tree}");
+        let expected_scan_rows = if routed { 24 } else { 512 };
+        assert!(
+            scan.contains(&format!("rows_out={expected_scan_rows},")),
             "{tree}"
         );
     }
