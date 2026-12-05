@@ -132,6 +132,119 @@ fn nullable_not_in_observes_empty_and_null_members_across_workers() {
 }
 
 #[test]
+fn correlated_membership_partitions_by_domain_and_keeps_null_members() {
+    use goose_exec::PhysicalPlan;
+    use goose_ir::JoinType;
+    use goose_ir::Partitioning;
+    use ScalarValue::Boolean;
+    use ScalarValue::Null;
+
+    let dir = TestDir::new("mark_domains");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let files = |name: &str, rows: &[(i64, Option<i64>)]| {
+        rows.iter()
+            .enumerate()
+            .map(|(i, &(g, v))| {
+                let row = [
+                    ScalarValue::Int64(g),
+                    v.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64),
+                ];
+                let columns =
+                    row.map(|x| Arc::new(Vector::from_scalars(&DataType::Int64, &[x]).unwrap()));
+                let batch = RowVector::new(schema.clone(), columns.into()).unwrap();
+                let path = dir.join(format!("{name}-{i}.parquet"));
+                write_parquet_file(&path, &schema, &[batch], 1).unwrap();
+                path
+            })
+            .collect::<Vec<_>>()
+    };
+    let probes = files(
+        "probe",
+        &[
+            (1, Some(7)),
+            (1, Some(7)),
+            (1, Some(8)),
+            (1, None),
+            (2, Some(8)),
+            (3, None),
+        ],
+    );
+    // The match and the NULL witness for g=1 are in separate scan splits.
+    let members = files("member", &[(1, Some(7)), (1, None), (2, Some(9))]);
+    let sql = "SELECT o.g, o.v, o.v IN (SELECT i.v FROM members i WHERE i.g=o.g) AS m
+               FROM probes o ORDER BY o.g, o.v NULLS LAST";
+    for threshold in [0, u64::MAX] {
+        let config = ExecutionConfig {
+            broadcast_threshold_bytes: threshold,
+            aqe_broadcast_join_threshold_bytes: 0,
+            ..ExecutionConfig::default().with_num_drivers(1)
+        };
+        let workers = TestWorkerCluster::with_storage(2, &config, &goose_io::io_storage_provider());
+        let mut local = SessionContext::with_config(config);
+        local.register_parquet("probes", probes.clone()).unwrap();
+        local.register_parquet("members", members.clone()).unwrap();
+        let tcp = tcp_with_catalog(&local, &workers, 2);
+        let logical = local.query_logical_plan(sql).unwrap();
+        let expected = eval_oracle(&local.optimize_logical(&logical).unwrap(), &local).unwrap();
+        let mut marks = 0;
+        tcp.physical_query_plan(&logical)
+            .unwrap()
+            .visit(&mut |node| {
+                if let PhysicalPlan::HashJoin {
+                    join_type: JoinType::LeftMarkIn,
+                    left,
+                    right,
+                    on,
+                    ..
+                } = node
+                {
+                    marks += 1;
+                    assert_eq!(on.len(), 2);
+                    if threshold == 0 {
+                        for (input, domain) in [(left, &on[0].0), (right, &on[0].1)] {
+                            let PhysicalPlan::Exchange {
+                                partitioning: Partitioning::Hash(keys, 2),
+                                ..
+                            } = input.as_ref()
+                            else {
+                                panic!("expected a two-worker domain exchange, got {input:?}");
+                            };
+                            assert_eq!(keys.as_slice(), std::slice::from_ref(domain));
+                        }
+                    } else {
+                        assert!(matches!(
+                            right.as_ref(),
+                            PhysicalPlan::Exchange {
+                                partitioning: Partitioning::Broadcast,
+                                ..
+                            }
+                        ));
+                    }
+                }
+            });
+        assert_eq!(marks, 1);
+        let result = tcp.fixture_query(sql).unwrap();
+        let actual =
+            concat_batches_to_rows(Arc::new(result.schema()), &result.collect().unwrap()).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.iter().map(|r| r[2].clone()).collect::<Vec<_>>(),
+            [
+                Boolean(true),
+                Boolean(true),
+                Null(DataType::Boolean),
+                Null(DataType::Boolean),
+                Boolean(false),
+                Boolean(false)
+            ]
+        );
+    }
+}
+
+#[test]
 fn having_reads_both_contributions_after_spill_replay() {
     let dir = TestDir::new("having_spill");
     let config = ExecutionConfig::default()
