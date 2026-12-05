@@ -511,6 +511,10 @@ impl SessionContext {
 }
 
 impl StatisticsProvider for SessionContext {
+    fn integer_bounds(&self, table: &str, column: &str) -> Option<(i128, i128)> {
+        self.resident_source(table)?.integer_bounds(column)
+    }
+
     fn column_stats(&self, table: &str, column: &str) -> Option<goose_ir::ColumnStatistics> {
         self.resident_source(table)?.column_stats(column)
     }

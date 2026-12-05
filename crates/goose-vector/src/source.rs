@@ -457,6 +457,11 @@ pub trait TableSource: Send + Sync {
         &[]
     }
 
+    /// Inclusive non-NULL integer bounds certified for the complete bound source.
+    fn integer_bounds(&self, _column: &str) -> Option<(i128, i128)> {
+        None
+    }
+
     /// Marginal statistics from resident metadata. Planning must never open a file here.
     fn column_stats(&self, _column: &str) -> Option<goose_ir::ColumnStatistics> {
         None

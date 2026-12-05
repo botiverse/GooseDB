@@ -148,6 +148,63 @@ fn sparse_stages_keep_required_membership_and_static_predicates() {
 }
 
 #[test]
+fn compressed_sorted_key_does_not_hide_the_cost_of_dense_membership_probes() {
+    use std::sync::Arc;
+
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::Schema;
+    use parquet::file::metadata::ColumnChunkMetaData;
+    use parquet::file::metadata::RowGroupMetaData;
+    use parquet::schema::parser::parse_message_type;
+    use parquet::schema::types::SchemaDescriptor;
+
+    let ty = parse_message_type("message root { REQUIRED INT64 orders; REQUIRED INT64 parts; }")
+        .unwrap();
+    let desc = Arc::new(SchemaDescriptor::new(Arc::new(ty)));
+    let columns = [40_000, 460_000]
+        .into_iter()
+        .enumerate()
+        .map(|(index, bytes)| {
+            ColumnChunkMetaData::builder(desc.column(index))
+                .set_total_compressed_size(bytes)
+                .set_total_uncompressed_size(983_040)
+                .build()
+                .unwrap()
+        })
+        .collect();
+    let group = RowGroupMetaData::builder(desc)
+        .set_num_rows(122_880)
+        .set_column_metadata(columns)
+        .build()
+        .unwrap();
+    let schema = Schema::new(vec![
+        Field::new("orders", DataType::Int64, false),
+        Field::new("parts", DataType::Int64, false),
+    ]);
+    let first_column = |bloom_fraction, exact_fraction| {
+        let orders = RuntimeFilter::from_i64_range("orders", 0, 63, bloom_fraction)
+            .with_integer_bloom([0, 1].into_iter(), 2)
+            .unwrap();
+        let parts = RuntimeFilter::from_exact_i64_bitset("parts", 0, 63, vec![1], exact_fraction);
+        let stages = super::filter::collect_early_stages(
+            &[0, 1],
+            &schema,
+            &group,
+            None,
+            &[orders, parts],
+            &[],
+        );
+        stages[0].col_idx
+    };
+    // Both columns unpack the same number of fixed-width values. Prefer the
+    // selective bitmap here, but a more selective Bloom can still run first.
+    assert_eq!(first_column(0.06, 0.007), 1);
+    assert_eq!(first_column(0.06, 0.06), 1);
+    assert_eq!(first_column(0.01, 0.95), 0);
+}
+
+#[test]
 fn rg_stats_refine_range_rf_and_inequality_selectivity() {
     let stats = ColumnStats {
         min: Some(ScalarValue::Int64(0)),
