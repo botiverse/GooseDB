@@ -101,7 +101,7 @@ impl Rewrite {
         };
         // The right input of LATERAL is evaluated for each left row before ON
         // decides which candidate pairs satisfy the outer join.
-        if super::has_parent_reference(right) {
+        if super::refers_to_left(right, left) {
             pairs = self.lateral(pairs)?;
         }
         for predicate in nested {
