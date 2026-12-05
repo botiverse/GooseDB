@@ -352,6 +352,7 @@ pub struct StageExecutionSummary {
 pub struct ExecutionProfile {
     /// None if the query did not request a distributed shuffle profile.
     pub shuffle: Option<shuffle::ShuffleProfile>,
+    pub task_tails: Option<tails::TaskTails>,
     pub missing_shuffle_workers: Vec<String>,
     pub total_wall_ns: u64,
     pub root: Option<ExecutionProfileNode>,
@@ -481,5 +482,6 @@ impl ExecutionProfile {
 mod analysis_tree;
 mod cardinality;
 pub mod shuffle;
+pub mod tails;
 pub use cardinality::CardinalityProfile;
 pub use cardinality::CardinalitySummary;

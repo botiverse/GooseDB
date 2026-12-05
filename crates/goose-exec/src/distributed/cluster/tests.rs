@@ -982,6 +982,17 @@ fn two_workers_return_exchange_profile_by_peer() {
             .collect::<Vec<_>>()
     );
     assert!(profile.missing_shuffle_workers.is_empty());
+    let tails = profile.task_tails.as_ref().unwrap();
+    assert!(!tails.stages.is_empty());
+    for stage in tails.stages.values() {
+        assert_eq!(stage.elapsed.n, stage.inputs.n);
+        assert!(!stage.slowest.is_empty());
+        assert!(stage.detail.is_empty());
+        for attempt in &stage.slowest {
+            assert_eq!(attempt.parts.iter().sum::<u64>(), attempt.wall());
+            assert!(attempt.success);
+        }
+    }
     let edges = profile.shuffle.unwrap();
     let mut wire_bytes = 0;
     for counts in edges.edges.values() {

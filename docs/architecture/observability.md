@@ -78,3 +78,15 @@ Coordinators and workers expose Prometheus metrics at `/metrics`. Tenant metrics
 - `crates/goose-cli/src/profile/`: `goose profile`.
 - `crates/goose-exec/src/metrics.rs`, `metrics/`: operator metrics.
 - `crates/goose-control/src/metrics.rs`: Prometheus endpoint.
+
+### Fragment long tails
+
+The offline report shows fragment dispatch attempts by stage. Start and end are offsets from one monotonic coordinator clock. Input rows sum the rows emitted by the fragment's leaf operators. A failed attempt with no reply has unknown input rows. A replay counts as another dispatch. A whole-query restart marks the surviving capture as incomplete.
+
+The report flags a stage when its maximum duration exceeds 1.5 times its median. Compare the slowest fragment's input rows with the stage median and its phase durations with its wall time. A skewed input and slow I/O can occur together. The report gives the observed difference and leaves the cause open when coverage is insufficient.
+
+Each fragment follows the worker service thread and driver zero through synchronous parallel scopes. This samples one serial path through the work. The five entries of `phase_ns` are execution CPU, upstream wait, send-credit wait, spill I/O and unobserved time, in nanoseconds. Synchronous waits end when the sampled thread resumes. A parked quantum without a measured wake time stays unattributed. The five entries sum to the coordinator's dispatch duration for each attempt. The residual includes dispatch and return, runnable queues, work after the sampled driver finishes, and intervals without a usable clock. Missing or inconsistent worker durations leave the entire attempt unobserved. Phase quantiles describe separate populations and need not add up.
+
+Each stage keeps counts, p50, p90, maximum and five slowest attempts. Row and byte distributions cover all logical output buckets, including empty ones, and retain the five largest by bytes. Quantiles use exact nearest ranks for up to 32 observations. Larger populations use eight bins per power of two. The reported upper value is within 12.5% of the corresponding order statistic, so a max/p50 ratio is a conservative estimate. Counts, maxima and means use all measured values.
+
+Set `GOOSE_PROFILE_TASK_DETAILS=1` on the coordinator to retain the first 24 completed attempts per stage as additional detail. Up to 64 stages are recorded. Stage and exchange detail share 16 KiB per stage. The serialized distributed capture has a 1 MiB budget. A truncated capture marks the omitted detail and keeps the SQL result available separately in `result.json`.

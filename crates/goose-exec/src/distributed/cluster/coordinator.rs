@@ -352,7 +352,23 @@ fn finalize_execution_profile(
     sink_summary: Option<SinkCommitInfo>,
     stages: StageExchanges<'_>,
 ) -> ExecutionProfile {
+    let task_tails = stages.task_tails.map(|tails| {
+        let mut tails = tails.into_inner();
+        let completed = stages.completed_exchanges.lock();
+        for id in tails.stages.values().filter_map(|stage| stage.exchange) {
+            if let Some(edge) = completed.get(&id) {
+                tails.buckets.entry(id).or_insert_with(|| {
+                    crate::metrics::tails::BucketSummary::new(
+                        &edge.per_bucket_rows,
+                        &edge.per_bucket_bytes,
+                    )
+                });
+            }
+        }
+        tails
+    });
     let mut profile = ExecutionProfile {
+        task_tails,
         shuffle: None,
         missing_shuffle_workers: Vec::new(),
         total_wall_ns: t0.elapsed().as_nanos() as u64,
@@ -488,6 +504,84 @@ fn build_in_process_exchange_override(
 }
 
 pub(super) fn send_tracked_stage(
+    env: &TcpExecEnv<'_>,
+    addr: &str,
+    msg: &WireMessage,
+    attempt_id: Option<u64>,
+    replay: bool,
+) -> Result<WireMessage, DistributedError> {
+    let Some(tails) = &env.stages.task_tails else {
+        return send_stage_rpc(env, addr, msg);
+    };
+    let start_ns = env.stages.task_origin.elapsed().as_nanos() as u64;
+    let response = send_stage_rpc(env, addr, msg);
+    let end_ns = env.stages.task_origin.elapsed().as_nanos() as u64;
+    let (stage, shard, exchange) = match msg {
+        WireMessage::RunStage {
+            stage_id,
+            worker_id,
+            outgoing,
+            ..
+        } => (
+            *stage_id,
+            *worker_id,
+            outgoing.as_ref().map(|out| out.exchange_id),
+        ),
+        WireMessage::RunSinkStage {
+            stage_id,
+            worker_id,
+            ..
+        } => (*stage_id, *worker_id, None),
+        _ => return response,
+    };
+    let (success, path, rows) = match &response {
+        Ok(
+            WireMessage::StageResult {
+                task_path, profile, ..
+            }
+            | WireMessage::SinkStageResult {
+                task_path, profile, ..
+            },
+        ) => (
+            true,
+            *task_path,
+            Some(profile.sum_metric(|n| {
+                if n.children.is_empty() {
+                    n.metrics.rows_out
+                } else {
+                    0
+                }
+            })),
+        ),
+        _ => (false, None, None),
+    };
+    let mut tails = tails.lock();
+    let stage = stage & !super::PREPARED_STAGE;
+    if tails.stages.len() >= crate::metrics::tails::MAX_STAGES && !tails.stages.contains_key(&stage)
+    {
+        tails.truncated = true;
+        return response;
+    }
+    let summary = tails.stages.entry(stage).or_default();
+    summary.exchange = exchange;
+    summary.record(
+        crate::metrics::tails::Attempt {
+            id: attempt_id,
+            shard,
+            worker: addr.chars().take(128).collect(),
+            start_ns,
+            end_ns,
+            input_rows: rows,
+            success,
+            replay,
+            parts: crate::metrics::tails::partition(end_ns - start_ns, path),
+        },
+        env.stages.task_details,
+    );
+    response
+}
+
+fn send_stage_rpc(
     env: &TcpExecEnv<'_>,
     addr: &str,
     msg: &WireMessage,
@@ -1513,7 +1607,10 @@ impl Coordinator {
             let (actual, resp) = if materialized {
                 env.roster.run_fragment(env, stage_id, addr, msg, pinned)?
             } else {
-                (addr.to_owned(), send_tracked_stage(env, addr, &msg)?)
+                (
+                    addr.to_owned(),
+                    send_tracked_stage(env, addr, &msg, None, false)?,
+                )
             };
 
             let (batches, stats, outcome, profile, peak) = match resp {

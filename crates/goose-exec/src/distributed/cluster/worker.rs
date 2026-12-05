@@ -864,6 +864,18 @@ fn execute_worker_stage(
     mut message: WireMessage,
     socket: Option<std::net::TcpStream>,
 ) -> Result<WireMessage, DistributedError> {
+    let task_clock = message
+        .stage_identity()
+        .and_then(|(job, _)| state.inbox.shuffle_profile(job))
+        .map(|_| {
+            goose_ir::task_path::Attempt::begin(|| {
+                static ORIGIN: std::sync::OnceLock<fastant::Instant> = std::sync::OnceLock::new();
+                ORIGIN
+                    .get_or_init(fastant::Instant::now)
+                    .elapsed()
+                    .as_nanos() as u64
+            })
+        });
     // Extract only the output-specific fields before destructuring the common stage envelope.
     let stream_results = matches!(
         &message,
@@ -1030,6 +1042,7 @@ fn execute_worker_stage(
             .encode_worker_outcomes(&outcomes)
             .map_err(|e| DistributedError::from_io_value(&e))?;
         return Ok(WireMessage::SinkStageResult {
+            task_path: task_clock.map(goose_ir::task_path::Attempt::finish),
             progress: goose_vector::ScanByteBudget::current().worker_snapshot(),
             outcomes_json,
             profile,
@@ -1043,6 +1056,7 @@ fn execute_worker_stage(
             .map_err(|e| DistributedError::from_vector_value(&e))?
     };
     let response = WireMessage::StageResult {
+        task_path: task_clock.map(goose_ir::task_path::Attempt::finish),
         progress: goose_vector::ScanByteBudget::current().worker_snapshot(),
         batches_bytes,
         profile,

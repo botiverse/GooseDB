@@ -539,6 +539,7 @@ fn check_shuffle(cancelled: &AtomicBool, failed: &AtomicBool) -> Result<(), Dist
 fn wait_for_shuffle_credit(
     ticket: Option<crate::pool::DriverTicket>,
 ) -> Result<(), DistributedError> {
+    let _wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::Credit);
     if !crate::pool::credit::wait_for_credit(ticket.clone())? {
         crate::pool::DriverBlock::OutputCredit(ticket).wait_local();
     }
