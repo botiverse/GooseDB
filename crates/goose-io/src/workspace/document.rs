@@ -31,7 +31,6 @@ use crate::IoError;
 pub struct Document {
     pub(super) tokens: Vec<Range<usize>>,
     pub(super) lines: BTreeSet<usize>,
-    pub(super) secret_sites: BTreeMap<String, usize>,
     pub(super) sources: BTreeMap<(bool, String), BTreeMap<String, String>>,
 }
 
@@ -96,7 +95,6 @@ impl Document {
             Some(&mut doc),
             None,
         )?;
-        let mut scopes = BTreeMap::new();
         let mut secrets = Vec::new();
         let mut registry = crate::secrets::SecretRegistry::default();
         let mut dynamic_scopes = false;
@@ -104,21 +102,6 @@ impl Document {
             let expressions = doc.sources.get(&(false, name.clone()));
             let deferred = |key: &str| expressions.is_some_and(|fields| fields.contains_key(key));
             let scope = secret.options.get("scope").and_then(Value::as_str);
-            let family = match secret.kind.as_str() {
-                "s3" | "aws" | "r2" => "s3",
-                other => other,
-            };
-            if !deferred("scope") {
-                let canonical =
-                    scope.and_then(crate::credentials::canonicalize_location_for_prefix);
-                if let Some(previous) = scopes.insert((family, canonical), name) {
-                    let (line, column) = position(input, doc.secret_sites[name]);
-                    let (other_line, other_column) = position(input, doc.secret_sites[previous]);
-                    exn::bail!(IoError::invalid_sql(format!(
-                        "Workspace line {line}, column {column}: scope of secret '{name}' conflicts with '{previous}' on line {other_line}, column {other_column}"
-                    )));
-                }
-            }
             let mut sources: Vec<String> = secret
                 .options
                 .get("sources")
@@ -303,6 +286,41 @@ mount other directory "s3://logs/d/v10""#;
             "{}",
             err.message
         );
+    }
+
+    #[test]
+    fn unscoped_catalog_credentials_remain_addressable_by_name() {
+        let dsl = r#"secret a bearer {token="one"}
+secret b bearer {token="two"}
+mount first iceberg_rest "https://a.example" {auth=secret.a}
+mount second iceberg_rest "https://b.example" {auth=secret.b}"#;
+        let plan = Document::inspect(dsl, TrustedHost).unwrap().plan;
+        assert_eq!(plan.mounts[0].auth, "secret.a");
+        assert_eq!(plan.mounts[1].auth, "secret.b");
+        let spec = WorkspaceSpec::parse(dsl, WorkspaceParseMode::File, TrustedHost).unwrap();
+        WorkspaceSpec::from_remote_json(serde_json::to_value(spec).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn resolved_scope_conflicts_are_checked_in_files_and_remote_json() {
+        let context = goose_ir::GlobalContext::isolated()
+            .env("A", "s3://logs/data")
+            .env("B", "s3a://logs/data/")
+            .build();
+        let _guard = context.enter();
+        let dsl = "secret a s3 {scope=env(\"A\")}\nsecret b aws {scope=env(\"B\")}";
+        Document::inspect(dsl, TrustedHost).unwrap();
+        let file = WorkspaceSpec::parse(dsl, WorkspaceParseMode::File, TrustedHost).unwrap_err();
+        let json = WorkspaceSpec::from_remote_json(serde_json::json!({"secrets": {
+            "a": {"kind": "s3", "scope": "s3://logs/data"},
+            "b": {"kind": "aws", "scope": "s3a://logs/data/"}
+        }}))
+        .unwrap_err();
+        for diagnostic in [file, json] {
+            assert!(diagnostic.message.contains("scope conflict"));
+            assert!(diagnostic.message.contains("secret 'a'"));
+            assert!(diagnostic.message.contains("secret 'b'"));
+        }
     }
 
     #[test]

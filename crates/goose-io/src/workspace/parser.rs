@@ -422,6 +422,7 @@ pub(super) fn parse(
         posture,
         base_dir: base_dir.filter(|_| posture == WorkspacePosture::TrustedHost),
     };
+    let mut secret_sites = BTreeMap::new();
     let mut mount_sites = BTreeMap::new();
     p.advance()?;
     while !p.token.text.is_empty() {
@@ -477,9 +478,7 @@ pub(super) fn parse(
                 let item = WorkspaceSecret { kind, options };
                 item.compile(&name, posture)
                     .map_err(|e| p.error_at(site, &e.message))?;
-                if let Some(doc) = &mut p.document {
-                    doc.secret_sites.insert(name.clone(), site);
-                }
+                secret_sites.insert(name.clone(), site);
                 spec.secrets.insert(name, item);
             }
             "mount" => {
@@ -525,12 +524,27 @@ pub(super) fn parse(
         }
         p.eat(";")?;
     }
-    spec.validate(posture).map_err(|e| {
+    spec.validate_fields(posture).map_err(|e| {
         let site = mount_sites
             .iter()
             .find_map(|(name, site)| e.message.contains(&format!("'{name}'")).then_some(*site))
             .unwrap_or(0);
         p.error_at(site, &e.message)
     })?;
+    spec.validate_scopes(
+        |name| {
+            p.document
+                .as_ref()
+                .and_then(|doc| doc.sources.get(&(false, name.to_owned())))
+                .is_some_and(|fields| fields.contains_key("scope"))
+        },
+        |name| match secret_sites.get(name) {
+            Some(&site) => {
+                let (line, column) = super::document::position(input, site);
+                format!("secret '{name}' at line {line}, column {column}")
+            }
+            None => format!("secret '{name}'"),
+        },
+    )?;
     Ok(spec)
 }

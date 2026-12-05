@@ -393,6 +393,42 @@ impl WorkspaceSpec {
     }
 
     pub fn validate(&self, posture: WorkspacePosture) -> exn::Result<(), IoError> {
+        self.validate_fields(posture)?;
+        self.validate_scopes(|_| false, |name| format!("secret '{name}'"))
+    }
+
+    fn validate_scopes(
+        &self,
+        deferred: impl Fn(&str) -> bool,
+        describe: impl Fn(&str) -> String,
+    ) -> exn::Result<(), IoError> {
+        let mut scopes = BTreeMap::new();
+        for (name, secret) in &self.secrets {
+            let Some(scope) = secret.options.get("scope").and_then(Value::as_str) else {
+                continue;
+            };
+            if deferred(name) {
+                continue;
+            }
+            let family = match secret.kind.as_str() {
+                "s3" | "aws" | "r2" => "s3",
+                other => other,
+            };
+            // Field validation has already checked that every scope is canonicalizable.
+            let canonical = crate::credentials::canonicalize_location_for_prefix(scope)
+                .ok_or_else(|| IoError::invalid_sql("Invalid secret scope"))?;
+            if let Some(previous) = scopes.insert((family, canonical), name.as_str()) {
+                exn::bail!(IoError::invalid_sql(format!(
+                    "Workspace scope conflict between {} and {}",
+                    describe(previous),
+                    describe(name),
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_fields(&self, posture: WorkspacePosture) -> exn::Result<(), IoError> {
         if let Some(name) = &self.database {
             if *name != name.to_ascii_lowercase()
                 || !name.split('.').all(ident)
