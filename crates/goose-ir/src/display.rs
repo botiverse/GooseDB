@@ -181,6 +181,26 @@ impl fmt::Display for Expr {
             Expr::InSubquery {
                 expr,
                 subquery,
+                comparison,
+                negated,
+            } if *comparison != BinaryOp::Eq => {
+                if *negated {
+                    write!(f, "NOT (")?;
+                }
+                write!(
+                    f,
+                    "{expr} {comparison} ANY ({})",
+                    subquery.display_tree().trim()
+                )?;
+                if *negated {
+                    write!(f, ")")?;
+                }
+                Ok(())
+            }
+            Expr::InSubquery {
+                comparison: _,
+                expr,
+                subquery,
                 negated,
             } => write!(
                 f,

@@ -530,9 +530,11 @@ SELECT probes.id FROM probes WHERE probes.k IN (SELECT k FROM keys) ORDER BY pro
 8
 16
 
-# Unsupported quantified comparisons and deeper correlations report SQL errors.
-statement error InvalidSql SQL parse error
+# The global aggregate emits a single NULL even though its input is empty.
+query T nosort
 SELECT CAST(NULL AS BIGINT) = ANY (SELECT SUM(x) FROM (VALUES (6)) t(x) WHERE FALSE)
+----
+NULL
 
 statement error InvalidSql Unsupported subquery or outer reference after decorrelation
 WITH code(id,pair) AS (VALUES (6,43),(18,72)),
@@ -696,21 +698,22 @@ SELECT i FROM o WHERE EXISTS (SELECT 1 FROM d WHERE d.k=o.k) ORDER BY i
 1
 2
 
-# Standard SQL ANY/ALL subqueries are not yet supported. Assert their results once implemented.
-statement error InvalidSql SQL parse error
-WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
-     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
-SELECT k = ANY (SELECT v FROM d WHERE d.k=o.k) FROM o
-
-statement error InvalidSql SQL parse error
-WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
-     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
-SELECT k > ANY (SELECT v FROM d WHERE d.k=o.k) FROM o
-
-statement error InvalidSql SQL parse error
-WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
-     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
-SELECT k <> ALL (SELECT v FROM d WHERE d.k=o.k) FROM o
+# Each quantified comparison consumes only rows in its own binding.
+query ITTTTT nosort
+WITH o(i,k,x) AS (VALUES (1,5,8),(2,5,4),(3,6,8),(4,7,NULL),(5,8,NULL)),
+     d(k,v) AS (VALUES (5,7),(5,NULL),(6,9),(7,3))
+SELECT i,x > ANY (SELECT v FROM d WHERE d.k=o.k),
+         x > ALL (SELECT v FROM d WHERE d.k=o.k),
+         x = ANY (SELECT v FROM d WHERE d.k=o.k),
+         x <> ALL (SELECT v FROM d WHERE d.k=o.k),
+         x <= SOME (SELECT v FROM d WHERE d.k=o.k)
+FROM o ORDER BY i
+----
+1 true NULL NULL NULL NULL
+2 NULL false NULL NULL true
+3 false false false true true
+4 NULL NULL NULL NULL NULL
+5 false true false true false
 
 query ITT nosort
 WITH o(i,k,x) AS (VALUES (1,7,3),(2,8,NULL),(3,9,4),(4,7,5)), d(k,v) AS (VALUES (7,3),(7,NULL),(8,NULL))

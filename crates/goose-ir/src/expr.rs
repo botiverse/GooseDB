@@ -51,6 +51,7 @@ pub enum Expr {
         negated: bool,
     },
     InSubquery {
+        comparison: BinaryOp,
         expr: Box<Expr>,
         subquery: Box<crate::LogicalPlan>,
         negated: bool,
@@ -180,7 +181,7 @@ macro_rules! impl_ir_clone {
             $($located { expr, span },)?
             OuterColumn { id, qualifier, name, data_type, nullable, depth },
             Exists { subquery, negated },
-            InSubquery { expr, subquery, negated },
+            InSubquery { expr, subquery, negated, comparison },
             Column { id, qualifier, name $(, $result_type)? },
             BinaryExpr { left, op, right $(, $result_type)? },
             UnaryExpr { op, expr $(, $result_type)? },
@@ -247,7 +248,7 @@ macro_rules! impl_expr_identity {
 impl_expr_identity! {
     Grouping, WindowFunction, ScalarSubquery, Literal, Try, IsNull, IsNotNull;
     Exists { subquery, negated },
-    InSubquery { expr, subquery, negated },
+    InSubquery { expr, subquery, negated, comparison },
     BinaryExpr { left, op, right } ignoring data_type,
     UnaryExpr { op, expr } ignoring data_type,
     Cast { expr, data_type },

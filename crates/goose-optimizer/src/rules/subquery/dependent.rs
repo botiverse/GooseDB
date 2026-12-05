@@ -46,6 +46,9 @@ impl DependentJoin {
     #[stacksafe::stacksafe]
     pub(super) fn required(plan: &LogicalPlan, above_aggregate: bool) -> bool {
         let aggregate = matches!(plan, LogicalPlan::Aggregate { .. });
+        if matches!(plan, LogicalPlan::Project {exprs,..} if exprs.iter().any(super::has_outer)) {
+            return true;
+        }
         if (matches!(
             plan,
             LogicalPlan::SetOperation { .. }

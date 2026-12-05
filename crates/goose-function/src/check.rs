@@ -235,12 +235,14 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             negated: *negated,
         }),
         UntypedExpr::InSubquery {
+            comparison,
             expr,
             subquery,
             negated,
         } => {
             let typed_expr = type_check(expr.take(), schema)?;
             Ok(Expr::InSubquery {
+                comparison: *comparison,
                 expr: Box::new(typed_expr),
                 subquery: Box::new(subquery.take()),
                 negated: *negated,

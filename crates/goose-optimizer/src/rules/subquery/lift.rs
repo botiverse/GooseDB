@@ -141,6 +141,7 @@ impl Rewrite {
                                     .0;
                             }
                             Expr::InSubquery {
+                                comparison: goose_ir::BinaryOp::Eq,
                                 expr,
                                 subquery,
                                 negated: false,
@@ -412,7 +413,42 @@ impl Rewrite {
                 expr,
                 subquery,
                 negated,
-            } => (subquery.take(), Kind::In, *negated, Some(expr.take())),
+                comparison,
+            } => {
+                if *comparison == goose_ir::BinaryOp::Eq {
+                    (subquery.take(), Kind::In, *negated, Some(expr.take()))
+                } else {
+                    let mut probe = expr.take();
+                    if let Some(mask) = guard {
+                        let null = lit(ScalarValue::Null(probe.get_type()));
+                        probe = conditional(mask.clone(), probe, null);
+                    }
+                    let probe = self.guard_slot(input, probe)?;
+                    let field = probe.to_field(&input.schema())?;
+                    let outer = Expr::OuterColumn {
+                        id: field.id.unwrap_or_default(),
+                        qualifier: field.qualifier,
+                        name: field.name,
+                        data_type: field.data_type,
+                        nullable: field.nullable,
+                        depth: 1,
+                    };
+                    let right = subquery.take();
+                    let value = col_ref(right.schema().field(0));
+                    let ty = DataType::coerce(&outer.get_type(), &value.get_type()).ok_or_else(
+                        || IrError::invalid_sql("Incompatible quantified comparison types"),
+                    )?;
+                    let cmp =
+                        goose_ir::binary(cast(outer, ty.clone()), *comparison, cast(value, ty))
+                            .alias(self.fresh());
+                    (
+                        project(right, vec![cmp])?,
+                        Kind::In,
+                        *negated,
+                        Some(lit(true)),
+                    )
+                }
+            }
             _ => return Ok(node),
         };
         if kind == Kind::Scalar && guard.is_none() {
