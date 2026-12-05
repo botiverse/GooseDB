@@ -700,6 +700,39 @@ fn fixed_elem_size(dt: &DataType) -> usize {
     }
 }
 
+/// Conservative bounds for retaining a UTF-8 dictionary and expanding one
+/// value. The total string bytes bound the largest value without inflating
+/// the dictionary page. Mixed pages keep the ordinary forward-only reader.
+pub(crate) fn dictionary_window_bounds(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut pages = FastPageScanner::new(bytes);
+    let dictionary = pages.next_page().ok()??;
+    let RawPageKind::Dictionary { num_values } = dictionary.kind else {
+        return None;
+    };
+    let strings = dictionary
+        .uncompressed_size
+        .checked_sub(num_values.checked_mul(4)?)?;
+    let storage =
+        strings.checked_add(num_values.checked_mul(size_of::<goose_vector::StringView>())?)?;
+    loop {
+        match pages.next_page() {
+            Ok(None) => return Some((storage, strings)),
+            Ok(Some(page))
+                if matches!(
+                    page.kind,
+                    RawPageKind::DataV1 {
+                        encoding: Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY,
+                        ..
+                    } | RawPageKind::DataV2 {
+                        encoding: Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY,
+                        ..
+                    }
+                ) => {}
+            _ => return None,
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
     if col_meta.dictionary_page_offset().is_none() {
