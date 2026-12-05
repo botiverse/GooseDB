@@ -221,7 +221,8 @@ fn concat_projected_columns(
     total_rows: usize,
     drivers: usize,
 ) -> exn::Result<RowVector, ExecError> {
-    let workers = MorselThreadPool::effective_workers(total_rows, 8, drivers).min(orig_cols.len());
+    let copy_drivers = MorselThreadPool::effective_workers(total_rows, 8, drivers);
+    let workers = copy_drivers.min(orig_cols.len());
     let concat = |slot: usize, drivers| {
         let dt = &out_schema.field(slot).data_type;
         let inputs: Vec<_> = compacted
@@ -239,7 +240,9 @@ fn concat_projected_columns(
                 .all(|&col| matches!(b.columns[col].as_ref(), Vector::Flat(_)))
         }) {
         MorselThreadPool::global()
-            .map(orig_cols.len(), workers, |slot| concat(slot, 1))
+            .map(orig_cols.len(), workers, |slot| {
+                concat(slot, copy_drivers / workers)
+            })
             .into_iter()
             .collect::<exn::Result<_, _>>()?
     } else {
