@@ -70,6 +70,7 @@ pub(super) enum Target {
     Sts,
     Container,
     Imds,
+    AliyunEcs,
 }
 
 impl Target {
@@ -106,6 +107,21 @@ impl Target {
                     && uri.scheme_str() == Some("http")
                     && matches!(host, "169.254.170.2" | "169.254.170.23" | "[fd00:ec2::23]")
             }
+            Self::AliyunEcs => {
+                uri.scheme_str() == Some("http")
+                    && host == "100.100.100.200"
+                    && uri.query().is_none()
+                    && ((method == http::Method::PUT && uri.path() == "/latest/api/token")
+                        || (method == http::Method::GET
+                            && uri
+                                .path()
+                                .strip_prefix("/latest/meta-data/ram/security-credentials/")
+                                .is_some_and(|role| {
+                                    role.bytes().all(|ch| {
+                                        ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_'
+                                    })
+                                })))
+            }
             Self::Imds => {
                 uri.scheme_str() == Some("http")
                     && matches!(host, "169.254.169.254" | "[fd00:ec2::254]")
@@ -136,9 +152,14 @@ impl HttpSend for Transport {
                 "credential endpoint outside source policy",
             ));
         }
-        if matches!(self.target, Target::Imds)
-            && req.method() == http::Method::GET
-            && !req.headers().contains_key("x-aws-ec2-metadata-token")
+        let token_header = match self.target {
+            Target::Imds => Some("x-aws-ec2-metadata-token"),
+            Target::AliyunEcs => Some("x-aliyun-ecs-metadata-token"),
+            _ => None,
+        };
+        if req.method() == http::Method::GET
+            && token_header
+                .is_some_and(|key| !req.headers().get(key).is_some_and(|v| !v.is_empty()))
         {
             return Err(Error::request_invalid("IMDSv2 session token required"));
         }
@@ -258,6 +279,9 @@ pub(super) fn context(
                 "AWS_CONTAINER_AUTHORIZATION_TOKEN",
             ]);
             files = true;
+        }
+        Target::AliyunEcs if sources.contains(&Source::AliyunEcs) => {
+            keys.push("ALIBABA_CLOUD_ECS_METADATA_DISABLED")
         }
         Target::Imds if sources.contains(&Source::Imds) => keys.extend([
             "AWS_EC2_METADATA_DISABLED",

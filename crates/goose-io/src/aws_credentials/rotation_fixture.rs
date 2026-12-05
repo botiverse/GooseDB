@@ -151,6 +151,7 @@ impl RotatingStore {
             Contexts {
                 sts: Context::new(),
                 imds: Context::new(),
+                aliyun_ecs: Context::new(),
                 container: ctx,
             },
             goose_ir::GlobalContext::isolated().build(),
