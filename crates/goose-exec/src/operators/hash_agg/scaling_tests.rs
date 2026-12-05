@@ -1129,3 +1129,85 @@ fn staged_groups_survive_radix_partition_budget_miss_before_emission() {
         assert_eq!(pool.reserved_bytes(), 0);
     }
 }
+
+#[test]
+fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("dev", DataType::Float64, true),
+    ]));
+    let expr = Expr::Aggregate {
+        func: AggFunc::StddevSampCentered,
+        args: vec![col("v")],
+        data_type: DataType::Float64,
+        distinct: false,
+        filter: None,
+        order_by: vec![],
+    };
+    for radix in [false, true] {
+        let mut agg = HashAggExec::new(
+            vec![col("k")],
+            std::slice::from_ref(&expr),
+            &schema,
+            HashAggMode::Single,
+            output.clone(),
+            8,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap();
+        if radix {
+            agg.enable_shared_partitions(&schema, 2, None, false);
+        }
+        let mut states = Vec::new();
+        for driver in 0..2 {
+            let mut state = agg.new_driver_state();
+            let keys: Vec<_> = (0..8192).map(ScalarValue::Int64).collect();
+            let vals: Vec<_> = (0..8192)
+                .map(|k| match (k, driver) {
+                    (0, _) | (1, 1) => ScalarValue::Null(DataType::Int64),
+                    _ => ScalarValue::Int64(i64::MAX - driver),
+                })
+                .collect();
+            agg.ingest_batch(&mut state, &scalar_batch(schema.clone(), &[&keys, &vals]))
+                .unwrap();
+            assert_eq!(matches!(state, DriverAggState::Radix(_)), radix);
+            agg.ingest_batch(
+                &mut state,
+                &scalar_batch(
+                    schema.clone(),
+                    &[
+                        &[ScalarValue::Int64(2)],
+                        &[ScalarValue::Int64(i64::MAX - 2 - driver)],
+                    ],
+                ),
+            )
+            .unwrap();
+            states.push(state);
+        }
+        let batches = agg.finalize_parallel(states, 2, 1024).unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 8192);
+        for b in batches {
+            for i in 0..b.num_rows {
+                let key = b.column(0).get_scalar(i).as_integer().unwrap();
+                let value = b.column(1).get_scalar(i);
+                if key < 2 {
+                    assert_eq!(value, ScalarValue::Null(DataType::Float64));
+                } else {
+                    let expected = if key == 2 {
+                        (5.0_f64 / 3.0).sqrt()
+                    } else {
+                        0.5_f64.sqrt()
+                    };
+                    let ScalarValue::Float64(v) = value else {
+                        panic!("missing standard deviation")
+                    };
+                    assert!((v - expected).abs() < 1e-12);
+                }
+            }
+        }
+    }
+}
