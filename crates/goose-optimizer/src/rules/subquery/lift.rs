@@ -42,7 +42,6 @@ use goose_ir::WindowExpr;
 use super::bind_outer;
 use super::conditional;
 use super::has_outer;
-use super::has_parent_reference;
 use super::is_subquery;
 use super::project;
 use super::restore;
@@ -125,11 +124,14 @@ impl Rewrite {
                 }
 
                 LogicalPlan::Join {
-                    right, join_type, ..
+                    left,
+                    right,
+                    join_type,
+                    ..
                 } if matches!(
                     join_type,
                     JoinType::Cross | JoinType::Inner | JoinType::Left
-                ) && has_parent_reference(right) =>
+                ) && super::refers_to_left(right, left) =>
                 {
                     self.lateral(node)?
                 }

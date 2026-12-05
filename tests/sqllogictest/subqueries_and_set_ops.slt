@@ -966,3 +966,19 @@ SELECT k,CASE WHEN k<>0 THEN (WITH c AS MATERIALIZED (SELECT 12/o.k AS v)
 ----
 0 0
 2 6
+
+# The right side of a preserving join consumes the enclosing SELECT's binding.
+query III nosort
+WITH o(id,k) AS (VALUES (1,1),(2,2),(3,NULL),(4,2))
+SELECT id,(WITH c AS MATERIALIZED (
+    SELECT v FROM (VALUES (1),(2),(NULL)) i(v) WHERE v=o.k
+  ) SELECT COUNT(*) FROM (VALUES (1)) j(x) LEFT JOIN c ON x=v),
+  (WITH c AS MATERIALIZED (
+    SELECT v FROM (VALUES (1),(2),(NULL)) i(v) WHERE v=o.k
+  ) SELECT COUNT(v) FROM (VALUES (1)) j(x) LEFT JOIN c ON x=v)
+FROM o ORDER BY id
+----
+1 1 1
+2 1 0
+3 1 0
+4 1 0
