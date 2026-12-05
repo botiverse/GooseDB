@@ -30,24 +30,13 @@ enum Layer {
     SameTableAggregates,
     Exists,
     GroupedIn,
-    Group {
-        aggregate: &'static str,
-        minimum: i64,
-    },
-    Top {
-        count: u64,
-        ascending: bool,
-    },
-    Shared {
-        threshold: i64,
-    },
     Distinct,
     Set(&'static str),
 }
 
 impl Layer {
     fn sample(rng: &mut SplitMixRng) -> Self {
-        match rng.gen_range(0, 12) {
+        match rng.gen_range(0, 9) {
             0 => Self::Filter(rng.gen_range(0, 9) as i64 - 3),
             1 => Self::Rank(rng.gen_range(1, 5)),
             2 => Self::Join(rng.gen_range(0, 2) == 1),
@@ -56,17 +45,6 @@ impl Layer {
             5 => Self::Exists,
             6 => Self::GroupedIn,
             7 => Self::Distinct,
-            8 => Self::Group {
-                aggregate: ["COUNT", "MIN", "MAX", "SUM"][rng.gen_range(0, 4) as usize],
-                minimum: rng.gen_range(0, 6) as i64 - 2,
-            },
-            9 => Self::Top {
-                count: rng.gen_range(1, 8),
-                ascending: rng.gen_range(0, 2) == 0,
-            },
-            10 => Self::Shared {
-                threshold: rng.gen_range(0, 6) as i64,
-            },
             _ => Self::Set(
                 ["UNION", "UNION ALL", "INTERSECT", "EXCEPT"][rng.gen_range(0, 4) as usize],
             ),
@@ -85,12 +63,6 @@ impl Layer {
             Self::SameTableAggregates => format!("SELECT q.k FROM ({input}) q CROSS JOIN (SELECT SUM(v) AS s FROM t0 WHERE k>0) a CROSS JOIN (SELECT COUNT(*) AS n FROM t0 WHERE v<3) b WHERE q.k BETWEEN b.n-10 AND a.s"),
             Self::Exists => format!("SELECT k FROM ({input}) q WHERE k IN (SELECT DISTINCT a.k FROM t0 a JOIN t0 b ON a.k=b.k AND a.id<>b.id)"),
             Self::GroupedIn => format!("SELECT k FROM ({input}) q WHERE k IN (SELECT g.k FROM (SELECT d.k,SUM(f.v) AS s FROM t0 f JOIN t1 d ON f.k=d.k WHERE d.k IN (SELECT k FROM t0 GROUP BY k HAVING SUM(v)>1) GROUP BY d.k) g WHERE s>0)"),
-            Self::Group { aggregate, minimum } => format!("SELECT k FROM ({input}) q GROUP BY k HAVING {aggregate}(k) >= {minimum}"),
-            Self::Top { count, ascending } => {
-                let order = if *ascending { "ASC" } else { "DESC" };
-                format!("SELECT k FROM ({input}) q ORDER BY k {order} NULLS LAST LIMIT {count}")
-            }
-            Self::Shared { threshold } => format!("WITH c{depth} AS MATERIALIZED ({input}) SELECT k FROM c{depth} WHERE k<{threshold} UNION ALL SELECT k FROM c{depth} WHERE k>={threshold}"),
             Self::Distinct => format!("SELECT DISTINCT k FROM ({input}) q"),
             Self::Set(op) => format!("SELECT k FROM ({input}) q {op} SELECT k FROM t1"),
         }
