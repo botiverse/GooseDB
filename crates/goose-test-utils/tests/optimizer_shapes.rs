@@ -224,7 +224,59 @@ impl Input {
                 compare(name, a, b);
             }
         }
+        compare_interior(&before, &after, &mut compare);
         violations
+    }
+}
+
+// Compare corresponding aggregate and join operators only when their local
+// metadata and input relations agree. A join reorder or aggregate rewrite can
+// produce an unrelated intermediate even if the output schemas look alike.
+fn compare_interior(
+    before: &LogicalPlan,
+    after: &LogicalPlan,
+    compare: &mut impl FnMut(&str, &LogicalPlan, &LogicalPlan),
+) {
+    fn nodes<'a>(plan: &'a LogicalPlan, out: &mut Vec<&'a LogicalPlan>) {
+        for child in plan.children() {
+            if matches!(
+                child,
+                LogicalPlan::Aggregate { .. } | LogicalPlan::Join { .. }
+            ) {
+                out.push(child);
+            }
+            nodes(child, out);
+        }
+    }
+    fn corresponding(a: &LogicalPlan, b: &LogicalPlan) -> bool {
+        if std::mem::discriminant(a) != std::mem::discriminant(b) {
+            return false;
+        }
+        let children = a.children();
+        let others = b.children();
+        children.len() == others.len()
+            && children
+                .iter()
+                .zip(others)
+                .all(|(l, r)| l.referenced_tables() == r.referenced_tables())
+            && b.with_new_children(children.into_iter().cloned().collect())
+                .is_ok_and(|p| p == *a)
+    }
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    nodes(before, &mut left);
+    nodes(after, &mut right);
+    for &a in &left {
+        let mut candidates = right.iter().copied().filter(|b| corresponding(a, b));
+        let Some(b) = candidates.next() else { continue };
+        if candidates.next().is_none() && left.iter().filter(|n| corresponding(n, b)).count() == 1 {
+            let label = if matches!(a, LogicalPlan::Aggregate { .. }) {
+                "aggregate"
+            } else {
+                "join"
+            };
+            compare(label, a, b);
+        }
     }
 }
 
