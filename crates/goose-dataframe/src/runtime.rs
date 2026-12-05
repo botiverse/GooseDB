@@ -1041,7 +1041,10 @@ mod tests {
             batches[0].column(1).get_scalar(0),
             ScalarValue::Utf8(entry.table_uuid.clone())
         );
-        assert_eq!(base.metadata_location, first.to_str().unwrap());
+        assert_eq!(
+            std::path::Path::new(&base.metadata_location),
+            first.canonicalize().unwrap()
+        );
         reader.execute_etl_sql(&register(&first)).unwrap();
         assert_eq!(catalog.lookup(&id).unwrap().unwrap().1, base);
 
