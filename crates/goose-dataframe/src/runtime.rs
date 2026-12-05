@@ -308,6 +308,28 @@ impl SessionContext {
                 )?;
                 (source, location, credentials)
             }
+            MountKind::IcebergDirectory => {
+                let credentials = self.mount_credentials(mount, &mount.source)?;
+                let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
+                    &mount.source,
+                    credentials.clone(),
+                )?;
+                let identifier = goose_io::iceberg::rest_client::TableIdentifier {
+                    namespace: namespace
+                        .unwrap_or("default")
+                        .split('\x1f')
+                        .map(str::to_owned)
+                        .collect(),
+                    name: table.to_owned(),
+                };
+                let Some((_, revision)) = catalog.lookup(&identifier)? else {
+                    return Ok(None);
+                };
+                let location = revision.metadata_location;
+                let source =
+                    IcebergTableSource::open_location(name, &location, None, credentials.clone())?;
+                (Arc::new(source), location, credentials)
+            }
             MountKind::IcebergRest => {
                 let client = mount.rest_client_for(&self.runtime.secrets, self.caller.as_ref())?;
                 let found = goose_io::block_on_io(
@@ -408,7 +430,10 @@ impl SessionContext {
                 continue;
             };
             for (table, namespace) in tables {
-                let namespace = (mount.kind == MountKind::IcebergRest || namespace != "main")
+                let namespace = (matches!(
+                    mount.kind,
+                    MountKind::IcebergRest | MountKind::IcebergDirectory
+                ) || namespace != "main")
                     .then_some(namespace.as_str());
                 let mut parts = vec![mount.alias.clone()];
                 if let Some(ns) = namespace {
@@ -548,6 +573,18 @@ impl SessionContext {
                             .file_type()
                             .map_err(|err| goose_io::local_access_error(&path, err))?;
                         add(&entry.file_name().to_string_lossy(), file_type.is_dir());
+                    }
+                }
+            }
+            MountKind::IcebergDirectory => {
+                let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
+                    &mount.source,
+                    self.mount_credentials(mount, &mount.source)?,
+                )?;
+                for entry in catalog.tables()? {
+                    let ns = entry.identifier.namespace.join("\x1f");
+                    if namespace.is_none_or(|want| want == ns) {
+                        names.insert((entry.identifier.name, ns));
                     }
                 }
             }
@@ -898,6 +935,68 @@ mod tests {
             .unwrap()
             .for_location_now(delegated)
             .is_some());
+    }
+
+    #[test]
+    fn directory_catalog_scans_the_registered_iceberg_revision() {
+        use goose_io::iceberg::directory_catalog::DirectoryCatalog;
+        use goose_io::iceberg::metadata::find_latest_metadata_file_with_version;
+        use goose_io::iceberg::rest_client::TableIdentifier;
+
+        let root = std::env::temp_dir().join(format!("goose-directory-{}", goose_io::new_run_id()));
+        let table_dir = root.join("physical-table");
+        let mut writer = SessionContext::new();
+        writer
+            .execute_etl_sql(&format!(
+                "CREATE TABLE staging(id BIGINT) LOCATION '{}'; INSERT INTO staging VALUES (2), (3)",
+                table_dir.display()
+            ))
+            .unwrap();
+        let meta_dir = table_dir.join("metadata");
+        let (_, first) = find_latest_metadata_file_with_version(&meta_dir).unwrap();
+        let catalog = DirectoryCatalog::open(root.to_str().unwrap(), Default::default()).unwrap();
+        let id = TableIdentifier {
+            namespace: vec!["sales".into()],
+            name: "events".into(),
+        };
+        let entry = catalog
+            .register(id.clone(), first.to_str().unwrap())
+            .unwrap();
+        let (_, base) = catalog.lookup(&id).unwrap().unwrap();
+
+        // A file written after registration cannot move the name's current pointer.
+        writer
+            .execute_etl_sql("INSERT INTO staging VALUES (7)")
+            .unwrap();
+        let (_, later) = find_latest_metadata_file_with_version(&meta_dir).unwrap();
+        assert_ne!(first, later);
+        let mut reader = SessionContext::new();
+        reader
+            .edit_workspace(&format!(
+                r#"mount lake iceberg "{}"; use lake.sales"#,
+                root.display()
+            ))
+            .unwrap();
+        assert_eq!(
+            reader.list_mounted_tables("lake", Some("sales")).unwrap(),
+            vec![("events".into(), "sales".into())]
+        );
+        assert_eq!(
+            scalar(
+                reader
+                    .fixture_output("SELECT SUM(id) FROM lake.sales.events")
+                    .unwrap()
+            ),
+            ScalarValue::Int64(5)
+        );
+        catalog
+            .commit(&entry, &base, later.to_str().unwrap(), "publish-next")
+            .unwrap();
+        assert_eq!(
+            scalar(reader.fixture_output("SELECT SUM(id) FROM events").unwrap()),
+            ScalarValue::Int64(12)
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
