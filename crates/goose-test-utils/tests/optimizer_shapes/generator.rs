@@ -87,7 +87,7 @@ pub fn queries(direction: &str, rng: &mut SplitMixRng) -> Vec<String> {
     let k = rng.gen_range(1, 3);
     let n = rng.gen_range(2, 5);
     let op = ["UNION", "INTERSECT", "EXCEPT"][rng.gen_range(0, 3) as usize];
-    match direction {
+    let mut cases = match direction {
         "joins" => {
             let mut chain = "t0 a".to_owned();
             let tables = rng.gen_range(3,7);
@@ -130,5 +130,26 @@ pub fn queries(direction: &str, rng: &mut SplitMixRng) -> Vec<String> {
             format!("SELECT id FROM (SELECT id,v FROM t0 WHERE k IS NOT NULL) q WHERE (v={k}+2 OR v={n}) AND TRUE"),
         ],
         _ => unreachable!(),
+    };
+    // Keep the targeted coverage witnesses and independently compose one query.
+    // Every layer exposes a single integer key so any next operator can consume it.
+    let mut source = match direction {
+        "subqueries" => format!("SELECT k FROM t0 WHERE k IN (SELECT k FROM t1 WHERE v>{k})"),
+        "aggregate_window" => "SELECT k FROM t0 GROUP BY k HAVING COUNT(*)>0".to_owned(),
+        "sets_ctes" => format!("SELECT k FROM t0 {op} SELECT k FROM t1"),
+        "predicates" => format!("SELECT k FROM t0 WHERE v>{n} OR k IS NULL"),
+        _ => "SELECT a.k FROM t0 a JOIN t1 b ON a.id=b.id".to_owned(),
+    };
+    for _ in 0..rng.gen_range(1, 4) {
+        source = match rng.gen_range(0, 6) {
+            0 => format!("SELECT DISTINCT k FROM ({source}) s"),
+            1 => format!("SELECT s.k FROM ({source}) s JOIN t1 b ON s.k=b.k WHERE b.id<{n}"),
+            2 => format!("SELECT k FROM ({source}) s WHERE k IN (SELECT k FROM t0 GROUP BY k HAVING SUM(v)>{k})"),
+            3 => format!("SELECT k FROM (SELECT k,ROW_NUMBER() OVER (PARTITION BY k ORDER BY k) AS rn FROM ({source}) s) w WHERE rn<={n}"),
+            4 => format!("SELECT k FROM ({source}) s {op} SELECT k FROM t1"),
+            _ => format!("SELECT k FROM ({source}) s ORDER BY k NULLS LAST LIMIT {n}"),
+        };
     }
+    cases.push(source);
+    cases
 }
