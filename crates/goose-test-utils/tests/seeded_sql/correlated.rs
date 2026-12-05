@@ -74,7 +74,15 @@ fn correlated_subqueries_match_per_outer_row_evaluation() {
         };
         let mut expected = Vec::new();
         for &(k, v) in &outer {
-            let values: Vec<_> = inner.iter().filter(|(key,_)| matches!((key,k),(Some(a),Some(b)) if if inclusive { *a <= b } else { *a == b })).map(|&(_,v)|v).collect();
+            let values: Vec<_> = inner
+                .iter()
+                .filter(|(inner_key, _)| match (*inner_key, k) {
+                    (Some(a), Some(b)) if inclusive => a <= b,
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                })
+                .map(|&(_, v)| v)
+                .collect();
             let is_member = if v.is_some() && values.contains(&v) {
                 ScalarValue::Boolean(true)
             } else if !values.is_empty() && (v.is_none() || values.contains(&None)) {
