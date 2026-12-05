@@ -340,7 +340,11 @@ impl Rewrite {
         self.guarded_expr(e, input, None)
     }
 
-    fn guard_slot(&mut self, input: &mut LogicalPlan, value: Expr) -> Result<Expr, IrError> {
+    pub(super) fn guard_slot(
+        &mut self,
+        input: &mut LogicalPlan,
+        value: Expr,
+    ) -> Result<Expr, IrError> {
         let mut schema = input.schema();
         let mut exprs: Vec<_> = schema.fields.iter().map(col_ref).collect();
         let value = value.alias(self.fresh());
@@ -432,6 +436,15 @@ impl Rewrite {
             } => {
                 if *comparison == goose_ir::BinaryOp::Eq {
                     (subquery.take(), Kind::In, *negated, Some(expr.take()))
+                } else if !has_parent_reference(subquery) {
+                    return self.summarize_quantified(
+                        input,
+                        expr.take(),
+                        subquery.take(),
+                        *comparison,
+                        *negated,
+                        guard,
+                    );
                 } else {
                     let mut probe = expr.take();
                     if let Some(mask) = guard {
@@ -480,7 +493,10 @@ impl Rewrite {
         Ok(value)
     }
 
-    fn lift_subquery_ctes(&mut self, mut plan: LogicalPlan) -> Result<LogicalPlan, IrError> {
+    pub(super) fn lift_subquery_ctes(
+        &mut self,
+        mut plan: LogicalPlan,
+    ) -> Result<LogicalPlan, IrError> {
         match &mut plan {
             LogicalPlan::Project { input, .. } => {
                 **input = self.lift_subquery_ctes(input.take())?;
