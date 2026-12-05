@@ -75,7 +75,7 @@ secret warehouse s3 {
 
 With an explicit `sources` list, Goose tries `env`, `profile`, `web_identity`, `container` and `imds` in the order you specify. Goose advances when a provider reports that it has no credentials. A provider error stops the chain. For example, with `["imds", "env"]`, disabling IMDS skips it, while failure to obtain an IMDSv2 session token stops resolution before the environment provider runs. For an OIDC workload, set `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` on the host and select `["web_identity"]`. For EKS Pod Identity or ECS task roles, select `["container"]`. For cross-account access, add `role_arn` and optionally `external_id`, `role_session_name`, or `duration = "1h"`. STS uses the regional HTTPS endpoint by default. Set `sts_endpoint` to the regional or global AWS STS URL for this partition to select it explicitly. A named profile can also specify `source_profile` and a role ARN.
 
-On Alibaba Cloud ECS, configure the instance RAM role as the source in a trusted Goosefile. The client obtains an IMDSv2 token and refreshes the role credentials before expiration. The S3-compatible OSS endpoint uses virtual-hosted addressing by default.
+On Alibaba Cloud ECS, configure the instance RAM role as the source in a trusted Goosefile. The client obtains an IMDSv2 token and refreshes the role credentials before expiration. Public and internal S3-compatible OSS endpoints (`s3.oss-<region>.aliyuncs.com` and `s3.oss-<region>-internal.aliyuncs.com`) use virtual-hosted addressing by default.
 
 ```hcl
 secret analytics s3 {

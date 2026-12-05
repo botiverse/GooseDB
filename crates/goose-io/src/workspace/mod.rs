@@ -568,7 +568,8 @@ mod tests {
         assert!(WorkspaceSpec::parse(&dsl, File, RemoteUntrusted).is_err());
         for invalid in [
             "http://s3.oss-cn-hangzhou.aliyuncs.com",
-            "https://oss-cn-hangzhou.aliyuncs.com.example.org",
+            "https://oss-cn-hangzhou-internal.aliyuncs.com",
+            "https://s3.oss-cn-hangzhou.aliyuncs.com.example.org",
         ] {
             assert!(
                 WorkspaceSpec::parse(&dsl.replace(endpoint, invalid), File, TrustedHost).is_err()

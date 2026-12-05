@@ -65,11 +65,7 @@ pub(crate) fn is_oss_endpoint(endpoint: &str) -> bool {
     }
     url.host_str()
         .and_then(|host| host.strip_suffix(".aliyuncs.com"))
-        .and_then(|host| {
-            host.strip_prefix("s3.")
-                .unwrap_or(host)
-                .strip_prefix("oss-")
-        })
+        .and_then(|host| host.strip_prefix("s3.oss-"))
         .is_some_and(|region| {
             !region.is_empty()
                 && region
