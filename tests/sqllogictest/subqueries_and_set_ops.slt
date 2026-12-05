@@ -928,6 +928,29 @@ SELECT v FROM c WHERE o.k>0) FROM (VALUES (1),(2)) o(k) ORDER BY k
 1 false
 2 true
 
+# Inequality ANY and its ALL complement need both extrema for <> and preserve UNKNOWN.
+query TTTT nosort
+WITH t(v) AS (VALUES (2),(2),(NULL))
+SELECT x <> ANY(SELECT v FROM t), x < ANY(SELECT v FROM t),
+       x >= ALL(SELECT v FROM t), x = ALL(SELECT v FROM t)
+FROM (VALUES (1),(2),(NULL)) p(x) ORDER BY x NULLS LAST
+----
+true true false false
+NULL NULL NULL NULL
+NULL NULL NULL NULL
+
+query TT
+SELECT CAST(NULL AS BIGINT) > ANY (SELECT 1 WHERE FALSE), CAST(NULL AS BIGINT) <= ALL (SELECT 1 WHERE FALSE)
+----
+false true
+
+query TTT
+SELECT CAST(9007199254740993 AS BIGINT) > ANY (SELECT CAST(9007199254740992 AS DOUBLE)),
+       CAST('NaN' AS DOUBLE) <> ANY (SELECT CAST('NaN' AS DOUBLE)),
+       1.0 < ANY (SELECT x FROM (VALUES (0e0),(CAST('NaN' AS DOUBLE))) t(x))
+----
+true false true
+
 # Repeated consumers share a definition evaluated for the current outer binding.
 query II nosort
 WITH o(id,k) AS (VALUES (1,3),(2,3),(3,0),(4,CAST(NULL AS BIGINT)))
