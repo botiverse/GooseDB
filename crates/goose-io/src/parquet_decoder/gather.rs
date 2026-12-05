@@ -1044,13 +1044,11 @@ fn gather_payload_column_from_chunk(
                                     &mut scratch.rle_buf,
                                 )?;
                                 if let Some(rows) = selected {
-                                    let start = gathered_dict_ids.len();
-                                    gathered_dict_ids.resize(start + rows.len(), 0);
-                                    for (dst, &row) in
-                                        gathered_dict_ids[start..].iter_mut().zip(rows)
-                                    {
-                                        *dst = scratch.rle_buf
-                                            [morsel_start + row as usize - page_row_base];
+                                    for &row in rows {
+                                        gathered_dict_ids.push(
+                                            scratch.rle_buf
+                                                [morsel_start + row as usize - page_row_base],
+                                        );
                                     }
                                 } else {
                                     gathered_dict_ids.extend_from_slice(
