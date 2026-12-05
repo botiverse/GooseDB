@@ -59,7 +59,15 @@ fn clap_command_tree_exposes_the_supported_subcommands() {
     let names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
     assert_eq!(
         names,
-        vec!["sql", "profile", "serve", "worker", "job", "config"]
+        vec![
+            "sql",
+            "profile",
+            "serve",
+            "worker",
+            "job",
+            "config",
+            "workspace"
+        ]
     );
 }
 

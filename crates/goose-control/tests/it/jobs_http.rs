@@ -529,6 +529,27 @@ async fn result_formats_and_workspace_bound_retries() {
         .0,
         400
     );
+    for (key, value) in [
+        ("threads", json!(8)),
+        ("max_inflight_reads", json!(0)),
+        ("stage_execution_mode", json!("invalid")),
+    ] {
+        let dsl = json!(format!("set {key} = {value}"));
+        let envelope = json!({"settings":{(key):value}});
+        for workspace in [dsl, envelope] {
+            for (path, body) in [
+                ("/api/v1/jobs/validate-workspace", workspace.clone()),
+                (
+                    "/api/v1/jobs",
+                    json!({"sql":"SELECT 1","workspace":workspace}),
+                ),
+            ] {
+                let (status, error) = call(&base, "POST", path, Some(body)).await;
+                assert_eq!(status, 400, "{error}");
+                assert!(error["error"].as_str().unwrap().contains(key), "{error}");
+            }
+        }
+    }
     let sql = "select ';,' as label, cast('9007199254740992' as bigint) as n, cast('18446744073709551615' as uint64) as u, cast(12.34 as decimal(8,2)) as d, unhex('00AB') as b, parse_json('[1]') as v";
     let mut payload = json!({"sql":sql, "result_mode": "spill_parquet", "idempotency_key":"workspace-retry","workspace":{"secrets":{"demo":{"kind":"bearer","token":"fixture-only-first"}}}});
     let (status, job) = call(&base, "POST", "/api/v1/jobs", Some(payload.clone())).await;

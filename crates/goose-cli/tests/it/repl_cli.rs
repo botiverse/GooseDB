@@ -578,3 +578,83 @@ fn bare_command_and_timing_work_without_a_terminal() {
         "{error}"
     );
 }
+
+#[test]
+fn workspace_tools_format_comments_and_keep_credentials_offline() {
+    let home = CliFixture::new();
+    let path = home.0.join("Goosefile");
+    let source = r#"# scope
+secret sales s3 { secret=file("/missing-file-for-offline-test") # stored locally
+ key_id="literal-credential-canary" scope="s3://records/" }
+mount files directory "s3://records/logs"
+mount fixture sample "tpch"
+"#;
+    std::fs::write(&path, source).unwrap();
+    let run = |args: &[&str]| {
+        command(&home.0)
+            .arg("workspace")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["check"]).status.success());
+    let plan = run(&["plan", "--format", "json"]);
+    assert!(
+        plan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let output = String::from_utf8(plan.stdout).unwrap();
+    assert!(!output.contains("credential-canary") && !output.contains("missing-file"));
+    let plan: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(plan["mounts"][0]["auth"], "secret.sales");
+    assert!(plan["mounts"][1]["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "nation"));
+    assert_eq!(
+        run(&["check", "--posture", "remote"]).status.code(),
+        Some(1)
+    );
+    assert_eq!(run(&["check", "missing"]).status.code(), Some(2));
+    assert_eq!(run(&["fmt", "--check"]).status.code(), Some(1));
+    assert!(run(&["fmt", "--write"]).status.success());
+    assert!(run(&["fmt", "--check"]).status.success());
+    let formatted = std::fs::read_to_string(&path).unwrap();
+    assert!(formatted.contains("file(\"/missing-file-for-offline-test\") # stored locally"));
+    assert!(formatted.find("  secret =").unwrap() < formatted.find("  key_id =").unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&path, source).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = home.0.join("linked");
+        symlink(&path, &link).unwrap();
+        assert!(run(&["fmt", "linked", "--write"]).status.success());
+        assert!(link.is_symlink());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), formatted);
+    }
+}
+
+#[test]
+fn temporary_settings_restore_the_loaded_value() {
+    let home = CliFixture::new();
+    std::fs::write(
+        home.0.join("Goosefile"),
+        "set stage_execution_mode = \"interactive\"\n",
+    )
+    .unwrap();
+    let result=pipe(command(&home.0), &["sql"], ".settings stage_execution_mode\nset stage_execution_mode = \"batch\";\n.settings stage_execution_mode\nunset stage_execution_mode;\n.settings stage_execution_mode\n");
+    assert_eq!(
+        result.matches("interactive\" (Goosefile)").count(),
+        2,
+        "{result}"
+    );
+    assert!(result.contains("batch\" (session)"), "{result}");
+}

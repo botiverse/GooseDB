@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use goose_io::credentials::StorageCredentials;
 use goose_io::secrets::SecretRegistry;
+use goose_io::workspace::SessionSettings;
 use goose_io::workspace::WorkspaceParseMode;
 use goose_io::workspace::WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
@@ -141,15 +142,44 @@ pub fn edit(
     text: &str,
     current: &WorkspaceSpec,
     baseline: &WorkspaceSpec,
+    layers: &mut SessionSettings,
     posture: WorkspacePosture,
     out: &mut dyn Write,
     apply: impl FnOnce(WorkspaceSpec) -> exn::Result<(), CliError>,
 ) -> exn::Result<bool, CliError> {
     let text = text.trim().trim_end_matches(';').trim_end();
-    if is_declaration(text) {
+    if let Some(args) = text
+        .strip_prefix(".settings")
+        .filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+    {
+        let key = args.trim();
+        for (k, v) in &current.settings {
+            if key.is_empty() || key == k {
+                let source = if layers.overrides.contains(k) {
+                    "session"
+                } else {
+                    "Goosefile"
+                };
+                writeln!(out, "{k} = {v} ({source})").map_err(crate::repl::output_error)?;
+            }
+        }
+        if (key.is_empty() || key == "stage_execution_mode")
+            && posture == WorkspacePosture::TrustedHost
+        {
+            if !current.settings.contains_key("stage_execution_mode") {
+                writeln!(out, "stage_execution_mode = auto (engine default)")
+                    .map_err(crate::repl::output_error)?;
+            }
+        } else if !key.is_empty()
+            && key != "stage_execution_mode"
+            && !current.settings.contains_key(key)
+        {
+            writeln!(out, "{key} (no workspace value)").map_err(crate::repl::output_error)?;
+        }
+    } else if is_declaration(text) {
         apply(
             current
-                .overlay_dsl(text, WorkspaceParseMode::Interactive, posture)
+                .edit_session(text, posture, layers)
                 .map_err(CliError::from_io)?,
         )?;
     } else if let Some(args) = text
@@ -173,10 +203,22 @@ pub fn edit(
                 init(&path)?;
                 writeln!(out, "Created {}", path.display()).map_err(crate::repl::output_error)?;
             }
-            "reset" => apply(baseline.clone())?,
+            "reset" => {
+                apply(baseline.clone())?;
+                *layers = SessionSettings {
+                    baseline: baseline.settings.clone(),
+                    ..Default::default()
+                };
+            }
             rest if rest.starts_with("load ") => {
                 let path = crate::repl::expand_path(rest[5..].trim());
-                apply(parse_local_file(&path, posture)?)?;
+                let spec = parse_local_file(&path, posture)?;
+                let base = spec.settings.clone();
+                apply(spec)?;
+                *layers = SessionSettings {
+                    baseline: base,
+                    ..Default::default()
+                };
             }
             _ => exn::bail!(CliError::invalid_arg(
                 "Expected .workspace [show|init [path]|load <file>|reset]"
@@ -188,7 +230,7 @@ pub fn edit(
     Ok(true)
 }
 
-fn read_local_script(path: &Path) -> exn::Result<String, CliError> {
+pub(crate) fn read_local_script(path: &Path) -> exn::Result<String, CliError> {
     let host = goose_ir::GlobalContext::current();
     if goose_io::is_stdin_location(&path.to_string_lossy()) || !host.host_file_is_regular(path) {
         exn::bail!(CliError::invalid_arg(format!(

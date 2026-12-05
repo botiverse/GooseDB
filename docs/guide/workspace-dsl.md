@@ -2,6 +2,32 @@
 
 Declare catalog mounts, scoped credentials, default namespaces, and session settings outside SQL in a `Goosefile`, REPL commands, or job JSON.
 
+## Inspect and format a Goosefile
+
+Run these commands next to the Goosefile or give a file path after the subcommand.
+
+```sh
+goose workspace check
+goose workspace check candidate.goose --posture remote --format json
+goose workspace plan --format json
+goose workspace fmt --check
+goose workspace fmt --write
+```
+
+`check` validates declarations, references, endpoints and equal-scope conflicts offline. Nested scopes use the longest matching path prefix. `plan` lists mounts, statically known sample tables and credential sources. A directory or catalog with unknown contents is marked for runtime discovery. Expressions such as `env(...)` and `file(...)` are evaluated at execution time. Both commands accept `--format json` and omit credential values.
+
+| Declaration | Trusted host (default) | Remote job |
+| --- | --- | --- |
+| Host expression in a secret | `token = env("CATALOG_TOKEN")` is deferred | Host expressions are rejected. Literal scoped credentials are supported. |
+| File-backed mount | `mount raw directory "./data"` is allowed | Local directories are rejected. A sample mount such as `mount demo sample "tpch"` is allowed. |
+| Storage endpoint | Loopback can be used for a local service | Public storage endpoints are allowed. Loopback, private and metadata destinations are blocked. |
+| ECS instance role | Explicit `aliyun_ecs` with an HTTPS S3-compatible OSS endpoint is allowed. A native OSS hostname is rejected. | Workload credential sources are rejected. |
+
+`fmt` writes the complete formatted configuration to stdout, including literals you typed. It keeps comments and declaration and property order. Use `--write` to replace the file, preserving its permissions and following a symlink to its target. In CI, `check` and `fmt --check` exit 0 on success, 1 on a validation or formatting difference, and 2 on usage or file errors.
+
+In the SQL REPL, inspect session values with `.settings` or `.settings stage_execution_mode`. Enter `set stage_execution_mode = "batch";` to override the value for future queries and `unset stage_execution_mode;` to restore the loaded workspace value. Each submitted remote job retains its own settings. The coordinator validates edits before the REPL records them. The existing `.set` command controls terminal display settings.
+
+
 ## Example `Goosefile`
 
 ```hcl

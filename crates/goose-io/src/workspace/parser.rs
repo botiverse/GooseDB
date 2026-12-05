@@ -36,7 +36,23 @@ struct Token<'a> {
     offset: usize,
 }
 
+/// Property syntax is parsed before any host expression is resolved.
+enum Expression {
+    Literal(Value),
+    Host {
+        op: String,
+        argument: Option<String>,
+    },
+    Auth(AuthMode),
+}
+struct Property {
+    key: String,
+    span: std::ops::Range<usize>,
+    value: Expression,
+}
+
 struct Parser<'a> {
+    document: Option<&'a mut super::document::Document>,
     input: &'a str,
     end: usize,
     token: Token<'a>,
@@ -45,9 +61,7 @@ struct Parser<'a> {
 }
 impl<'a> Parser<'a> {
     fn error_at(&self, offset: usize, message: &str) -> IoError {
-        let prefix = &self.input[..offset];
-        let line = 1 + prefix.bytes().filter(|b| *b == b'\n').count();
-        let col = 1 + prefix.rsplit('\n').next().unwrap_or("").chars().count();
+        let (line, col) = super::document::position(self.input, offset);
         IoError::invalid_sql(format!("Workspace line {line}, column {col}: {message}"))
     }
     fn error(&self, message: &str) -> IoError {
@@ -55,6 +69,11 @@ impl<'a> Parser<'a> {
     }
     fn advance(&mut self) -> exn::Result<Token<'a>, IoError> {
         let prev = self.token;
+        if !prev.text.is_empty() {
+            if let Some(doc) = &mut self.document {
+                doc.tokens.push(prev.offset..prev.offset + prev.text.len());
+            }
+        }
         let mut rest = &self.input[self.end..];
         loop {
             rest = rest.trim_start();
@@ -196,84 +215,153 @@ impl<'a> Parser<'a> {
         self.expect(")")?;
         Ok((op, arg))
     }
-    fn props(
-        &mut self,
-        mount: bool,
-        kind: &str,
-    ) -> exn::Result<(BTreeMap<String, Value>, Option<AuthMode>), IoError> {
+    fn properties(&mut self, mount: bool, kind: &str) -> exn::Result<Vec<Property>, IoError> {
         self.expect("{")?;
-        let mut values = BTreeMap::new();
-        let mut auth = None;
         let mut seen = std::collections::BTreeSet::new();
-        let mut aws = None;
+        let mut props = Vec::new();
         while !self.eat("}")? {
+            let start = self.token.offset;
             let key = self.word(false)?;
             if !seen.insert(key.clone()) {
-                exn::bail!(self.error("Duplicate property"));
+                exn::bail!(self.error_at(start, "Duplicate property"));
             }
             self.expect("=")?;
-            if mount && key == "auth" {
+            let value = if mount && key == "auth" {
                 let expr = self.word(true)?;
-                auth = Some(match expr.as_str() {
+                Expression::Auth(match expr.as_str() {
                     "auth.passthrough" => AuthMode::Passthrough,
                     "auth.oidc_sts" => AuthMode::OidcSts,
                     _ => AuthMode::SecretRef {
                         name: expr
                             .strip_prefix("secret.")
                             .filter(|s| ident(s))
-                            .ok_or_else(|| self.error("Expected an authentication reference"))?
-                            .to_owned(),
+                            .ok_or_else(|| {
+                                self.error_at(start, "Expected an authentication reference")
+                            })?
+                            .into(),
                     },
-                });
-                continue;
+                })
+            } else if matches!(self.token.text, "file" | "env" | "aws_chain") {
+                let (op, argument) = self.host_call()?;
+                if op == "aws_chain"
+                    && (mount || key != "auth" || !matches!(kind, "s3" | "r2" | "aws"))
+                {
+                    exn::bail!(self.error_at(start, "aws_chain requires secret auth"));
+                }
+                Expression::Host { op, argument }
+            } else {
+                Expression::Literal(self.scalar(true)?)
+            };
+            props.push(Property {
+                key,
+                span: start..self.token.offset,
+                value,
+            });
+        }
+        Ok(props)
+    }
+
+    fn host_value(&self, op: &str, arg: &str, site: usize) -> exn::Result<String, IoError> {
+        let host = goose_ir::GlobalContext::current();
+        if op == "env" {
+            return host
+                .env_var(arg)
+                .ok_or_else(|| self.error_at(site, "Undefined environment variable").into());
+        }
+        const LIMIT: usize = 1 << 20;
+        let path = self.host_path(arg);
+        if !host.host_file_is_regular(&path) {
+            exn::bail!(self.error_at(site, "Expected a regular host file"));
+        }
+        let bytes = host
+            .read_host_file_limited(&path, LIMIT + 1)
+            .map_err(|_| self.error_at(site, "Could not read host file"))?;
+        if bytes.len() > LIMIT {
+            exn::bail!(self.error_at(site, "Host file exceeds 1 MiB"));
+        }
+        Ok(std::str::from_utf8(&bytes)
+            .map_err(|_| self.error_at(site, "Invalid UTF-8 in host file"))?
+            .trim_end_matches(['\r', '\n'])
+            .into())
+    }
+
+    fn props(
+        &mut self,
+        mount: bool,
+        kind: &str,
+        name: &str,
+    ) -> exn::Result<(BTreeMap<String, Value>, Option<AuthMode>), IoError> {
+        let props = self.properties(mount, kind)?;
+        let mut values = BTreeMap::new();
+        let mut auth = None;
+        let mut aws = None;
+        for Property { key, span, value } in props {
+            if let Some(doc) = &mut self.document {
+                doc.lines.insert(span.start);
             }
-            if matches!(self.token.text, "env" | "file" | "aws_chain") {
-                let (op, arg) = self.host_call()?;
-                if op == "aws_chain" {
-                    if mount || key != "auth" || !matches!(kind, "s3" | "r2" | "aws") {
-                        exn::bail!(self.error("aws_chain requires secret auth"));
-                    }
-                    aws = Some(arg);
+            let value = match value {
+                Expression::Auth(mode) => {
+                    auth = Some(mode);
                     continue;
                 }
-                let host = goose_ir::GlobalContext::current();
-                let arg = arg.as_deref().unwrap_or_default();
-                let v = if op == "env" {
-                    host.env_var(arg)
-                        .ok_or_else(|| self.error("Undefined environment variable"))?
-                } else {
-                    const LIMIT: usize = 1 << 20;
-                    let path = self.host_path(arg);
-                    if !host.host_file_is_regular(&path) {
-                        exn::bail!(self.error("Expected a regular host file"));
+                Expression::Host { op, argument } => {
+                    if let Some(doc) = &mut self.document {
+                        doc.sources
+                            .entry((mount, name.into()))
+                            .or_default()
+                            .insert(key.clone(), op.clone());
                     }
-                    let bytes = host
-                        .read_host_file_limited(&path, LIMIT + 1)
-                        .map_err(|_| self.error("Could not read host file"))?;
-                    if bytes.len() > LIMIT {
-                        exn::bail!(self.error("Host file exceeds 1 MiB"));
+                    if op == "aws_chain" {
+                        aws = Some(argument);
+                        continue;
                     }
-                    std::str::from_utf8(&bytes)
-                        .map_err(|_| self.error("Invalid UTF-8 in host file"))?
-                        .trim_end_matches(['\r', '\n'])
-                        .to_owned()
-                };
-                if values.insert(key, Value::String(v)).is_some() {
-                    exn::bail!(self.error("Duplicate property"));
+                    let v = if self.document.is_some() {
+                        super::document::deferred_value(&key).to_owned()
+                    } else {
+                        self.host_value(&op, argument.as_deref().unwrap_or_default(), span.start)?
+                    };
+                    Value::String(v)
                 }
-            } else {
-                let value = if self.base_dir.is_some()
-                    && !mount
-                    && matches!(key.as_str(), "token_file" | "credential_path")
-                    && self.token.text.starts_with('"')
+                Expression::Literal(Value::String(raw))
+                    if self.base_dir.is_some()
+                        && !mount
+                        && matches!(key.as_str(), "token_file" | "credential_path") =>
                 {
-                    let raw = self.string()?;
                     Value::String(self.host_path_string(&raw)?)
-                } else {
-                    self.scalar(true)?
-                };
-                if values.insert(key, value).is_some() {
-                    exn::bail!(self.error("Duplicate property"));
+                }
+                Expression::Literal(value) => value,
+            };
+            values.insert(key, value);
+        }
+        // The explicit AWS provider checks STS host and region together. When one
+        // side is dynamic, validate the known side without assuming a host value.
+        if let Some(fields) = self
+            .document
+            .as_ref()
+            .and_then(|doc| doc.sources.get(&(mount, name.into())))
+        {
+            if !mount && aws.is_some() && values.contains_key("sources") {
+                if fields.contains_key("sts_endpoint") {
+                    values.remove("sts_endpoint");
+                } else if fields.contains_key("region") {
+                    if let Some(endpoint) = values.get("sts_endpoint").and_then(Value::as_str) {
+                        let host = reqwest::Url::parse(endpoint)
+                            .ok()
+                            .and_then(|url| url.host_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        let region = host
+                            .strip_prefix("sts.")
+                            .and_then(|s| {
+                                s.strip_suffix(".amazonaws.com.cn")
+                                    .or_else(|| s.strip_suffix(".amazonaws.com"))
+                            })
+                            .unwrap_or(if host.ends_with(".cn") {
+                                "cn-north-1"
+                            } else {
+                                "us-east-1"
+                            });
+                        values.insert("region".into(), Value::String(region.into()));
+                    }
                 }
             }
         }
@@ -285,6 +373,13 @@ impl<'a> Parser<'a> {
                 values.insert("auth".into(), Value::String("aws_chain".into()));
                 if let Some(profile) = profile {
                     values.insert("profile".into(), Value::String(profile));
+                }
+            } else if self.document.is_some() {
+                if ["key_id", "secret", "session_token"]
+                    .iter()
+                    .any(|key| values.contains_key(*key))
+                {
+                    exn::bail!(self.error("Duplicate credential field"));
                 }
             } else {
                 let c = crate::aws_credentials::resolve_aws_credentials(profile.as_deref())
@@ -313,8 +408,11 @@ pub(super) fn parse(
     mode: WorkspaceParseMode,
     posture: WorkspacePosture,
     base_dir: Option<&Path>,
+    document: Option<&mut super::document::Document>,
+    mut layers: Option<&mut super::SessionSettings>,
 ) -> exn::Result<WorkspaceSpec, IoError> {
     let mut p = Parser {
+        document,
         input,
         end: 0,
         token: Token {
@@ -324,10 +422,14 @@ pub(super) fn parse(
         posture,
         base_dir: base_dir.filter(|_| posture == WorkspacePosture::TrustedHost),
     };
+    let mut secret_sites = BTreeMap::new();
     let mut mount_sites = BTreeMap::new();
     p.advance()?;
     while !p.token.text.is_empty() {
         let site = p.token.offset;
+        if let Some(doc) = &mut p.document {
+            doc.lines.insert(site);
+        }
         let keyword = p.word(false)?;
         match keyword.as_str() {
             "use" => {
@@ -335,8 +437,12 @@ pub(super) fn parse(
             }
             "set" => {
                 let key = p.word(true)?;
-                check_key(&key).map_err(|e| p.error_at(site, &e.message))?;
+                check_key(&key)
+                    .map_err(|e| p.error_at(site, &format!("Setting '{key}': {}", e.message)))?;
                 p.expect("=")?;
+                if let Some(layers) = layers.as_deref_mut() {
+                    layers.overrides.insert(key.clone());
+                }
                 spec.settings.insert(key, p.scalar(true)?);
             }
             "unset" | "unmount" if mode == WorkspaceParseMode::File => {
@@ -344,8 +450,15 @@ pub(super) fn parse(
             }
             "unset" => {
                 let key = p.word(true)?;
-                check_key(&key).map_err(|e| p.error_at(site, &e.message))?;
+                check_key(&key)
+                    .map_err(|e| p.error_at(site, &format!("Setting '{key}': {}", e.message)))?;
                 spec.settings.remove(&key);
+                if let Some(layers) = layers.as_deref_mut() {
+                    layers.overrides.remove(&key);
+                    if let Some(value) = layers.baseline.get(&key) {
+                        spec.settings.insert(key, value.clone());
+                    }
+                }
             }
             "unmount" => {
                 let alias = p.word(false)?;
@@ -361,10 +474,11 @@ pub(super) fn parse(
                 if mode == WorkspaceParseMode::File && spec.secrets.contains_key(&name) {
                     exn::bail!(p.error_at(site, "Duplicate secret"));
                 }
-                let (options, _) = p.props(false, &kind)?;
+                let (options, _) = p.props(false, &kind, &name)?;
                 let item = WorkspaceSecret { kind, options };
                 item.compile(&name, posture)
                     .map_err(|e| p.error_at(site, &e.message))?;
+                secret_sites.insert(name.clone(), site);
                 spec.secrets.insert(name, item);
             }
             "mount" => {
@@ -391,7 +505,7 @@ pub(super) fn parse(
                     exn::bail!(p.error_at(site, "Duplicate mount"));
                 }
                 let (options, auth) = if p.token.text == "{" {
-                    p.props(true, &kind)?
+                    p.props(true, &kind, &name)?
                 } else {
                     Default::default()
                 };
@@ -410,12 +524,27 @@ pub(super) fn parse(
         }
         p.eat(";")?;
     }
-    spec.validate(posture).map_err(|e| {
+    spec.validate_fields(posture).map_err(|e| {
         let site = mount_sites
             .iter()
             .find_map(|(name, site)| e.message.contains(&format!("'{name}'")).then_some(*site))
             .unwrap_or(0);
         p.error_at(site, &e.message)
     })?;
+    spec.validate_scopes(
+        |name| {
+            p.document
+                .as_ref()
+                .and_then(|doc| doc.sources.get(&(false, name.to_owned())))
+                .is_some_and(|fields| fields.contains_key("scope"))
+        },
+        |name| match secret_sites.get(name) {
+            Some(&site) => {
+                let (line, column) = super::document::position(input, site);
+                format!("secret '{name}' at line {line}, column {column}")
+            }
+            None => format!("secret '{name}'"),
+        },
+    )?;
     Ok(spec)
 }

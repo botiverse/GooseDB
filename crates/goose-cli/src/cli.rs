@@ -41,7 +41,15 @@ pub struct Cli {
     pub command: Command,
 }
 
-const KNOWN_SUBCOMMANDS: &[&str] = &["sql", "serve", "worker", "profile", "config", "job"];
+const KNOWN_SUBCOMMANDS: &[&str] = &[
+    "sql",
+    "serve",
+    "worker",
+    "profile",
+    "config",
+    "job",
+    "workspace",
+];
 
 /// Parses SQL shorthand and opens a positional Goose database or warehouse.
 pub fn parse_cli_from<I, T>(itr: I) -> Result<Cli, clap::Error>
@@ -251,6 +259,9 @@ pub enum Command {
     /// Inspect the effective client configuration
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Check, format, or inspect a Goosefile offline
+    #[command(subcommand)]
+    Workspace(crate::workspace_tools::Tools),
 }
 
 #[derive(Debug, Subcommand)]

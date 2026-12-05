@@ -112,6 +112,8 @@ To create a table in the same warehouse, run `CREATE TABLE lake.sales.clicks (id
 
 Registration records the current metadata revision. To inspect a table directly by path, use `iceberg_scan('path/to/table')`.
 
+Validate a local Goosefile with `goose workspace check`, inspect mounts and credential sources with `goose workspace plan`, and check formatting with `goose workspace fmt --check`. In the SQL REPL, `.settings` shows session values and their sources. [Workspace guide](docs/guide/workspace-dsl.md)
+
 Run `goose sql --init-workspace` for a starter `Goosefile`, or pass `-w path/to/Goosefile`. [Quickstart](docs/guide/quickstart.md) · [CLI & REPL](docs/guide/cli-and-repl.md) · [Workspace DSL](docs/guide/workspace-dsl.md) · [DDL & DML](docs/sql/dml-and-ddl.md)
 
 ## Execution and Testing
