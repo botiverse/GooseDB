@@ -16,6 +16,7 @@
 mod decorrelate;
 mod dependent;
 mod domain;
+mod join_on;
 mod lift;
 mod window;
 

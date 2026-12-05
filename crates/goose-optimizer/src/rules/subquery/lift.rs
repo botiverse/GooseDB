@@ -111,6 +111,21 @@ impl Rewrite {
             let original = node.schema();
             let result = match &mut node {
                 LogicalPlan::Join {
+                    join_type: JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full,
+                    on,
+                    filter,
+                    ..
+                } if filter
+                    .as_ref()
+                    .is_some_and(|p| p.any_expr(&mut is_subquery))
+                    || on.iter().any(|(a, b)| {
+                        a.any_expr(&mut is_subquery) || b.any_expr(&mut is_subquery)
+                    }) =>
+                {
+                    self.lift_join_on(node)?
+                }
+
+                LogicalPlan::Join {
                     right, join_type, ..
                 } if matches!(
                     join_type,
@@ -516,16 +531,27 @@ impl Rewrite {
             (Kind::Exists, LogicalPlan::Project { input, .. }) => input.take(),
             _ => inner,
         };
+        let original = inner.schema();
+        let (inner, deep_keys) = if super::dependent::has_deep_binding(&inner) {
+            self.share_outer(&mut left);
+            let source = wrap_filter(left.clone(), guard.cloned().into_iter().collect());
+            let binding = super::dependent::DependentJoin::new(source, &inner, self)?;
+            let lowered = binding.eliminate(inner, self)?;
+            (lowered.plan, Some(lowered.predicates))
+        } else {
+            (inner, None)
+        };
         let inner = self.plan(inner)?;
         let inner = self.lift_subquery_ctes(inner)?;
-        let original = inner.schema();
         if kind != Kind::Exists && original.len() != 1 {
             return Err(IrError::invalid_sql(
                 "Subquery requires exactly one output column",
             ));
         }
         let out_col = original.fields.first().map(Field::key);
-        if let (Kind::Scalar, LogicalPlan::Project { input, exprs, .. }) = (kind, &inner) {
+        if let (None, Kind::Scalar, LogicalPlan::Project { input, exprs, .. }) =
+            (&deep_keys, kind, &inner)
+        {
             let [expression] = exprs.as_slice() else {
                 return Err(IrError::invalid_plan(
                     "Invalid scalar subquery projection width",
@@ -545,13 +571,18 @@ impl Rewrite {
         }
         let mut outer = HashSet::new();
         inner.outer_references(1, &mut outer);
-        let correlated = !outer.is_empty();
+        let correlated = !outer.is_empty() || deep_keys.is_some();
         let Pulled {
             mut plan,
             predicates,
             empty,
             valid,
-        } = if correlated {
+        } = if let Some(predicates) = deep_keys {
+            Pulled {
+                predicates,
+                ..Pulled::plain(inner)
+            }
+        } else if correlated {
             self.pull_for_outer(&mut left, inner, guard)?
         } else {
             Pulled::plain(match guard {

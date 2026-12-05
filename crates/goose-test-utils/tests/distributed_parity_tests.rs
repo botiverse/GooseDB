@@ -537,6 +537,24 @@ fn shared_cte_reads_once_per_query_locally_and_on_two_workers() {
     let config = ExecutionConfig::default().with_num_drivers(2);
     let mut local = SessionContext::with_config(config.clone());
     local.register_table("numbers", table.clone());
+    let correlated = "WITH outer_rows AS (SELECT k FROM numbers)
+        SELECT o.k,(SELECT COUNT(*) FROM (VALUES (1),(2)) inner_rows(v) WHERE v<o.k)
+        FROM outer_rows o ORDER BY o.k";
+    let previous = table.reads.load(Ordering::Relaxed);
+    assert_eq!(
+        collect_formatted(&local, correlated),
+        vec![
+            vec!["1", "0"],
+            vec!["1", "0"],
+            vec!["2", "1"],
+            vec!["3", "2"]
+        ]
+    );
+    assert_eq!(
+        table.reads.load(Ordering::Relaxed) - previous,
+        1,
+        "domain and original rows must observe the same scan"
+    );
     let storage: Arc<dyn goose_vector::WorkerStorageProvider> =
         Arc::new(CountReadsStorage(Arc::clone(&table)));
     let workers = TestWorkerCluster::with_storage(2, &config, &storage);

@@ -536,7 +536,7 @@ SELECT CAST(NULL AS BIGINT) = ANY (SELECT SUM(x) FROM (VALUES (6)) t(x) WHERE FA
 ----
 NULL
 
-statement error InvalidSql Unsupported subquery or outer reference after decorrelation
+query II nosort
 WITH code(id,pair) AS (VALUES (6,43),(18,72)),
      item(id,pair) AS (VALUES (21,43),(28,43),(34,72),(97,72)),
      route(id,code_id) AS (VALUES (15,18),(50,6),(64,93))
@@ -544,6 +544,10 @@ SELECT route.id,
        (SELECT MIN(item.id) FROM item WHERE item.pair=
          (SELECT code.pair FROM code WHERE code.id=route.code_id))
 FROM route ORDER BY route.id
+----
+15 34
+50 21
+64 NULL
 
 query III nosort
 WITH q(x) AS (VALUES (4),(4),(NULL)), u AS (
@@ -784,9 +788,12 @@ statement error InvalidSql Unsupported nested correlated aggregation
 WITH d(k,v) AS (VALUES (5,3),(5,7),(8,2))
 SELECT k,(SELECT SUM(d.v)) FROM d GROUP BY k ORDER BY k
 
-statement error InvalidSql Unsupported subquery or outer reference after decorrelation
+query II rowsort
 WITH a(k) AS (VALUES (5),(8)), b(k,n) AS (VALUES (5,3),(8,12)), c(k,v) AS (VALUES (5,3),(8,4))
 SELECT a.k,b.n FROM a LEFT JOIN b ON a.k=b.k AND b.n=(SELECT MAX(v) FROM c WHERE c.k=a.k)
+----
+5 3
+8 NULL
 
 # A constant UNION ALL branch exists independently for every binding.
 query II nosort
