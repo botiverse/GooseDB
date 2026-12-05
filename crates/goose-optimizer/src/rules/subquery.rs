@@ -14,6 +14,7 @@
 
 //! Lift predicates across query boundaries before ordinary join and scan optimization.
 mod decorrelate;
+mod dependent;
 mod domain;
 mod lift;
 mod window;

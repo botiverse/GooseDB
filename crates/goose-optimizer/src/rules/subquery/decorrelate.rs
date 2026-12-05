@@ -315,7 +315,7 @@ impl Rewrite {
         })
     }
 
-    fn mark_lateral_presence(&mut self, plan: LogicalPlan) -> (LogicalPlan, Field) {
+    pub(super) fn mark_lateral_presence(&mut self, plan: LogicalPlan) -> (LogicalPlan, Field) {
         let present = Field::new(self.fresh(), DataType::Boolean, false).with_id(next_column_id());
         let mut fields = plan.schema().fields;
         let mut exprs: Vec<_> = fields.iter().map(col_ref).collect();

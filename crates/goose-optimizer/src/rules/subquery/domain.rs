@@ -119,6 +119,12 @@ impl Rewrite {
         inner: LogicalPlan,
         guard: Option<&Expr>,
     ) -> Result<Pulled, IrError> {
+        if super::dependent::DependentJoin::required(&inner, false) {
+            self.share_outer(outer);
+            let source = wrap_filter(outer.clone(), guard.cloned().into_iter().collect());
+            return super::dependent::DependentJoin::new(source, &inner, self)?
+                .eliminate(inner, self);
+        }
         if guard.is_none() && !needs_domain(&inner, false) {
             return self.pull(inner);
         }

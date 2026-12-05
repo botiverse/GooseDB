@@ -1,0 +1,302 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Eliminate a logical dependent join by evaluating its right input over distinct bindings.
+use goose_ir::binary;
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::is_null;
+use goose_ir::lit;
+use goose_ir::next_column_id;
+use goose_ir::transform_expr_up;
+use goose_ir::transform_plan_exprs;
+use goose_ir::AggFunc;
+use goose_ir::BinaryOp;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::IrError;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+use goose_ir::Transformed;
+
+use super::conditional;
+use super::has_parent_reference;
+use super::Pulled;
+use super::Rewrite;
+use crate::rules::bindings::unalias;
+
+pub(super) struct DependentJoin {
+    domain: LogicalPlan,
+    bindings: Vec<(Expr, Field)>,
+}
+
+impl DependentJoin {
+    #[stacksafe::stacksafe]
+    pub(super) fn required(plan: &LogicalPlan, above_aggregate: bool) -> bool {
+        let aggregate = matches!(plan, LogicalPlan::Aggregate { .. });
+        if (matches!(
+            plan,
+            LogicalPlan::SetOperation { .. }
+                | LogicalPlan::Union { .. }
+                | LogicalPlan::Window { .. }
+        ) || (aggregate && above_aggregate))
+            && has_parent_reference(plan)
+        {
+            return true;
+        }
+        plan.children()
+            .into_iter()
+            .any(|p| Self::required(p, aggregate || above_aggregate))
+    }
+
+    pub(super) fn new(
+        source: LogicalPlan,
+        inner: &LogicalPlan,
+        rewrite: &mut Rewrite,
+    ) -> Result<Self, IrError> {
+        let outer_schema = source.schema();
+        let mut refs = Vec::new();
+        inner.any_expr(&mut |e| {
+            if matches!(e, Expr::OuterColumn { depth: 1, .. }) && !refs.contains(e) {
+                refs.push(e.clone());
+            }
+            false
+        });
+        let mut exprs = Vec::new();
+        let mut bindings = Vec::new();
+        for reference in refs {
+            let Expr::OuterColumn {
+                id,
+                qualifier,
+                name,
+                ..
+            } = &reference
+            else {
+                unreachable!()
+            };
+            let slot = outer_schema
+                .resolve_column(*id, qualifier.as_deref(), name)
+                .ok_or_else(|| IrError::invalid_sql("Unresolved dependent join binding"))?;
+            let expr = col_ref(outer_schema.field(slot)).alias(rewrite.fresh());
+            let field = expr.to_field(&outer_schema)?.with_id(next_column_id());
+            exprs.push(expr);
+            bindings.push((reference, field));
+        }
+        if bindings.is_empty() {
+            return Err(IrError::invalid_sql("Missing dependent join bindings"));
+        }
+        let schema = Schema::new(bindings.iter().map(|(_, f)| f.clone()).collect());
+        let domain = LogicalPlan::Distinct {
+            input: Box::new(LogicalPlan::Project {
+                input: Box::new(source),
+                exprs,
+                schema,
+            }),
+        };
+        Ok(Self { domain, bindings })
+    }
+
+    fn fields(&self) -> impl Iterator<Item = Field> + '_ {
+        self.bindings.iter().map(|(_, f)| f.clone())
+    }
+
+    fn extended(&self, mut schema: Schema) -> Schema {
+        schema.fields.extend(self.fields());
+        schema
+    }
+
+    pub(super) fn eliminate(
+        &self,
+        plan: LogicalPlan,
+        rewrite: &mut Rewrite,
+    ) -> Result<Pulled, IrError> {
+        let mut result = Pulled::plain(self.push(plan, rewrite)?);
+        result.predicates = self
+            .bindings
+            .iter()
+            .map(|(outer, field)| {
+                binary(outer.clone(), BinaryOp::IsNotDistinctFrom, col_ref(field))
+            })
+            .collect();
+        Ok(result)
+    }
+
+    // Each operator returns its original visible columns, followed by the binding tuple.
+    #[stacksafe::stacksafe]
+    fn push(&self, plan: LogicalPlan, rewrite: &mut Rewrite) -> Result<LogicalPlan, IrError> {
+        let original = plan.schema();
+        if !has_parent_reference(&plan) {
+            return Ok(LogicalPlan::Join {
+                left: Box::new(plan),
+                right: Box::new(self.domain.clone()),
+                join_type: JoinType::Cross,
+                on: vec![],
+                filter: None,
+                schema: self.extended(original),
+            });
+        }
+        let mut plan = transform_plan_exprs(plan, &mut |expr| {
+            transform_expr_up(expr, &mut |node| {
+                Ok(match self.bindings.iter().find(|(key, _)| key == &node) {
+                    Some((_, field)) => Transformed::yes(col_ref(field)),
+                    None => Transformed::no(node),
+                })
+            })
+        })?
+        .data;
+        match &mut plan {
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Distinct { input }
+            | LogicalPlan::Sort { input, .. } => {
+                **input = self.push(input.take(), rewrite)?;
+            }
+            LogicalPlan::Project {
+                input,
+                exprs,
+                schema,
+            } => {
+                **input = self.push(input.take(), rewrite)?;
+                exprs.extend(self.fields().map(|f| col_ref(&f)));
+                *schema = self.extended(original);
+            }
+            LogicalPlan::SubqueryAlias { input, schema, .. } => {
+                **input = self.push(input.take(), rewrite)?;
+                *schema = self.extended(original);
+            }
+            LogicalPlan::Union { inputs, schema, .. }
+            | LogicalPlan::SetOperation { inputs, schema, .. } => {
+                for branch in inputs {
+                    *branch = self.push(branch.take(), rewrite)?;
+                }
+                *schema = self.extended(original);
+            }
+            LogicalPlan::Window {
+                input,
+                window_exprs,
+                schema,
+                ..
+            } => {
+                **input = self.push(input.take(), rewrite)?;
+                for window in window_exprs.iter_mut() {
+                    window
+                        .partition_by
+                        .extend(self.fields().map(|f| col_ref(&f)));
+                }
+                let mut fields = input.schema().fields;
+                fields.extend_from_slice(&original.fields[original.len() - window_exprs.len()..]);
+                *schema = Schema::new(fields);
+                return Ok(super::restore(plan, self.extended(original)));
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_exprs,
+                aggr_exprs,
+                schema,
+                default_groups,
+            } if default_groups.is_empty() => {
+                **input = self.push(input.take(), rewrite)?;
+                let global = group_exprs.is_empty();
+                let group_count = group_exprs.len();
+                group_exprs.extend(self.fields().map(|f| col_ref(&f)));
+                schema
+                    .fields
+                    .splice(group_count..group_count, self.fields());
+                if global {
+                    let counts: Vec<_> = aggr_exprs
+                        .iter()
+                        .map(|a| {
+                            matches!(
+                                unalias(a),
+                                Expr::Aggregate {
+                                    func: AggFunc::Count | AggFunc::ApproxCountDistinct,
+                                    ..
+                                }
+                            )
+                        })
+                        .collect();
+                    return Ok(self.restore_missing_groups(plan, original, &counts, rewrite));
+                }
+                return Ok(super::restore(plan, self.extended(original)));
+            }
+            _ => {
+                return Err(IrError::invalid_sql(
+                    "Unsupported operator in dependent join",
+                ))
+            }
+        }
+        Ok(plan)
+    }
+
+    fn restore_missing_groups(
+        &self,
+        plan: LogicalPlan,
+        original: Schema,
+        counts: &[bool],
+        rewrite: &mut Rewrite,
+    ) -> LogicalPlan {
+        let (right, present) = rewrite.mark_lateral_presence(plan);
+        let mut left_fields = Vec::new();
+        let mut left_exprs = Vec::new();
+        let mut keys = Vec::new();
+        for field in self.fields() {
+            let mut fresh = field.clone().with_id(next_column_id());
+            fresh.name = rewrite.fresh();
+            left_exprs.push(col_ref(&field).alias(&fresh.name));
+            keys.push(binary(
+                col_ref(&field),
+                BinaryOp::IsNotDistinctFrom,
+                col_ref(&fresh),
+            ));
+            left_fields.push(fresh);
+        }
+        let left_schema = Schema::new(left_fields);
+        let left = LogicalPlan::Project {
+            input: Box::new(self.domain.clone()),
+            exprs: left_exprs,
+            schema: left_schema.clone(),
+        };
+        let schema = Schema::new(JoinType::Left.output_columns(
+            left_schema.fields.clone(),
+            right.schema().fields,
+            |f| f.nullable = true,
+        ));
+        let joined = LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            join_type: JoinType::Left,
+            on: vec![],
+            filter: combine_conjunction(keys),
+            schema,
+        };
+        let mut exprs: Vec<_> = original
+            .fields
+            .iter()
+            .zip(counts)
+            .map(|(field, count)| {
+                if *count {
+                    conditional(is_null(col_ref(&present)), lit(0i64), col_ref(field))
+                } else {
+                    col_ref(field)
+                }
+            })
+            .collect();
+        exprs.extend(left_schema.fields.iter().map(col_ref));
+        LogicalPlan::Project {
+            input: Box::new(joined),
+            exprs,
+            schema: self.extended(original),
+        }
+    }
+}

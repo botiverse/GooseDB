@@ -421,37 +421,51 @@ FROM a ORDER BY a.id
 22 true false
 53 true true
 
-# A nested correlated aggregate is rejected before an unbound reference can execute.
-statement error InvalidSql Unsupported nested correlated aggregation
+# Nested global aggregates produce one result for each binding, including empty inputs.
+query II nosort
 WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
 SELECT a.id,
        (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k=a.id) g)
 FROM a ORDER BY a.id
+----
+22 2
+53 0
 
-statement error InvalidSql Unsupported nested correlated aggregation
+query II nosort
 WITH a(id) AS (VALUES (22),(53)), b(k,v) AS (VALUES (22,49),(22,18))
 SELECT a.id, (
   SELECT COUNT(*) FROM (SELECT MAX(b.v) FROM b WHERE b.k=a.id) g
 )
 FROM a ORDER BY a.id
+----
+22 1
+53 1
 
-statement error InvalidSql Unsupported nested correlated aggregation
+query I nosort
 WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
 SELECT a.id FROM a
 WHERE EXISTS (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k=a.id) g)
 ORDER BY a.id
+----
+22
+53
 
-statement error InvalidSql Unsupported nested correlated aggregation
+query I nosort
 WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
 SELECT a.id FROM a
 WHERE 0 IN (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k=a.id) g)
+----
+53
 
-statement error InvalidSql Unsupported nested correlated aggregation
+query II nosort
 WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
 SELECT a.id, summary.m FROM a LEFT JOIN LATERAL (
   SELECT MAX(g.n) AS m FROM (SELECT COUNT(*)+1 AS n FROM b WHERE b.k=a.id) g
 ) summary ON TRUE
 ORDER BY a.id
+----
+22 3
+53 1
 
 # EXISTS observes row presence when an empty input produces a NULL aggregate.
 query IT nosort
@@ -770,3 +784,22 @@ SELECT k,(SELECT SUM(d.v)) FROM d GROUP BY k ORDER BY k
 statement error InvalidSql Unsupported subquery or outer reference after decorrelation
 WITH a(k) AS (VALUES (5),(8)), b(k,n) AS (VALUES (5,3),(8,12)), c(k,v) AS (VALUES (5,3),(8,4))
 SELECT a.k,b.n FROM a LEFT JOIN b ON a.k=b.k AND b.n=(SELECT MAX(v) FROM c WHERE c.k=a.k)
+
+# A constant UNION ALL branch exists independently for every binding.
+query II nosort
+WITH o(k) AS (VALUES (1),(2),(2)), i(k) AS (VALUES (1),(1))
+SELECT o.k,(SELECT COUNT(*) FROM (SELECT i.k FROM i WHERE i.k=o.k UNION ALL SELECT 7) u)
+FROM o ORDER BY o.k
+----
+1 3
+2 1
+2 1
+
+# Each binding ranks its own qualifying rows before applying the rank predicate.
+query II nosort
+WITH o(k) AS (VALUES (1),(3)), i(v) AS (VALUES (1),(2),(3))
+SELECT o.k,(SELECT v FROM (SELECT v, ROW_NUMBER() OVER (ORDER BY v DESC) AS r
+  FROM i WHERE i.v<=o.k) w WHERE r=1) FROM o ORDER BY o.k
+----
+1 1
+3 3
