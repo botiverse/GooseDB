@@ -464,13 +464,10 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             })
         }
         UntypedExpr::ScalarFunction { func, args } => {
-            let sites = if matches!(
-                func,
-                ScalarFunc::Coalesce
-                    | ScalarFunc::Least
-                    | ScalarFunc::Greatest
-                    | ScalarFunc::ConcatStrict
-            ) {
+            let sites = if reg
+                .scalar(*func)
+                .is_some_and(|entry| entry.needs_argument_spans())
+            {
                 args.iter().map(InputSite::of).collect()
             } else {
                 Vec::new()
@@ -1178,20 +1175,19 @@ fn check_scalar_function(
                 coerce_in_place(arg, &DataType::Utf8);
             }
         }
-        ScalarArguments::Length => {
-            if !matches!(args[0].get_type(), DataType::Binary | DataType::Null) {
-                coerce_in_place(&mut args[0], &DataType::Utf8);
-            }
-        }
-        ScalarArguments::Bytes => {
-            let dt = args[0].get_type();
-            let valid = matches!(dt, DataType::Utf8 | DataType::Null)
-                || (dt == DataType::Binary && func != ScalarFunc::Unhex)
-                || (func == ScalarFunc::Hex && dt.is_integer());
-            if !valid {
-                exn::bail!(FunctionError::type_mismatch(format!(
-                    "{func} does not accept {dt}"
-                )));
+        ScalarArguments::Overloads(signatures) => {
+            let types: Vec<_> = args.iter().map(Expr::get_type).collect();
+            let signature = crate::overload::resolve(entry.sig.name, &types, signatures).map_err(
+                |mut error| {
+                    // Highlight the untyped argument if it left multiple overloads viable.
+                    error.span = types.iter().zip(sites).find_map(|(ty, site)| {
+                        (*ty == DataType::Null).then_some(site.span).flatten()
+                    });
+                    error
+                },
+            )?;
+            for (arg, target) in args.iter_mut().zip(signature) {
+                coerce_in_place(arg, target);
             }
         }
         ScalarArguments::Numeric | ScalarArguments::Round => {
@@ -1300,22 +1296,6 @@ fn check_scalar_function(
                 exn::bail!(FunctionError::type_mismatch(
                     "MAP requires key and value arrays"
                 ));
-            }
-        }
-        ScalarArguments::JsonPath => {
-            let t0 = args[0].get_type();
-            let t1 = args[1].get_type();
-            if !matches!(t0, DataType::Variant | DataType::Utf8 | DataType::Null) {
-                exn::bail!(FunctionError::type_mismatch(format!(
-                    "{func} expects Variant or Utf8 as first argument, got {t0}"
-                )));
-            }
-            if t1 == DataType::Int32 {
-                coerce_in_place(&mut args[1], &DataType::Int64);
-            } else if !matches!(t1, DataType::Utf8 | DataType::Int64 | DataType::Null) {
-                exn::bail!(FunctionError::type_mismatch(format!(
-                    "{func} expects Utf8 or integer key/path, got {t1}"
-                )));
             }
         }
     }

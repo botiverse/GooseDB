@@ -111,8 +111,7 @@ pub(crate) enum ScalarArguments {
     Coerce(&'static [ArgumentType]),
     Any,
     StringConcat,
-    Length,
-    Bytes,
+    Overloads(&'static [&'static [DataType]]),
     Numeric,
     Common,
     NullIf,
@@ -121,7 +120,6 @@ pub(crate) enum ScalarArguments {
     JsonScalar,
     ParseJson,
     Subscript,
-    JsonPath,
     Map,
     Array,
     Priority,
@@ -133,6 +131,16 @@ pub struct ScalarFuncEntry {
     pub sig: FunctionSig,
     pub eval: ScalarEvalFn,
     pub eval_range: ScalarRangeFn,
+}
+
+impl ScalarFuncEntry {
+    /// Preserve the SQL argument spans used by common-type and overload diagnostics.
+    pub fn needs_argument_spans(&self) -> bool {
+        matches!(
+            self.arguments,
+            ScalarArguments::Common | ScalarArguments::StringConcat | ScalarArguments::Overloads(_)
+        )
+    }
 }
 
 pub struct BinaryOpEntry {
@@ -350,7 +358,37 @@ impl FuncRegistry {
 
     fn register_default_scalars(&mut self) {
         use ArgumentType::*;
+        use DataType::Binary;
+        use DataType::Int16;
+        use DataType::Int32;
+        use DataType::Int64;
+        use DataType::Int8;
+        use DataType::UInt16;
+        use DataType::UInt32;
+        use DataType::UInt64;
+        use DataType::UInt8;
+        use DataType::Utf8;
+        use DataType::Variant;
         use ScalarArguments::*;
+        const TEXT_OR_BYTES: &[&[DataType]] = &[&[Utf8], &[Binary]];
+        const HEX: &[&[DataType]] = &[
+            &[Utf8],
+            &[Binary],
+            &[Int8],
+            &[Int16],
+            &[Int32],
+            &[Int64],
+            &[UInt8],
+            &[UInt16],
+            &[UInt32],
+            &[UInt64],
+        ];
+        const JSON_KEYS: &[&[DataType]] = &[
+            &[Variant, Utf8],
+            &[Variant, Int64],
+            &[Utf8, Utf8],
+            &[Utf8, Int64],
+        ];
         let entries = [
             scalar_entry!(
                 Upper,
@@ -366,22 +404,34 @@ impl FuncRegistry {
                 true,
                 |args, active, _, _| { string::eval_upper_lower(args[0], false, active) }
             ),
-            scalar_entry!(Length, Length, (1, Some(1)), true, |args, active, _, _| {
-                string::eval_length(args[0], active)
-            }),
+            scalar_entry!(
+                Length,
+                Overloads(TEXT_OR_BYTES),
+                (1, Some(1)),
+                true,
+                |args, active, _, _| { string::eval_length(args[0], active) }
+            ),
             scalar_entry!(
                 OctetLength,
-                Bytes,
+                Overloads(TEXT_OR_BYTES),
                 (1, Some(1)),
                 true,
                 |args, active, _, _| string::eval_octet_length(args[0], active)
             ),
-            scalar_entry!(Hex, Bytes, (1, Some(1)), true, |args, active, _, _| {
-                string::eval_hex(args[0], active)
-            }),
-            scalar_entry!(Unhex, Bytes, (1, Some(1)), true, |args, active, _, _| {
-                string::eval_unhex(args[0], active)
-            }),
+            scalar_entry!(
+                Hex,
+                Overloads(HEX),
+                (1, Some(1)),
+                true,
+                |args, active, _, _| { string::eval_hex(args[0], active) }
+            ),
+            scalar_entry!(
+                Unhex,
+                Overloads(&[&[Utf8]]),
+                (1, Some(1)),
+                true,
+                |args, active, _, _| { string::eval_unhex(args[0], active) }
+            ),
             scalar_entry!(
                 Abs,
                 Numeric,
@@ -608,7 +658,7 @@ impl FuncRegistry {
             ),
             scalar_entry!(
                 VariantGet,
-                JsonPath,
+                Overloads(JSON_KEYS),
                 (2, Some(2)),
                 false,
                 |args, active, _, len| {
@@ -617,7 +667,7 @@ impl FuncRegistry {
             ),
             scalar_entry!(
                 VariantGetStr,
-                JsonPath,
+                Overloads(JSON_KEYS),
                 (2, Some(2)),
                 false,
                 |args, active, _, len| {
@@ -626,7 +676,7 @@ impl FuncRegistry {
             ),
             scalar_entry!(
                 VariantGetField,
-                JsonPath,
+                Overloads(JSON_KEYS),
                 (2, Some(2)),
                 false,
                 |args, active, _, len| {
@@ -635,14 +685,14 @@ impl FuncRegistry {
             ),
             scalar_entry!(
                 VariantGetFieldStr,
-                JsonPath,
+                Overloads(JSON_KEYS),
                 (2, Some(2)),
                 false,
                 |args, active, _, len| { variant::eval_variant_get(args, active, true, true, len) }
             ),
             scalar_entry!(
                 JsonExtract,
-                JsonPath,
+                Overloads(JSON_KEYS),
                 (2, Some(2)),
                 false,
                 |args, active, _, len| {
@@ -651,7 +701,7 @@ impl FuncRegistry {
             ),
             scalar_entry!(
                 JsonExtractString,
-                JsonPath,
+                Overloads(JSON_KEYS),
                 (2, Some(2)),
                 false,
                 |args, active, _, len| {

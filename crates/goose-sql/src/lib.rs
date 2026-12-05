@@ -108,6 +108,12 @@ mod tests {
                 None,
                 Some("T0103"),
             ),
+            (
+                "SELECT '雪',\r\n   OCTET_LENGTH(NULL)",
+                "NULL",
+                None,
+                Some("T0202"),
+            ),
             ("SELECT '雪' || 42", "42", Some("'雪'"), Some("T0102")),
             (
                 "SELECT parse_json('42') || 'x'",
