@@ -84,10 +84,10 @@ libc = "0.2"
 
 [dev-dependencies]
 clap = { workspace = true }
-goose-test-s3 = { path = "../goose-test-s3", version = "0.1.0" }
 num-integer = "0.1"
 rand = { version = "0.10", default-features = false }
 rand_pcg = "0.10"
+s1 = { workspace = true }
 tempfile = "3"
 tpchgen = "4"
 tpchgen-arrow = "4"

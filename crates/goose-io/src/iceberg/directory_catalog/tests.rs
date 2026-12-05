@@ -286,17 +286,13 @@ async fn object_store_publishes_one_winner_per_generation() {
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let config = goose_test_s3::Config {
+    let config = s1::Config {
         bucket: "fixture-bucket".into(),
         root: storage.path().to_owned(),
-        min_part_size: goose_test_s3::DEFAULT_MIN_PART_SIZE,
+        min_part_size: s1::DEFAULT_MIN_PART_SIZE,
         faults: Default::default(),
     };
-    let server = tokio::spawn(goose_test_s3::serve(
-        config,
-        listener,
-        Arc::new(goose_test_s3::Stats::new()),
-    ));
+    let server = tokio::spawn(s1::serve(config, listener, Arc::new(s1::Stats::new())));
     tokio::task::spawn_blocking(move || {
         let creds = StorageCredentials::from_properties(
             root,
