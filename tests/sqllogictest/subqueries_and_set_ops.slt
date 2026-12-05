@@ -825,3 +825,10 @@ FROM o ORDER BY id
 2 2
 3 2
 4 2
+
+# Adjacent integers beyond the Float64 mantissa compare in their native representation.
+query TT nosort
+SELECT CAST(9007199254740993 AS BIGINT) > ANY (SELECT CAST(9007199254740992 AS DOUBLE)),
+       CAST(9007199254740993 AS BIGINT) <= ALL (SELECT CAST(9007199254740992 AS DOUBLE))
+----
+true false
