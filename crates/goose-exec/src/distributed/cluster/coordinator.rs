@@ -852,6 +852,33 @@ impl Coordinator {
         membership: Option<StageMembership<'_>>,
         output: Option<&crate::engine::RootOutput>,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
+        self.execute_plan_attempt(
+            plan,
+            config,
+            catalog,
+            cancel,
+            sink_runtime_override,
+            membership,
+            output,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Execution resources and optional output are independent"
+    )]
+    fn execute_plan_attempt(
+        &self,
+        plan: &PhysicalPlan,
+        config: &ExecutionConfig,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+        cancel: Option<Arc<AtomicBool>>,
+        sink_runtime_override: Option<Arc<dyn SinkRuntime>>,
+        membership: Option<StageMembership<'_>>,
+        output: Option<&crate::engine::RootOutput>,
+        allow_restart: bool,
+    ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DistributedError> {
         let _auth = RpcAuthScope::enter(self.auth.lock().as_ref());
         let effective_sink_runtime = sink_runtime_override.or_else(|| self.sink_runtime.clone());
         let is_cancelled = || {
@@ -978,6 +1005,10 @@ impl Coordinator {
                         sink(batch)
                     }) as crate::engine::RootOutput
                 });
+                let batch_checkpoint = (allow_restart
+                    && shuffle_spec.is_none()
+                    && !matches!(plan, PhysicalPlan::Sink { .. }))
+                .then(|| goose_vector::ScanByteBudget::current().checkpoint());
                 let pair_checkpoint = std::sync::OnceLock::new();
                 let checkpoint_live_query = || {
                     pair_checkpoint
@@ -1126,9 +1157,18 @@ impl Coordinator {
                 }
                 // Both participants and the progress sampler have joined. Discard
                 // all exchange state before restarting this unpublished root pair.
-                if let (Some(checkpoint), Err(error)) = (pair_checkpoint.get(), &res) {
-                    if (error.code == ErrorCode::Transport
-                        || (error.code == ErrorCode::MemoryLimitExceeded && roster.owns_inboxes()))
+                let lost_fragment = roster.restart_required.load(Ordering::Acquire);
+                let checkpoint = if lost_fragment {
+                    batch_checkpoint.as_ref()
+                } else {
+                    pair_checkpoint.get()
+                };
+                if let (Some(checkpoint), Err(error)) = (checkpoint, &res) {
+                    if allow_restart
+                        && (error.code == ErrorCode::Transport
+                            || (lost_fragment && error.code == ErrorCode::CasConflict)
+                            || (error.code == ErrorCode::MemoryLimitExceeded
+                                && roster.owns_inboxes()))
                         && !output_started.load(Ordering::Acquire)
                         && !is_cancelled()
                         && config.query_deadline.remaining_ms() != Some(0)
@@ -1162,7 +1202,7 @@ impl Coordinator {
                             drop(stages);
                             drop(_shuffle_cleanup);
                             goose_vector::ScanByteBudget::current().restore_checkpoint(checkpoint);
-                            let (rows, mut profile) = self.execute_plan_with_output(
+                            let (rows, mut profile) = self.execute_plan_attempt(
                                 plan,
                                 &retry,
                                 catalog,
@@ -1170,6 +1210,7 @@ impl Coordinator {
                                 effective_sink_runtime,
                                 membership,
                                 output,
+                                false,
                             )?;
                             if let Some(shuffle) = &mut profile.shuffle {
                                 shuffle.prior_attempt_missing = true;
