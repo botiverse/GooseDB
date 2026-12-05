@@ -489,13 +489,18 @@ mod tests {
             ],
         );
         check(&metrics);
-        assert_eq!(metrics.matches("role=\"coordinator\"").count(), 14);
-        assert_eq!(metrics.matches("role=\"worker\"").count(), 28);
+        for tier in ["metadata", "scan"] {
+            assert!(metrics.contains(&format!(
+                "goose_object_cache_{tier}_read_admission_fallbacks{{role=\"coordinator\""
+            )));
+        }
+        assert_eq!(metrics.matches("role=\"coordinator\"").count(), 16);
+        assert_eq!(metrics.matches("role=\"worker\"").count(), 32);
         assert_eq!(
             metrics
                 .matches(r#"worker="worker\\name\"with\nnewline""#)
                 .count(),
-            14
+            16
         );
     }
 }
