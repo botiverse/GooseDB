@@ -804,29 +804,35 @@ fn overlapping_row_groups_keep_a_point_and_a_separate_ceiling() {
     use crate::ParquetTableSource;
     use crate::TableSource;
 
-    let schema = parse_message_type("message data { REQUIRED INT32 k; }").unwrap();
-    let mut writer =
-        SerializedFileWriter::new(Vec::new(), std::sync::Arc::new(schema), Default::default())
-            .unwrap();
-    // The first two row groups overlap completely. The last has a disjoint domain.
-    for values in [[1, 1, 3, 3], [1, 1, 3, 3], [10, 10, 12, 12]] {
-        let mut group = writer.next_row_group().unwrap();
-        let mut col = group.next_column().unwrap().unwrap();
-        col.typed::<Int32Type>()
-            .write_batch_with_statistics(
-                &values,
-                None,
-                None,
-                Some(&values[0]),
-                Some(&values[3]),
-                Some(2),
-            )
-            .unwrap();
-        col.close().unwrap();
-        group.close().unwrap();
-    }
-    let source =
-        ParquetTableSource::from_bytes("data", writer.into_inner().unwrap().into()).unwrap();
+    let source = |groups: [[i32; 4]; 3]| {
+        let schema = parse_message_type("message data { REQUIRED INT32 k; }").unwrap();
+        let mut writer =
+            SerializedFileWriter::new(Vec::new(), std::sync::Arc::new(schema), Default::default())
+                .unwrap();
+        for values in groups {
+            let mut group = writer.next_row_group().unwrap();
+            let mut col = group.next_column().unwrap().unwrap();
+            col.typed::<Int32Type>()
+                .write_batch_with_statistics(
+                    &values,
+                    None,
+                    None,
+                    Some(&values[0]),
+                    Some(&values[3]),
+                    Some(2),
+                )
+                .unwrap();
+            col.close().unwrap();
+            group.close().unwrap();
+        }
+        ParquetTableSource::from_bytes("data", writer.into_inner().unwrap().into()).unwrap()
+    };
+    // Sorted sparse keys: two groups share only a boundary, then a gap.
+    let touching = source([[1, 1, 3, 3], [3, 3, 9, 9], [12, 12, 15, 15]]);
+    let estimate = touching.distinct_estimate("k").unwrap();
+    assert_eq!(estimate.point(), Some(5));
+    assert_eq!(estimate.upper_bound(), Some(6));
+    let source = source([[1, 1, 3, 3], [1, 1, 3, 3], [10, 10, 12, 12]]);
     let ndv = source.distinct_estimate("k").unwrap();
     assert_eq!(ndv.upper_bound(), Some(6));
     assert!((2..6).contains(&ndv.costing_value()));
