@@ -14,7 +14,7 @@ GooseDB binds a common type for the comparison inputs and result arms of `CASE`,
 
 For example, `Int32`, `UInt32`, and `DECIMAL(11,1)` require 10 whole digits and one fractional digit, giving `DECIMAL(11,1)` in every order. Binding just the first two as a separate expression produces `Int64`. That expression, combined with `DECIMAL(11,1)` in an outer expression, requires `DECIMAL(20,1)`.
 
-A literal can adopt a numeric input type when the value fits exactly. A string literal can supply a date or timestamp in a temporal context. A stored string column requires an explicit conversion.
+For the common-type expressions in this section, a literal can adopt a numeric input type when the value fits exactly. A string literal can supply a date or timestamp in a temporal context. A stored string column requires an explicit conversion.
 
 A missing common type raises `T0101`. Decimal precision above 38 raises `T0203` at the input that makes the required width exceed 38. Both errors arise during binding. The date-to-timestamp conversion can fail during execution because `Date32` supports a wider range of days. Optimizer rewrites must preserve that overflow check.
 
@@ -31,6 +31,6 @@ True division converts each operand to DOUBLE. Above 2^53, some integers round t
 
 Integer and decimal division by zero raise a division-by-zero error. `TRY(1 / 0)` returns NULL. Explicitly floating-point division follows IEEE 754 for signed infinity and NaN.
 
-In arithmetic with floating-point input, an integer or decimal literal takes the floating-point type and rounds to the nearest representable value. For example, `0.2 * AVG(amount)` accepts a DOUBLE average. Integer and decimal columns require an explicit cast to participate in floating-point arithmetic. The exact-literal rules in §3.2 continue to apply to common types used by CASE, IN, COALESCE, and set operations.
+For `+`, `-`, `*`, and `/`, an integer or decimal operand combined with a floating-point operand produces DOUBLE. This includes literals, columns, and computed values such as a decimal SUM and a floating-point AVG. REAL also promotes to DOUBLE in these combinations. The exact-literal rules in §3.2 continue to apply to common types used by CASE, IN, COALESCE, and set operations.
 
 The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Use `->>` to extract text from a VARIANT.

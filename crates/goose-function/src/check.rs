@@ -727,35 +727,31 @@ fn check_binary(
                 });
             }
         }
-        // Arithmetic rounds a numeric literal to the floating-point input type.
-        // Converting a typed integer or decimal to a float requires a SQL cast.
-        if !matches!(op, BinaryOp::IntDiv)
-            && op.is_arithmetic()
-            && lt.is_numeric()
-            && rt.is_numeric()
-            && lt.is_float() != rt.is_float()
-        {
-            let (exact, float, exact_site, float_site) = if lt.is_float() {
-                (&r, &lt, sites[1], sites[0])
-            } else {
-                (&l, &rt, sites[0], sites[1])
-            };
-            if exact_site.literal && matches!(exact, Expr::Literal(_)) {
+        if lt.is_numeric() && rt.is_numeric() && lt.is_float() != rt.is_float() {
+            if matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+            ) {
+                // Approximate arithmetic uses DOUBLE even when the float operand is REAL.
                 return Ok(Expr::BinaryExpr {
-                    left: Box::new(coerce_to(l, float)),
+                    left: Box::new(coerce_to(l, &DataType::Float64)),
                     op,
-                    right: Box::new(coerce_to(r, float)),
-                    data_type: float.clone(),
+                    right: Box::new(coerce_to(r, &DataType::Float64)),
+                    data_type: DataType::Float64,
                 });
             }
-            let exact_type = exact.get_type();
+            let exact = usize::from(lt.is_float());
+            let types = [lt, rt];
             let mut error = FunctionError::type_mismatch(format!(
-                "Cannot implicitly convert {exact_type} to {float} for {op}. Use an explicit CAST."
+                "Cannot implicitly convert {} to {} for {op}. Use an explicit CAST.",
+                types[exact],
+                types[1 - exact]
             ));
             error.diagnostic = Some(goose_ir::TypeDiagnostic::LossyCastRequired);
-            error.span = exact_site.span;
-            error.related_span = float_site.span;
-            error.conflicting_types = Some(Box::new([exact_type, float.clone()]));
+            error.span = sites[exact].span;
+            error.related_span = sites[1 - exact].span;
+            error.conflicting_types =
+                Some(Box::new([types[exact].clone(), types[1 - exact].clone()]));
             exn::bail!(error);
         }
         if lt == DataType::Null || rt == DataType::Null {

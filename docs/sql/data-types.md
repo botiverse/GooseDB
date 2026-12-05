@@ -34,7 +34,7 @@ The binder reports an unsupported type for `TIME '12:00'`. To give a column name
 For CASE, COALESCE, IN, VALUES, and set operations, see [SQL type rules](type-system.md). The same document covers integral and fixed-point division.
 
 - **Integer widening**: Same-signedness widens to the larger width; mixed signed/unsigned promotes to the next wider signed type when unsigned `>=` signed, or **`Decimal(20, 0)`** when mixing `UInt64` with signed integers.
-- **Floats & `Decimal`**: Floating-point arithmetic accepts integer and decimal literals and requires an explicit cast for an integer or decimal column; `Int64`/`UInt64` vs float compares without 53-bit truncation; `Decimal` vs integer compares exact scaled coefficients; `Decimal` `+`, `-`, `*`, `%` use 80-digit intermediates with half-away-from-zero rounding and decimal `/` returns DOUBLE, while `DIV` yields an exact integer quotient truncated toward zero.
+- **Floats & `Decimal`**: Mixed floating-point and exact numeric arithmetic with `+ - * /` produces DOUBLE; `Int64`/`UInt64` vs float compares without 53-bit truncation; `Decimal` vs integer compares exact scaled coefficients; `Decimal` `+`, `-`, `*`, `%` use 80-digit intermediates with half-away-from-zero rounding and decimal `/` returns DOUBLE, while `DIV` yields an exact integer quotient truncated toward zero.
 - **Grouping/ordering floats**: `-0.0` canonicalizes to `+0.0`, and `NaN` values compare equal and sort after `+Infinity`.
 
 ## Checked Overflow, Casts & `TRY(expr)`

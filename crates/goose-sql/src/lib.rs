@@ -116,13 +116,13 @@ mod tests {
                 Some("T0104"),
             ),
             (
-                "SELECT CAST(1 AS DECIMAL(9,2)) + 1e0",
+                "SELECT CAST(1 AS DECIMAL(9,2)) % 1e0",
                 "CAST(1 AS DECIMAL(9,2))",
                 Some("1e0"),
                 Some("T0105"),
             ),
             (
-                "SELECT 1e0 + CAST(9007199254740993 AS BIGINT)",
+                "SELECT 1e0 % CAST(9007199254740993 AS BIGINT)",
                 "CAST(9007199254740993 AS BIGINT)",
                 Some("1e0"),
                 Some("T0105"),

@@ -466,3 +466,9 @@ query II
 SELECT 0e0 + 9007199254740993 = 0e0 + 9007199254740992, 0.2 * AVG(x) = 0.2e0 FROM (VALUES (1),(1)) t(x)
 ----
 true true
+
+query TITI
+SELECT typeof(f + v), f + v = 1234567890.25e0, typeof(f - i), f - i = -1234567890e0
+FROM (VALUES (CAST(0 AS REAL),CAST('1234567890.25' AS DECIMAL(18,2)),CAST(1234567890 AS BIGINT))) t(f,v,i)
+----
+Float64 true Float64 true
