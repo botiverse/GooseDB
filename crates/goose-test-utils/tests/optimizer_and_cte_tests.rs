@@ -239,7 +239,7 @@ fn grouped_probe_filters_dimension_and_checks_duplicate_keys_before_skipping_fin
             .unwrap();
         let counts: Vec<_> = rows
             .iter()
-            .flat_map(|b| (0..b.num_rows()).map(|i| b.get_row(i)[2].clone()))
+            .flat_map(|b| b.active_indices().map(|i| b.get_row(i)[2].clone()))
             .collect();
         let unique = size == 4096;
         let first = if unique { 6554 } else { 13108 };
