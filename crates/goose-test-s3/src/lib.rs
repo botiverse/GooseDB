@@ -177,7 +177,16 @@ pub struct Config {
     pub bucket: String,
     pub root: PathBuf,
     pub faults: ReadFaults,
+    /// Every part but the last must be at least this large, as S3 requires. Tests set a
+    /// small value so they need not move megabytes to exercise the rule.
+    pub min_part_size: u64,
 }
+
+/// The smallest part a real store accepts, unless a test asks for something smaller.
+pub const DEFAULT_MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
+
+/// Parts are numbered from 1 to this, as in S3.
+pub const MAX_PART_NUMBER: u32 = 10_000;
 
 struct Server {
     config: Config,
@@ -196,6 +205,11 @@ pub async fn serve(
     listener: TcpListener,
     stats: Arc<Stats>,
 ) -> std::io::Result<()> {
+    // A completion that was interrupted (process killed mid-assembly) leaves its staging
+    // directory claimed and its temporary file behind; neither can be finished now, so
+    // they are cleared before serving.
+    clear_abandoned(&config.root);
+
     let server = Arc::new(Server {
         config,
         stats,
@@ -637,6 +651,13 @@ impl Server {
                 "missing partNumber",
             );
         };
+        if !(1..=MAX_PART_NUMBER).contains(&number) {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidArgument",
+                "part numbers run from 1 to 10000",
+            );
+        }
         let staging = self.staging_for(&path, upload_id);
         if tokio::fs::metadata(&staging).await.is_err() {
             return error_handled(StatusCode::NOT_FOUND, "NoSuchUpload", "no such upload");
@@ -661,6 +682,11 @@ impl Server {
                 return handled;
             }
         };
+        // The tag is recorded beside the part, so a completion can check the caller's
+        // list against what was really received even after a restart.
+        if let Err(error) = tokio::fs::write(part.with_extension("etag"), &tag).await {
+            return io_error_handled(&error);
+        }
         let response = Response::builder()
             .status(StatusCode::OK)
             .header(hyper::header::ETAG, &tag)
@@ -701,9 +727,61 @@ impl Server {
             Ok(body) => body,
             Err(handled) => return *handled,
         };
-        let numbers = part_numbers_in_order(&request_body);
-        if numbers.is_empty() {
-            return error_handled(StatusCode::BAD_REQUEST, "InvalidRequest", "no parts listed");
+        let Some(listed) = parse_completion(&request_body) else {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "MalformedXML",
+                "the completion must list its parts",
+            );
+        };
+        if listed.is_empty() {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "MalformedXML",
+                "the completion listed no parts",
+            );
+        }
+        // Parts must be listed in strictly increasing order, as S3 requires.
+        if listed.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidPartOrder",
+                "parts must be listed in increasing order",
+            );
+        }
+        let numbers: Vec<u32> = listed.iter().map(|(number, _)| *number).collect();
+
+        // Every listed tag must be the tag its part was received with: a part re-uploaded
+        // after the caller read the list must not be assembled silently.
+        for (number, expected) in &listed {
+            let tag_path = staging.join("parts").join(format!("{number:05}.etag"));
+            let recorded = tokio::fs::read_to_string(&tag_path)
+                .await
+                .unwrap_or_default();
+            if recorded.trim().is_empty() || recorded.trim() != expected.trim() {
+                return error_handled(
+                    StatusCode::BAD_REQUEST,
+                    "InvalidPart",
+                    "a part tag does not match what was received",
+                );
+            }
+        }
+
+        // Every part but the last must be large enough; otherwise a caller only finds
+        // out when it talks to a real store.
+        for number in &numbers[..numbers.len() - 1] {
+            let part = staging.join("parts").join(format!("{number:05}"));
+            let size = tokio::fs::metadata(&part)
+                .await
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            if size < self.config.min_part_size {
+                return error_handled(
+                    StatusCode::BAD_REQUEST,
+                    "EntityTooSmall",
+                    "a part other than the last is smaller than the minimum",
+                );
+            }
         }
 
         let Some(parent) = path.parent() else {
@@ -1296,6 +1374,29 @@ impl ContentTag {
     }
 }
 
+/// Removes what an interrupted request left behind: claimed staging directories and
+/// temporary files. Open uploads are left alone, since an abort is still possible.
+fn clear_abandoned(root: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if name.ends_with(".claimed") || name.ends_with(".claimed.parts") {
+                let _ = std::fs::remove_dir_all(&path);
+            } else if !name.starts_with(".multipart-") {
+                clear_abandoned(&path);
+            }
+            continue;
+        }
+        if name.starts_with(".tmp-") {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// Where the parts of an upload live: beside the object, hidden from listings.
 fn staging_root(path: &std::path::Path, upload_id: &str) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
@@ -1331,22 +1432,37 @@ async fn collect_body(mut body: Incoming) -> Result<Vec<u8>, Box<Handled>> {
     Ok(collected)
 }
 
-/// The part numbers a completion lists, in the order it lists them.
-fn part_numbers_in_order(body: &[u8]) -> Vec<u32> {
+/// The parts a completion lists, in order, with the tag the caller believes each has.
+/// `None` when the body is not a completion request at all.
+fn parse_completion(body: &[u8]) -> Option<Vec<(u32, String)>> {
     let text = String::from_utf8_lossy(body);
-    let mut numbers = Vec::new();
+    if !text.contains("</CompleteMultipartUpload>") {
+        return None;
+    }
+    let mut parts = Vec::new();
     let mut rest = text.as_ref();
-    while let Some(start) = rest.find("<PartNumber>") {
-        rest = &rest[start + "<PartNumber>".len()..];
-        let Some(end) = rest.find("</PartNumber>") else {
+    while let Some(start) = rest.find("<Part>") {
+        rest = &rest[start + "<Part>".len()..];
+        let Some(end) = rest.find("</Part>") else {
             break;
         };
-        if let Ok(number) = rest[..end].trim().parse::<u32>() {
-            numbers.push(number);
+        let part = &rest[..end];
+        let number = text_between(part, "<PartNumber>", "</PartNumber>")
+            .and_then(|value| value.trim().parse::<u32>().ok());
+        let tag = text_between(part, "<ETag>", "</ETag>").unwrap_or_default();
+        if let Some(number) = number {
+            parts.push((number, tag.trim().to_owned()));
         }
         rest = &rest[end..];
     }
-    numbers
+    Some(parts)
+}
+
+/// The text between two markers, if both are there.
+fn text_between(haystack: &str, opening: &str, closing: &str) -> Option<String> {
+    let start = haystack.find(opening)? + opening.len();
+    let end = haystack[start..].find(closing)? + start;
+    Some(haystack[start..end].to_owned())
 }
 
 /// Copies the listed parts, in order, into `temporary`, returning the length and the
@@ -1800,6 +1916,8 @@ mod serve_tests {
             bucket: "goose".into(),
             root: root.to_path_buf(),
             faults,
+            // Small parts are the point of a test; the size rule is exercised on its own.
+            min_part_size: 0,
         };
         let stats_clone = Arc::clone(&stats);
         tokio::spawn(async move { serve(config, listener, stats_clone).await });
@@ -2123,10 +2241,12 @@ mod serve_tests {
         upload_id_in(&reply.body)
     }
 
-    fn completion_body(numbers: &[u32]) -> Vec<u8> {
+    fn completion_body(parts: &[(u32, String)]) -> Vec<u8> {
         let mut body = String::from("<CompleteMultipartUpload>");
-        for number in numbers {
-            body.push_str(&format!("<Part><PartNumber>{number}</PartNumber></Part>"));
+        for (number, tag) in parts {
+            body.push_str(&format!(
+                "<Part><PartNumber>{number}</PartNumber><ETag>{tag}</ETag></Part>"
+            ));
         }
         body.push_str("</CompleteMultipartUpload>");
         body.into_bytes()
@@ -2138,6 +2258,7 @@ mod serve_tests {
         let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
 
         let upload = initiate(&endpoint, "runs/multi/data.parquet").await;
+        let mut uploaded: Vec<(u32, String)> = Vec::new();
         for (number, bytes) in [
             (1_u32, b"first-".to_vec()),
             (2, b"second-".to_vec()),
@@ -2152,7 +2273,7 @@ mod serve_tests {
             )
             .await;
             assert_eq!(reply.status, 200, "part {number}");
-            assert!(reply.headers.contains_key("etag"));
+            uploaded.push((number, reply.headers["etag"].clone()));
         }
 
         // Parts are visible while the upload is open, but the object is not.
@@ -2178,7 +2299,7 @@ mod serve_tests {
             "POST",
             &format!("/goose/runs/multi/data.parquet?uploadId={upload}"),
             &[],
-            &completion_body(&[1, 2, 3]),
+            &completion_body(&uploaded),
         )
         .await;
         assert_eq!(completed.status, 200);
@@ -2204,12 +2325,196 @@ mod serve_tests {
     }
 
     #[tokio::test]
+    async fn a_completion_is_checked_against_what_was_received() {
+        let dir = tempfile::tempdir().unwrap();
+        // The size rule is measured on its own below; here small parts are allowed.
+        let (endpoint, _stats) = start(dir.path(), ReadFaults::default()).await;
+
+        let upload = initiate(&endpoint, "check/data.parquet").await;
+        let first = request_with_body(
+            &endpoint,
+            "PUT",
+            &format!("/goose/check/data.parquet?partNumber=1&uploadId={upload}"),
+            &[],
+            b"0123456789",
+        )
+        .await;
+        let second = request_with_body(
+            &endpoint,
+            "PUT",
+            &format!("/goose/check/data.parquet?partNumber=2&uploadId={upload}"),
+            &[],
+            b"abcdefghij",
+        )
+        .await;
+        let good = vec![
+            (1_u32, first.headers["etag"].clone()),
+            (2, second.headers["etag"].clone()),
+        ];
+        let target = format!("/goose/check/data.parquet?uploadId={upload}");
+
+        // A stale tag for a part that was re-uploaded is refused.
+        let stale = vec![(1_u32, String::from("\"stale\"")), (2, good[1].1.clone())];
+        let reply =
+            request_with_body(&endpoint, "POST", &target, &[], &completion_body(&stale)).await;
+        assert_eq!(reply.status, 400);
+        assert!(String::from_utf8_lossy(&reply.body).contains("InvalidPart"));
+
+        // Parts out of order, and a repeated part, are both refused.
+        let unordered = vec![(2_u32, good[1].1.clone()), (1, good[0].1.clone())];
+        let reply = request_with_body(
+            &endpoint,
+            "POST",
+            &target,
+            &[],
+            &completion_body(&unordered),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&reply.body).contains("InvalidPartOrder"));
+        let repeated = vec![(1_u32, good[0].1.clone()), (1, good[0].1.clone())];
+        let reply =
+            request_with_body(&endpoint, "POST", &target, &[], &completion_body(&repeated)).await;
+        assert!(String::from_utf8_lossy(&reply.body).contains("InvalidPartOrder"));
+
+        // A body that is not a completion request at all, and an empty list.
+        let reply = request_with_body(&endpoint, "POST", &target, &[], b"not xml").await;
+        assert!(String::from_utf8_lossy(&reply.body).contains("MalformedXML"));
+        let empty = b"<CompleteMultipartUpload></CompleteMultipartUpload>";
+        let reply = request_with_body(&endpoint, "POST", &target, &[], empty).await;
+        assert!(String::from_utf8_lossy(&reply.body).contains("MalformedXML"));
+        assert!(
+            request(&endpoint, "GET", "/goose/check/data.parquet", &[])
+                .await
+                .status
+                == 404,
+            "a refused completion must not publish anything"
+        );
+
+        // The correct list completes, and the object is the two parts in order.
+        let reply =
+            request_with_body(&endpoint, "POST", &target, &[], &completion_body(&good)).await;
+        assert_eq!(reply.status, 200);
+        let read = request(&endpoint, "GET", "/goose/check/data.parquet", &[]).await;
+        assert_eq!(read.body, b"0123456789abcdefghij");
+    }
+
+    #[tokio::test]
+    async fn a_part_below_the_minimum_size_is_refused_before_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stats = Arc::new(Stats::new());
+        let config = Config {
+            bucket: "goose".into(),
+            root: dir.path().to_path_buf(),
+            faults: ReadFaults::default(),
+            min_part_size: 8,
+        };
+        let stats_clone = Arc::clone(&stats);
+        tokio::spawn(async move { serve(config, listener, stats_clone).await });
+        let endpoint = format!("http://{address}");
+
+        let upload = initiate(&endpoint, "small/data.parquet").await;
+        let first = request_with_body(
+            &endpoint,
+            "PUT",
+            &format!("/goose/small/data.parquet?partNumber=1&uploadId={upload}"),
+            &[],
+            b"short",
+        )
+        .await;
+        let second = request_with_body(
+            &endpoint,
+            "PUT",
+            &format!("/goose/small/data.parquet?partNumber=2&uploadId={upload}"),
+            &[],
+            b"last",
+        )
+        .await;
+        let parts = vec![
+            (1_u32, first.headers["etag"].clone()),
+            (2, second.headers["etag"].clone()),
+        ];
+        let reply = request_with_body(
+            &endpoint,
+            "POST",
+            &format!("/goose/small/data.parquet?uploadId={upload}"),
+            &[],
+            &completion_body(&parts),
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&reply.body).contains("EntityTooSmall"));
+
+        // The last part may be small: only the others have a minimum.
+        let last_only = vec![(2_u32, parts[1].1.clone())];
+        let reply = request_with_body(
+            &endpoint,
+            "POST",
+            &format!("/goose/small/data.parquet?uploadId={upload}"),
+            &[],
+            &completion_body(&last_only),
+        )
+        .await;
+        assert_eq!(reply.status, 200, "a small final part is allowed");
+    }
+
+    #[tokio::test]
+    async fn part_numbers_are_range_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, _stats) = start(dir.path(), ReadFaults::default()).await;
+        let upload = initiate(&endpoint, "range/data.parquet").await;
+
+        for number in [0_u32, 10_001] {
+            let reply = request_with_body(
+                &endpoint,
+                "PUT",
+                &format!("/goose/range/data.parquet?partNumber={number}&uploadId={upload}"),
+                &[],
+                b"payload",
+            )
+            .await;
+            assert_eq!(reply.status, 400, "part {number} is out of range");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_completion_is_cleared_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        // What a completion killed mid-assembly leaves behind.
+        write_file(
+            dir.path(),
+            "runs/killed/.multipart-7.claimed/parts/00001",
+            b"half",
+        )
+        .await;
+        write_file(dir.path(), "runs/killed/.tmp-leftover", b"half").await;
+        // An upload that is merely open is not abandoned and must survive.
+        write_file(dir.path(), "runs/killed/.multipart-8/parts/00001", b"open").await;
+
+        let (_endpoint, _stats) = start(dir.path(), ReadFaults::default()).await;
+        // The server clears what it finds as it starts.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            std::fs::metadata(dir.path().join("runs/killed/.multipart-7.claimed")).is_err(),
+            "a claimed directory left by a dead request is cleared"
+        );
+        assert!(
+            std::fs::metadata(dir.path().join("runs/killed/.tmp-leftover")).is_err(),
+            "so is a temporary file"
+        );
+        assert!(
+            std::fs::metadata(dir.path().join("runs/killed/.multipart-8/parts/00001")).is_ok(),
+            "an open upload survives a restart"
+        );
+    }
+
+    #[tokio::test]
     async fn only_one_completion_of_an_upload_can_succeed() {
         let dir = tempfile::tempdir().unwrap();
         let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
 
         let upload = initiate(&endpoint, "race/multi/data.parquet").await;
-        request_with_body(
+        let part = request_with_body(
             &endpoint,
             "PUT",
             &format!("/goose/race/multi/data.parquet?partNumber=1&uploadId={upload}"),
@@ -2218,7 +2523,7 @@ mod serve_tests {
         )
         .await;
 
-        let body = completion_body(&[1]);
+        let body = completion_body(&[(1, part.headers["etag"].clone())]);
         let target = format!("/goose/race/multi/data.parquet?uploadId={upload}");
         let first = request_with_body(&endpoint, "POST", &target, &[], &body);
         let second = request_with_body(&endpoint, "POST", &target, &[], &body);
@@ -2284,7 +2589,7 @@ mod serve_tests {
             "POST",
             &format!("/goose/runs/abort/data.parquet?uploadId={upload}"),
             &[],
-            &completion_body(&[1]),
+            &completion_body(&[(1, String::from("\"irrelevant\""))]),
         )
         .await;
         assert_eq!(

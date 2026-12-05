@@ -22,6 +22,7 @@ use goose_test_s3::serve;
 use goose_test_s3::Config;
 use goose_test_s3::ReadFaults;
 use goose_test_s3::Stats;
+use goose_test_s3::DEFAULT_MIN_PART_SIZE;
 
 struct Args {
     bucket: String,
@@ -32,6 +33,7 @@ struct Args {
     write_bytes_per_second: u64,
     short_read_bytes: u64,
     put_fail_after_bytes: u64,
+    min_part_size: u64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -46,6 +48,7 @@ fn parse_args() -> Result<Args, String> {
         write_bytes_per_second: u64::MAX,
         short_read_bytes: 0,
         put_fail_after_bytes: 0,
+        min_part_size: DEFAULT_MIN_PART_SIZE,
     };
     let mut items = std::env::args().skip(1);
     while let Some(item) = items.next() {
@@ -67,6 +70,9 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "write rate must be bytes per second")?
             }
+            "--min-part-size" => {
+                args.min_part_size = value()?.parse().map_err(|_| "part size must be bytes")?
+            }
             "--short-read-bytes" => {
                 args.short_read_bytes = value()?.parse().map_err(|_| "short read must be bytes")?
             }
@@ -80,7 +86,7 @@ fn parse_args() -> Result<Args, String> {
                     "goose-test-s3 --root <dir> [--bucket goose] [--address 127.0.0.1:9000]\n\
                      \x20               [--delay-ms N] [--bytes-per-second N]\n\
                      \x20               [--write-bytes-per-second N] [--short-read-bytes N]\n\
-                     \x20               [--put-fail-after-bytes N]\n\
+                     \x20               [--put-fail-after-bytes N] [--min-part-size N]\n\
                      Serves /<bucket>/<key> from <dir> and reports /__stats."
                 );
                 std::process::exit(0);
@@ -114,6 +120,7 @@ async fn main() -> ExitCode {
             short_read_bytes: args.short_read_bytes,
             put_fail_after_bytes: args.put_fail_after_bytes,
         },
+        min_part_size: args.min_part_size,
     };
     let listener = match tokio::net::TcpListener::bind(&args.address).await {
         Ok(listener) => listener,
