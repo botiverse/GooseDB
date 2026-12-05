@@ -15,9 +15,21 @@
 //! A minimal S3-compatible object store for tests and benchmarks.
 //!
 //! It serves one bucket from a local directory over path-style requests
-//! (`/<bucket>/<key>`), records per-request-type statistics on `/__stats`, and can
-//! inject read-side latency, bandwidth limits and short reads. Writes, conditional
-//! writes, multipart uploads and write-side faults arrive in later phases.
+//! (`/<bucket>/<key>`), and reports per-request-type and per-key statistics on
+//! `/__stats`, so a caller can count the round trips an engine really makes. Reads,
+//! writes with `If-None-Match`/`If-Match` preconditions, multipart uploads and both
+//! read-side and write-side faults are supported.
+//!
+//! Latency and bandwidth can be injected, and a response can be cut short, so a
+//! client's retry and length checks are exercised rather than assumed.
+//!
+//! # One instance per data directory
+//!
+//! The directory is the database: an object is a file, and a rename publishes it.
+//! Nothing coordinates two processes writing the same directory, and the startup
+//! cleanup of what an interrupted request left behind assumes it is alone. Run one
+//! instance per directory; for more concurrency use more connections, not more
+//! servers.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -1119,9 +1131,9 @@ impl Server {
         let injected = self.inject_latency().await;
         let params = parse_query(query);
         let prefix = params.get("prefix").cloned().unwrap_or_default();
-        let mut entries = Vec::new();
+        let mut entries: Vec<Listed> = Vec::new();
         collect(&self.config.root, &self.config.root, &prefix, &mut entries).await;
-        entries.sort();
+        entries.sort_by(|left, right| left.key.cmp(&right.key));
         let mut body = String::from(
             r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">"#,
         );
@@ -1131,10 +1143,17 @@ impl Server {
             escape(&prefix),
             entries.len()
         ));
-        for (key, size) in entries {
+        for entry in entries {
+            // A real listing carries the modification time and a tag; a client that
+            // deserialises the response insists on them, so they are always sent.
             body.push_str(&format!(
-                "<Contents><Key>{}</Key><Size>{size}</Size></Contents>",
-                escape(&key)
+                "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified>\
+                 <ETag>&quot;{}-{}\"</ETag><StorageClass>STANDARD</StorageClass></Contents>",
+                escape(&entry.key),
+                entry.size,
+                iso8601(entry.modified),
+                entry.size,
+                entry.modified.as_nanos(),
             ));
         }
         body.push_str("</ListBucketResult>");
@@ -1372,6 +1391,47 @@ impl ContentTag {
     fn finish(&self) -> String {
         format!("\"{:032x}\"", self.0)
     }
+}
+
+/// One object as a listing reports it.
+struct Listed {
+    key: String,
+    size: u64,
+    modified: std::time::Duration,
+}
+
+/// `2006-01-02T15:04:05.000Z`, the form a listing uses for `LastModified`.
+fn iso8601(since_epoch: std::time::Duration) -> String {
+    let total = since_epoch.as_secs();
+    let days = total / 86_400;
+    let seconds_of_day = total % 86_400;
+    let (year, month, day) = civil_from_days(days as i64);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60,
+        seconds_of_day % 60,
+        since_epoch.subsec_millis()
+    )
+}
+
+/// Year, month and day for a count of days since 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 /// Removes what an interrupted request left behind: claimed staging directories and
@@ -1671,7 +1731,7 @@ fn collect<'a>(
     root: &'a std::path::Path,
     dir: &'a std::path::Path,
     prefix: &'a str,
-    out: &'a mut Vec<(String, u64)>,
+    out: &'a mut Vec<Listed>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
         let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
@@ -1698,12 +1758,18 @@ fn collect<'a>(
             if !key.starts_with(prefix) {
                 continue;
             }
-            let size = entry
-                .metadata()
-                .await
-                .map(|metadata| metadata.len())
-                .unwrap_or(0);
-            out.push((key, size));
+            let metadata = entry.metadata().await.ok();
+            let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+            let modified = metadata
+                .as_ref()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .unwrap_or_default();
+            out.push(Listed {
+                key,
+                size,
+                modified,
+            });
         }
     })
 }
