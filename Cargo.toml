@@ -67,6 +67,7 @@ arrow-array = "60.2"
 arrow-buffer = "60.2"
 arrow-ipc = "60.2"
 arrow-schema = "60.2"
+arrow-select = "60.2"
 asyncband = { version = "0.8", features = [
   "mpsc",
   "semaphore",

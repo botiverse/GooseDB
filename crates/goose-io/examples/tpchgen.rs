@@ -61,6 +61,16 @@ struct Args {
     /// Total number of shards.
     #[arg(long, default_value_t = 1)]
     parts: i32,
+    /// Rows per Parquet row group (default 122880, the generator's baseline).
+    #[arg(long, default_value_t = 122_880)]
+    row_group_rows: usize,
+    /// Split each table into files of at most this many rows (0 keeps one file per table).
+    #[arg(long, default_value_t = 0)]
+    rows_per_file: u64,
+    /// Write the rows of each file in a deterministic shuffled order, so min/max
+    /// statistics cannot skip row groups.
+    #[arg(long, default_value_t = false)]
+    shuffle: bool,
 }
 
 const SEGMENTS: [&str; 5] = [
@@ -219,13 +229,44 @@ fn generate(args: &Args) -> Result<()> {
     });
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(Default::default()))
-        .set_max_row_group_row_count(Some(122_880))
+        .set_max_row_group_row_count(Some(args.row_group_rows))
         .build();
     let mut counts = BTreeMap::new();
+    let mut files: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut write = |name: &str, reader: &mut dyn RecordBatchReader| -> Result<()> {
-        let file = File::create(staging.path().join(format!("{name}.parquet")))?;
-        let mut writer = ArrowWriter::try_new(file, reader.schema(), Some(props.clone()))?;
         let mut rows = 0_u64;
+        let mut written: Vec<String> = Vec::new();
+        let mut batch = reader.schema();
+        let mut pending: Vec<RecordBatch> = Vec::new();
+        let mut pending_rows = 0_u64;
+        let mut part_index = 0_u32;
+
+        // Writes the buffered batches as one file and resets the buffer.
+        let flush = |pending: &mut Vec<RecordBatch>,
+                     pending_rows: &mut u64,
+                     part_index: &mut u32,
+                     written: &mut Vec<String>|
+         -> Result<()> {
+            let Some(first) = pending.first() else {
+                return Ok(());
+            };
+            let file_name = if args.rows_per_file == 0 {
+                format!("{name}.parquet")
+            } else {
+                format!("{name}-{part_index:05}.parquet")
+            };
+            *part_index += 1;
+            let file = File::create(staging.path().join(&file_name))?;
+            let mut writer = ArrowWriter::try_new(file, first.schema(), Some(props.clone()))?;
+            for batch in pending.drain(..) {
+                writer.write(&batch)?;
+            }
+            writer.close()?;
+            written.push(file_name);
+            *pending_rows = 0;
+            Ok(())
+        };
+
         if part == 1 || !matches!(name, "nation" | "region") {
             for batch in reader {
                 let batch = batch?;
@@ -233,12 +274,44 @@ fn generate(args: &Args) -> Result<()> {
                     Some(skew) => skew.transform(batch, name, args.correlate)?,
                     None => batch,
                 };
+                let batch = if args.shuffle {
+                    shuffle_batch(&batch)?
+                } else {
+                    batch
+                };
                 rows += batch.num_rows() as u64;
-                writer.write(&batch)?;
+                if args.rows_per_file == 0 {
+                    pending.push(batch);
+                    continue;
+                }
+                // Split by rows, not by input batch, so the file size is exact.
+                let mut offset = 0_usize;
+                while offset < batch.num_rows() {
+                    let room = (args.rows_per_file - pending_rows) as usize;
+                    let take = room.min(batch.num_rows() - offset);
+                    pending.push(batch.slice(offset, take));
+                    pending_rows += take as u64;
+                    offset += take;
+                    if pending_rows == args.rows_per_file {
+                        flush(
+                            &mut pending,
+                            &mut pending_rows,
+                            &mut part_index,
+                            &mut written,
+                        )?;
+                    }
+                }
             }
         }
-        writer.close()?;
+        flush(
+            &mut pending,
+            &mut pending_rows,
+            &mut part_index,
+            &mut written,
+        )?;
+        let _ = &mut batch;
         counts.insert(name.to_owned(), rows);
+        files.insert(name.to_owned(), written);
         Ok(())
     };
     write(
@@ -273,13 +346,63 @@ fn generate(args: &Args) -> Result<()> {
         "lineitem",
         &mut LineItemArrow::new(LineItemGenerator::new(sf, part, parts)),
     )?;
-    let manifest = json!({"version": 1, "sf": sf, "part": part, "parts": parts, "seed": args.seed, "zipf": args.zipf, "correlate": args.correlate, "rows": counts});
+    let mut digests: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(staging.path())? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "parquet") {
+            digests.push(sha256_line(&path)?);
+        }
+    }
+    digests.sort();
+    fs::write(staging.path().join("SHA256SUMS"), digests.concat())?;
+    let manifest = json!({
+        "version": 1,
+        "sf": sf,
+        "part": part,
+        "parts": parts,
+        "seed": args.seed,
+        "zipf": args.zipf,
+        "correlate": args.correlate,
+        "row_group_rows": args.row_group_rows,
+        "rows_per_file": args.rows_per_file,
+        "shuffle": args.shuffle,
+        "rows": counts,
+        "files": files,
+    });
     fs::write(
         staging.path().join("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
     fs::rename(staging.path(), &args.out)?;
     Ok(())
+}
+
+/// `sha256  name` for a file, in the format `sha256sum` prints.
+fn sha256_line(path: &Path) -> Result<String> {
+    use sha2::Digest;
+    let bytes = fs::read(path)?;
+    let digest = sha2::Sha256::digest(&bytes);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("{hex}  {name}\n"))
+}
+
+/// Deterministically permutes a batch's rows, so min/max statistics stop ordering
+/// the data along the key.
+fn shuffle_batch(batch: &RecordBatch) -> Result<RecordBatch> {
+    use rand::seq::SliceRandom;
+    use rand::SeedableRng;
+
+    let rows = batch.num_rows();
+    let mut indices: Vec<u32> = (0..rows as u32).collect();
+    let mut rng = rand_pcg::Pcg32::seed_from_u64(0x5450_4348_5348_5546);
+    indices.shuffle(&mut rng);
+    let index = arrow_array::UInt32Array::from(indices);
+    Ok(arrow_select::take::take_record_batch(batch, &index)?)
 }
 
 fn main() -> Result<()> {
