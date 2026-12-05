@@ -48,6 +48,9 @@ goose-function = { workspace = true }
 goose-ir = { workspace = true }
 goose-vector = { workspace = true }
 http = "1"
+icu_normalizer = { version = "2", default-features = false, features = [
+  "compiled_data",
+] }
 log = { workspace = true }
 lz4_flex = "0.14"
 opendal = { workspace = true, features = [
@@ -81,6 +84,7 @@ libc = "0.2"
 
 [dev-dependencies]
 clap = { workspace = true }
+goose-test-s3 = { path = "../goose-test-s3" }
 num-integer = "0.1"
 rand = { version = "0.10", default-features = false }
 rand_pcg = "0.10"
