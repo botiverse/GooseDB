@@ -277,6 +277,24 @@ class DatabaseTest(unittest.TestCase):
                              [Decimal(f"{n}e{-scale}").as_tuple() if i != 2 else None
                               for i, n in enumerate(values[1:], 1)])
 
+    def test_fetchall_types_across_nullable_columns(self):
+        columns = [("bigint", "42", int), ("decimal(23,3)", "1.250", Decimal),
+                   ("varchar", "'你好'", str), ("date", "'2000-01-02'", date),
+                   ("timestamp", "'2000-01-02 03:04:05'", datetime),
+                   ("double", "1.5", float), ("boolean", "true", bool)]
+        nulls = ", ".join(f"CAST(NULL AS {sql_type})" for sql_type, _, _ in columns)
+        values = ", ".join(f"CAST({literal} AS {sql_type})" for sql_type, literal, _ in columns)
+        with goose.connect() as db:
+            for batches in ((nulls, values, nulls), (nulls, nulls)):
+                query = "SELECT * FROM (VALUES " + ", ".join(f"({row})" for row in batches) + ")"
+                expected = list(db.sql(query))
+                actual = db.sql(query).fetchall()
+                self.assertEqual(actual, expected)
+                for source, row, reference in zip(batches, actual, expected, strict=True):
+                    for (_, _, typ), value, old in zip(columns, row, reference, strict=True):
+                        self.assertIs(type(value), type(old))
+                        self.assertIs(type(value), type(None) if source == nulls else typ)
+
     def test_builtin_sample_load_and_query(self):
         with goose.connect(num_threads=2) as db:
             result = db.sql("CALL dbgen(sf = 0.01)")
