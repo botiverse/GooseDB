@@ -138,3 +138,87 @@ fn correlated_subqueries_match_per_outer_row_evaluation() {
         assert_eq!(actual, expected, "seed {seed}\n{}", case.sql);
     }
 }
+
+#[test]
+fn correlated_union_and_window_match_per_binding_rows() {
+    let ctx = SessionContext::new();
+    let start = setting("GOOSE_SQL_TEST_SEED", 0);
+    for offset in 0..setting("GOOSE_SQL_TEST_CASES", 12) {
+        let seed = start.wrapping_add(offset);
+        let mut rng = SplitMixRng::new(seed ^ 0xa733_8c5b);
+        let mut outer = rows(&mut rng);
+        outer.extend([(Some(1), None), (Some(1), None), (None, None)]);
+        let mut inner = rows(&mut rng);
+        inner.extend([(Some(1), Some(2)), (Some(1), Some(2)), (Some(1), None)]);
+        let comparison = (seed % 6) as usize;
+        let op = ["=", "<>", "<", "<=", ">", ">="][comparison];
+        let all = (seed / 6).is_multiple_of(2);
+        let union = if all { "UNION ALL" } else { "UNION" };
+        let rank = rng.gen_range(1, 4) as usize;
+
+        let sql = format!(
+            "WITH i AS (SELECT * FROM {}), o AS (SELECT * FROM {})
+             SELECT o.k,
+               (SELECT COUNT(*) FROM (
+                  SELECT v FROM i WHERE i.k {op} o.k {union}
+                  SELECT k FROM i WHERE i.v {op} o.k
+                ) u),
+               (SELECT v FROM (
+                  SELECT v, ROW_NUMBER() OVER (ORDER BY v NULLS LAST) AS pos
+                  FROM i WHERE i.k {op} o.k
+                ) w WHERE pos={rank})
+             FROM o",
+            relation(&inner, "i0"),
+            relation(&outer, "o0")
+        );
+        let case = Case {
+            seed,
+            drivers: ctx.config().num_drivers,
+            sql,
+        };
+        let query = case.checked(ctx.fixture_query(&case.sql));
+        let mut actual = case.checked(concat_batches_to_rows(
+            Arc::new(query.schema()),
+            &case.checked(query.collect()),
+        ));
+        let integer = |v: Option<i64>| {
+            v.map_or(
+                ScalarValue::Null(goose_ir::DataType::Int64),
+                ScalarValue::Int64,
+            )
+        };
+        let mut expected = Vec::new();
+        for &(key, _) in &outer {
+            let matches = |input: Option<i64>| {
+                input.zip(key).is_some_and(|(a, b)| match comparison {
+                    0 => a == b,
+                    1 => a != b,
+                    2 => a < b,
+                    3 => a <= b,
+                    4 => a > b,
+                    _ => a >= b,
+                })
+            };
+            let mut ranked: Vec<_> = inner
+                .iter()
+                .filter(|(k, _)| matches(*k))
+                .map(|&(_, v)| v)
+                .collect();
+            let mut set = ranked.clone();
+            set.extend(inner.iter().filter(|(_, v)| matches(*v)).map(|&(k, _)| k));
+            if !all {
+                set.sort_unstable();
+                set.dedup();
+            }
+            ranked.sort_unstable_by_key(|v| (v.is_none(), *v));
+            expected.push(vec![
+                integer(key),
+                integer(Some(set.len() as i64)),
+                integer(ranked.get(rank - 1).copied().flatten()),
+            ]);
+        }
+        expected.sort();
+        actual.sort();
+        assert_eq!(actual, expected, "seed {seed}\n{}", case.sql);
+    }
+}
