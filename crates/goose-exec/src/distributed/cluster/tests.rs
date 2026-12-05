@@ -1018,3 +1018,93 @@ fn two_workers_return_exchange_profile_by_peer() {
     }
     assert!(wire_bytes > 0);
 }
+
+#[test]
+fn committed_producer_loss_after_partial_read_restarts_unpublished_consumers() {
+    use std::sync::OnceLock;
+
+    use goose_ir::col;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+
+    for width in [2, 4] {
+        let mut cfg = ExecutionConfig::default().with_num_drivers(1);
+        cfg.stage_execution_mode = crate::config::StageExecutionMode::Batch;
+        cfg.aqe_enabled = false;
+        let mut workers = Vec::new();
+        let mut addrs = Vec::new();
+        let mut listeners = Vec::new();
+        let first_run = Arc::new(OnceLock::new());
+        let failed = Arc::new(AtomicBool::new(false));
+        for id in 0..width {
+            let worker = WorkerNode::start("127.0.0.1:0", cfg.clone()).unwrap();
+            let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+            addrs.push(socket.local_addr().unwrap().to_string());
+            let stop = Arc::new(AtomicBool::new(false));
+            let shutting_down = stop.clone();
+            let state = worker.state.clone();
+            let first_run = first_run.clone();
+            let failed = failed.clone();
+            let listener = start_listener(socket, stop.clone(), false, move |msg| {
+                if let WireMessage::ReadCommittedChunk { job, attempt, .. } = &msg {
+                    let identity = (id, *job, *attempt);
+                    if first_run.get() == Some(&identity) {
+                        failed.store(true, Ordering::Release);
+                        shutting_down.store(true, Ordering::Release);
+                        return WireMessage::error(goose_ir::ErrorCode::Transport, "producer lost");
+                    }
+                    let reply = handle_worker_request(msg, &state, &shutting_down);
+                    if matches!(reply, WireMessage::CommittedChunk { .. }) {
+                        first_run.get_or_init(|| identity);
+                    }
+                    return reply;
+                }
+                handle_worker_request(msg, &state, &shutting_down)
+            })
+            .unwrap();
+            workers.push(worker);
+            listeners.push((listener, stop));
+        }
+        let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+        let rows: Vec<_> = (0..4096).map(|i| vec![ScalarValue::Int64(i / 2)]).collect();
+        let plan = PhysicalPlan::Exchange {
+            input: Box::new(PhysicalPlan::Limit {
+                input: Box::new(PhysicalPlan::Values {
+                    schema,
+                    rows: rows.clone(),
+                }),
+                skip: 0,
+                fetch: Some(rows.len()),
+            }),
+            partitioning: Partitioning::Hash(vec![col("k")], width),
+        };
+        let budget = goose_vector::ScanByteBudget::tracked(None);
+        let _scope = budget.enter();
+        let cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: addrs,
+        });
+        let result = Coordinator::execute(&plan, &cfg, &HashMap::new());
+        for (listener, stop) in listeners {
+            stop.store(true, Ordering::Release);
+            listener.thread().unpark();
+            listener.join().unwrap();
+        }
+        assert!(
+            failed.load(Ordering::Acquire),
+            "fixture must lose a partially read run"
+        );
+        let (batches, _) = result.unwrap();
+        let mut actual: Vec<_> = batches
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
+            .collect();
+        actual.sort();
+        assert_eq!(actual, rows);
+        assert_ne!(
+            budget.distributed_execution_id(),
+            Some(first_run.get().unwrap().1)
+        );
+    }
+}
