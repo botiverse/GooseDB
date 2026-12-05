@@ -548,14 +548,28 @@ impl CatalogCommit {
             .as_ref()
             .map(|(_, head)| {
                 let meta = self.catalog.store.metadata(&head.metadata_location)?;
-                Ok((head.generation, head.metadata_location.clone(), meta))
+                let uri = if crate::is_remote_uri(&head.metadata_location) {
+                    head.metadata_location.clone()
+                } else {
+                    super::metadata::path_to_file_uri(std::path::Path::new(
+                        &head.metadata_location,
+                    ))?
+                };
+                let version = head
+                    .generation
+                    .checked_add(1)
+                    .ok_or_else(|| IoError::overflow("Iceberg catalog generation exhausted"))?;
+                Ok((version, uri, meta))
             })
             .transpose()
     }
 
     pub fn publish(&self, commit_id: &str, bytes: Vec<u8>) -> exn::Result<String, IoError> {
         check_id(commit_id)?;
-        let key = crate::child_uri(&self.root, &format!("metadata/{commit_id}.metadata.json"));
+        let key = crate::child_uri(
+            &self.root,
+            &format!("metadata/catalog-{commit_id}.metadata.json"),
+        );
         self.catalog.store.write_immutable_metadata(&key, bytes)?;
         if let Some((entry, head)) = &self.previous {
             self.catalog.commit(entry, head, &key, commit_id)?;

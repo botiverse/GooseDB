@@ -98,6 +98,32 @@ fn builtin_sink_formats_roundtrip_the_version_one_wire_layout() {
 }
 
 #[test]
+fn catalog_sink_keeps_the_pinned_base_in_the_worker_plan() {
+    use goose_ir::SinkFormat;
+    use goose_ir::SinkSpec;
+    use goose_ir::SinkWriteMode;
+    let mut spec = SinkSpec::new(
+        "s3://bucket/lake/t",
+        SinkFormat::Iceberg,
+        SinkWriteMode::Append,
+    );
+    spec.options.iceberg_catalog = Some(goose_ir::plan::IcebergCatalogWrite {
+        warehouse: "s3://bucket/lake".into(),
+        namespace: vec!["sales".into()],
+        name: "t".into(),
+        base: Some((
+            "commit-1".into(),
+            "s3://bucket/lake/t/metadata/v1.metadata.json".into(),
+        )),
+    });
+    let mut writer = BufWriter::new();
+    encode_sink_spec(&mut writer, &spec);
+    let mut reader = BufReader::new(&writer.buf);
+    assert_eq!(decode_sink_spec(&mut reader).unwrap(), spec);
+    assert_eq!(reader.remaining(), 0);
+}
+
+#[test]
 fn column_options_reject_invalid_counts_lengths_and_duplicates() {
     use goose_ir::ErrorCode;
     use goose_ir::SinkFormat;
