@@ -193,6 +193,64 @@ fn scalar_cross_join_respects_the_aggregate_evaluation_domain() {
 }
 
 #[test]
+fn grouped_probe_filters_dimension_and_checks_duplicate_keys_before_skipping_final() {
+    let dir = TestDir::new("grouped_probe_filter");
+    let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(2));
+    let fact_schema = Schema::new(vec![Field::new("fk", DataType::Int32, true)]);
+    let fact_keys = (0..32_770)
+        .map(|i| match i % 5 {
+            4 => ScalarValue::Null(DataType::Int32),
+            key => ScalarValue::Int32(key),
+        })
+        .collect();
+    let fact = dir.join("fact.parquet");
+    write_parquet_file(
+        &fact,
+        &fact_schema,
+        &[row_batch(&fact_schema, &[fact_keys])],
+        4096,
+    )
+    .unwrap();
+    ctx.register_parquet("fact", vec![fact]).unwrap();
+
+    let dim_schema = Schema::new(vec![
+        Field::new("dk", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, false),
+    ]);
+    for (table, size) in [("unique_dim", 4096), ("duplicate_dim", 4097)] {
+        let keys = (0..size).map(|i| ScalarValue::Int32(i % 4096)).collect();
+        let labels = (0..size)
+            .map(|i| ScalarValue::Utf8(format!("label-{}", i % 4096)))
+            .collect();
+        let dim = dir.join(format!("{table}.parquet"));
+        write_parquet_file(
+            &dim,
+            &dim_schema,
+            &[row_batch(&dim_schema, &[keys, labels])],
+            4096,
+        )
+        .unwrap();
+        ctx.register_parquet(table, vec![dim]).unwrap();
+        let sql = format!("SELECT dk, label, COUNT(fk) FROM fact JOIN {table} ON fk = dk GROUP BY dk, label ORDER BY dk");
+        let (rows, profile) = ctx
+            .fixture_query(&sql)
+            .unwrap()
+            .collect_with_profile()
+            .unwrap();
+        let counts: Vec<_> = rows
+            .iter()
+            .flat_map(|b| b.active_indices().map(|i| b.get_row(i)[2].clone()))
+            .collect();
+        let unique = size == 4096;
+        let first = if unique { 6554 } else { 13108 };
+        assert_eq!(counts, [first, 6554, 6554, 6554].map(ScalarValue::Int64));
+        let tree = profile.format_tree();
+        assert!(tree.contains("build scan filtered=true"), "{tree}");
+        assert_eq!(tree.contains("unique-passthrough"), unique, "{tree}");
+    }
+}
+
+#[test]
 fn eager_grouping_uses_parquet_key_domains() {
     let dir = TestDir::new("eager_domains");
     let mut ctx = SessionContext::new();

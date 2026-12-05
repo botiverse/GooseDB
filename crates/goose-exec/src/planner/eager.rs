@@ -92,7 +92,15 @@ fn expand(
         }
         translated.push(r.data);
     }
-    let (base, states) = match join(input, &keys, &translated, catalog, stats, schema, true)? {
+    let (base, states) = match join(
+        input,
+        &keys,
+        &translated,
+        catalog,
+        stats,
+        schema,
+        AggregatePlacement::UnderExpand,
+    )? {
         Some(p) => {
             let states = p.schema().fields[keys.len()..].to_vec();
             (p, states)
@@ -206,6 +214,23 @@ fn unfiltered_dimension(p: &PhysicalPlan) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AggregatePlacement {
+    Local,
+    Distributed,
+    UnderExpand,
+}
+
+impl AggregatePlacement {
+    fn for_workers(workers: usize) -> Self {
+        if workers == 1 {
+            Self::Local
+        } else {
+            Self::Distributed
+        }
+    }
+}
+
 fn join(
     input: &PhysicalPlan,
     groups: &[Expr],
@@ -213,8 +238,9 @@ fn join(
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
     reserved: &Schema,
-    under_expand: bool,
+    placement: AggregatePlacement,
 ) -> exn::Result<Option<PhysicalPlan>, ExecError> {
+    let under_expand = placement == AggregatePlacement::UnderExpand;
     // Most aggregations have no dimension join to push through.
     if !matches!(
         input,
@@ -491,7 +517,7 @@ fn join(
         return Ok(None);
     }
     let reserved = reserved.merge(&p.schema());
-    let (base, states) = match join(fact, &keys, &args, catalog, stats, &reserved, under_expand)? {
+    let (base, states) = match join(fact, &keys, &args, catalog, stats, &reserved, placement)? {
         Some(base) => {
             let states = base.schema().fields[keys.len()..].to_vec();
             (base, states)
@@ -529,7 +555,7 @@ fn join(
         (Box::new(base), dim.clone())
     };
     let schema = left.schema().merge(&right.schema_ref());
-    let join = PhysicalPlan::HashJoin {
+    let mut join = PhysicalPlan::HashJoin {
         build_side: Default::default(),
         left,
         right,
@@ -540,6 +566,12 @@ fn join(
         null_equals_null: Vec::new(),
         output_projection: None,
     };
+    // The local partial is materialized once in either order. Reuse its keys
+    // before building the dimension, then probe normally so final grouping
+    // can still verify the dimension's uniqueness from the built hash table.
+    if placement == AggregatePlacement::Local && !swapped {
+        super::build_side::prepare_grouped_probe(&mut join, catalog, estimate.min(fact_rows));
+    }
     let exprs = output_slots
         .into_iter()
         .zip(&output_groups)
@@ -607,7 +639,15 @@ pub(super) fn plan(
     }
     let stream = match expand(input, groups, args, catalog, stats)? {
         Some(p) => Some(p),
-        None => join(input, groups, args, catalog, stats, schema, false)?,
+        None => join(
+            input,
+            groups,
+            args,
+            catalog,
+            stats,
+            schema,
+            AggregatePlacement::for_workers(workers),
+        )?,
     };
     let Some(mut stream) = stream else {
         return Ok(None);
@@ -648,6 +688,7 @@ pub(super) fn plan(
 /// byte-width savings beat joining the raw fact stream first.
 pub(super) fn plan_distinct(
     input: &PhysicalPlan,
+    workers: usize,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> exn::Result<Option<PhysicalPlan>, ExecError> {
@@ -662,7 +703,15 @@ pub(super) fn plan_distinct(
         return Ok(None);
     }
     let groups: Vec<Expr> = schema.fields.iter().map(col_ref).collect();
-    let candidate = join(input, &groups, &[], catalog, stats, &schema, false)?;
+    let candidate = join(
+        input,
+        &groups,
+        &[],
+        catalog,
+        stats,
+        &schema,
+        AggregatePlacement::for_workers(workers),
+    )?;
     Ok(candidate.filter(|plan| plan.schema() == schema))
 }
 

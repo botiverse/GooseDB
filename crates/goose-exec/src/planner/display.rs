@@ -106,6 +106,11 @@ impl PhysicalPlan {
                 };
                 let side = match build_side {
                     BuildSide::Right => "",
+                    BuildSide::Left(LeftBuild::Membership { .. })
+                        if *join_type == JoinType::Inner =>
+                    {
+                        ", build=right (filtered by grouped probe)"
+                    }
                     BuildSide::Left(LeftBuild::Membership { .. }) => {
                         ", build=left (membership filter)"
                     }
