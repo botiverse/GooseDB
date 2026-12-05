@@ -14,6 +14,23 @@ GooseDB binds a common type for the comparison inputs and result arms of `CASE`,
 
 For example, `Int32`, `UInt32`, and `DECIMAL(11,1)` require 10 whole digits and one fractional digit, giving `DECIMAL(11,1)` in every order. Binding just the first two as a separate expression produces `Int64`. That expression, combined with `DECIMAL(11,1)` in an outer expression, requires `DECIMAL(20,1)`.
 
-A literal can adopt a numeric input type when the value fits exactly. A string literal can supply a date or timestamp in a temporal context. A stored string column requires an explicit conversion.
+For the common-type expressions in this section, a literal can adopt a numeric input type when the value fits exactly. A string literal can supply a date or timestamp in a temporal context. A stored string column requires an explicit conversion.
 
 A missing common type raises `T0101`. Decimal precision above 38 raises `T0203` at the input that makes the required width exceed 38. Both errors arise during binding. The date-to-timestamp conversion can fail during execution because `Date32` supports a wider range of days. Optimizer rewrites must preserve that overflow check.
+
+## 3.3 Arithmetic and string operators
+
+| Expression | Result type | Example |
+| --- | --- | --- |
+| Integer or decimal `a / b` | DOUBLE | `-7 / 2` gives `-3.5` |
+| Integer `a DIV b` | Common integer type, or DECIMAL(20,0) for a signed integer with UBIGINT | `-7 DIV 2` gives `-3` |
+| `a DIV b` with a decimal operand and an integer or decimal on the other side | DECIMAL(38,0) | `-7.25 DIV 2.5` gives `-2` |
+| Integer `a % b` | Common type | `-7 % 2` and `-7 % -2` both give `-1` |
+
+True division converts each operand to DOUBLE. Above 2^53, some integers round to the same floating-point value. A subsequent CAST uses that computed value, including when the quotient is read from a subquery. For an exact integer quotient use `DIV`. To obtain additional decimal digits, scale the numerator before applying `DIV`, within the input's precision limit. `DIV` truncates toward zero. Its mixed signed and unsigned integer result follows the common type rule for integer arithmetic. The smallest BIGINT divided by −1 with `DIV` overflows BIGINT. The corresponding remainder is zero.
+
+Integer and decimal division by zero raise a division-by-zero error. `TRY(1 / 0)` returns NULL. Explicitly floating-point division follows IEEE 754 for signed infinity and NaN.
+
+For `+`, `-`, `*`, and `/`, an integer or decimal operand combined with a floating-point operand produces DOUBLE. This includes literals, columns, and computed values such as a decimal SUM and a floating-point AVG. REAL also promotes to DOUBLE in these combinations. The exact-literal rules in §3.2 continue to apply to common types used by CASE, IN, COALESCE, and set operations.
+
+The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Use `->>` to extract text from a VARIANT.

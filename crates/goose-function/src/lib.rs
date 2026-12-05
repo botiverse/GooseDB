@@ -117,7 +117,7 @@ mod tests {
         );
         check(
             reg.eval_binary(
-                BinaryOp::Div,
+                BinaryOp::IntDiv,
                 &first,
                 &second,
                 Some(&selected),
@@ -197,7 +197,13 @@ mod tests {
             SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, false, true]));
 
         let out = reg
-            .eval_binary(BinaryOp::Div, &lhs, &rhs, Some(&active), &DataType::Int64)
+            .eval_binary(
+                BinaryOp::IntDiv,
+                &lhs,
+                &rhs,
+                Some(&active),
+                &DataType::Int64,
+            )
             .unwrap();
         assert_eq!(out.get_scalar(0), ScalarValue::Int64(5));
         assert!(out.get_scalar(1).is_null());
@@ -271,7 +277,7 @@ mod tests {
             Expr::BinaryExpr { left, .. } if matches!(left.as_ref(), Expr::Cast { data_type: DataType::Int64, .. })
         ));
 
-        // Decimal / Int32 -> Cast(dec_col AS Float64) / Cast(i32_col AS Float64), type Float64
+        // Decimal division returns DOUBLE and keeps the original operand types for zero checks.
         let dec_div = UntypedExpr::BinaryExpr {
             left: Box::new(ucol("dec_col")),
             op: BinaryOp::Div,
@@ -282,8 +288,8 @@ mod tests {
         assert!(matches!(
             &checked_div,
             Expr::BinaryExpr { left, right, .. }
-                if matches!(left.as_ref(), Expr::Cast { data_type: DataType::Float64, .. })
-                    && matches!(right.as_ref(), Expr::Cast { data_type: DataType::Float64, .. })
+                if matches!(left.as_ref(), Expr::Column { .. })
+                    && matches!(right.as_ref(), Expr::Column { .. })
         ));
 
         // CASE widens integer branches and requires an explicit cast across numeric families.

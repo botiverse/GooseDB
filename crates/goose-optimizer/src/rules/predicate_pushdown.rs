@@ -712,7 +712,7 @@ mod tests {
         let scan = LogicalPlan::TableScan(TableScanSpec::new("t", schema));
         let ratio = Expr::Try(Box::new(Expr::BinaryExpr {
             left: Box::new(col("a")),
-            op: BinaryOp::Div,
+            op: BinaryOp::IntDiv,
             right: Box::new(col("b")),
             data_type: DataType::Int64,
         }));
@@ -761,7 +761,7 @@ mod tests {
                 col("b"),
                 Expr::BinaryExpr {
                     left: Box::new(col("a")),
-                    op: BinaryOp::Div,
+                    op: BinaryOp::IntDiv,
                     right: Box::new(col("b")),
                     data_type: DataType::Int64,
                 }

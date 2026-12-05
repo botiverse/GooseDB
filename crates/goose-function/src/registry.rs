@@ -110,6 +110,7 @@ pub(crate) enum ScalarArguments {
     /// Use the last position for remaining arguments of a variadic function.
     Coerce(&'static [ArgumentType]),
     Any,
+    StringConcat,
     Length,
     Bytes,
     Numeric,
@@ -247,7 +248,8 @@ impl FuncRegistry {
             (BinaryOp::Add, "ADD", true),
             (BinaryOp::Sub, "SUB", true),
             (BinaryOp::Mul, "MUL", true),
-            (BinaryOp::Div, "DIV", true),
+            (BinaryOp::Div, "DIVIDE", true),
+            (BinaryOp::IntDiv, "DIV", true),
             (BinaryOp::Mod, "MOD", true),
         ] {
             insert_bin(
@@ -552,6 +554,7 @@ impl FuncRegistry {
             scalar_entry!(regex RegexpReplace, Coerce(&[Text]), (3, Some(4))),
             scalar_entry!(numeric Floor, Numeric, (1, Some(1)), true),
             scalar_entry!(numeric Ceil, Numeric, (1, Some(1)), true),
+            scalar_entry!(numeric Trunc, Numeric, (1, Some(1)), true),
             scalar_entry!(numeric Power, Coerce(&[Double]), (2, Some(2)), true),
             scalar_entry!(numeric Sqrt, Coerce(&[Double]), (1, Some(1)), true),
             scalar_entry!(numeric Exp, Coerce(&[Double]), (1, Some(1)), false),
@@ -569,7 +572,7 @@ impl FuncRegistry {
             scalar_entry!(Round, Round, (1, Some(2)), true, arith::eval_round),
             scalar_entry!(string Substring, Coerce(&[NullableText,NullableBigInt]), (2, Some(3)), false),
             scalar_entry!(string Concat, Any, (0, None), true),
-            scalar_entry!(string ConcatStrict, Any, (2, Some(2)), true),
+            scalar_entry!(string ConcatStrict, StringConcat, (2, Some(2)), true),
             scalar_entry!(string Like, Coerce(&[NullableText]), (2, Some(3)), true),
             scalar_entry!(NullIf, NullIf, (2, Some(2)), true, eval_nullif),
             scalar_entry!(

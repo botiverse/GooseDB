@@ -286,9 +286,10 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             ScalarValue::Null(DataType::Null),
         ))),
         UntypedExpr::BinaryExpr { left, op, right } => {
+            let sites = [InputSite::of(left), InputSite::of(right)];
             let l = type_check(left.take(), schema)?;
             let r = type_check(right.take(), schema)?;
-            check_binary(l, *op, r)
+            check_binary(l, *op, r, sites)
         }
         UntypedExpr::UnaryExpr { op, expr } => {
             let inner = type_check(expr.take(), schema)?;
@@ -465,7 +466,10 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
         UntypedExpr::ScalarFunction { func, args } => {
             let sites = if matches!(
                 func,
-                ScalarFunc::Coalesce | ScalarFunc::Least | ScalarFunc::Greatest
+                ScalarFunc::Coalesce
+                    | ScalarFunc::Least
+                    | ScalarFunc::Greatest
+                    | ScalarFunc::ConcatStrict
             ) {
                 args.iter().map(InputSite::of).collect()
             } else {
@@ -655,7 +659,12 @@ fn widen_float32_for_exact_cmp(expr: Expr) -> Expr {
     }
 }
 
-fn check_binary(l: Expr, op: BinaryOp, r: Expr) -> exn::Result<Expr, FunctionError> {
+fn check_binary(
+    l: Expr,
+    op: BinaryOp,
+    r: Expr,
+    sites: [InputSite; 2],
+) -> exn::Result<Expr, FunctionError> {
     let lt = l.get_type();
     let rt = r.get_type();
 
@@ -718,6 +727,33 @@ fn check_binary(l: Expr, op: BinaryOp, r: Expr) -> exn::Result<Expr, FunctionErr
                 });
             }
         }
+        if lt.is_numeric() && rt.is_numeric() && lt.is_float() != rt.is_float() {
+            if matches!(
+                op,
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+            ) {
+                // Approximate arithmetic uses DOUBLE even when the float operand is REAL.
+                return Ok(Expr::BinaryExpr {
+                    left: Box::new(coerce_to(l, &DataType::Float64)),
+                    op,
+                    right: Box::new(coerce_to(r, &DataType::Float64)),
+                    data_type: DataType::Float64,
+                });
+            }
+            let exact = usize::from(lt.is_float());
+            let types = [lt, rt];
+            let mut error = FunctionError::type_mismatch(format!(
+                "Cannot implicitly convert {} to {} for {op}. Use an explicit CAST.",
+                types[exact],
+                types[1 - exact]
+            ));
+            error.diagnostic = Some(goose_ir::TypeDiagnostic::LossyCastRequired);
+            error.span = sites[exact].span;
+            error.related_span = sites[1 - exact].span;
+            error.conflicting_types =
+                Some(Box::new([types[exact].clone(), types[1 - exact].clone()]));
+            exn::bail!(error);
+        }
         if lt == DataType::Null || rt == DataType::Null {
             let non_null = if lt == DataType::Null { &rt } else { &lt };
             let valid = *non_null == DataType::Null
@@ -734,7 +770,14 @@ fn check_binary(l: Expr, op: BinaryOp, r: Expr) -> exn::Result<Expr, FunctionErr
                 "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
             ))
         })?;
-        if lt == DataType::Null || rt == DataType::Null {
+        // Keep the integer input types for division. The kernel distinguishes
+        // integer zero from IEEE floating-point zero even when the output is DOUBLE.
+        if lt == DataType::Null
+            || rt == DataType::Null
+            || (goose_ir::decimal::parts(&lt).is_some()
+                && goose_ir::decimal::parts(&rt).is_some()
+                && matches!(op, BinaryOp::Div | BinaryOp::IntDiv))
+        {
             return Ok(Expr::BinaryExpr {
                 left: Box::new(l),
                 op,
@@ -743,7 +786,7 @@ fn check_binary(l: Expr, op: BinaryOp, r: Expr) -> exn::Result<Expr, FunctionErr
             });
         }
         // Decimal fixed-point arithmetic:
-        // - Division or float mix produces Float64 -> explicitly cast both sides to Float64.
+        // - A float mix produces Float64 -> explicitly cast both sides to Float64.
         // - Decimal op Int -> explicitly cast Int side to Decimal(10|19, 0) (preserving exact
         //   scale/precision derivation).
         if matches!(result_type, DataType::Decimal(..))
@@ -1104,6 +1147,37 @@ fn check_scalar_function(
             }
         }
         ScalarArguments::Any => {}
+        ScalarArguments::StringConcat => {
+            for (index, arg) in args.iter().enumerate() {
+                let ty = arg.get_type();
+                if matches!(ty, DataType::Utf8 | DataType::Null) {
+                    continue;
+                }
+                let other = 1 - index;
+                let (id, help) = if ty == DataType::Variant {
+                    (
+                        goose_ir::TypeDiagnostic::VariantExtractionRequired,
+                        "Extract the string with ->> or use an explicit CAST to VARCHAR",
+                    )
+                } else {
+                    (
+                        goose_ir::TypeDiagnostic::ExplicitCastRequired,
+                        "Use an explicit CAST to VARCHAR",
+                    )
+                };
+                let mut error = FunctionError::type_mismatch(format!(
+                    "String concatenation (||) requires VARCHAR, got {ty}. {help}."
+                ));
+                error.diagnostic = Some(id);
+                error.span = sites[index].span;
+                error.related_span = sites[other].span;
+                error.conflicting_types = Some(Box::new([ty, args[other].get_type()]));
+                exn::bail!(error);
+            }
+            for arg in &mut args {
+                coerce_in_place(arg, &DataType::Utf8);
+            }
+        }
         ScalarArguments::Length => {
             if !matches!(args[0].get_type(), DataType::Binary | DataType::Null) {
                 coerce_in_place(&mut args[0], &DataType::Utf8);

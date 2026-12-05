@@ -19,6 +19,7 @@ use goose_ir::types::float_to_bool;
 use goose_ir::types::int_cast_error;
 use goose_ir::types::parse_cast_bool;
 use goose_ir::types::parse_iso_timestamp_micros;
+use goose_ir::types::rounded_integer;
 use goose_ir::types::write_date32;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -182,16 +183,6 @@ fn parse_int<T: std::str::FromStr<Err = std::num::ParseIntError>>(
     })
 }
 
-fn int_from_float(value: f64, target: &DataType) -> Result<i128, VectorError> {
-    if value.is_finite() {
-        Ok(value.trunc() as i128)
-    } else {
-        Err(VectorError::overflow(format!(
-            "Float {value} overflows {target}"
-        )))
-    }
-}
-
 fn to_integer(
     value: CastValue<'_>,
     source: &DataType,
@@ -200,8 +191,10 @@ fn to_integer(
     match value {
         CastValue::Integer(value) => Ok(value),
         CastValue::Boolean(value) => Ok(i128::from(value)),
-        CastValue::Float32(value) => int_from_float(f64::from(value), target),
-        CastValue::Float64(value) => int_from_float(value, target),
+        CastValue::Float32(value) => {
+            rounded_integer(f64::from(value), target).map_err(VectorError::from)
+        }
+        CastValue::Float64(value) => rounded_integer(value, target).map_err(VectorError::from),
         CastValue::Decimal(value, scale) => {
             decimal::rescale(value, scale, 0).map_err(VectorError::from)
         }
@@ -833,7 +826,7 @@ mod typed_cast_tests {
         });
         for vec in [float, dict] {
             let result = cast_vector_with_active(&vec, Some(&mask), &target, false).unwrap();
-            assert_eq!(result.get_scalar(2), ScalarValue::Int64(-1));
+            assert_eq!(result.get_scalar(2), ScalarValue::Int64(-2));
             assert!([0, 1, 3].iter().all(|&i| result.is_null(i)));
         }
         let text = Vector::new_constant(ScalarValue::Utf8("not numeric".to_owned()), 4);

@@ -164,6 +164,7 @@ pub enum BinaryOperator {
     Minus,
     Multiply,
     Divide,
+    IntegerDivide,
     Modulo,
     Eq,
     NotEq,

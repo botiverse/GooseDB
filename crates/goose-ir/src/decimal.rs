@@ -168,6 +168,30 @@ pub fn coefficient(v: &ScalarValue) -> Option<(i128, i8)> {
 }
 
 pub fn arithmetic_type(a: &DataType, op: BinaryOp, b: &DataType) -> Option<DataType> {
+    if op == BinaryOp::IntDiv {
+        if [a, b]
+            .iter()
+            .any(|t| parts(t).is_none() && **t != DataType::Null)
+        {
+            return None;
+        }
+        return if matches!(a, DataType::Decimal(..)) || matches!(b, DataType::Decimal(..)) {
+            Some(DataType::Decimal(38, 0))
+        } else {
+            DataType::coerce(a, b)
+        };
+    }
+    if op == BinaryOp::Div
+        && [a, b]
+            .iter()
+            .all(|t| t.is_numeric() || **t == DataType::Null)
+        && (a.is_integer()
+            || b.is_integer()
+            || matches!(a, DataType::Decimal(..))
+            || matches!(b, DataType::Decimal(..)))
+    {
+        return Some(DataType::Float64);
+    }
     if op.is_bitwise() {
         return DataType::coerce(a, b).filter(|dt| dt.is_integer() || *dt == DataType::Null);
     }
@@ -180,7 +204,7 @@ pub fn arithmetic_type(a: &DataType, op: BinaryOp, b: &DataType) -> Option<DataT
     {
         return None;
     }
-    if a.is_float() || b.is_float() || op == BinaryOp::Div {
+    if a.is_float() || b.is_float() {
         return Some(DataType::Float64);
     }
     let (p, s) = parts(if *a == DataType::Null { b } else { a })?;
@@ -210,6 +234,12 @@ pub fn arithmetic(a: &ScalarValue, op: BinaryOp, b: &ScalarValue) -> Result<Scal
         else {
             unreachable!()
         };
+        if op == BinaryOp::Div
+            && coefficient(a).is_some()
+            && coefficient(b).is_some_and(|(c, _)| c == 0)
+        {
+            return Err(IrError::division_by_zero("Division by zero"));
+        }
         return Ok(ScalarValue::Float64(match op {
             BinaryOp::Add => x + y,
             BinaryOp::Sub => x - y,
@@ -280,6 +310,7 @@ pub fn fixed_arithmetic(
     s: i8,
 ) -> Result<i128, IrError> {
     let value = match op {
+        BinaryOp::IntDiv if s == 0 => Some(integer_quotient(x, y, i16::from(sy) - i16::from(sx))?),
         BinaryOp::Mul => x
             .checked_mul(y)
             .map(|v| rescale(v, sx + sy, s))
@@ -303,7 +334,8 @@ pub fn fixed_arithmetic(
             } else {
                 let mut rem = x % y;
                 for _ in sx..sy {
-                    rem = shift_remainder(rem, y);
+                    let (_, next) = next_quotient_digit(rem.unsigned_abs(), y.unsigned_abs());
+                    rem = (next as i128) * rem.signum();
                 }
                 Some(rem)
             }
@@ -375,18 +407,54 @@ fn wide_arithmetic(x: i128, sx: i8, op: BinaryOp, y: i128, sy: i8, s: i8) -> Res
     Ok(if negative { -v } else { v })
 }
 
-fn shift_remainder(r: i128, d: i128) -> i128 {
-    let divisor = d.unsigned_abs();
-    let a = r.unsigned_abs();
-    let mut result = 0;
-    for _ in 0..10 {
-        result = if result >= divisor - a {
-            result - (divisor - a)
-        } else {
-            result + a
-        };
+/// Truncate the exact scaled quotient toward zero. Removing decimal digits
+/// after integer division preserves the quotient when the left scale is larger.
+fn integer_quotient(x: i128, y: i128, shift: i16) -> Result<i128, IrError> {
+    if y == 0 {
+        return Err(IrError::division_by_zero("Division by zero"));
     }
-    (result as i128) * r.signum()
+    let overflow = || IrError::overflow("DECIMAL division overflow");
+    let (x_abs, y_abs) = (x.unsigned_abs(), y.unsigned_abs());
+    let mut quotient = x_abs / y_abs;
+    if shift < 0 {
+        quotient /= 10u128
+            .checked_pow(u32::from(shift.unsigned_abs()))
+            .ok_or_else(overflow)?;
+    } else {
+        let mut rem = x_abs % y_abs;
+        for _ in 0..shift {
+            let (digit, next) = next_quotient_digit(rem, y_abs);
+            quotient = quotient
+                .checked_mul(10)
+                .and_then(|q| q.checked_add(digit))
+                .ok_or_else(overflow)?;
+            rem = next;
+        }
+    }
+    let magnitude = i128::try_from(quotient).map_err(|_| overflow())?;
+    Ok(if (x < 0) != (y < 0) {
+        -magnitude
+    } else {
+        magnitude
+    })
+}
+
+/// Divide ten times a remainder by its divisor without overflowing at 38 digits.
+fn next_quotient_digit(remainder: u128, divisor: u128) -> (u128, u128) {
+    if let Some(scaled) = remainder.checked_mul(10) {
+        return (scaled / divisor, scaled % divisor);
+    }
+    let mut digit = 0;
+    let mut next = 0;
+    for _ in 0..10 {
+        if next >= divisor - remainder {
+            next -= divisor - remainder;
+            digit += 1;
+        } else {
+            next += remainder;
+        }
+    }
+    (digit, next)
 }
 
 /// Decode a signed, big-endian two's-complement coefficient used in Parquet and Iceberg.
@@ -446,12 +514,13 @@ mod tests {
         assert_eq!(parse("1e-5", 12, 6).unwrap().to_string(), "0.000010");
         assert_eq!(parse("1.25E2", 5, 2).unwrap().to_string(), "125.00");
         assert!(V_ONE.cast_to(&DataType::Decimal(38, 100)).is_err());
-        assert!(
-            matches!(arithmetic(&hi,BinaryOp::Div,&parse("0",3,2).unwrap()),Ok(ScalarValue::Float64(n)) if n.is_infinite())
-        );
-        assert!(
-            matches!(arithmetic(&parse("0",3,2).unwrap(),BinaryOp::Div,&parse("0",3,2).unwrap()),Ok(ScalarValue::Float64(n)) if n.is_nan())
-        );
+        let zero = parse("0", 3, 2).unwrap();
+        for numerator in [&hi, &zero] {
+            assert!(matches!(
+                arithmetic(numerator, BinaryOp::Div, &zero),
+                Err(IrError::DivisionByZero(_))
+            ));
+        }
     }
     const V_ONE: ScalarValue = ScalarValue::Int64(1);
 }

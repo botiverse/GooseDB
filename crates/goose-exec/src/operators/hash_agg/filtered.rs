@@ -1052,7 +1052,7 @@ mod tests {
         );
         for predicate in [
             binary(col("v"), BinaryOp::Add, lit(decimal(1))).eq(lit(decimal(3))),
-            binary(lit(4i64), BinaryOp::Div, col("d")).eq(lit(2i64)),
+            binary(lit(4i64), BinaryOp::IntDiv, col("d")).eq(lit(2i64)),
         ] {
             let expr = goose_ir::sum(Expr::Case {
                 operand: None,
@@ -1087,7 +1087,7 @@ mod tests {
         for op in [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul] {
             assert!(simple_predicate(&expr(op)));
         }
-        for op in [BinaryOp::Div, BinaryOp::Mod] {
+        for op in [BinaryOp::IntDiv, BinaryOp::Mod] {
             assert!(!simple_predicate(&expr(op)));
         }
         let arg = |val| {
@@ -1123,7 +1123,7 @@ mod tests {
         }
         let specs = [
             arg(col("v")),
-            arg(binary(lit(2i64), BinaryOp::Div, col("v"))),
+            arg(binary(lit(2i64), BinaryOp::IntDiv, col("v"))),
             arg(col("v")),
         ]
         .iter()

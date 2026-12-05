@@ -1282,18 +1282,18 @@ fn scalar_integer_binary(
         Add => a + b,
         Sub => a - b,
         Mul => a.checked_mul(b).ok_or_else(overflow)?,
-        Div | Mod => {
+        IntDiv | Mod => {
             if b == 0 {
-                exn::bail!(TestUtilError::division_by_zero(if op == Div {
+                exn::bail!(TestUtilError::division_by_zero(if op == IntDiv {
                     "Division by zero"
                 } else {
                     "Modulo by zero"
                 }));
             }
-            if signed && a == -(1i128 << (bits - 1)) && b == -1 {
+            if op == IntDiv && signed && a == -(1i128 << (bits - 1)) && b == -1 {
                 exn::bail!(overflow());
             }
-            if op == Div {
+            if op == IntDiv {
                 a / b
             } else {
                 a % b
@@ -1401,6 +1401,12 @@ fn scalar_binary(
     };
     if left.is_null() || right.is_null() {
         return Ok(ScalarValue::Null(dt));
+    }
+    if op == Div
+        && goose_ir::decimal::coefficient(left).is_some()
+        && goose_ir::decimal::coefficient(right).is_some_and(|(c, _)| c == 0)
+    {
+        exn::bail!(TestUtilError::division_by_zero("Division by zero"));
     }
     if let DataType::Decimal(p, s) = dt {
         let coefficient = |value: &ScalarValue| {

@@ -167,7 +167,7 @@ SELECT ROUND(x,n) FROM (VALUES (123.45, -1), (125.00,-1), (-145.00,-1)) t(x,n) O
 130.00
 
 query RRR nosort
-SELECT 1.0 / 0.0, x / 0.0, 0.0 / x FROM (VALUES (0.0)) t(x)
+SELECT 1e0 / 0e0, x / 0e0, 0e0 / x FROM (VALUES (0e0)) t(x)
 ----
 inf NaN NaN
 

@@ -727,7 +727,7 @@ mod tests {
                 (column.clone().eq(lit(0i64)), lit(-1i64)),
                 (
                     lit(true),
-                    goose_ir::binary(lit(6i64), BinaryOp::Div, column),
+                    goose_ir::binary(lit(6i64), BinaryOp::IntDiv, column),
                 ),
             ],
             else_expr: None,
@@ -798,7 +798,7 @@ mod tests {
             false, true, true, true,
         ])));
         let safe = col("v").eq(lit(1i64));
-        let guarded = goose_ir::binary(lit(4i64), BinaryOp::Div, col("v")).eq(lit(4i64));
+        let guarded = goose_ir::binary(lit(4i64), BinaryOp::IntDiv, col("v")).eq(lit(4i64));
         for predicate in [safe, guarded] {
             for otherwise in [Some(lit(7i64)), None] {
                 let miss = otherwise

@@ -93,6 +93,7 @@ tagged_codec!(encode_binary_op, decode_binary_op, BinaryOp, "BinaryOp", {
     17 => BinaryOp::ShiftRight,
     18 => BinaryOp::IsDistinctFrom,
     19 => BinaryOp::IsNotDistinctFrom,
+    20 => BinaryOp::IntDiv,
 });
 
 tagged_codec!(encode_unary_op, decode_unary_op, UnaryOp, "UnaryOp", {
@@ -224,6 +225,7 @@ tagged_codec!(encode_scalar_func, decode_scalar_func, ScalarFunc, "ScalarFunc", 
     78 => ScalarFunc::TimeBucket,
     79 => ScalarFunc::Range,
     80 => ScalarFunc::MakeMap,
+    81 => ScalarFunc::Trunc,
 });
 
 tagged_codec!(encode_window_func, decode_window_func, WindowFunc, "window function", {

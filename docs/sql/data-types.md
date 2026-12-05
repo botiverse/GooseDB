@@ -31,15 +31,16 @@ The binder reports an unsupported type for `TIME '12:00'`. To give a column name
 
 ## Type Promotion & Comparisons
 
-For CASE, COALESCE, IN, VALUES, and set operations, see [SQL common types](type-system.md).
+For CASE, COALESCE, IN, VALUES, and set operations, see [SQL type rules](type-system.md). The same document covers integral and fixed-point division.
 
 - **Integer widening**: Same-signedness widens to the larger width; mixed signed/unsigned promotes to the next wider signed type when unsigned `>=` signed, or **`Decimal(20, 0)`** when mixing `UInt64` with signed integers.
-- **Floats & `Decimal`**: Integer/`Decimal` + Float → `Float64`; `Int64`/`UInt64` vs float compares without 53-bit truncation; `Decimal` vs integer compares exact scaled coefficients; `Decimal` `+`, `-`, `*`, `%` use 80-digit intermediates with half-away-from-zero rounding (`/` → `Float64`).
+- **Floats & `Decimal`**: Mixed floating-point and exact numeric arithmetic with `+ - * /` produces DOUBLE; `Int64`/`UInt64` vs float compares without 53-bit truncation; `Decimal` vs integer compares exact scaled coefficients; `Decimal` `+`, `-`, `*`, `%` use 80-digit intermediates with half-away-from-zero rounding and decimal `/` returns DOUBLE, while `DIV` yields an exact integer quotient truncated toward zero.
 - **Grouping/ordering floats**: `-0.0` canonicalizes to `+0.0`, and `NaN` values compare equal and sort after `+Infinity`.
 
 ## Checked Overflow, Casts & `TRY(expr)`
 
 - `+`, `-`, `*`, `/`, `%`, unary `-`, `ABS`, and `ROUND` check overflow (SQLSTATE `22003`) and division by zero (`22012`); unary `-` on unsigned types fails at bind time.
+- Casting a float or decimal to an integer rounds to the nearest integer, with ties away from zero. The rounded value must fit the target type. Use `TRUNC(x)::BIGINT` to discard the fractional part before casting.
 - `CAST`/`::` fails on out-of-range or non-finite casts; `TRY_CAST` / `SAFE_CAST` yields `NULL`.
 - `TRY(expr)` converts per-row runtime errors (division by zero, overflow, type mismatch, invalid SQL) to `NULL` while propagating cancellation and memory limits:
 

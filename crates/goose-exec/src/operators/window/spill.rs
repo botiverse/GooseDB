@@ -2085,7 +2085,7 @@ mod tests {
             WindowFunc::Sum,
             vec![Expr::BinaryExpr {
                 left: Box::new(lit(1i64)),
-                op: goose_ir::BinaryOp::Div,
+                op: goose_ir::BinaryOp::IntDiv,
                 right: Box::new(goose_ir::col_typed(None, "id", DataType::Int64)),
                 data_type: DataType::Int64,
             }],

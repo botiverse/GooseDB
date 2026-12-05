@@ -336,8 +336,13 @@ mod arithmetic_and_null_lane_tests {
         });
         let neg_one = Vector::new_constant(ScalarValue::Int64(-1), 2);
         let zero = Vector::new_constant(ScalarValue::Int64(0), 2);
-        assert!(eval_binary(&valid_min, BinaryOp::Div, &neg_one).is_err());
-        assert!(eval_binary(&valid_min, BinaryOp::Mod, &neg_one).is_err());
+        assert!(eval_binary(&valid_min, BinaryOp::IntDiv, &neg_one).is_err());
+        assert_eq!(
+            eval_binary(&valid_min, BinaryOp::Mod, &neg_one)
+                .unwrap()
+                .get_scalar(0),
+            ScalarValue::Int64(0)
+        );
         assert!(eval_unary_neg(&valid_min).is_err());
         assert!(eval_abs(&valid_min).is_err());
 
@@ -346,7 +351,7 @@ mod arithmetic_and_null_lane_tests {
             values: AlignedBuffer::from_slice(&[i64::MIN, 10]),
             nulls: Some(Bitmap::from_bools(&[false, true])),
         });
-        let div_res = eval_binary(&masked_min, BinaryOp::Div, &neg_one).unwrap();
+        let div_res = eval_binary(&masked_min, BinaryOp::IntDiv, &neg_one).unwrap();
         assert!(div_res.is_null(0));
         assert_eq!(div_res.get_scalar(1), ScalarValue::Int64(-10));
         let mod_res = eval_binary(&masked_min, BinaryOp::Mod, &neg_one).unwrap();
@@ -363,7 +368,7 @@ mod arithmetic_and_null_lane_tests {
             values: AlignedBuffer::from_slice(&[1, 2]),
             nulls: Some(Bitmap::from_bools(&[false, false])),
         });
-        let div_zero = eval_binary(&all_null, BinaryOp::Div, &zero).unwrap();
+        let div_zero = eval_binary(&all_null, BinaryOp::IntDiv, &zero).unwrap();
         assert!(div_zero.is_null(0) && div_zero.is_null(1));
         let mod_zero = eval_binary(&all_null, BinaryOp::Mod, &zero).unwrap();
         assert!(mod_zero.is_null(0) && mod_zero.is_null(1));
@@ -374,7 +379,7 @@ mod arithmetic_and_null_lane_tests {
         });
         let empty_zero = Vector::new_constant(ScalarValue::Int32(0), 0);
         assert_eq!(
-            eval_binary(&empty, BinaryOp::Div, &empty_zero)
+            eval_binary(&empty, BinaryOp::IntDiv, &empty_zero)
                 .unwrap()
                 .len(),
             0

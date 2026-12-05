@@ -481,13 +481,37 @@ impl Expr {
                                         | DataType::Decimal(1..=37, _)
                                 )
                             ),
+                            BinaryOp::IntDiv if matches!(native, Some(DataType::Decimal(..))) => {
+                                match (crate::decimal::parts(&a), &native, right.as_ref()) {
+                                    (
+                                        Some((p @ 1..=38, sx)),
+                                        Some(DataType::Decimal(q, s)),
+                                        Self::Literal(v),
+                                    ) => {
+                                        // For a fixed divisor the largest input magnitude also
+                                        // gives the largest output magnitude.
+                                        let limit = 10_i128.pow(u32::from(p)) - 1;
+                                        crate::decimal::coefficient(v).is_some_and(|denominator| {
+                                            crate::decimal::fixed_arithmetic(
+                                                (limit, sx),
+                                                *op,
+                                                denominator,
+                                                *q,
+                                                *s,
+                                            )
+                                            .is_ok()
+                                        })
+                                    }
+                                    _ => false,
+                                }
+                            }
                             BinaryOp::Div if native == Some(DataType::Float64) => {
                                 matches!(right.as_ref(), Self::Literal(v) if matches!(
                                     v.cast_to(&DataType::Float64),
                                     Ok(ScalarValue::Float64(n)) if n.is_finite() && n != 0.0
                                 ))
                             }
-                            BinaryOp::Div | BinaryOp::Mod
+                            BinaryOp::IntDiv | BinaryOp::Mod
                                 if native.as_ref().is_some_and(DataType::is_integer) =>
                             {
                                 matches!(right.as_ref(), Self::Literal(v) if v.as_integer().is_some_and(|x| x != 0 && x != -1))
@@ -720,6 +744,7 @@ impl Expr {
                 | ScalarFunc::DateAdd
                 | ScalarFunc::Floor
                 | ScalarFunc::Ceil
+                | ScalarFunc::Trunc
                 | ScalarFunc::Greatest
                 | ScalarFunc::Least => {
                     check_arg_types(args, schema)?;
@@ -779,7 +804,7 @@ impl Expr {
             Expr::BinaryExpr {
                 left, op, right, ..
             } => match op {
-                BinaryOp::Div | BinaryOp::Mod => true,
+                BinaryOp::Div | BinaryOp::IntDiv | BinaryOp::Mod => true,
                 BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => false,
                 _ => left.nullable(schema) || right.nullable(schema),
             },

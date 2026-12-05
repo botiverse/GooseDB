@@ -903,7 +903,7 @@ mod case_tests {
         let active =
             SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, true, true, true, false]));
         let left = col("n").eq(lit(0i64));
-        let quotient = goose_ir::binary(lit(8i64), BinaryOp::Div, col("n")).eq(lit(4i64));
+        let quotient = goose_ir::binary(lit(8i64), BinaryOp::IntDiv, col("n")).eq(lit(4i64));
         let predicate = goose_ir::binary(left.clone(), BinaryOp::Or, quotient.clone());
         let batch = RowVector::new(schema, vec![Arc::new(values)])
             .unwrap()
@@ -954,7 +954,7 @@ mod case_tests {
             .unwrap()
             .with_selection(SelectivityVector::from_bitmap(selected.freeze()));
         let denominator = col("n");
-        let quotient = goose_ir::binary(lit(8i64), BinaryOp::Div, denominator.clone());
+        let quotient = goose_ir::binary(lit(8i64), BinaryOp::IntDiv, denominator.clone());
         let predicate = goose_ir::binary(
             denominator.eq(lit(2i64)),
             BinaryOp::And,
@@ -1007,7 +1007,7 @@ mod case_tests {
         let batch = RowVector::new(schema, vec![Arc::new(values)]).unwrap();
         let expr = Expr::Try(Box::new(goose_ir::binary(
             lit(8i64),
-            BinaryOp::Div,
+            BinaryOp::IntDiv,
             col("n"),
         )));
         let result = eval_expr(&expr, &batch).unwrap();
@@ -1033,7 +1033,7 @@ mod case_tests {
         assert_eq!(result.get_scalar(3), ScalarValue::Int64(2));
         let invalid = Expr::Try(Box::new(goose_ir::binary(
             lit(8i64),
-            BinaryOp::Div,
+            BinaryOp::IntDiv,
             col("missing"),
         )));
         assert!(eval_expr(&invalid, &batch)
@@ -1066,7 +1066,7 @@ mod case_tests {
             .with_selection(mask(&[1, 2]));
         let expr = Expr::Try(Box::new(goose_ir::binary(
             lit(8i64),
-            BinaryOp::Div,
+            BinaryOp::IntDiv,
             col("n"),
         )));
         let result = eval_expr_with_active(&expr, &batch, Some(&mask(&[0, 1]))).unwrap();

@@ -343,15 +343,16 @@ macro_rules! checked_integer_op {
             BinaryOp::Add => a.checked_add(b),
             BinaryOp::Sub => a.checked_sub(b),
             BinaryOp::Mul => a.checked_mul(b),
-            BinaryOp::Div | BinaryOp::Mod if b == 0 => {
-                exn::bail!(VectorError::division_by_zero(if $op == BinaryOp::Div {
+            BinaryOp::IntDiv | BinaryOp::Mod if b == 0 => {
+                exn::bail!(VectorError::division_by_zero(if $op == BinaryOp::IntDiv {
                     "Division by zero"
                 } else {
                     "Modulo by zero"
                 }));
             }
-            BinaryOp::Div => a.checked_div(b),
-            BinaryOp::Mod => a.checked_rem(b),
+            BinaryOp::IntDiv => a.checked_div(b),
+            // The divisor has been checked. MIN % -1 has the representable remainder zero.
+            BinaryOp::Mod => Some(a.wrapping_rem(b)),
             BinaryOp::BitAnd => Some(a & b),
             BinaryOp::BitOr => Some(a | b),
             BinaryOp::BitXor => Some(a ^ b),
@@ -361,12 +362,52 @@ macro_rules! checked_integer_op {
         };
         value.ok_or_else(|| {
             VectorError::overflow(match $op {
-                BinaryOp::Div => "Integer division overflow",
-                BinaryOp::Mod => "Integer modulo overflow",
+                BinaryOp::IntDiv => "Integer division overflow",
                 _ => "Integer arithmetic overflow",
             })
         })?
     }};
+}
+
+/// Integer inputs use true division with a checked divisor. Preserve the input
+/// types until this point so an explicit float divisor retains IEEE semantics.
+fn integer_true_division(lhs: &Vector, rhs: &Vector) -> exn::Result<Vector, VectorError> {
+    let quotient = |a: i128, b: i128| {
+        if b == 0 {
+            Err(VectorError::division_by_zero("Division by zero"))
+        } else {
+            Ok(a as f64 / b as f64)
+        }
+    };
+    let len = lhs.len();
+    if len == 0 {
+        return Ok(Vector::new_null(DataType::Float64, 0));
+    }
+    if let (Vector::Constant(a), Vector::Constant(b)) = (lhs, rhs) {
+        let value = match (a.value.as_integer(), b.value.as_integer()) {
+            (Some(x), Some(y)) => ScalarValue::Float64(quotient(x, y)?),
+            _ => ScalarValue::Null(DataType::Float64),
+        };
+        return Ok(Vector::new_constant(value, len));
+    }
+    let lhs = flatten_dictionary(lhs)?;
+    let rhs = flatten_dictionary(rhs)?;
+    let nulls = combine_nulls(lhs.null_bitmap().as_ref(), rhs.null_bitmap().as_ref());
+    if nulls.as_ref().is_some_and(|valid| !valid.any_set()) {
+        return Ok(Vector::new_null(DataType::Float64, len));
+    }
+    let (a, _) = Coefficients::from_vector(&lhs).expect("integer dividend");
+    let (b, _) = Coefficients::from_vector(&rhs).expect("integer divisor");
+    let mut values = MutableBuffer::zeroed(len);
+    for (i, value) in values.iter_mut().enumerate() {
+        if nulls.as_ref().is_none_or(|valid| valid.is_set(i)) {
+            *value = quotient(a.get(i), b.get(i))?;
+        }
+    }
+    Ok(Vector::Flat(FlatVector::Float64 {
+        values: values.freeze(),
+        nulls,
+    }))
 }
 
 pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vector, VectorError> {
@@ -380,7 +421,20 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
         return eval_comparison(lhs, op, rhs);
     }
 
-    let common = DataType::coerce(&lhs.data_type(), &rhs.data_type());
+    let lt = lhs.data_type();
+    let rt = rhs.data_type();
+    if matches!(op, BinaryOp::Div | BinaryOp::IntDiv) {
+        let result = goose_ir::decimal::arithmetic_type(&lt, op, &rt).ok_or_else(|| {
+            VectorError::type_mismatch(format!("Cannot apply {op} to {lt} and {rt}"))
+        })?;
+        if lt == DataType::Null || rt == DataType::Null {
+            return Ok(Vector::new_null(result, len));
+        }
+        if op == BinaryOp::Div && lt.is_integer() && rt.is_integer() {
+            return integer_true_division(lhs, rhs);
+        }
+    }
+    let common = DataType::coerce(&lt, &rt);
     if op.is_bitwise()
         && !common
             .as_ref()
@@ -424,6 +478,9 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                         BinaryOp::Add => x + y,
                         BinaryOp::Sub => x - y,
                         BinaryOp::Mul => x * y,
+                        BinaryOp::Div if !lt.is_float() && !rt.is_float() && y == 0.0 => {
+                            exn::bail!(VectorError::division_by_zero("Division by zero"));
+                        }
                         BinaryOp::Div => x / y,
                         BinaryOp::Mod => x % y,
                         _ => unreachable!(),
@@ -580,7 +637,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                 BinaryOp::Add => checked_pairs!($pairs, $nulls, $out, overflowing_add),
                 BinaryOp::Sub => checked_pairs!($pairs, $nulls, $out, overflowing_sub),
                 BinaryOp::Mul => checked_pairs!($pairs, $nulls, $out, overflowing_mul),
-                BinaryOp::Div | BinaryOp::Mod => {
+                BinaryOp::IntDiv | BinaryOp::Mod => {
                     for (i, (a, b)) in $pairs.enumerate() {
                         $out.push(if $nulls.is_none_or(|valid| valid.is_set(i)) {
                             checked_integer_op!(op, a, b)

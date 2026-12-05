@@ -548,6 +548,7 @@ fn scalar_function_spec(name: &str) -> Option<(ScalarFunc, Option<usize>)> {
         "CEILING" => "CEIL",
         "POW" => "POWER",
         "CHAR_LENGTH" => "LENGTH",
+        "STRLEN" => "OCTET_LENGTH",
         other => other,
     };
     let func = ScalarFunc::from_name(canonical)?;

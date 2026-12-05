@@ -406,8 +406,8 @@ impl SqlBinder<'_> {
             BinaryOperator::StringConcat => Ok(UntypedExpr::ScalarFunction {
                 func: ScalarFunc::ConcatStrict,
                 args: vec![
-                    self.lower_expr(left, scope, aliases)?,
-                    self.lower_expr(right, scope, aliases)?,
+                    self.lower_type_operand(left, scope, aliases)?,
+                    self.lower_type_operand(right, scope, aliases)?,
                 ],
             }),
             BinaryOperator::Arrow | BinaryOperator::LongArrow => {
@@ -430,13 +430,14 @@ impl SqlBinder<'_> {
                 })
             }
             _ => {
-                let l = self.lower_expr(left, scope, aliases)?;
-                let r = self.lower_expr(right, scope, aliases)?;
+                let l = self.lower_type_operand(left, scope, aliases)?;
+                let r = self.lower_type_operand(right, scope, aliases)?;
                 let bop = match op {
                     BinaryOperator::Plus => BinaryOp::Add,
                     BinaryOperator::Minus => BinaryOp::Sub,
                     BinaryOperator::Multiply => BinaryOp::Mul,
                     BinaryOperator::Divide => BinaryOp::Div,
+                    BinaryOperator::IntegerDivide => BinaryOp::IntDiv,
                     BinaryOperator::Modulo => BinaryOp::Mod,
                     BinaryOperator::BitwiseAnd => BinaryOp::BitAnd,
                     BinaryOperator::BitwiseOr => BinaryOp::BitOr,
