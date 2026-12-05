@@ -2379,7 +2379,7 @@ fn offset_equality_uses_only_certified_domains_for_early_evaluation() {
         Field::new("v", DataType::Int64, false),
     ]);
     for (name, values) in [("bounded", [2, 3]), ("extreme", [2, i64::MAX])] {
-        let file = dir.join(&format!("{name}.parquet"));
+        let file = dir.join(format!("{name}.parquet"));
         let batch = row_batch(
             &schema,
             &[
@@ -2408,6 +2408,12 @@ fn offset_equality_uses_only_certified_domains_for_early_evaluation() {
     let unsafe_query = ctx.fixture_query(&sql("extreme")).unwrap();
     assert!(!has_pair(&unsafe_query.optimized_plan().unwrap()));
     assert!(unsafe_query.collect().is_err());
+    assert!(collect_formatted(
+        &ctx,
+        "SELECT a.v FROM (VALUES (9, 1)) a(k,v), extreme b
+         WHERE a.k=b.k AND a.v=b.v+1",
+    )
+    .is_empty());
     let ranks = "WITH r AS (SELECT k, RANK() OVER (PARTITION BY k ORDER BY v) AS rn FROM bounded)
         SELECT a.rn FROM r a, r b WHERE a.k=b.k AND a.rn=b.rn+1";
     let plan = ctx.fixture_query(ranks).unwrap().optimized_plan().unwrap();
