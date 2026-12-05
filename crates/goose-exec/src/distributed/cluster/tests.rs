@@ -1018,3 +1018,223 @@ fn two_workers_return_exchange_profile_by_peer() {
     }
     assert!(wire_bytes > 0);
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProducerLoss {
+    Unpublished,
+    Deterministic,
+    Sink,
+    Published,
+}
+
+#[test]
+fn committed_producer_loss_after_partial_read_restarts_unpublished_consumers() {
+    for width in [2, 4] {
+        check_committed_producer_loss(width, ProducerLoss::Unpublished);
+    }
+}
+
+#[test]
+fn committed_deterministic_producer_replays_only_the_lost_fragment() {
+    check_committed_producer_loss(2, ProducerLoss::Deterministic);
+}
+
+#[test]
+fn committed_producer_loss_does_not_restart_a_sink() {
+    check_committed_producer_loss(2, ProducerLoss::Sink);
+}
+
+#[test]
+fn committed_producer_loss_after_root_publication_does_not_restart() {
+    check_committed_producer_loss(2, ProducerLoss::Published);
+}
+
+fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
+    use std::sync::OnceLock;
+
+    use goose_ir::col;
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+
+    let mut cfg = ExecutionConfig::default().with_num_drivers(1);
+    cfg.stage_execution_mode = crate::config::StageExecutionMode::Batch;
+    cfg.aqe_enabled = false;
+    let mut workers = Vec::new();
+    let mut addrs = Vec::new();
+    let mut listeners = Vec::new();
+    let first_run = Arc::new(OnceLock::new());
+    let failed = Arc::new(AtomicBool::new(false));
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let storage = Arc::new(goose_io::IoStorageProvider::default());
+    for id in 0..width {
+        let worker =
+            WorkerNode::start_with_storage("127.0.0.1:0", cfg.clone(), storage.clone()).unwrap();
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        addrs.push(socket.local_addr().unwrap().to_string());
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutting_down = stop.clone();
+        let state = worker.state.clone();
+        let first_run = first_run.clone();
+        let failed = failed.clone();
+        let delivered = delivered.clone();
+        let listener = crate::distributed::transport::start_stage_listener(
+            socket,
+            stop.clone(),
+            false,
+            None,
+            None,
+            move |mut msg, stream| {
+                // Model a volatile producer with a controlled change after loss. Each
+                // evaluation keeps the same row count and duplicates, with visibly
+                // different keys so a mixed read cannot satisfy the result oracle.
+                if failed.load(Ordering::Acquire) {
+                    if let WireMessage::RunStage {
+                        plan: PhysicalPlan::Limit { input, .. },
+                        ..
+                    } = &mut msg
+                    {
+                        if let PhysicalPlan::Values { rows, .. } = input.as_mut() {
+                            for row in rows {
+                                if let ScalarValue::Int64(k) = &mut row[0] {
+                                    *k += 10_000;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let WireMessage::ReadCommittedChunk { job, attempt, .. } = &msg {
+                    let identity = (id, *job, *attempt);
+                    if first_run.get() == Some(&identity)
+                        && (case != ProducerLoss::Published
+                            || delivered.load(Ordering::Acquire) > 0)
+                    {
+                        failed.store(true, Ordering::Release);
+                        shutting_down.store(true, Ordering::Release);
+                        return WireMessage::error(goose_ir::ErrorCode::Transport, "producer lost");
+                    }
+                    let reply =
+                        super::worker::handle_stage_request(msg, &state, &shutting_down, stream);
+                    if matches!(reply, WireMessage::CommittedChunk { .. }) {
+                        first_run.get_or_init(|| identity);
+                    }
+                    return reply;
+                }
+                super::worker::handle_stage_request(msg, &state, &shutting_down, stream)
+            },
+        )
+        .unwrap();
+        workers.push(worker);
+        listeners.push((listener, stop));
+    }
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let rows: Vec<_> = (0..4096).map(|i| vec![ScalarValue::Int64(i / 2)]).collect();
+    let values = PhysicalPlan::Values {
+        schema,
+        rows: rows.clone(),
+    };
+    let producer = if case == ProducerLoss::Deterministic {
+        values
+    } else {
+        PhysicalPlan::Limit {
+            input: Box::new(values),
+            skip: 0,
+            fetch: Some(rows.len()),
+        }
+    };
+    let exchange = PhysicalPlan::Exchange {
+        input: Box::new(producer),
+        partitioning: Partitioning::Hash(vec![col("k")], width),
+    };
+    let dir = std::env::temp_dir().join(goose_io::new_run_id());
+    let target = dir.join("result.parquet");
+    let plan = if case == ProducerLoss::Sink {
+        std::fs::create_dir_all(&dir).unwrap();
+        PhysicalPlan::Sink {
+            input: Box::new(exchange),
+            spec: goose_ir::SinkSpec {
+                target_path: target.to_str().unwrap().into(),
+                table_name: None,
+                format: goose_ir::SinkFormat::Parquet,
+                write_mode: goose_ir::SinkWriteMode::Overwrite,
+                partition_by: vec![],
+                options: goose_ir::SinkOptions::new(),
+            },
+        }
+    } else {
+        exchange
+    };
+    let budget = goose_vector::ScanByteBudget::tracked(None);
+    let _scope = budget.enter();
+    let cfg = cfg.with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: addrs,
+    });
+    let received = delivered.clone();
+    let output: crate::engine::RootOutput = Arc::new(move |batch| {
+        received.fetch_add(batch.num_rows, Ordering::Release);
+        Ok(())
+    });
+    let result = Coordinator::default().execute_plan_with_output(
+        &plan,
+        &cfg,
+        &HashMap::new(),
+        None,
+        Some(storage),
+        None,
+        (case == ProducerLoss::Published).then_some(&output),
+    );
+    for (listener, stop) in listeners {
+        stop.store(true, Ordering::Release);
+        listener.thread().unpark();
+        listener.join().unwrap();
+    }
+    assert!(
+        failed.load(Ordering::Acquire),
+        "fixture must lose a partially read run"
+    );
+    let same_execution = budget.distributed_execution_id() == Some(first_run.get().unwrap().1);
+    if matches!(case, ProducerLoss::Sink | ProducerLoss::Published) {
+        assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Transport);
+        assert!(same_execution);
+        if case == ProducerLoss::Sink {
+            assert!(!target.exists(), "a failed sink must not publish its file");
+            std::fs::remove_dir_all(dir).unwrap();
+        } else {
+            assert!((1..rows.len()).contains(&delivered.load(Ordering::Acquire)));
+        }
+        return;
+    }
+    let (batches, _) = result.unwrap();
+    let mut actual: Vec<_> = batches
+        .iter()
+        .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
+        .collect();
+    actual.sort();
+    if case == ProducerLoss::Deterministic {
+        assert!(same_execution);
+        let attempts = budget.fragment_attempts();
+        let replayed: Vec<_> = attempts
+            .iter()
+            .filter(|a| a.committed && a.replay)
+            .collect();
+        let original = attempts
+            .iter()
+            .find(|a| a.attempt == first_run.get().unwrap().2)
+            .unwrap();
+        assert!(replayed
+            .iter()
+            .any(|a| a.stage == original.stage && a.shard == original.shard));
+        assert!(replayed
+            .iter()
+            .filter(|a| a.stage == original.stage)
+            .all(|a| a.shard == original.shard));
+        assert_eq!(actual, rows);
+    } else {
+        let expected = (0..4096)
+            .map(|i| vec![ScalarValue::Int64(10_000 + i / 2)])
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert!(!same_execution);
+    }
+}

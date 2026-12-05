@@ -96,7 +96,7 @@ struct TcpExecEnv<'a> {
     direct_output: Option<u64>,
     output: Option<&'a crate::engine::RootOutput>,
     output_started: &'a AtomicBool,
-    checkpoint_live_query: &'a (dyn Fn() + Sync),
+    mark_live_query: &'a (dyn Fn() + Sync),
     roster: &'a stage_recovery::StageRoster<'a>,
     job_id: u64,
     worker_addrs: &'a [String],
