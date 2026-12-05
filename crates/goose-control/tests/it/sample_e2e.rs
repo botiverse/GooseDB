@@ -336,3 +336,51 @@ fn sample_coordinator_preflights_all_conflicts_before_writing() {
     assert_eq!(report.rows[1][4], json!("skipped"));
     assert!(dir.join("region/metadata").is_dir());
 }
+
+#[test]
+fn original_subquery_shapes_match_sample_tpch_answers() {
+    let mut ctx = SessionContext::new();
+    ctx.apply_workspace(
+        &crate::common::workspace(MOUNT_TPCH),
+        goose_io::workspace::WorkspacePosture::TrustedHost,
+    )
+    .unwrap();
+    let answer = |sql: &str| {
+        let SqlOutput::Rows {
+            schema, batches, ..
+        } = ctx
+            .fork()
+            .execute_etl_sql(sql)
+            .map_err(|error| format!("{error:?}"))?
+        else {
+            panic!("expected rows for {sql}");
+        };
+        let (_, rows, _, truncated) = batches_to_json_rows(&schema, &batches, usize::MAX);
+        assert!(!truncated);
+        let mut rows: Vec<_> = rows
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect();
+        rows.sort_unstable();
+        Ok::<_, String>(rows)
+    };
+    let mut errors = Vec::new();
+    for (number, original) in [
+        (2, include_str!("subqueries/q02.sql")),
+        (17, include_str!("subqueries/q17.sql")),
+        (18, include_str!("subqueries/q18.sql")),
+        (20, include_str!("subqueries/q20.sql")),
+        (22, include_str!("subqueries/q22.sql")),
+    ] {
+        let expected = answer(&format!("CALL tpch({number})")).unwrap();
+        assert!(!expected.is_empty(), "empty reference for Q{number}");
+        match answer(original) {
+            Ok(actual) if actual == expected => {
+                eprintln!("Q{number}: matched {} rows", actual.len())
+            }
+            Ok(actual) => errors.push(format!("Q{number}: expected {expected:?}, got {actual:?}")),
+            Err(error) => errors.push(format!("Q{number}: {error}")),
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
