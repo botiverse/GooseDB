@@ -3499,9 +3499,7 @@ mod affinity_tests {
         let progress = |plan: &PhysicalPlan, filters, drivers| {
             let mut config = cfg.clone().with_num_drivers(drivers);
             config.scan_byte_budget = goose_vector::ScanByteBudget::tracked(None);
-            config
-                .scan_byte_budget
-                .register_scan_plan(|| Some(plan.scan_count()));
+            plan.register_scan_progress(&config.scan_byte_budget, &catalog);
             let ctx = ExecutionContext::local(&config, &catalog);
             run_pipeline_with_filters(plan, PipelineSinkKind::Collect, &ctx, filters).unwrap();
             let (done, total) = config.scan_byte_budget.scan_bytes();

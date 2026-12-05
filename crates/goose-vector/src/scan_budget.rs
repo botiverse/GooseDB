@@ -530,6 +530,21 @@ mod tests {
     }
 
     #[test]
+    fn whole_plan_size_survives_late_scans_replayed_builds_and_checkpoint_restore() {
+        let budget = ScanByteBudget::tracked(None);
+        budget.register_scan_inventory(|| Some((3, Some(600))));
+        let checkpoint = budget.checkpoint();
+        for size in [100, 200, 300, 100] {
+            budget.register_scan_ranges(|| Some(size));
+            assert_eq!(budget.scan_bytes().1, Some(600));
+        }
+        budget.restore_checkpoint(&checkpoint);
+        assert_eq!(budget.scan_bytes(), (0, Some(600)));
+        budget.register_scan_plan(|| None);
+        assert_eq!(budget.scan_bytes().1, None);
+    }
+
+    #[test]
     fn retry_preserves_prior_statements_and_reclaims_failed_attempt_charges() {
         let budget = ScanByteBudget::tracked(Some(100));
         budget.charge(25).unwrap();

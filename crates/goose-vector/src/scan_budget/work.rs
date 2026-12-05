@@ -96,6 +96,7 @@ pub(super) struct ShardAttempt {
 #[derive(Debug, Default)]
 pub(super) struct ScanWork {
     expected: Option<Option<usize>>,
+    planned_bytes: Option<u64>,
     local: ScanInventory,
     stages: BTreeMap<(u64, u64), BTreeMap<u64, Arc<Shard>>>,
 }
@@ -126,6 +127,7 @@ impl ScanWork {
     pub(super) fn checkpoint(&self) -> Self {
         let mut copy = Self {
             expected: self.expected,
+            planned_bytes: self.planned_bytes,
             local: self.local,
             ..Self::default()
         };
@@ -165,7 +167,9 @@ impl ScanWork {
         }
         (
             done,
-            total.filter(|_| self.expected.flatten().is_some_and(|n| n as u64 == scans)),
+            self.planned_bytes.or_else(|| {
+                total.filter(|_| self.expected.flatten().is_some_and(|n| n as u64 == scans))
+            }),
         )
     }
 }
@@ -199,14 +203,19 @@ impl ScanByteBudget {
     }
 
     pub fn register_scan_plan(&self, scans: impl FnOnce() -> Option<usize>) {
+        self.register_scan_inventory(|| scans().map(|count| (count, None)));
+    }
+
+    pub fn register_scan_inventory(
+        &self,
+        inventory: impl FnOnce() -> Option<(usize, Option<u64>)>,
+    ) {
         if let Some(p) = &self.1 {
             let mut work = p.work.lock().expect("query scan work");
             // Additional statement or independently planned root: no single whole-query total.
-            work.expected = Some(if work.expected.is_none() {
-                scans()
-            } else {
-                None
-            });
+            let plan = work.expected.is_none().then(inventory).flatten();
+            work.expected = Some(plan.map(|(count, _)| count));
+            work.planned_bytes = plan.and_then(|(_, bytes)| bytes);
         }
     }
 
