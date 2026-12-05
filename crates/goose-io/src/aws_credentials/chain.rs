@@ -43,6 +43,7 @@ pub(crate) enum Source {
     Profile,
     Container,
     Imds,
+    AliyunEcs,
 }
 
 #[derive(Clone, Default)]
@@ -171,6 +172,7 @@ impl Chain {
             let ctx = match source {
                 Source::Container => &contexts.container,
                 Source::Imds => &contexts.imds,
+                Source::AliyunEcs => &contexts.aliyun_ecs,
                 _ => &contexts.sts,
             };
             let found = match source {
@@ -212,6 +214,16 @@ impl Chain {
                     None
                 }
                 Source::Container => ECSCredentialProvider::new().provide_credential(ctx).await?,
+                Source::AliyunEcs => reqsign_aliyun_oss::EcsRamRoleCredentialProvider::new()
+                    .with_disable_imdsv1(true)
+                    .provide_credential(ctx)
+                    .await?
+                    .map(|c| Credential {
+                        access_key_id: c.access_key_id,
+                        secret_access_key: c.access_key_secret,
+                        session_token: c.security_token,
+                        expires_in: c.expires_in,
+                    }),
                 Source::Imds => {
                     IMDSv2CredentialProvider::new()
                         .provide_credential(ctx)
@@ -251,6 +263,7 @@ pub(crate) struct Contexts {
     pub(super) sts: Context,
     pub(super) container: Context,
     pub(super) imds: Context,
+    pub(super) aliyun_ecs: Context,
 }
 
 impl Contexts {
@@ -261,6 +274,7 @@ impl Contexts {
         Ok(Self {
             sts: context(host, Target::Sts, sources)?,
             container: context(host, Target::Container, sources)?,
+            aliyun_ecs: context(host, Target::AliyunEcs, sources)?,
             imds: context(host, Target::Imds, sources)?,
         })
     }
@@ -348,6 +362,7 @@ pub(crate) fn expiry(c: &Credential) -> i64 {
 impl Source {
     pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
+            "aliyun_ecs" => Some(Self::AliyunEcs),
             "env" => Some(Self::Env),
             "profile" => Some(Self::Profile),
             "web_identity" => Some(Self::WebIdentity),

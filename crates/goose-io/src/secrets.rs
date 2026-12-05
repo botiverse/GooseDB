@@ -237,19 +237,26 @@ impl SecretSpec {
         }
         let mut opts = BTreeMap::new();
         for (key, value) in values {
-            if !matches!(
-                key.as_str(),
-                "scope"
-                    | "region"
-                    | "profile"
-                    | "url_style"
-                    | "role_arn"
-                    | "external_id"
-                    | "role_session_name"
-                    | "sts_endpoint"
-                    | "refresh_before"
-                    | "duration"
-            ) {
+            let oss_endpoint = key == "endpoint"
+                && sources.contains(&Source::AliyunEcs)
+                && value.as_str().is_some_and(|url| {
+                    url.starts_with("https://") && crate::opendal_store::is_oss_endpoint(url)
+                });
+            if !oss_endpoint
+                && !matches!(
+                    key.as_str(),
+                    "scope"
+                        | "region"
+                        | "profile"
+                        | "url_style"
+                        | "role_arn"
+                        | "external_id"
+                        | "role_session_name"
+                        | "sts_endpoint"
+                        | "refresh_before"
+                        | "duration"
+                )
+            {
                 exn::bail!(IoError::invalid_sql(
                     "Unsupported property on an AWS workload secret"
                 ));
@@ -261,6 +268,13 @@ impl SecretSpec {
                     .ok_or_else(|| IoError::invalid_sql("AWS property requires a string"))?
                     .to_owned(),
             );
+        }
+        if sources.contains(&Source::AliyunEcs)
+            && (!opts.contains_key("endpoint") || opts.contains_key("role_arn"))
+        {
+            exn::bail!(IoError::invalid_sql(
+                "aliyun_ecs requires an HTTPS OSS endpoint and an ECS instance RAM role"
+            ));
         }
         let seconds = |s: &str| -> exn::Result<u32, IoError> {
             let (n, scale) = if let Some(n) = s.strip_suffix('h') {

@@ -50,6 +50,30 @@ use crate::object_store::ObjectReadMetadata;
 use crate::object_store::ObjectStore;
 use crate::object_store::ObjectStoreMetrics;
 
+pub(crate) fn is_oss_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return false;
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    url.host_str()
+        .and_then(|host| host.strip_suffix(".aliyuncs.com"))
+        .and_then(|host| host.strip_prefix("s3.oss-"))
+        .is_some_and(|region| {
+            !region.is_empty()
+                && region
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
+
 fn gcs_config(
     bucket: &str,
     grant: Option<&ScopedGrant>,
@@ -482,7 +506,10 @@ impl OpenDalObjectStore {
                     endpoint_policy.validate_http_url(endpoint)?;
                     builder = builder.endpoint(endpoint);
                 }
-                if prop("s3.path-style-access").is_some_and(|v| v.eq_ignore_ascii_case("false")) {
+                if prop("s3.path-style-access").map_or_else(
+                    || endpoint.is_some_and(is_oss_endpoint),
+                    |v| v.eq_ignore_ascii_case("false"),
+                ) {
                     builder = builder.enable_virtual_host_style();
                 }
                 match scoped {
