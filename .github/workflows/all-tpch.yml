@@ -41,15 +41,16 @@ jobs:
               assert paths, list(pathlib.Path('reference_input').rglob('*'))[:30]
               con.read_parquet([str(path) for path in paths]).create_view(table)
           answers = {}
-          source = pathlib.Path('crates/goose-io/src/sample/tpch_queries.rs').read_text()
-          queries = re.findall(r'r#"(.*?)"#', source, re.S)
+          queries = sorted(pathlib.Path('crates/goose-io/src/sample/tpch_sql').glob('q*.sql'))
           assert len(queries) == 22
-          for n, sql in enumerate(queries, 1):
+          for n, path in enumerate(queries, 1):
+              sql = path.read_text()
               rows = con.execute(sql).fetchall()
               answers[f'q{n:02}'] = rows
               print(n, len(rows))
           pathlib.Path('answers.json').write_text(json.dumps(answers,default=str))
           PY
+      - run: cargo test --locked -p goose-control --test it original_tpch_queries_match_independent_answers -- --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: independent-answers
