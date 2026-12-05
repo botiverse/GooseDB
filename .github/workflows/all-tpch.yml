@@ -1,0 +1,56 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Verify all original TPC-H queries
+on:
+  push:
+    branches: [griller/original-validation]
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Export GooseDB SF0.01 fixture and collect independent reference answers
+        run: |
+          cargo build --locked --bin goose
+          target/debug/goose sql -c "CALL dbgen(0.01, format = 'parquet', location = './reference_input')"
+          python3 -m venv "$RUNNER_TEMP/reference"
+          "$RUNNER_TEMP/reference/bin/pip" install duckdb==1.4.3
+          "$RUNNER_TEMP/reference/bin/python" - <<'PY'
+          import duckdb, pathlib, json, re
+          con = duckdb.connect()
+          tables = ('region','nation','part','partsupp','supplier','customer','orders','lineitem')
+          for table in tables:
+              paths = list(pathlib.Path('reference_input').glob(f'{table}.parquet'))
+              if not paths:
+                  paths = list((pathlib.Path('reference_input') / table).rglob('*.parquet'))
+              assert paths, list(pathlib.Path('reference_input').rglob('*'))[:30]
+              con.read_parquet([str(path) for path in paths]).create_view(table)
+          answers = {}
+          source = pathlib.Path('crates/goose-io/src/sample/tpch_queries.rs').read_text()
+          queries = re.findall(r'r#"(.*?)"#', source, re.S)
+          assert len(queries) == 22
+          for n, sql in enumerate(queries, 1):
+              rows = con.execute(sql).fetchall()
+              answers[f'q{n:02}'] = rows
+              print(n, len(rows))
+          pathlib.Path('answers.json').write_text(json.dumps(answers,default=str))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: independent-answers
+          path: answers.json
