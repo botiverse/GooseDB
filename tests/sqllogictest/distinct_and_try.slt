@@ -88,8 +88,8 @@ SELECT TRY()
 
 # Invariant: simple and searched CASE evaluate successive predicates and branches only on remaining rows.
 query II
-SELECT CASE n WHEN 0 THEN 10 WHEN 8/n-2 THEN 8/n END,
-       CASE WHEN n=0 THEN 10 WHEN 8/n=4 THEN 8/n END
+SELECT CASE n WHEN 0 THEN 10 WHEN 8 DIV n-2 THEN 8 DIV n END,
+       CASE WHEN n=0 THEN 10 WHEN 8 DIV n=4 THEN 8 DIV n END
 FROM (VALUES (1,0),(2,2),(3,NULL)) t(id,n) ORDER BY id
 ----
 10 10
