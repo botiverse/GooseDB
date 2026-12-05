@@ -28,6 +28,6 @@ opendal = { workspace = true, features = ["services-s3"] }
 opendal-http-transport-reqwest = { workspace = true }
 reqwest = { workspace = true }
 # Keep this tag in sync with scripts/verify-wheel.sh.
-s1 = { git = "https://github.com/leiysky/s1.git", tag = "v0.1.2" }
+s1 = { git = "https://github.com/leiysky/s1.git", tag = "v0.1.2", version = "0.1.0" }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
