@@ -965,7 +965,8 @@ fn typed_groups_frames_cases_and_membership_match_on_two_workers() {
         "SELECT k,ts,flag,COUNT(*) FROM facts GROUP BY k,ts,flag",
         "SELECT flag,COUNT(DISTINCT name),COUNT(DISTINCT flag),COUNT(DISTINCT single_val),COUNT(DISTINCT double_val) FROM facts GROUP BY flag",
         "SELECT id, MIN(name) OVER(ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING), MAX(day) OVER(ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), MIN(flag) OVER(ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING), MAX(k) OVER(ORDER BY id ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING) FROM dim",
-        "SELECT id,CASE k WHEN 1 THEN name WHEN 4 THEN 'four' ELSE 'other' END,CASE WHEN k=1 THEN 0 WHEN k<>4 THEN 1/(k-4) ELSE k END FROM dim",
+        "SELECT id,CASE k WHEN 1 THEN name WHEN 4 THEN 'four' ELSE 'other' END,CASE WHEN k=1 THEN 0 WHEN k<>4 THEN 1 DIV (k-4) ELSE k END FROM dim",
+        "SELECT id, k / 2, k DIV 2, CAST(k AS DECIMAL(10,2)) / 2 FROM dim",
         "SELECT d.id FROM dim d WHERE EXISTS(SELECT 1 FROM facts f WHERE f.name=d.name AND f.ts=d.ts)",
         "SELECT d.id FROM dim d WHERE NOT EXISTS(SELECT 1 FROM facts f WHERE f.name=d.name AND f.ts=d.ts)",
     ] {
@@ -1385,7 +1386,7 @@ fn small_probe_prunes_nested_broadcast_build_without_losing_unmatched_rows() {
     let build = exchange(scan("fact"), Partitioning::Hash(vec![col("k")], 2));
     let fallible_probe = PhysicalPlan::Project {
         input: Box::new(probe.clone()),
-        exprs: vec![col("k"), binary(col("v"), BinaryOp::Div, col("v"))],
+        exprs: vec![col("k"), binary(col("v"), BinaryOp::IntDiv, col("v"))],
         schema: schema.clone(),
     };
     for (kind, probe, expected, shuffled) in [
