@@ -113,18 +113,31 @@ impl ThroughputProfile {
                 0.0
             }
         });
-        // Calibrate once when the profile first becomes visible. Leave one dot
-        // of headroom for faster ranges without ever rescaling completed columns.
+        // Exclude the startup bucket and partial buckets. A later burst must
+        // never change the height of a previously displayed column.
         if self.display_scale.is_none() {
-            let peak = rates.iter().copied().fold(0.0, f64::max);
-            if peak > 0.0 {
-                self.display_scale = Some(peak / 3.0);
+            let completed = self.total.filter(|&n| n > 0).map_or(0, |n| {
+                (u128::from(self.last_advance.completed.min(n)) * BUCKETS as u128 / u128::from(n))
+                    as usize
+            });
+            let mut samples = rates
+                .iter()
+                .take(completed)
+                .skip(1)
+                .copied()
+                .filter(|&r| r > 0.0);
+            if let (Some(a), Some(b), Some(c)) = (samples.next(), samples.next(), samples.next()) {
+                let mut first = [a, b, c];
+                first.sort_unstable_by(f64::total_cmp);
+                self.display_scale = Some(first[1]);
             }
         }
-        let unit = self.display_scale.unwrap_or(1.0);
+        let Some(baseline) = self.display_scale else {
+            return " ".repeat(BUCKETS / 2);
+        };
         let level = |rate: f64| {
             if rate > 0.0 {
-                (rate / unit).round().clamp(1.0, 4.0) as usize
+                (2.0 + (rate / baseline).log2()).round().clamp(1.0, 4.0) as usize
             } else {
                 0
             }
@@ -432,20 +445,52 @@ mod tests {
         profile.observe(Some(3200), point(400, 400, 4000), false);
         profile.observe(Some(3200), point(500, 400, 4000), false);
         profile.observe(Some(3200), point(1200, 600, 6000), false);
-        assert_eq!(profile.dots(), format!("⣶⣶⣀{}", " ".repeat(13)));
+        assert_eq!(profile.dots(), format!("⣤⣤⣀{}", " ".repeat(13)));
         profile.observe(Some(3200), point(1400, 800, 8000), false);
-        assert_eq!(profile.dots(), format!("⣶⣶⣀⣶{}", " ".repeat(12)));
+        assert_eq!(profile.dots(), format!("⣤⣤⣀⣤{}", " ".repeat(12)));
         // Finishing a join after the scan stops cannot change earlier rates.
         profile.observe(Some(3200), point(2400, 800, 8000), false);
-        assert_eq!(profile.dots(), format!("⣶⣶⣀⣶{}", " ".repeat(12)));
+        assert_eq!(profile.dots(), format!("⣤⣤⣀⣤{}", " ".repeat(12)));
         profile.observe(Some(3200), point(2410, 1000, 108000), false);
-        assert_eq!(profile.dots(), format!("⣶⣶⣀⣶⣿{}", " ".repeat(11)));
+        assert_eq!(profile.dots(), format!("⣤⣤⣀⣤⣿{}", " ".repeat(11)));
         profile.observe(Some(6400), point(2500, 800, 8000), false);
         assert_eq!(profile.dots().trim(), "");
         profile.observe(Some(6400), point(2600, 1000, 9000), false);
-        assert_eq!(profile.dots().trim_end(), "  ⡆");
+        assert_eq!(profile.dots().trim(), "");
         profile.observe(Some(6400), point(2700, 10, 1), true);
         assert_eq!(profile.dots().trim(), "");
+    }
+
+    #[test]
+    fn startup_and_late_spikes_do_not_set_the_scale() {
+        let mut profile = ThroughputProfile::default();
+        for (end, ms) in [
+            (1, 10_000),
+            (2, 10_100),
+            (3, 10_200),
+            (4, 10_300),
+            (5, 10_301),
+        ] {
+            profile.observe(
+                Some(32),
+                ScanPoint {
+                    elapsed: Duration::from_millis(ms),
+                    completed: end,
+                    decoded: end * 100,
+                },
+                false,
+            );
+            let dots = profile.dots();
+            if end < 4 {
+                assert!(dots.trim().is_empty());
+            } else {
+                // First pair = slow startup + steady; second pair = two steady buckets.
+                assert!(dots.starts_with("⣠⣤"), "{dots}");
+                if end == 5 {
+                    assert_eq!(dots.chars().nth(2), Some('⡇'));
+                }
+            }
+        }
     }
 
     #[test]
