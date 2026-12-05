@@ -174,13 +174,13 @@ inf NaN NaN
 # IN and NOT IN use three-valued logic, including an empty correlated domain.
 query ITTTT nosort
 WITH l(x) AS (VALUES (1),(2),(3),(NULL)), r(y,k) AS (VALUES (1,1),(NULL,2))
-SELECT x, x IN (SELECT y FROM r), x NOT IN (SELECT y FROM r WHERE y IS NOT NULL),
-       x IN (SELECT y FROM r WHERE k=x), x NOT IN (SELECT y FROM r WHERE k=x AND y IS NOT NULL)
+SELECT x, x IN (SELECT y FROM r), x NOT IN (SELECT y FROM r),
+       x IN (SELECT y FROM r WHERE k=x), x NOT IN (SELECT y FROM r WHERE k=x)
 FROM l ORDER BY x
 ----
 1 true false true false
-2 NULL true NULL true
-3 NULL true false true
+2 NULL NULL NULL NULL
+3 NULL NULL false true
 NULL NULL NULL false true
 
 query ITT nosort

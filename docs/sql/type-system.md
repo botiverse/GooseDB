@@ -35,8 +35,8 @@ For `+`, `-`, `*`, and `/`, an integer or decimal operand combined with a floati
 
 The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Use `->>` to extract text from a VARIANT.
 
-## Nullable subqueries in NOT IN
+## Subquery membership
 
-The binder checks the single column returned by a `NOT IN` subquery. For Parquet and Iceberg, the file or table schema supplies the column’s nullability. A writer can declare a column optional even when every stored key has a value. A non-nullable input column, non-NULL values, or a filter such as `WHERE k IS NOT NULL` can prove that every returned key is non-NULL. Ordinary comparisons with the key also exclude NULL rows. Both alternatives of an OR must exclude NULL. The proof follows projections, aliases, CTE definitions and ordinary grouping keys. A grouping set can introduce NULL in a missing key. An inner equality join excludes NULL from both keys. For UNION it requires a non-NULL key in every input. For INTERSECT one such input suffices, and for EXCEPT the left input determines which keys can survive. An outer join can introduce NULL even when the underlying table column is required.
+For a scalar `x NOT IN (SELECT k ...)`, a match returns FALSE. An empty subquery returns TRUE for every input, including a NULL `x`. With a nonempty subquery and no match, the result is UNKNOWN if either `x` or any returned key is NULL. Otherwise it is TRUE. A `WHERE` clause keeps only TRUE results.
 
-The equivalent spelling `NOT (x IN (subquery))` uses the same check. If the subquery can return NULL, binding raises `T0106` at the projected expression and identifies the value on the left. Filter out NULL in the subquery to keep `NOT IN`, or express the desired match condition with `NOT EXISTS`. Positive `IN` and literal `NOT IN` lists retain three-valued SQL semantics.
+Both the probe and subquery columns may be declared nullable. The result depends on the values the subquery returns. For a correlated subquery, membership is evaluated within the rows qualifying for that probe row.

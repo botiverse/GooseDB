@@ -97,16 +97,14 @@ impl SqlBinder<'_> {
         })
     }
 
-    pub(in crate::binder) fn bound_cte_refs(&self) -> impl Iterator<Item = &CteDef> {
+    pub(in crate::binder) fn bound_ctes(&self) -> Vec<CteDef> {
         self.ctes
             .iter()
             .flat_map(|scope| scope.definitions[..scope.visible].iter())
             .filter_map(|def| def.bound.get())
             .flatten()
-    }
-
-    pub(in crate::binder) fn bound_ctes(&self) -> Vec<CteDef> {
-        self.bound_cte_refs().cloned().collect()
+            .cloned()
+            .collect()
     }
 
     #[stacksafe::stacksafe]

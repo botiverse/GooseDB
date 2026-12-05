@@ -20,23 +20,26 @@ SELECT id FROM mark_left WHERE k NOT IN (SELECT k FROM mark_right WHERE k IS NOT
 1
 3
 
-# A nullable NOT IN subquery is rejected before execution, including beneath OR or CASE.
-statement error TypeMismatch NOT IN subquery can return NULL
+query I nosort
 SELECT id FROM mark_left WHERE k NOT IN (SELECT k FROM mark_right WHERE k IS NULL)
+----
 
-statement error TypeMismatch NOT IN subquery can return NULL
+query I nosort
 SELECT id FROM mark_left WHERE k NOT IN (SELECT k FROM mark_right WHERE k IS NULL OR k=2)
+----
 
-statement error TypeMismatch NOT IN subquery can return NULL
-SELECT id FROM mark_left WHERE id=1 OR k NOT IN (SELECT k FROM mark_right)
+query I nosort
+SELECT id FROM mark_left WHERE id=1 OR k NOT IN (SELECT k FROM mark_right) ORDER BY id
+----
+1
 
 query II nosort
-SELECT id, CASE WHEN k NOT IN (SELECT k FROM mark_right WHERE k IS NOT NULL) THEN 1 WHEN k IN (SELECT k FROM mark_right) THEN 2 ELSE 3 END FROM mark_left ORDER BY id
+SELECT id, CASE WHEN k NOT IN (SELECT k FROM mark_right) THEN 1 WHEN k IN (SELECT k FROM mark_right) THEN 2 ELSE 3 END FROM mark_left ORDER BY id
 ----
 0 3
-1 1
+1 3
 2 2
-3 1
+3 3
 4 2
 
 query T nosort

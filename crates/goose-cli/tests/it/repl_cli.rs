@@ -354,16 +354,6 @@ fn local_and_remote_sql_errors_point_to_the_submitted_source() {
                 ],
             ),
             (
-                "SELECT 1;\nSELECT '雪' NOT IN (\n  SELECT x FROM (VALUES ('值'), (NULL)) AS t(x))",
-                &[
-                    "T0106",
-                    "bad.sql:3:10",
-                    "SELECT '雪' NOT IN (",
-                    "SELECT x FROM",
-                    "IS NOT NULL",
-                ],
-            ),
-            (
                 "SELECT CASE\n WHEN TRUE THEN 1\n ELSE '错' END",
                 &[
                     "T0101",

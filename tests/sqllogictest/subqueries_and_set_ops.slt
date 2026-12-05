@@ -50,12 +50,13 @@ ORDER BY id
 1
 3
 
-# A nullable projected value is diagnosed at bind time.
-statement error TypeMismatch NOT IN subquery can return NULL
+# NOT IN with NULL in RHS evaluates to UNKNOWN for all non-matching rows -> 0 rows!
+query I nosort
 SELECT id
 FROM sq_left
 WHERE id NOT IN (SELECT lim FROM (VALUES (1), (NULL)) t(lim))
 ORDER BY id
+----
 
 # NOT IN without NULL in RHS returns matching complement (excluding NULL lhs)
 query I nosort
