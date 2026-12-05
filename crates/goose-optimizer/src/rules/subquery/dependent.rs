@@ -83,8 +83,20 @@ impl DependentJoin {
     #[stacksafe::stacksafe]
     pub(super) fn required(plan: &LogicalPlan, above_aggregate: bool) -> bool {
         let aggregate = matches!(plan, LogicalPlan::Aggregate { .. });
-        if matches!(plan, LogicalPlan::Aggregate {default_groups,..} if !default_groups.is_empty())
-            && has_parent_reference(plan)
+        if let LogicalPlan::Aggregate {
+            group_exprs,
+            aggr_exprs,
+            default_groups,
+            ..
+        } = plan
+        {
+            if group_exprs.iter().chain(aggr_exprs).any(super::has_outer)
+                || (!default_groups.is_empty() && has_parent_reference(plan))
+            {
+                return true;
+            }
+        }
+        if matches!(plan, LogicalPlan::Sort {exprs,..} | LogicalPlan::TopN {exprs,..} if exprs.iter().any(|key| super::has_outer(&key.expr)))
         {
             return true;
         }
@@ -97,7 +109,7 @@ impl DependentJoin {
                 | LogicalPlan::Union { .. }
                 | LogicalPlan::Window { .. }
                 | LogicalPlan::Join {
-                    join_type: JoinType::Full | JoinType::Right,
+                    join_type: JoinType::Left | JoinType::Full | JoinType::Right,
                     ..
                 }
         ) || (aggregate && above_aggregate))
@@ -190,14 +202,14 @@ impl DependentJoin {
                 if level == 1 {
                     return Ok(Transformed::yes(col_ref(field)));
                 }
-                return Ok(Transformed::yes(Expr::OuterColumn {
+                Ok(Transformed::yes(Expr::OuterColumn {
                     id: field.id.unwrap_or_default(),
                     qualifier: field.qualifier.clone(),
                     name: field.name.clone(),
                     data_type: field.data_type.clone(),
                     nullable: field.nullable,
                     depth: level - 1,
-                }));
+                }))
             }
             Expr::ScalarSubquery(q)
             | Expr::Exists { subquery: q, .. }
@@ -245,6 +257,9 @@ impl DependentJoin {
                     }
                 }
                 let (source, order) = if let LogicalPlan::Sort { input, exprs } = input.as_mut() {
+                    for key in exprs.iter_mut() {
+                        key.expr = self.rebind(key.expr.take(), 1)?.data;
+                    }
                     (input.take(), std::mem::take(exprs))
                 } else {
                     (input.take(), vec![])
