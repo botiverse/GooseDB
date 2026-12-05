@@ -2391,6 +2391,11 @@ fn run_table_source<'a>(
             return Err(err);
         }
         io.map_err(ExecError::from_io)?;
+        if let IoMorsel::Custom(split) = morsel {
+            if let Some(bytes) = split.planned_scan_bytes() {
+                budget.complete_scan_range(bytes);
+            }
+        }
         budget.finish_split();
         Ok(())
     };

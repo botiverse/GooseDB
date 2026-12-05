@@ -256,6 +256,11 @@ pub trait CustomMorsel: Any + fmt::Debug + Send + Sync {
     fn estimated_rows(&self) -> usize {
         0
     }
+    /// Projected storage bytes attributed to completing this row range.
+    fn planned_scan_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Estimated storage bytes for this split, from resident range metadata.
     fn estimated_storage_bytes(&self) -> Option<u64> {
         None

@@ -668,7 +668,11 @@ fn send_stage_rpc(
     | WireMessage::SinkStageResult { progress, .. } = &resp
     {
         if let Some(prior) = env.stages.static_progress.lock().get_mut(addr) {
-            goose_vector::ScanByteBudget::current().merge_static_snapshot(prior, *progress);
+            goose_vector::ScanByteBudget::current().merge_static_snapshot(
+                prior,
+                &mut env.stages.shard_scan_bytes.lock(),
+                progress,
+            );
         }
     }
     Ok(resp)
@@ -1042,7 +1046,8 @@ impl Coordinator {
                                         let mut seen = stages.static_progress.lock();
                                         budget.merge_static_snapshot(
                                             seen.entry(addr).or_default(),
-                                            sample,
+                                            &mut stages.shard_scan_bytes.lock(),
+                                            &sample,
                                         );
                                     }
                                 }

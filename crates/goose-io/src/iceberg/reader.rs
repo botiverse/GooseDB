@@ -1745,6 +1745,8 @@ impl TableSource for IcebergTableSource {
                     start_row_in_rg: 0,
                     num_rows: 0,
                     rg_file_row_offset: 0,
+                    rg_planned_bytes: 0,
+                    rg_rows: 0,
                     projection: None,
                     struct_leaf_paths: None,
                     full_schema: schema,
@@ -1870,12 +1872,11 @@ impl TableSource for IcebergTableSource {
                     stats.pruned_row_groups += 1;
                     continue;
                 }
-                stats.bytes_scanned = stats
-                    .bytes_scanned
-                    .saturating_add(rg_compressed_bytes(rg_meta, Some(&planned_leaves)));
+                let rg_planned_bytes = rg_compressed_bytes(rg_meta, Some(&planned_leaves));
+                stats.bytes_scanned = stats.bytes_scanned.saturating_add(rg_planned_bytes);
 
                 if rg_rows > 0 {
-                    surviving_groups.push((rg_idx, rg_rows, cur_offset, pages));
+                    surviving_groups.push((rg_idx, rg_rows, cur_offset, pages, rg_planned_bytes));
                 }
             }
 
@@ -1883,7 +1884,7 @@ impl TableSource for IcebergTableSource {
             // file, without opening other files just to size the current scan.
             let enough_groups = surviving_groups.len()
                 >= crate::parquet_reader::parallel_row_group_threshold(drivers);
-            for (rg_idx, rg_rows, cur_offset, pages) in surviving_groups {
+            for (rg_idx, rg_rows, cur_offset, pages, rg_planned_bytes) in surviving_groups {
                 let rg_meta = meta.row_group(rg_idx);
                 let stride =
                     crate::parquet_reader::row_group_stride(rg_rows, m_size, enough_groups);
@@ -1931,6 +1932,8 @@ impl TableSource for IcebergTableSource {
                                     start_row_in_rg: start,
                                     num_rows: count,
                                     rg_file_row_offset: cur_offset,
+                                    rg_rows,
+                                    rg_planned_bytes,
                                     projection: proj_opt.clone(),
                                     struct_leaf_paths: None,
                                     full_schema: self.schema.clone(),
@@ -1966,6 +1969,8 @@ impl TableSource for IcebergTableSource {
                                     start_row_in_rg: start,
                                     num_rows: count,
                                     rg_file_row_offset: cur_offset,
+                                    rg_rows,
+                                    rg_planned_bytes,
                                     projection: proj_opt.clone().or_else(|| {
                                         (target_schema.len() != self.schema.len())
                                             .then(|| (0..self.schema.len()).collect())

@@ -343,6 +343,10 @@ impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
         self.inner.num_rows
     }
 
+    fn planned_scan_bytes(&self) -> Option<u64> {
+        self.inner.planned_scan_bytes()
+    }
+
     fn estimated_storage_bytes(&self) -> Option<u64> {
         self.inner.estimated_storage_bytes()
     }
@@ -1871,7 +1875,8 @@ impl TableSource for ParquetTableSource {
                     continue;
                 }
                 file_had_surviving_rg = true;
-                stats.bytes_scanned += cf.projected_bytes(rg_meta, &planned_columns);
+                let rg_planned_bytes = cf.projected_bytes(rg_meta, &planned_columns);
+                stats.bytes_scanned += rg_planned_bytes;
 
                 let stride = row_group_stride(rg_rows, m_size, whole_groups);
                 let num_morsels_in_rg = if rg_rows == 0 {
@@ -1915,6 +1920,8 @@ impl TableSource for ParquetTableSource {
                         start_row_in_rg: start,
                         num_rows: count,
                         rg_file_row_offset: rg_offset,
+                        rg_planned_bytes,
+                        rg_rows,
                         projection: proj_opt.clone(),
                         struct_leaf_paths: None,
                         full_schema: self.physical_schema.clone(),
@@ -2324,7 +2331,8 @@ impl ParquetTableSource {
                     continue;
                 }
                 file_had_surviving_rg = true;
-                stats.bytes_scanned += cf.projected_bytes(rg_meta, &planned_columns);
+                let rg_planned_bytes = cf.projected_bytes(rg_meta, &planned_columns);
+                stats.bytes_scanned += rg_planned_bytes;
 
                 let num_morsels_in_rg = if rg_rows == 0 {
                     0
@@ -2367,6 +2375,8 @@ impl ParquetTableSource {
                         start_row_in_rg: start,
                         num_rows: count,
                         rg_file_row_offset: rg_offset,
+                        rg_planned_bytes,
+                        rg_rows,
                         projection: Some(file_projection.clone()),
                         struct_leaf_paths: None,
                         full_schema: cf.file_schema.clone(),

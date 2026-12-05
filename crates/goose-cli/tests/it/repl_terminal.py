@@ -98,7 +98,7 @@ def repl(binary, endpoint):
         start = enter(
             b"SELECT SUM((a.l_orderkey + b.n_nationkey) % 7) AS unfinished "
             b"FROM tpch('lineitem', sf=3) a CROSS JOIN sample.tpch.nation b;",
-            b"B scanned",
+            b"rows/s",
         )
         assert b"\r\x1b[2K" in data[start:]
         offset = len(data)
@@ -167,9 +167,9 @@ def slow_stdin(binary, terminal):
         data = bytearray()
         try:
             if terminal:
-                wait_for(read_fd, b"B scanned", data, 0)
+                wait_for(read_fd, b"rows/s", data, 0)
             else:
-                time.sleep(0.6)
+                time.sleep(2.2)
             output, _ = proc.communicate(b"n\n1\n2\n", timeout=20)
             assert proc.returncode == 0 and output.strip() == b'{"n":2}', output
             while select.select([read_fd], [], [], 0.1)[0]:
@@ -181,7 +181,7 @@ def slow_stdin(binary, terminal):
                     break
                 data.extend(chunk)
             if terminal:
-                assert data.endswith(b"\r\x1b[2K"), data
+                assert b"avg " in data and b"MB/s" in data and data.endswith(b"\n"), data
             else:
                 assert data == b"", data
         finally:

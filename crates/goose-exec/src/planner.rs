@@ -611,6 +611,41 @@ fn partition_keys(group_keys: &[Expr], positions: &[usize]) -> Vec<Expr> {
     }
 }
 
+fn scan_with_filter_columns(spec: &TableScanSpec) -> TableScanSpec {
+    let mut spec = spec.clone();
+    if let Some(cols) = &mut spec.projection {
+        let mut refs = HashSet::new();
+        for f in &spec.filters {
+            f.referenced_columns(&mut refs);
+        }
+        cols.extend(refs.iter().filter_map(|name| spec.schema.index_of(name)));
+        cols.sort_unstable();
+        cols.dedup();
+    }
+    spec
+}
+
+/// Sum the projected storage bytes of the physical scan occurrences (including CTE
+/// producers once). Sources with unavailable metadata keep the total unknown.
+pub fn planned_scan_bytes(
+    plan: &PhysicalPlan,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+) -> Option<u64> {
+    let mut total = Some(0_u64);
+    plan.visit(&mut |node| {
+        if let PhysicalPlan::Scan { spec } = node {
+            total = total.and_then(|bytes| {
+                let source = catalog.get(&spec.table_name)?;
+                let spec = scan_with_filter_columns(spec);
+                bytes.checked_add(
+                    source.estimated_scan_input_bytes(spec.projection.as_deref(), &spec.filters)?,
+                )
+            });
+        }
+    });
+    total
+}
+
 /// Estimate projected scan work, including columns needed only to evaluate filters.
 pub fn estimate_scan_work(
     spec: &TableScanSpec,
@@ -624,16 +659,7 @@ pub fn estimate_scan_work_with_stats(
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> u64 {
-    let mut spec = spec.clone();
-    if let Some(cols) = &mut spec.projection {
-        let mut refs = HashSet::new();
-        for f in &spec.filters {
-            f.referenced_columns(&mut refs);
-        }
-        cols.extend(refs.iter().filter_map(|name| spec.schema.index_of(name)));
-        cols.sort_unstable();
-        cols.dedup();
-    }
+    let spec = scan_with_filter_columns(spec);
     let output_work = size::PlanSizer::new_with_stats(catalog, stats)
         .scan(&spec, &spec.filters)
         .est_bytes;

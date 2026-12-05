@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::atomic::AtomicBool;
@@ -33,6 +35,7 @@ pub struct ScanByteBudget(
     Option<Arc<ScanBudgetState>>,
     Option<Arc<ScanProgress>>,
     Option<RemoteScanCharge>,
+    Option<Arc<ShardAttemptProgress>>,
 );
 
 /// Debits the coordinator's ledger before a distributed reader accepts bytes.
@@ -61,11 +64,28 @@ pub struct FragmentAttempt {
     pub output_chunks: u64,
 }
 
+/// The highest completed byte count for a logical fragment survives an attempt replay.
+#[derive(Debug, Default)]
+struct ShardAttemptProgress {
+    current: AtomicU64,
+    watermark: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WorkerScanSnapshot {
+    pub counters: [u64; 5],
+    /// (stage, logical shard, completed projected storage bytes)
+    pub shards: Vec<(u64, u64, u64)>,
+}
+
 #[derive(Debug, Default)]
 struct ScanProgress {
     cancelled: Option<Arc<AtomicBool>>,
     read_admission: std::sync::OnceLock<ReadAdmission>,
     attempts: Mutex<VecDeque<FragmentAttempt>>,
+    planned_scan_bytes: std::sync::OnceLock<Option<u64>>,
+    completed_scan_bytes: AtomicU64,
+    shards: Mutex<BTreeMap<(u64, u64), Arc<AtomicU64>>>,
     distributed_execution_id: AtomicU64,
     stages: AtomicU64,
     finished_stages: AtomicU64,
@@ -77,7 +97,7 @@ struct ScanProgress {
 }
 
 impl ScanProgress {
-    fn counters(&self) -> [&AtomicU64; 8] {
+    fn counters(&self) -> [&AtomicU64; 9] {
         [
             &self.distributed_execution_id,
             &self.stages,
@@ -87,6 +107,7 @@ impl ScanProgress {
             &self.completed,
             &self.rows,
             &self.bytes,
+            &self.completed_scan_bytes,
         ]
     }
 }
@@ -94,7 +115,7 @@ impl ScanProgress {
 /// Accounting at a statement boundary within a possibly multi-statement job.
 pub struct ScanCheckpoint {
     charged: u64,
-    counters: [u64; 8],
+    counters: [u64; 9],
     attempts: Vec<FragmentAttempt>,
 }
 
@@ -230,18 +251,90 @@ impl ScanByteBudget {
 
     /// Includes planned splits for statically partitioned stages, whose split ledger lives on the
     /// worker.
-    pub fn worker_snapshot(&self) -> [u64; 5] {
+    pub fn worker_snapshot(&self) -> WorkerScanSnapshot {
         let [done, rows, bytes, spilled] = self.worker_progress();
-        [
-            done,
-            rows,
-            bytes,
-            spilled,
-            self.progress().unwrap_or_default().0,
-        ]
+        let shards = self.1.as_ref().map_or_else(Vec::new, |p| {
+            p.shards
+                .lock()
+                .expect("shard progress lock")
+                .iter()
+                .filter_map(|(&(stage, shard), value)| {
+                    let bytes = value.load(Ordering::Relaxed);
+                    (bytes > 0).then_some((stage, shard, bytes))
+                })
+                .collect()
+        });
+        WorkerScanSnapshot {
+            counters: [
+                done,
+                rows,
+                bytes,
+                spilled,
+                self.progress().unwrap_or_default().0,
+            ],
+            shards,
+        }
     }
 
-    pub fn merge_static_snapshot(&self, prior: &mut [u64; 5], mut sample: [u64; 5]) {
+    pub fn with_scan_shard(mut self, stage: u64, shard: usize) -> Self {
+        if let Some(p) = &self.1 {
+            let watermark = p
+                .shards
+                .lock()
+                .expect("shard progress lock")
+                .entry((stage, shard as u64))
+                .or_default()
+                .clone();
+            self.3 = Some(Arc::new(ShardAttemptProgress {
+                current: AtomicU64::default(),
+                watermark,
+            }));
+        }
+        self
+    }
+
+    /// The total can be computed using already resident planning metadata. An unknown total
+    /// (e.g. a script with further statements to plan) is sticky for the query.
+    pub fn register_scan_plan(&self, total: impl FnOnce() -> Option<u64>) {
+        if let Some(p) = &self.1 {
+            p.planned_scan_bytes.get_or_init(total);
+        }
+    }
+
+    pub fn scan_bytes(&self) -> (u64, Option<u64>) {
+        self.1.as_ref().map_or((0, None), |p| {
+            (
+                p.completed_scan_bytes.load(Ordering::Relaxed),
+                p.planned_scan_bytes.get().copied().flatten(),
+            )
+        })
+    }
+
+    pub fn complete_scan_range(&self, bytes: u64) {
+        if let Some(attempt) = &self.3 {
+            let old = attempt.current.fetch_add(bytes, Ordering::Relaxed);
+            attempt
+                .watermark
+                .fetch_max(old.saturating_add(bytes), Ordering::Relaxed);
+        } else if let Some(p) = &self.1 {
+            p.completed_scan_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub fn merge_static_snapshot(
+        &self,
+        prior: &mut [u64; 5],
+        seen_shards: &mut HashMap<(u64, u64), u64>,
+        snapshot: &WorkerScanSnapshot,
+    ) {
+        let mut sample = snapshot.counters;
+        for &(stage, shard, bytes) in &snapshot.shards {
+            let seen = seen_shards.entry((stage, shard)).or_default();
+            if bytes > *seen {
+                self.complete_scan_range(bytes - *seen);
+                *seen = bytes;
+            }
+        }
         let Some(p) = &self.1 else {
             return;
         };
@@ -257,7 +350,12 @@ impl ScanByteBudget {
     }
 
     pub fn with_stage_limit(&self, limit: Option<u64>) -> Self {
-        Self(Self::new(limit).0, self.1.clone(), self.2.clone())
+        Self(
+            Self::new(limit).0,
+            self.1.clone(),
+            self.2.clone(),
+            self.3.clone(),
+        )
     }
 
     pub fn new(limit: Option<u64>) -> Self {
@@ -268,6 +366,7 @@ impl ScanByteBudget {
                     limit,
                 })
             }),
+            None,
             None,
             None,
         )
@@ -335,6 +434,7 @@ impl ScanByteBudget {
             ambient.0.or_else(|| self.0.clone()),
             self.1.clone(),
             ambient.2.or_else(|| self.2.clone()),
+            self.3.clone(),
         )
     }
 
@@ -345,7 +445,7 @@ impl ScanByteBudget {
             counters: self
                 .1
                 .as_ref()
-                .map_or([0; 8], |p| p.counters().map(|c| c.load(Ordering::Relaxed))),
+                .map_or([0; 9], |p| p.counters().map(|c| c.load(Ordering::Relaxed))),
             attempts: self.fragment_attempts(),
         }
     }
@@ -483,6 +583,41 @@ impl ScanByteBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_on_another_worker_and_out_of_order_polls_do_not_repeat_scan_work() {
+        let coordinator = ScanByteBudget::tracked(None);
+        let checkpoint = coordinator.checkpoint();
+        let worker = ScanByteBudget::tracked(None);
+        let original = worker.clone().with_scan_shard(3, 1);
+        original.complete_scan_range(60);
+        let old_sample = worker.worker_snapshot();
+        let mut first_poll = [0; 5];
+        let mut second_poll = [0; 5];
+        let mut seen = HashMap::new();
+        coordinator.merge_static_snapshot(&mut first_poll, &mut seen, &old_sample);
+        let second_worker = ScanByteBudget::tracked(None);
+        let replay = second_worker.clone().with_scan_shard(3, 1);
+        replay.complete_scan_range(45);
+        let another = second_worker.clone().with_scan_shard(3, 0);
+        another.complete_scan_range(10);
+        coordinator.merge_static_snapshot(
+            &mut second_poll,
+            &mut seen,
+            &second_worker.worker_snapshot(),
+        );
+        assert_eq!(coordinator.scan_bytes().0, 70);
+        replay.complete_scan_range(55);
+        coordinator.merge_static_snapshot(
+            &mut second_poll,
+            &mut seen,
+            &second_worker.worker_snapshot(),
+        );
+        coordinator.merge_static_snapshot(&mut first_poll, &mut seen, &old_sample);
+        assert_eq!(coordinator.scan_bytes().0, 110);
+        coordinator.restore_checkpoint(&checkpoint);
+        assert_eq!(coordinator.scan_bytes().0, 0);
+    }
 
     #[test]
     fn retry_preserves_prior_statements_and_reclaims_failed_attempt_charges() {

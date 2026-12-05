@@ -480,7 +480,7 @@ pub enum WireMessage {
     },
     StageResult {
         task_path: Option<goose_ir::task_path::Sample>,
-        progress: [u64; 5],
+        progress: goose_vector::WorkerScanSnapshot,
         batches_bytes: Vec<u8>,
         profile: ExecutionProfileNode,
         peak_memory_bytes: u64,
@@ -491,7 +491,7 @@ pub enum WireMessage {
         job_id: u64,
     },
     StaticProgress {
-        sample: [u64; 5],
+        sample: goose_vector::WorkerScanSnapshot,
     },
     ClearJob {
         job_id: u64,
@@ -555,7 +555,7 @@ pub enum WireMessage {
     },
     SinkStageResult {
         task_path: Option<goose_ir::task_path::Sample>,
-        progress: [u64; 5],
+        progress: goose_vector::WorkerScanSnapshot,
         outcomes_json: Vec<u8>,
         profile: ExecutionProfileNode,
         peak_memory_bytes: u64,
@@ -1065,8 +1065,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3M2 carries the worker stage pool limit and parallel driver completion spread.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M2");
+/// X3M3 adds per-logical-fragment scan progress to worker snapshots.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M3");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1074,11 +1074,24 @@ pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     ))
 }
 
-fn read_stage_snapshot(r: &mut BufReader<'_>) -> exn::Result<[u64; 5], DistributedError> {
-    if r.remaining() == 0 {
-        return Ok([0; 5]);
+fn write_stage_snapshot(w: &mut BufWriter, snapshot: &goose_vector::WorkerScanSnapshot) {
+    for value in snapshot.counters {
+        w.u64(value);
     }
-    Ok([r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?])
+    w.write_slice(&snapshot.shards, |w, &(stage, shard, bytes)| {
+        w.u64(stage);
+        w.u64(shard);
+        w.u64(bytes);
+    });
+}
+
+fn read_stage_snapshot(
+    r: &mut BufReader<'_>,
+) -> exn::Result<goose_vector::WorkerScanSnapshot, DistributedError> {
+    Ok(goose_vector::WorkerScanSnapshot {
+        counters: [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?],
+        shards: r.read_vec(|r| Ok((r.u64()?, r.u64()?, r.u64()?)))?,
+    })
 }
 
 impl WireMessage {
@@ -1451,9 +1464,7 @@ impl WireMessage {
                 w.u64(*peak_memory_bytes);
                 w.opt_u64(*effective_memory_limit_bytes);
                 write_bucket_stats(&mut w, bucket_stats);
-                for value in progress {
-                    w.u64(*value);
-                }
+                write_stage_snapshot(&mut w, progress);
                 w.write_opt(*task_path, write_task_path);
             }
             WireMessage::ReadStaticProgress { job_id } => {
@@ -1462,9 +1473,7 @@ impl WireMessage {
             }
             WireMessage::StaticProgress { sample } => {
                 w.u8(Self::STATIC_PROGRESS_TAG);
-                for value in sample {
-                    w.u64(*value);
-                }
+                write_stage_snapshot(&mut w, sample);
             }
             WireMessage::ClearJob { job_id } => {
                 w.u8(Self::CLEAR_JOB_TAG);
@@ -1605,9 +1614,7 @@ impl WireMessage {
                 encode_profile_node(&mut w, profile);
                 w.u64(*peak_memory_bytes);
                 w.opt_u64(*effective_memory_limit_bytes);
-                for value in progress {
-                    w.u64(*value);
-                }
+                write_stage_snapshot(&mut w, progress);
                 w.write_opt(*task_path, write_task_path);
             }
             WireMessage::RunCompactionTask { job_id, task_json } => {
@@ -1831,7 +1838,7 @@ impl WireMessage {
                 Ok(WireMessage::ReadStaticProgress { job_id: r.u64()? })
             }
             Self::STATIC_PROGRESS_TAG => Ok(WireMessage::StaticProgress {
-                sample: [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?],
+                sample: read_stage_snapshot(&mut r)?,
             }),
             Self::CLEAR_JOB_TAG => Ok(WireMessage::ClearJob { job_id: r.u64()? }),
             Self::ACK_TAG => Ok(WireMessage::Ack),

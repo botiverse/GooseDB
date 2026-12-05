@@ -1005,6 +1005,9 @@ impl ControlPlane {
             }
         }
 
+        exec_cfg.scan_byte_budget.register_scan_plan(|| {
+            goose_exec::planner::planned_scan_bytes(&phys_plan, &catalog_snapshot)
+        });
         let _local_admission = crate::local_admission::acquire(
             &opt_plan,
             estimated_scan_bytes,
