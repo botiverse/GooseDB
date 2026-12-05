@@ -127,6 +127,9 @@ def repl(binary, endpoint):
             offset = len(data)
         else:
             raise AssertionError(f"Missing active worker CPU in {data[start:][-1000:]!r}")
+        capture = re.findall(rb"\r\x1b\[2K([^\r\n]+)", data[start:])
+        Path(os.environ["RUNNER_TEMP"], "cpu-distributed.json").write_text(
+            json.dumps([f.decode(errors="replace") for f in capture if b"/4 cores" in f]))
         assert re.search(rb"\r\x1b\[2K\x1b\[36m[0-9]+%", data[start:])
         offset = len(data)
         os.write(fd, b"\x03")

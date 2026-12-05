@@ -23,3 +23,12 @@ jobs:
               print("PTY_FRAME", json.dumps(frame, ensure_ascii=False))
           print("Rows", record["rows"], "answer", record["answer"])
           PYTHON
+      - name: Capture distributed interactive CPU
+        run: |
+          cargo +stable test --locked -p goose-cli real_terminal_switches_backend_continues_blocks_and_erases_progress
+          python3 - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          for line in json.loads((Path(os.environ['RUNNER_TEMP'])/'cpu-distributed.json').read_text()):
+              print("DISTRIBUTED_FRAME",json.dumps(line, ensure_ascii=False))
+          PYTHON
