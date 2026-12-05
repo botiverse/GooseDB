@@ -21,6 +21,7 @@ pub(crate) mod page_index;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -361,8 +362,17 @@ impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
 
 #[derive(Clone, Default)]
 struct ColumnEstimates {
-    ndv: OnceLock<Option<u64>>,
+    ndv: OnceLock<Option<Estimate<u64>>>,
+    frequencies: OnceLock<Option<Arc<[FrequencyBand]>>>,
     bounds: OnceLock<Option<goose_ir::ColumnStatistics>>,
+}
+
+/// Groups with equal bounds and NDV contribute the same fraction for any literal.
+struct FrequencyBand {
+    min: ScalarValue,
+    max: ScalarValue,
+    distinct: Option<u64>,
+    rows: u64,
 }
 
 pub struct ParquetTableSource {
@@ -1039,7 +1049,7 @@ impl ParquetTableSource {
         &self.keys
     }
 
-    fn column_ndv(&self, col: usize) -> Option<u64> {
+    fn column_ndv(&self, col: usize) -> Option<Estimate<u64>> {
         let integer = |v: &ScalarValue| match v {
             ScalarValue::Date32(n) => Some(i128::from(*n)),
             _ => v.as_integer(),
@@ -1055,6 +1065,10 @@ impl ParquetTableSource {
         )
         .then(metadata::ByteDomain::default);
         let mut distinct_sum = Some(0u64);
+        let mut largest_group = 0;
+        let mut previous_max: Option<&ScalarValue> = None;
+        let mut disjoint = true;
+        let mut proven_null = false;
         let mut has_null = false;
         for file in &self.files {
             for (rg, stats) in file.metadata.row_groups().iter().zip(&file.rg_stats) {
@@ -1065,10 +1079,12 @@ impl ParquetTableSource {
                 let Some(root) = file.col_map[col] else {
                     // Schema alignment materializes a missing column as NULL.
                     has_null = true;
+                    proven_null = true;
                     continue;
                 };
                 let st = stats.get(col)?.as_ref()?;
                 has_null |= st.null_count != Some(0);
+                proven_null |= st.null_count.is_some_and(|n| n > 0);
                 if st.null_count == Some(rows) {
                     continue;
                 }
@@ -1103,6 +1119,21 @@ impl ParquetTableSource {
                         .then(|| rg.column(leaves.start).statistics())?
                         .and_then(|s| s.distinct_count_opt())
                 });
+                if disjoint {
+                    disjoint = st
+                        .min
+                        .as_ref()
+                        .zip(st.max.as_ref())
+                        .is_some_and(|(low, high)| {
+                            let separated = !low.data_type().is_float()
+                                && previous_max.is_none_or(|last| {
+                                    low.sql_partial_cmp(last).is_some_and(|order| order.is_gt())
+                                });
+                            previous_max = Some(high);
+                            separated
+                        });
+                }
+                largest_group = largest_group.max(count.unwrap_or(0));
                 distinct_sum = distinct_sum
                     .zip(count)
                     .map(|(sum, n)| sum.saturating_add(n));
@@ -1119,10 +1150,72 @@ impl ParquetTableSource {
                 .chain(bytes.and_then(metadata::ByteDomain::ndv))
                 .min()?
         };
+        let limit = estimate
+            .saturating_add(u64::from(has_null))
+            .min(self.total_rows.costing_value());
+        // A row-group NDV sum is a valid ceiling. Overlap between groups is unknown.
+        // Without row-group counts keep the existing bound-only evidence.
+        if distinct_sum.is_none() || largest_group == 0 || same_value {
+            return Some(Estimate::Upper {
+                limit,
+                source: Provenance::ParquetFooter,
+            });
+        }
+        let lower = if disjoint {
+            distinct_sum.unwrap_or(largest_group)
+        } else {
+            largest_group
+        };
+        let lower = lower.saturating_add(u64::from(proven_null)).min(limit);
+        Some(Estimate::Capped {
+            point: lower,
+            point_source: Provenance::Distribution,
+            limit,
+            limit_source: Provenance::ParquetFooter,
+        })
+    }
+
+    fn frequency_bands(&self, col: usize) -> Option<Arc<[FrequencyBand]>> {
+        let mut bands = BTreeMap::<_, u64>::new();
+        for file in &self.files {
+            let Some(root) = file.col_map[col] else {
+                continue;
+            };
+            let leaves = &file.root_leaf_ranges[root];
+            if leaves.len() != 1 {
+                return None;
+            }
+            for (group, stats) in file.metadata.row_groups().iter().zip(&file.rg_stats) {
+                let column = stats.get(col)?.as_ref()?;
+                let rows = u64::try_from(group.num_rows())
+                    .ok()?
+                    .checked_sub(column.null_count?)?;
+                if rows == 0 {
+                    continue;
+                }
+                let (lo, hi) = (column.min.as_ref()?, column.max.as_ref()?);
+                let ndv = if lo == hi {
+                    Some(1)
+                } else {
+                    group
+                        .column(leaves.start)
+                        .statistics()
+                        .and_then(|s| s.distinct_count_opt())
+                };
+                let sum = bands.entry((lo.clone(), hi.clone(), ndv)).or_default();
+                *sum = sum.checked_add(rows)?;
+            }
+        }
         Some(
-            estimate
-                .saturating_add(u64::from(has_null))
-                .min(self.total_rows.costing_value()),
+            bands
+                .into_iter()
+                .map(|((min, max, distinct), rows)| FrequencyBand {
+                    min,
+                    max,
+                    distinct,
+                    rows,
+                })
+                .collect(),
         )
     }
 
@@ -1576,51 +1669,22 @@ impl TableSource for ParquetTableSource {
         {
             return None;
         }
+        let bands = self.column_estimates[col]
+            .frequencies
+            .get_or_init(|| self.frequency_bands(col))
+            .as_ref()?;
         let mut selected = 0.0;
-        for file in &self.files {
-            let Some(root) = file.col_map[col] else {
-                continue;
-            };
-            let leaves = &file.root_leaf_ranges[root];
-            if leaves.len() != 1 {
-                return None;
-            }
-            for (group, stats) in file.metadata.row_groups().iter().zip(&file.rg_stats) {
-                let column = stats.get(col)?.as_ref()?;
-                let rows = u64::try_from(group.num_rows())
-                    .ok()?
-                    .checked_sub(column.null_count?)?;
-                if rows == 0 {
-                    continue;
-                }
-                let (lo, hi) = (column.min.as_ref()?, column.max.as_ref()?);
-                if value.sql_partial_cmp(lo)?.is_lt() || value.sql_partial_cmp(hi)?.is_gt() {
-                    continue;
-                }
-                let ndv = if lo == hi {
-                    1
-                } else {
-                    group
-                        .column(leaves.start)
-                        .statistics()?
-                        .distinct_count_opt()?
-                        .max(1)
-                };
-                selected += rows as f64 / ndv as f64;
+        for band in bands.iter() {
+            if !value.sql_partial_cmp(&band.min)?.is_lt()
+                && !value.sql_partial_cmp(&band.max)?.is_gt()
+            {
+                selected += band.rows as f64 / band.distinct?.max(1) as f64;
             }
         }
         Some(selected)
     }
 
-    fn distinct_estimate(&self, name: &str) -> Option<goose_ir::stats::Estimate<u64>> {
-        self.estimated_distinct_count(name)
-            .map(|limit| goose_ir::stats::Estimate::Upper {
-                limit,
-                source: goose_ir::stats::Provenance::ParquetFooter,
-            })
-    }
-
-    fn estimated_distinct_count(&self, name: &str) -> Option<u64> {
+    fn distinct_estimate(&self, name: &str) -> Option<Estimate<u64>> {
         let col = self.schema.index_of(name)?;
         if col >= self.physical_schema.len() || !self.lazy_files.is_empty() {
             return None;
@@ -1628,6 +1692,10 @@ impl TableSource for ParquetTableSource {
         *self.column_estimates[col]
             .ndv
             .get_or_init(|| self.column_ndv(col))
+    }
+
+    fn estimated_distinct_count(&self, name: &str) -> Option<u64> {
+        self.distinct_estimate(name).map(Estimate::costing_value)
     }
 
     fn supports_exact_filter(&self, expr: &Expr) -> bool {

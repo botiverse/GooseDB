@@ -66,14 +66,20 @@ fn collect_bindings(plan: &LogicalPlan, level: usize, out: &mut Vec<Expr>) {
     });
 }
 
-pub(super) fn has_deep_binding(plan: &LogicalPlan) -> bool {
+pub(super) fn has_deep_binding(plan: &LogicalPlan, source: &Schema) -> bool {
     plan.any_expr(&mut |expr| match expr {
+        Expr::InSubquery { expr: probe, .. } if super::has_outer(probe) => {
+            probe.any_expr(&mut |e| {
+                matches!(e, Expr::OuterColumn { id, qualifier, name, depth: 1, .. }
+                if source.resolve_column(*id, qualifier.as_deref(), name).is_some())
+            })
+        }
         Expr::ScalarSubquery(q)
         | Expr::Exists { subquery: q, .. }
         | Expr::InSubquery { subquery: q, .. } => {
             let mut refs = std::collections::HashSet::new();
-            q.outer_references(2, &mut refs);
-            !refs.is_empty()
+            q.outer_reference_keys_in(2, source, &mut refs);
+            refs.iter().any(|key| source.index_of_key(key).is_some())
         }
         _ => false,
     })
@@ -142,16 +148,17 @@ impl DependentJoin {
             else {
                 unreachable!()
             };
-            let slot = outer_schema
-                .resolve_column(*id, qualifier.as_deref(), name)
-                .ok_or_else(|| IrError::invalid_sql("Unresolved dependent join binding"))?;
+            let Some(slot) = outer_schema.resolve_column(*id, qualifier.as_deref(), name) else {
+                // A LATERAL right input has its own binding at the same depth.
+                continue;
+            };
             let expr = col_ref(outer_schema.field(slot)).alias(rewrite.fresh());
             let field = expr.to_field(&outer_schema)?.with_id(next_column_id());
             exprs.push(expr);
             bindings.push((reference, field));
         }
         if bindings.is_empty() {
-            return Err(IrError::invalid_sql("Missing dependent join bindings"));
+            return Err(IrError::invalid_sql("Unresolved dependent join binding"));
         }
         let schema = Schema::new(bindings.iter().map(|(_, f)| f.clone()).collect());
         let domain = LogicalPlan::Distinct {
@@ -193,12 +200,18 @@ impl DependentJoin {
     fn rebind(&self, expr: Expr, level: usize) -> Result<Transformed<Expr>, IrError> {
         transform_expr_up(expr, &mut |mut node| match &mut node {
             Expr::OuterColumn { depth, .. } if *depth == level => {
+                let original_depth = *depth;
                 *depth = 1;
-                let field = self
+                let Some(field) = self
                     .bindings
                     .iter()
                     .find_map(|(reference, f)| (reference == &node).then_some(f))
-                    .ok_or_else(|| IrError::invalid_plan("Unknown dependent join binding"))?;
+                else {
+                    if let Expr::OuterColumn { depth, .. } = &mut node {
+                        *depth = original_depth;
+                    }
+                    return Ok(Transformed::no(node));
+                };
                 if level == 1 {
                     return Ok(Transformed::yes(col_ref(field)));
                 }
@@ -228,7 +241,12 @@ impl DependentJoin {
     #[stacksafe::stacksafe]
     fn push(&self, plan: LogicalPlan, rewrite: &mut Rewrite) -> Result<LogicalPlan, IrError> {
         let original = plan.schema();
-        if !has_parent_reference(&plan) {
+        let mut references = Vec::new();
+        collect_bindings(&plan, 1, &mut references);
+        if !references
+            .iter()
+            .any(|r| self.bindings.iter().any(|(binding, _)| binding == r))
+        {
             return Ok(LogicalPlan::Join {
                 left: Box::new(plan),
                 right: Box::new(self.domain.clone()),

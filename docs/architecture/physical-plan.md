@@ -23,6 +23,8 @@ One pass in `properties.rs` enforces four kinds of properties together.
 
 **Distribution.** It inserts an exchange where rows must be partitioned differently. An *exchange* is a plan node that moves rows between workers or threads. When two hash exchanges on the same keys end up stacked, with only projections between them, `collapse_hash_exchange` removes the duplicate. It does this in a postorder walk.
 
+For a correlated `IN` or `NOT IN` mark join, all candidates for the same outer binding must reach the same worker. The planner can broadcast a small build input or repartition both inputs on hash-compatible equality keys from the correlation. The final membership comparison stays local to each binding, so a matching value and a NULL in different source files contribute to the same result. With no suitable correlation key, the planner broadcasts the build input.
+
 **Uniqueness.** It tracks which keys are unique. A key can be unique across the whole query (`global`) or only within one partition (`local`). The unique key set (`UniqueKeySet`) tracks the two separately.
 
 **Ordering.** It installs sorts where an order is required. A sort is placed after hash deduplication and after exchanges, so the order survives them.

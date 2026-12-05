@@ -35,6 +35,16 @@ pub fn estimate_filter_selectivity(
     column_stats: impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
     fallback: impl Fn(&Expr) -> f64,
 ) -> Option<f64> {
+    with_frequency(filters, schema, column_stats, |_, _| None, fallback)
+}
+
+pub(super) fn with_frequency(
+    filters: &[Expr],
+    schema: &Schema,
+    column_stats: impl Fn(&Field) -> Option<(ColumnStatistics, f64)>,
+    frequency: impl Fn(&Field, &ScalarValue) -> Option<f64>,
+    fallback: impl Fn(&Expr) -> f64,
+) -> Option<f64> {
     let mut seen = HashSet::new();
     let mut columns = BTreeMap::<usize, (ColumnDistribution, Condition)>::new();
     let mut other = 1.0;
@@ -70,9 +80,10 @@ pub fn estimate_filter_selectivity(
     }
     Some(
         columns
-            .into_values()
-            .fold(other, |selectivity, (dist, condition)| {
-                selectivity * dist.selectivity(&condition)
+            .into_iter()
+            .fold(other, |selectivity, (index, (dist, condition))| {
+                selectivity
+                    * dist.selectivity(&condition, |value| frequency(schema.field(index), value))
             })
             .clamp(0.0, 1.0),
     )
@@ -216,6 +227,13 @@ fn column_field<'a>(
     Some(schema.field(index))
 }
 
+fn comparison_literal(value: &ScalarValue, target: &DataType) -> Option<ScalarValue> {
+    let cast = value.cast_to(target).ok()?;
+    cast.sql_partial_cmp(value)
+        .is_some_and(Ordering::is_eq)
+        .then_some(cast)
+}
+
 fn compare(op: BinaryOp, value: &Expr, target: &DataType) -> Option<Condition> {
     let Expr::Literal(value) = value else {
         return None;
@@ -238,10 +256,7 @@ fn compare(op: BinaryOp, value: &Expr, target: &DataType) -> Option<Condition> {
             null: None,
         });
     }
-    let cast = value.cast_to(target).ok()?;
-    if !cast.sql_partial_cmp(value).is_some_and(Ordering::is_eq) {
-        return None;
-    }
+    let cast = comparison_literal(value, target)?;
     let yes = match op {
         BinaryOp::Eq | BinaryOp::NotEq => range(Cut::Before(cast.clone()), Cut::After(cast)),
         BinaryOp::Lt => range(Cut::Start, Cut::Before(cast)),
@@ -306,6 +321,43 @@ fn parse_condition(term: &Expr, schema: &Schema, column: &mut Option<usize>) -> 
                 };
                 compare(flipped, left, &field.data_type)
             }
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } if !list.is_empty() => {
+            let field = column_field(expr, schema, column)?;
+            if field.data_type.is_float() {
+                return None;
+            }
+            let mut values = std::collections::BTreeSet::new();
+            let mut has_null = false;
+            for item in list {
+                let Expr::Literal(value) = item else {
+                    return None;
+                };
+                if value.is_null() {
+                    has_null = true;
+                } else {
+                    values.insert(comparison_literal(value, &field.data_type)?);
+                }
+            }
+            let yes = values
+                .into_iter()
+                .map(|v| (Cut::Before(v.clone()), Cut::After(v)))
+                .collect();
+            let no = if has_null {
+                Vec::new()
+            } else {
+                complement(&yes)
+            };
+            let condition = Condition {
+                yes,
+                no,
+                null: None,
+            };
+            Some(if *negated { condition.not() } else { condition })
         }
         Expr::Between {
             expr,
@@ -468,7 +520,30 @@ impl ColumnDistribution {
         (ratio(end) - ratio(start)).max(f64::MIN_POSITIVE)
     }
 
-    fn selectivity(&self, condition: &Condition) -> f64 {
+    fn selectivity(
+        &self,
+        condition: &Condition,
+        frequency: impl Fn(&ScalarValue) -> Option<f64>,
+    ) -> f64 {
+        // Conditions are disjoint intervals after AND/OR/NOT and coercion. A
+        // singleton can use the source frequency including its NULL denominator.
+        if !condition.yes.is_empty() {
+            let points = condition
+                .yes
+                .iter()
+                .try_fold(0.0, |sum, (lo, hi)| match (lo, hi) {
+                    (Cut::Before(a), Cut::After(b)) if a == b => Some(sum + frequency(a)?),
+                    _ => None,
+                });
+            if let Some(points) = points {
+                let nulls = if condition.null == Some(true) {
+                    self.null_fraction
+                } else {
+                    0.0
+                };
+                return (points.min(1.0 - self.null_fraction) + nulls).clamp(0.0, 1.0);
+            }
+        }
         let nonnull = condition
             .yes
             .iter()
@@ -573,6 +648,56 @@ mod tests {
             |_| 0.5,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn source_frequencies_cover_distinct_in_list_members_and_null_truth() {
+        let field = Field::new("k", DataType::Int64, true);
+        let schema = Schema::new(vec![field.clone()]);
+        let filter = |negated| Expr::InList {
+            expr: Box::new(col_ref(&field)),
+            list: vec![
+                crate::lit(2_i64),
+                crate::lit(7_i64),
+                crate::lit(2_i64),
+                Expr::Literal(ScalarValue::Null(DataType::Int64)),
+            ],
+            negated,
+        };
+        let estimate = |expr| {
+            with_frequency(
+                &[expr],
+                &schema,
+                |_| {
+                    Some((
+                        ColumnStatistics {
+                            min_value: Some(ScalarValue::Int64(1)),
+                            max_value: Some(ScalarValue::Int64(9)),
+                            distinct_count: None,
+                            null_count: Some(20),
+                        },
+                        100.0,
+                    ))
+                },
+                |_, v| match v {
+                    ScalarValue::Int64(2) => Some(0.50),
+                    ScalarValue::Int64(7) => Some(0.125),
+                    _ => None,
+                },
+                |_| panic!("unhandled literal list"),
+            )
+            .unwrap()
+        };
+        assert_eq!(estimate(filter(false)), 0.625);
+        assert_eq!(estimate(filter(true)), 0.0);
+        assert_eq!(
+            estimate(binary(
+                filter(false),
+                BinaryOp::Or,
+                crate::is_null(col_ref(&field))
+            )),
+            0.825
+        );
     }
 
     #[test]

@@ -182,6 +182,16 @@ impl WorkspaceSecret {
         name: &str,
         posture: WorkspacePosture,
     ) -> exn::Result<SecretSpec, IoError> {
+        if self.options.contains_key("sources") {
+            if posture != WorkspacePosture::TrustedHost
+                || self.options.get("auth").and_then(Value::as_str) != Some("aws_chain")
+            {
+                exn::bail!(IoError::access_denied(
+                    "AWS sources require a trusted aws_chain secret"
+                ));
+            }
+            return SecretSpec::aws_workload(name, &self.kind, &self.options);
+        }
         let mut props = options(&self.options)?;
         props.insert("type".into(), self.kind.clone());
         let secret = SecretSpec::new(name, props)?;
@@ -520,6 +530,106 @@ mod tests {
             WorkspaceSpec::parse_with_base_dir(dsl, File, RemoteUntrusted, Some(&config)).is_err()
         );
         std::fs::remove_dir_all(config).unwrap();
+    }
+
+    #[test]
+    fn trusted_workload_resolves_and_cannot_be_confined() {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("AWS_ACCESS_KEY_ID", "fixture-id")
+            .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
+            .build();
+        let _guard = host.enter();
+        let spec = WorkspaceSpec::parse(
+            r#"secret data s3 { auth = aws_chain() sources = ["env"] }"#,
+            File,
+            TrustedHost,
+        )
+        .unwrap();
+        let secret = spec.secrets["data"].compile("data", TrustedHost).unwrap();
+        let uri = "s3://fixture/object";
+        let credentials = secret.storage_credentials(uri).unwrap();
+        assert_eq!(
+            credentials.for_location_now(uri).unwrap().config["s3.access-key-id"],
+            "fixture-id"
+        );
+        assert!(secret.confined().is_err());
+        assert!(spec.secrets["data"]
+            .compile("data", RemoteUntrusted)
+            .is_err());
+    }
+
+    #[test]
+    fn workload_sources_are_trusted_configuration_only() {
+        let dsl =
+            r#"secret test s3 { sources = ["imds"] auth = aws_chain() region = "us-east-1" }"#;
+        let spec = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap();
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(
+            json["secrets"]["test"]["sources"],
+            serde_json::json!(["imds"])
+        );
+        assert!(WorkspaceSpec::parse(dsl, File, RemoteUntrusted).is_err());
+        let copy: WorkspaceSpec = serde_json::from_value(json).unwrap();
+        assert!(copy.validate(RemoteUntrusted).is_err());
+        assert_eq!(copy.fingerprint(), spec.fingerprint());
+        for endpoint in [
+            "https://example.invalid",
+            "http://169.254.169.254",
+            "https://sts.eu-west-1.amazonaws.com",
+        ] {
+            let configured = dsl.replace(" }", &format!(" sts_endpoint = \"{endpoint}\" }}"));
+            assert!(WorkspaceSpec::parse(&configured, File, TrustedHost).is_err());
+        }
+        for sources in ["[]", r#"["url"]"#, r#"["env","env"]"#] {
+            assert!(
+                WorkspaceSpec::parse(&dsl.replace(r#"["imds"]"#, sources), File, TrustedHost)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn missing_named_config_is_optional_only_for_legacy_aws_chain() {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("AWS_PROFILE", "reader")
+            .env("AWS_CONFIG_FILE", "/fixture/missing")
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/fixture/credentials")
+            .host_file(
+                "/fixture/credentials",
+                "[reader]\naws_access_key_id=fixture-id\naws_secret_access_key=fixture-secret\n",
+            )
+            .build();
+        let _guard = host.enter();
+        let dsl = "secret data s3 { auth = aws_chain() }";
+        let legacy = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap();
+        assert_eq!(legacy.secrets["data"].options["key_id"], "fixture-id");
+        let explicit = WorkspaceSpec::parse(
+            r#"secret data s3 { auth = aws_chain() sources = ["profile"] }"#,
+            File,
+            TrustedHost,
+        )
+        .unwrap();
+        let secret = explicit.secrets["data"]
+            .compile("data", TrustedHost)
+            .unwrap();
+        assert!(secret.storage_credentials("s3://fixture/object").is_err());
+    }
+    #[test]
+    fn existing_aws_chain_fingerprint_matches_static_workspace() {
+        let host = goose_ir::GlobalContext::isolated()
+            .env("AWS_ACCESS_KEY_ID", "fixture-id")
+            .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
+            .env("AWS_CONFIG_FILE", "/fixture/config")
+            .env("AWS_SHARED_CREDENTIALS_FILE", "/fixture/credentials")
+            .host_file("/fixture/config", "[default]\nregion = eu-west-1\n")
+            .host_file("/fixture/credentials", "[default]\nregion = us-west-2\n")
+            .build();
+        let _guard = host.enter();
+        let spec = WorkspaceSpec::parse("secret data s3 { auth = aws_chain() }", File, TrustedHost)
+            .unwrap();
+        let canonical = br#"{"secrets":{"data":{"kind":"s3","key_id":"fixture-id","region":"eu-west-1","secret":"fixture-secret"}}}"#;
+        assert_eq!(serde_json::to_vec(&spec).unwrap(), canonical);
+        assert_eq!(spec.fingerprint(), *blake3::hash(canonical).as_bytes());
     }
 
     #[test]

@@ -523,6 +523,16 @@ impl StatisticsProvider for SessionContext {
         self.resident_source(table)?.distinct_estimate(column)
     }
 
+    fn equality_rows(
+        &self,
+        table: &str,
+        column: &str,
+        value: &goose_ir::ScalarValue,
+    ) -> Option<f64> {
+        self.resident_source(table)?
+            .estimated_equality_rows(column, value)
+    }
+
     fn column_distinct_count(&self, table: &str, column: &str) -> Option<u64> {
         self.resident_source(table)?
             .estimated_distinct_count(column)
