@@ -14,6 +14,7 @@
 
 //! Declarative workspace state shared by embedded sessions and stateless jobs.
 
+pub mod document;
 mod parser;
 
 use std::collections::BTreeMap;
@@ -76,15 +77,21 @@ struct WorkspaceFields {
     mounts: BTreeMap<String, WorkspaceMount>,
 }
 
+impl WorkspaceFields {
+    fn into_spec(self) -> WorkspaceSpec {
+        WorkspaceSpec {
+            database: self.database,
+            settings: self.settings,
+            secrets: self.secrets,
+            mounts: self.mounts,
+        }
+    }
+}
+
 impl TryFrom<WorkspaceFields> for WorkspaceSpec {
     type Error = IoError;
     fn try_from(fields: WorkspaceFields) -> Result<Self, Self::Error> {
-        let spec = Self {
-            database: fields.database,
-            settings: fields.settings,
-            secrets: fields.secrets,
-            mounts: fields.mounts,
-        };
+        let spec = fields.into_spec();
         spec.validate(WorkspacePosture::TrustedHost)
             .map_err(|err| IoError::invalid_sql(err.message.clone()))?;
         Ok(spec)
@@ -278,7 +285,22 @@ impl WorkspaceMount {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct SessionSettings {
+    pub baseline: BTreeMap<String, Value>,
+    pub overrides: std::collections::BTreeSet<String>,
+}
+
 impl WorkspaceSpec {
+    /// Decode an untrusted envelope directly under remote policy.
+    pub fn from_remote_json(value: Value) -> exn::Result<Self, IoError> {
+        let fields: WorkspaceFields = serde_json::from_value(value)
+            .map_err(|_| IoError::invalid_sql("Invalid workspace object"))?;
+        let spec = fields.into_spec();
+        spec.validate(WorkspacePosture::RemoteUntrusted)?;
+        Ok(spec)
+    }
+
     pub fn parse(
         dsl: &str,
         mode: WorkspaceParseMode,
@@ -294,7 +316,7 @@ impl WorkspaceSpec {
         posture: WorkspacePosture,
         base_dir: Option<&Path>,
     ) -> exn::Result<Self, IoError> {
-        parser::parse(Self::default(), dsl, mode, posture, base_dir)
+        parser::parse(Self::default(), dsl, mode, posture, base_dir, None, None)
     }
 
     pub fn overlay_dsl(
@@ -303,7 +325,24 @@ impl WorkspaceSpec {
         mode: WorkspaceParseMode,
         posture: WorkspacePosture,
     ) -> exn::Result<Self, IoError> {
-        parser::parse(self.clone(), dsl, mode, posture, None)
+        parser::parse(self.clone(), dsl, mode, posture, None, None, None)
+    }
+
+    pub fn edit_session(
+        &self,
+        dsl: &str,
+        posture: WorkspacePosture,
+        layers: &mut SessionSettings,
+    ) -> exn::Result<Self, IoError> {
+        parser::parse(
+            self.clone(),
+            dsl,
+            WorkspaceParseMode::Interactive,
+            posture,
+            None,
+            None,
+            Some(layers),
+        )
     }
 
     /// Optional per-worker caps for all reads in one query and for individual remote stores.
@@ -367,7 +406,8 @@ impl WorkspaceSpec {
         self.stage_execution_mode()?;
         self.read_limits()?;
         for (key, val) in &self.settings {
-            check_key(key)?;
+            check_key(key)
+                .map_err(|err| IoError::invalid_sql(format!("Setting '{key}': {}", err.message)))?;
             scalar_text(val)?;
         }
         for (name, secret) in &self.secrets {

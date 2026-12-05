@@ -117,17 +117,19 @@ pub struct JobRequest {
     pub stage_execution_mode: Option<goose_ir::StageExecutionMode>,
 }
 pub(super) fn parse_remote_workspace(
-    text: &str,
+    value: Value,
 ) -> exn::Result<goose_io::workspace::WorkspaceSpec, ControlError> {
     use goose_io::workspace::WorkspaceParseMode;
-    use goose_io::workspace::WorkspacePosture;
+    use goose_io::workspace::WorkspacePosture::RemoteUntrusted;
     use goose_io::workspace::WorkspaceSpec;
-    WorkspaceSpec::parse(
-        text,
-        WorkspaceParseMode::File,
-        WorkspacePosture::RemoteUntrusted,
-    )
-    .map_err(ControlError::from_io)
+    let spec = match value {
+        Value::String(dsl) => WorkspaceSpec::parse(&dsl, WorkspaceParseMode::File, RemoteUntrusted)
+            .map_err(ControlError::from_io)?,
+        value => WorkspaceSpec::from_remote_json(value).map_err(ControlError::from_io)?,
+    };
+    spec.validate(RemoteUntrusted)
+        .map_err(ControlError::from_io)?;
+    Ok(spec)
 }
 
 fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
@@ -141,16 +143,11 @@ fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
 fn job_workspace<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<goose_io::workspace::WorkspaceSpec>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Input {
-        Dsl(String),
-        Spec(goose_io::workspace::WorkspaceSpec),
-    }
-    Option::<Input>::deserialize(deserializer)?
-        .map(|input| match input {
-            Input::Spec(spec) => Ok(spec),
-            Input::Dsl(text) => parse_remote_workspace(&text).map_err(serde::de::Error::custom),
+    Option::<Value>::deserialize(deserializer)?
+        .map(|value| {
+            parse_remote_workspace(value).map_err(|err| {
+                serde::de::Error::custom(format!("Invalid workspace: {}", err.message))
+            })
         })
         .transpose()
 }

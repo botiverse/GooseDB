@@ -107,6 +107,8 @@ pub struct Remote {
     base: String,
     token: Option<String>,
     workspace: WorkspaceSpec,
+    baseline: WorkspaceSpec,
+    layers: goose_io::workspace::SessionSettings,
 }
 
 pub(crate) fn coordinator_url(endpoint: &str) -> exn::Result<Url, CliError> {
@@ -146,12 +148,16 @@ impl Remote {
             base: url.as_str().trim_end_matches('/').into(),
             token,
             workspace: WorkspaceSpec::default(),
+            baseline: Default::default(),
+            layers: Default::default(),
         })
     }
 
     pub fn with_workspace(mut self, spec: WorkspaceSpec) -> exn::Result<Self, CliError> {
         spec.validate(WorkspacePosture::RemoteUntrusted)
             .map_err(CliError::from_io)?;
+        self.layers.baseline = spec.settings.clone();
+        self.baseline = spec.clone();
         self.workspace = spec;
         Ok(self)
     }
@@ -319,17 +325,30 @@ impl Remote {
         interrupt: Option<&mut repl::Interrupt>,
     ) -> exn::Result<Option<f64>, CliError> {
         let current = self.workspace.clone();
+        let mut layers = self.layers.clone();
+        let mut proposed = None;
         if crate::workspace::edit(
             sql,
             &current,
-            &WorkspaceSpec::default(),
+            &self.baseline,
+            &mut layers,
             WorkspacePosture::RemoteUntrusted,
             out,
             |spec| {
-                self.workspace = spec;
+                proposed = Some(spec);
                 Ok(())
             },
         )? {
+            if let Some(spec) = proposed {
+                self.call(
+                    Method::POST,
+                    "/api/v1/jobs/validate-workspace",
+                    Some(&json!(&spec)),
+                )
+                .await?;
+                self.workspace = spec;
+                self.layers = layers;
+            }
             return Ok(None);
         }
         self.run_query(sql, settings, out, interrupt).await

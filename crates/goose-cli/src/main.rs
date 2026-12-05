@@ -28,6 +28,7 @@ mod serve;
 mod sql;
 mod worker;
 mod workspace;
+mod workspace_tools;
 
 use std::io::IsTerminal;
 
@@ -42,6 +43,9 @@ fn main() {
 
     let _ = logforth::starter_log::stderr().try_apply();
 
+    if let Command::Workspace(args) = &cli.command {
+        std::process::exit(workspace_tools::run(args));
+    }
     if let Command::Profile(args) = &cli.command {
         if let Err(error) = profile::run(args) {
             eprintln!("error: {error}");
@@ -56,7 +60,9 @@ fn main() {
 
     let exit_code = rt.block_on(async {
         let res = match cli.command {
-            Command::Profile(_) => unreachable!("handled before runtime startup"),
+            Command::Workspace(_) | Command::Profile(_) => {
+                unreachable!("handled before runtime startup")
+            }
             Command::Job(args) => job::run(args).await,
             Command::Sql(args) => sql::run(args).await,
             Command::Serve(args) => serve::run(*args).await,

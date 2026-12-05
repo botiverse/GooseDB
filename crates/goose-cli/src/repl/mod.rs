@@ -527,7 +527,7 @@ impl Session {
         let (command, value) = commands::parse(text);
         let missing = || CliError::invalid_arg(format!("{command} requires an argument"));
         match command.as_str() {
-            ".workspace" | ".connect" => self.execute(text, None, output, execute)?,
+            ".workspace" | ".settings" | ".connect" => self.execute(text, None, output, execute)?,
             ".quit" => return Ok(true),
             ".help" => output.message(format_args!("{}", commands::help(value)?))?,
             ".tables" => {

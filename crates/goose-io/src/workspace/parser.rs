@@ -37,6 +37,7 @@ struct Token<'a> {
 }
 
 struct Parser<'a> {
+    document: Option<&'a mut super::document::Document>,
     input: &'a str,
     end: usize,
     token: Token<'a>,
@@ -55,6 +56,11 @@ impl<'a> Parser<'a> {
     }
     fn advance(&mut self) -> exn::Result<Token<'a>, IoError> {
         let prev = self.token;
+        if !prev.text.is_empty() {
+            if let Some(doc) = &mut self.document {
+                doc.tokens.push(prev.offset..prev.offset + prev.text.len());
+            }
+        }
         let mut rest = &self.input[self.end..];
         loop {
             rest = rest.trim_start();
@@ -200,6 +206,7 @@ impl<'a> Parser<'a> {
         &mut self,
         mount: bool,
         kind: &str,
+        name: &str,
     ) -> exn::Result<(BTreeMap<String, Value>, Option<AuthMode>), IoError> {
         self.expect("{")?;
         let mut values = BTreeMap::new();
@@ -207,6 +214,9 @@ impl<'a> Parser<'a> {
         let mut seen = std::collections::BTreeSet::new();
         let mut aws = None;
         while !self.eat("}")? {
+            if let Some(doc) = &mut self.document {
+                doc.lines.insert(self.token.offset);
+            }
             let key = self.word(false)?;
             if !seen.insert(key.clone()) {
                 exn::bail!(self.error("Duplicate property"));
@@ -229,11 +239,24 @@ impl<'a> Parser<'a> {
             }
             if matches!(self.token.text, "env" | "file" | "aws_chain") {
                 let (op, arg) = self.host_call()?;
+                if let Some(doc) = &mut self.document {
+                    doc.sources
+                        .entry((mount, name.to_owned()))
+                        .or_default()
+                        .insert(key.clone(), op.clone());
+                }
                 if op == "aws_chain" {
                     if mount || key != "auth" || !matches!(kind, "s3" | "r2" | "aws") {
                         exn::bail!(self.error("aws_chain requires secret auth"));
                     }
                     aws = Some(arg);
+                    continue;
+                }
+                if self.document.is_some() {
+                    values.insert(
+                        key.clone(),
+                        Value::String(super::document::deferred_value(&key).to_owned()),
+                    );
                     continue;
                 }
                 let host = goose_ir::GlobalContext::current();
@@ -286,6 +309,13 @@ impl<'a> Parser<'a> {
                 if let Some(profile) = profile {
                     values.insert("profile".into(), Value::String(profile));
                 }
+            } else if self.document.is_some() {
+                if ["key_id", "secret", "session_token", "region"]
+                    .iter()
+                    .any(|key| *key != "region" && values.contains_key(*key))
+                {
+                    exn::bail!(self.error("Duplicate credential field"));
+                }
             } else {
                 let c = crate::aws_credentials::resolve_aws_credentials(profile.as_deref())
                     .map_err(|_| self.error("Could not resolve AWS credentials"))?;
@@ -313,8 +343,11 @@ pub(super) fn parse(
     mode: WorkspaceParseMode,
     posture: WorkspacePosture,
     base_dir: Option<&Path>,
+    document: Option<&mut super::document::Document>,
+    mut layers: Option<&mut super::SessionSettings>,
 ) -> exn::Result<WorkspaceSpec, IoError> {
     let mut p = Parser {
+        document,
         input,
         end: 0,
         token: Token {
@@ -328,6 +361,9 @@ pub(super) fn parse(
     p.advance()?;
     while !p.token.text.is_empty() {
         let site = p.token.offset;
+        if let Some(doc) = &mut p.document {
+            doc.lines.insert(site);
+        }
         let keyword = p.word(false)?;
         match keyword.as_str() {
             "use" => {
@@ -335,8 +371,12 @@ pub(super) fn parse(
             }
             "set" => {
                 let key = p.word(true)?;
-                check_key(&key).map_err(|e| p.error_at(site, &e.message))?;
+                check_key(&key)
+                    .map_err(|e| p.error_at(site, &format!("Setting '{key}': {}", e.message)))?;
                 p.expect("=")?;
+                if let Some(layers) = layers.as_deref_mut() {
+                    layers.overrides.insert(key.clone());
+                }
                 spec.settings.insert(key, p.scalar(true)?);
             }
             "unset" | "unmount" if mode == WorkspaceParseMode::File => {
@@ -344,8 +384,15 @@ pub(super) fn parse(
             }
             "unset" => {
                 let key = p.word(true)?;
-                check_key(&key).map_err(|e| p.error_at(site, &e.message))?;
+                check_key(&key)
+                    .map_err(|e| p.error_at(site, &format!("Setting '{key}': {}", e.message)))?;
                 spec.settings.remove(&key);
+                if let Some(layers) = layers.as_deref_mut() {
+                    layers.overrides.remove(&key);
+                    if let Some(value) = layers.baseline.get(&key) {
+                        spec.settings.insert(key, value.clone());
+                    }
+                }
             }
             "unmount" => {
                 let alias = p.word(false)?;
@@ -361,10 +408,13 @@ pub(super) fn parse(
                 if mode == WorkspaceParseMode::File && spec.secrets.contains_key(&name) {
                     exn::bail!(p.error_at(site, "Duplicate secret"));
                 }
-                let (options, _) = p.props(false, &kind)?;
+                let (options, _) = p.props(false, &kind, &name)?;
                 let item = WorkspaceSecret { kind, options };
                 item.compile(&name, posture)
                     .map_err(|e| p.error_at(site, &e.message))?;
+                if let Some(doc) = &mut p.document {
+                    doc.secret_sites.insert(name.clone(), site);
+                }
                 spec.secrets.insert(name, item);
             }
             "mount" => {
@@ -391,7 +441,7 @@ pub(super) fn parse(
                     exn::bail!(p.error_at(site, "Duplicate mount"));
                 }
                 let (options, auth) = if p.token.text == "{" {
-                    p.props(true, &kind)?
+                    p.props(true, &kind, &name)?
                 } else {
                     Default::default()
                 };

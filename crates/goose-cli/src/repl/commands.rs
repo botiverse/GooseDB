@@ -72,6 +72,10 @@ const HELP: &[(&str, &str)] = &[
     ),
     (".cd [path]", "Change the working directory"),
     (".clear", "Clear the terminal screen"),
+    (
+        ".settings [key]",
+        "Show SQL session values and their sources",
+    ),
     (".set key value", "Change a REPL setting for this session"),
     (".quit", "Exit the session (.exit is an alias)"),
 ];

@@ -222,10 +222,10 @@ pub(super) async fn route(
 ) -> HttpOut {
     let path = req.path.strip_prefix("/api/v1/jobs").unwrap_or(&req.path);
     if path == "/validate-workspace" && req.method == "POST" {
-        let Ok(dsl) = serde_json::from_slice::<String>(&req.body) else {
-            return error(400, "Expected workspace text");
+        let Ok(value) = serde_json::from_slice(&req.body) else {
+            return error(400, "Expected workspace text or object");
         };
-        return match crate::jobs::parse_remote_workspace(&dsl) {
+        return match crate::jobs::parse_remote_workspace(value) {
             Ok(spec) => HttpOut::json(
                 200,
                 &serde_json::json!({"declarations": spec.mounts.len() + spec.secrets.len()}),
@@ -240,7 +240,8 @@ pub(super) async fn route(
                     Ok(q) => q,
                     Err(reason) => {
                         let details = reason.to_string();
-                        if let Some(start) = details.find("Workspace line ") {
+                        if let Some(start) = details.strip_prefix("Invalid workspace: ").map(|_| 0)
+                        {
                             return error(400, &details[start..]);
                         }
                         return error(400, "Invalid job request");

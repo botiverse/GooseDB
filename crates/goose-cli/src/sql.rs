@@ -304,6 +304,7 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
 struct LocalSql {
     session: Session,
     baseline: WorkspaceSpec,
+    layers: Mutex<goose_io::workspace::SessionSettings>,
     catalog: Mutex<Option<(fastant::Instant, repl::CatalogSnapshot)>>,
     next_query_id: AtomicU64,
 }
@@ -314,6 +315,10 @@ impl LocalSql {
             .session(Default::default())
             .map_err(CliError::from_dataframe)?;
         Ok(Arc::new(Self {
+            layers: Mutex::new(goose_io::workspace::SessionSettings {
+                baseline: session.workspace().settings,
+                ..Default::default()
+            }),
             baseline: session.workspace(),
             session,
             catalog: Mutex::new(None),
@@ -435,10 +440,13 @@ impl LocalSql {
     }
 
     fn edit_workspace(&self, text: &str, out: &mut dyn Write) -> exn::Result<bool, CliError> {
-        workspace::edit(
+        let mut saved = self.layers.lock().unwrap_or_else(|p| p.into_inner());
+        let mut layers = saved.clone();
+        let handled = workspace::edit(
             text,
             &self.session.workspace(),
             &self.baseline,
+            &mut layers,
             WorkspacePosture::TrustedHost,
             out,
             |spec| {
@@ -448,7 +456,9 @@ impl LocalSql {
                 self.invalidate_catalog();
                 Ok(())
             },
-        )
+        )?;
+        *saved = layers;
+        Ok(handled)
     }
 
     fn invalidate_catalog(&self) {
@@ -717,6 +727,10 @@ mod tests {
         let db = Database::open(warehouse, DatabaseOptions::default()).unwrap();
         let session = db.session(Default::default()).unwrap();
         LocalSql {
+            layers: Mutex::new(goose_io::workspace::SessionSettings {
+                baseline: session.workspace().settings,
+                ..Default::default()
+            }),
             baseline: session.workspace(),
             session,
             next_query_id: AtomicU64::new(1),
