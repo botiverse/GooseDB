@@ -35,6 +35,10 @@ For `+`, `-`, `*`, and `/`, an integer or decimal operand combined with a floati
 
 The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Use `->>` to extract text from a VARIANT.
 
+## Function overloads
+
+For builtins with several concrete signatures, an exact match wins. Otherwise GooseDB considers candidates of the same arity that accept every argument by lossless widening, and selects the one requiring the fewest total widening steps. For otherwise equally good candidates, an untyped NULL prefers the function's declared default for that parameter: text for string and byte functions, Variant for the document and text for the key in JSON accessors. Typed arguments, including typed NULLs, retain their types. A remaining tie raises T0202 with the candidate signatures. If no candidate accepts the arguments, GooseDB raises T0201. `LENGTH` measures bytes for binary input and characters for other inputs converted to text.
+
 ## Subquery membership
 
 For a scalar `x NOT IN (SELECT k ...)`, a match returns FALSE. An empty subquery returns TRUE for every input, including a NULL `x`. With a nonempty subquery and no match, the result is UNKNOWN if either `x` or any returned key is NULL. Otherwise it is TRUE. A `WHERE` clause keeps only TRUE results.

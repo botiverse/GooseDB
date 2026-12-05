@@ -162,6 +162,7 @@ fn run_suites(config: ExecutionConfig, spill_dir: Option<&std::path::Path>) {
         "windows.slt",
         "grouping.slt",
         "variant.slt",
+        "function_overloads.slt",
         "subqueries_and_set_ops.slt",
         "joins_and_null_semantics.slt",
         "expressions_and_decimals.slt",
