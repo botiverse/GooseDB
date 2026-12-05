@@ -26,6 +26,8 @@ File diagnostics use the original filename and line number, including earlier st
 | `profile` | Run one local SQL statement in a dedicated process and capture thread intervals and CPU stack samples |
 | `serve` | Run a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and Web Console |
 | `worker` | Join a coordinator as a stateless direct-TCP worker |
+| `job` | List, inspect, wait for, cancel or read coordinator jobs |
+| `config show` | Display effective client settings and their sources |
 
 Running `goose` prints usage and examples. Use `goose sql` for an interactive session, or pipe SQL into `goose sql`. All subcommands (plus `goose help [subcommand]`, exiting `0`) accept `-h`/`--help` and `-V`/`--version`. When the first argument is not a subcommand, `help`, `--help`, or `--version`, `goose` inserts `sql` and hoists leading `--endpoint`, `--token`, and `--token-file`:
 
