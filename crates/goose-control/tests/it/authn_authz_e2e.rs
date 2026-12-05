@@ -776,8 +776,7 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
                 .unwrap();
             let error = invalid_exchange
                 .rest_client_for(&Default::default(), Some(&identity))
-                .err()
-                .expect("invalid token type rejected");
+                .expect_err("invalid token type rejected");
             assert_eq!(error.code, goose_ir::ErrorCode::AuthRequired);
             for (path, message) in [
                 ("sts-error", "Credential exchange rejected"),
