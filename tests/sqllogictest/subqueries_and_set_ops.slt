@@ -788,9 +788,12 @@ statement error InvalidSql Unsupported nested correlated aggregation
 WITH d(k,v) AS (VALUES (5,3),(5,7),(8,2))
 SELECT k,(SELECT SUM(d.v)) FROM d GROUP BY k ORDER BY k
 
-statement error InvalidSql Unsupported subquery or outer reference after decorrelation
+query II rowsort
 WITH a(k) AS (VALUES (5),(8)), b(k,n) AS (VALUES (5,3),(8,12)), c(k,v) AS (VALUES (5,3),(8,4))
 SELECT a.k,b.n FROM a LEFT JOIN b ON a.k=b.k AND b.n=(SELECT MAX(v) FROM c WHERE c.k=a.k)
+----
+5 3
+8 NULL
 
 # A constant UNION ALL branch exists independently for every binding.
 query II nosort

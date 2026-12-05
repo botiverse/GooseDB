@@ -111,6 +111,21 @@ impl Rewrite {
             let original = node.schema();
             let result = match &mut node {
                 LogicalPlan::Join {
+                    join_type: JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full,
+                    on,
+                    filter,
+                    ..
+                } if filter
+                    .as_ref()
+                    .is_some_and(|p| p.any_expr(&mut is_subquery))
+                    || on.iter().any(|(a, b)| {
+                        a.any_expr(&mut is_subquery) || b.any_expr(&mut is_subquery)
+                    }) =>
+                {
+                    self.lift_join_on(node)?
+                }
+
+                LogicalPlan::Join {
                     right, join_type, ..
                 } if matches!(
                     join_type,
@@ -534,7 +549,9 @@ impl Rewrite {
             ));
         }
         let out_col = original.fields.first().map(Field::key);
-        if let (Kind::Scalar, LogicalPlan::Project { input, exprs, .. }) = (kind, &inner) {
+        if let (None, Kind::Scalar, LogicalPlan::Project { input, exprs, .. }) =
+            (&deep_keys, kind, &inner)
+        {
             let [expression] = exprs.as_slice() else {
                 return Err(IrError::invalid_plan(
                     "Invalid scalar subquery projection width",
