@@ -1135,7 +1135,10 @@ fn check_scalar_function(
                     ArgumentType::BigInt => DataType::Int64,
                     ArgumentType::Double => DataType::Float64,
                     _ if arg.get_type() == DataType::Null => continue,
-                    ArgumentType::NullableText => DataType::Utf8,
+                    ArgumentType::TextUnlessBinary if arg.get_type() == DataType::Binary => {
+                        continue
+                    }
+                    ArgumentType::TextUnlessBinary | ArgumentType::NullableText => DataType::Utf8,
                     ArgumentType::NullableBigInt => DataType::Int64,
                     ArgumentType::NullableDate => DataType::Date32,
                     ArgumentType::NullableVariant => DataType::Variant,
@@ -1175,17 +1178,29 @@ fn check_scalar_function(
                 coerce_in_place(arg, &DataType::Utf8);
             }
         }
-        ScalarArguments::Overloads(signatures) => {
+        ScalarArguments::Overloads {
+            signatures,
+            null_defaults,
+        } => {
             let types: Vec<_> = args.iter().map(Expr::get_type).collect();
-            let signature = crate::overload::resolve(entry.sig.name, &types, signatures).map_err(
-                |mut error| {
-                    // Highlight the untyped argument if it left multiple overloads viable.
-                    error.span = types.iter().zip(sites).find_map(|(ty, site)| {
-                        (*ty == DataType::Null).then_some(site.span).flatten()
-                    });
-                    error
-                },
-            )?;
+            let signature =
+                crate::overload::resolve(entry.sig.name, &types, signatures, null_defaults)
+                    .map_err(|mut error| {
+                        let index = if error.diagnostic
+                            == Some(goose_ir::TypeDiagnostic::NoMatchingSignature)
+                        {
+                            types.iter().enumerate().position(|(i, arg)| {
+                                *arg != DataType::Null
+                                    && !signatures.iter().any(|params| {
+                                        params.get(i).is_some_and(|p| arg.widens_to(p))
+                                    })
+                            })
+                        } else {
+                            types.iter().position(|arg| *arg == DataType::Null)
+                        };
+                        error.span = index.and_then(|i| sites.get(i)?.span);
+                        error
+                    })?;
             for (arg, target) in args.iter_mut().zip(signature) {
                 coerce_in_place(arg, target);
             }

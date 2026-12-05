@@ -1,0 +1,104 @@
+# Untyped NULL and typed NULL preserve the result type at all overload entry points.
+query IIIITT
+SELECT LENGTH(NULL), LENGTH(CAST(NULL AS VARCHAR)),
+       OCTET_LENGTH(NULL), OCTET_LENGTH(CAST(NULL AS BINARY)), HEX(NULL), HEX(CAST(NULL AS VARCHAR))
+----
+NULL NULL NULL NULL NULL NULL
+
+query TTT
+SELECT UNHEX(NULL), UNHEX(CAST(NULL AS VARCHAR)), HEX(UNHEX('42'))
+----
+NULL NULL 42
+
+query IIIIT
+SELECT LENGTH(42), LENGTH(DATE '2000-01-02'), LENGTH(CAST(42 AS VARIANT)),
+       OCTET_LENGTH('雪'), HEX(42)
+----
+2 10 2 3 2A
+
+query T
+SELECT VARIANT_GET_STR(PARSE_JSON('["first","second"]'), CAST(1 AS SMALLINT))
+----
+second
+
+query TTTTT
+SELECT VARIANT_GET(NULL, 'k'), VARIANT_GET(CAST(NULL AS VARIANT), 'k'),
+       VARIANT_GET(CAST(42 AS VARIANT), 'k'), VARIANT_GET('[3,7]', NULL),
+       VARIANT_GET('{"k":7}', 'k')
+----
+NULL NULL NULL NULL 7
+
+query TTTTT
+SELECT VARIANT_GET_STR(NULL, 'k'), VARIANT_GET_STR(CAST(NULL AS VARIANT), 'k'),
+       VARIANT_GET_STR(CAST(42 AS VARIANT), 'k'), VARIANT_GET_STR('[3,7]', NULL),
+       VARIANT_GET_STR('{"k":7}', 'k')
+----
+NULL NULL NULL NULL 7
+
+query TTTTT
+SELECT VARIANT_GET_FIELD(NULL, 'k'), VARIANT_GET_FIELD(CAST(NULL AS VARIANT), 'k'),
+       VARIANT_GET_FIELD(CAST(42 AS VARIANT), 'k'), VARIANT_GET_FIELD('[3,7]', NULL),
+       VARIANT_GET_FIELD('{"k":7}', 'k')
+----
+NULL NULL NULL NULL 7
+
+query TTTTT
+SELECT VARIANT_GET_FIELD_STR(NULL, 'k'), VARIANT_GET_FIELD_STR(CAST(NULL AS VARIANT), 'k'),
+       VARIANT_GET_FIELD_STR(CAST(42 AS VARIANT), 'k'), VARIANT_GET_FIELD_STR('[3,7]', NULL),
+       VARIANT_GET_FIELD_STR('{"k":7}', 'k')
+----
+NULL NULL NULL NULL 7
+
+query TTTTT
+SELECT JSON_EXTRACT(NULL, 'k'), JSON_EXTRACT(CAST(NULL AS VARIANT), 'k'),
+       JSON_EXTRACT(CAST(42 AS VARIANT), 'k'), JSON_EXTRACT('[3,7]', NULL),
+       JSON_EXTRACT('{"k":7}', 'k')
+----
+NULL NULL NULL NULL 7
+
+query TTTTT
+SELECT JSON_EXTRACT_STRING(NULL, 'k'), JSON_EXTRACT_STRING(CAST(NULL AS VARIANT), 'k'),
+       JSON_EXTRACT_STRING(CAST(42 AS VARIANT), 'k'), JSON_EXTRACT_STRING('[3,7]', NULL),
+       JSON_EXTRACT_STRING('{"k":7}', 'k')
+----
+NULL NULL NULL NULL 7
+
+# A NULL elsewhere in the call does not make an incompatible argument legal.
+statement error TypeMismatch No matching signature
+SELECT VARIANT_GET(NULL, TRUE)
+
+statement error TypeMismatch No matching signature
+SELECT OCTET_LENGTH(TRUE)
+
+statement error TypeMismatch No matching signature
+SELECT OCTET_LENGTH(42)
+
+statement error TypeMismatch No matching signature
+SELECT OCTET_LENGTH(CAST(42 AS VARIANT))
+
+statement error TypeMismatch No matching signature
+SELECT HEX(CAST(42 AS VARIANT))
+
+statement error TypeMismatch No matching signature
+SELECT UNHEX(42)
+
+statement error TypeMismatch No matching signature
+SELECT UNHEX(CAST(42 AS VARIANT))
+
+statement error TypeMismatch No matching signature
+SELECT VARIANT_GET(42, 'k')
+
+statement error TypeMismatch No matching signature
+SELECT VARIANT_GET_STR(42, 'k')
+
+statement error TypeMismatch No matching signature
+SELECT VARIANT_GET_FIELD(42, 'k')
+
+statement error TypeMismatch No matching signature
+SELECT VARIANT_GET_FIELD_STR(42, 'k')
+
+statement error TypeMismatch No matching signature
+SELECT JSON_EXTRACT(42, 'k')
+
+statement error TypeMismatch No matching signature
+SELECT JSON_EXTRACT_STRING(42, 'k')

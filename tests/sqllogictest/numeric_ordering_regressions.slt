@@ -185,24 +185,3 @@ query III
 SELECT STRLEN('雪'), STRLEN(''), STRLEN(CAST(NULL AS VARCHAR))
 ----
 3 0 NULL
-
-# Concrete text/byte overloads need a type for NULL. A cast selects one.
-statement error TypeMismatch Ambiguous function call
-SELECT OCTET_LENGTH(NULL)
-
-statement error TypeMismatch No matching signature
-SELECT OCTET_LENGTH(TRUE)
-
-query II
-SELECT OCTET_LENGTH(CAST(NULL AS VARCHAR)), OCTET_LENGTH(CAST(NULL AS BINARY))
-----
-NULL NULL
-
-query TT
-SELECT VARIANT_GET_STR(PARSE_JSON('["first","second"]'), CAST(1 AS SMALLINT)),
-       VARIANT_GET_STR('{"item":"value"}', 'item')
-----
-second value
-
-statement error TypeMismatch Ambiguous function call
-SELECT VARIANT_GET_STR(PARSE_JSON('[1,2]'), NULL)

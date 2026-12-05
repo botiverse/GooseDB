@@ -4,7 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
-- Report ambiguous scalar function overloads as T0202 with their candidate signatures. Cast an untyped NULL to choose between text and binary inputs.
+- Report ambiguous scalar function overloads as T0202 with their candidate signatures. Text, byte and JSON accessors preserve NULL results for untyped NULL arguments.
 
 - Read an Iceberg manifest with the length the manifest list records, so a scan no longer probes each manifest before reading it; the manifest list itself has no size source in the table metadata and keeps its probe.
 - Apply backpressure when another live shuffle stream holds worker memory needed by an incoming frame. After 15 seconds without additional capacity, an unfunded input reports the memory error and the exchanges holding bytes.

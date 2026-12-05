@@ -42,6 +42,7 @@ pub(super) fn resolve<'a>(
     name: &str,
     args: &[DataType],
     signatures: &'a [&[DataType]],
+    null_defaults: &[DataType],
 ) -> Result<&'a [DataType], FunctionError> {
     if let Some(exact) = signatures.iter().find(|&&params| params == args) {
         return Ok(exact);
@@ -49,10 +50,18 @@ pub(super) fn resolve<'a>(
 
     let cost = |params: &[DataType]| {
         (params.len() == args.len()).then_some(())?;
-        args.iter()
+        let steps = args
+            .iter()
             .zip(params)
             .map(|(arg, param)| widening_steps(arg, param))
-            .sum::<Option<u32>>()
+            .sum::<Option<u32>>()?;
+        let nonpreferred_nulls = args
+            .iter()
+            .zip(params)
+            .zip(null_defaults)
+            .filter(|((arg, param), preferred)| **arg == DataType::Null && param != preferred)
+            .count();
+        Some((steps, nonpreferred_nulls))
     };
     let best = signatures.iter().filter_map(|params| cost(params)).min();
     let mut candidates = signatures
@@ -111,11 +120,16 @@ mod tests {
         for candidates in [[a, b], [b, a]] {
             // Both parameters widen on both routes. The second route takes
             // three steps, versus four for the first.
-            assert_eq!(resolve("f", &[Int8, Int8], &candidates).unwrap(), b);
-            assert_eq!(resolve("f", a, &candidates).unwrap(), a);
-            let tied = resolve("f", &[DataType::Null, DataType::Null], &candidates).unwrap_err();
+            assert_eq!(resolve("f", &[Int8, Int8], &candidates, a).unwrap(), b);
+            assert_eq!(resolve("f", a, &candidates, a).unwrap(), a);
+            assert_eq!(
+                resolve("f", &[DataType::Null, DataType::Null], &candidates, a).unwrap(),
+                a
+            );
+            let same_cost = [&[Int16, Int32][..], &[Int32, Int16][..]];
+            let tied = resolve("f", &[Int8, Int8], &same_cost, same_cost[0]).unwrap_err();
             assert_eq!(tied.diagnostic, Some(TypeDiagnostic::AmbiguousSignature));
-            let rejected = resolve("f", &[UInt64, Int8], &candidates).unwrap_err();
+            let rejected = resolve("f", &[UInt64, Int8], &candidates, a).unwrap_err();
             assert_eq!(
                 rejected.diagnostic,
                 Some(TypeDiagnostic::NoMatchingSignature)

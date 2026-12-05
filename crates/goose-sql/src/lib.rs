@@ -109,10 +109,10 @@ mod tests {
                 Some("T0103"),
             ),
             (
-                "SELECT '雪',\r\n   OCTET_LENGTH(NULL)",
-                "NULL",
+                "SELECT '雪',\r\n   VARIANT_GET(NULL, TRUE)",
+                "TRUE",
                 None,
-                Some("T0202"),
+                Some("T0201"),
             ),
             ("SELECT '雪' || 42", "42", Some("'雪'"), Some("T0102")),
             (
