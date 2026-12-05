@@ -4,7 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
-- Long-running CLI queries show scan progress, rows/s and MB/s on terminal stderr. Color terminals show an eight-second throughput chart and a finishing indicator.
+- Long-running CLI queries show scan progress, rows/s and MB/s on terminal stderr. Color terminals show a throughput profile along the scan-progress bar and a finishing indicator.
 
 - Estimate Parquet equality and IN filters from row-group statistics. EXPLAIN distinguishes the estimated distinct count from its upper bound when groups overlap.
 

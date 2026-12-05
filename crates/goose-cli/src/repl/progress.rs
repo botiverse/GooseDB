@@ -33,52 +33,111 @@ struct Sample {
     bytes: u64,
 }
 
-// Sample decoded throughput once per second. Missing seconds stay blank.
-const TREND_SECONDS: usize = 8;
+// Two adjacent scan-progress buckets fit in one four-dot-high Braille cell.
+const BUCKETS: usize = 32;
 
-#[derive(Default)]
-struct ThroughputTrend {
-    points: VecDeque<(u64, f64)>,
+#[derive(Clone, Copy, Default)]
+struct Bucket {
+    bytes: f64,
+    seconds: f64,
 }
 
-impl ThroughputTrend {
-    fn sample(&mut self, second: u64, bytes_per_second: Option<f64>) {
-        let first = second.saturating_sub(TREND_SECONDS as u64 - 1);
-        while self.points.front().is_some_and(|&(t, _)| t < first) {
-            self.points.pop_front();
+#[derive(Clone, Copy, Default)]
+struct ScanPoint {
+    elapsed: Duration,
+    completed: u64,
+    decoded: u64,
+}
+
+#[derive(Default)]
+struct ThroughputProfile {
+    total: Option<u64>,
+    last_advance: ScanPoint,
+    buckets: [Bucket; BUCKETS],
+}
+
+impl ThroughputProfile {
+    fn observe(&mut self, total: Option<u64>, now: ScanPoint, restarted: bool) {
+        let previous = self.last_advance;
+        // Keep startup time in the first measured interval. If a plan changes
+        // or the total arrives late, leave unobserved earlier buckets empty.
+        if restarted
+            || now.completed < previous.completed
+            || now.decoded < previous.decoded
+            || (self.total != total && (self.total.is_some() || previous.completed > 0))
+        {
+            *self = Self {
+                total,
+                last_advance: now,
+                ..Self::default()
+            };
+            return;
         }
-        if self.points.back().is_none_or(|&(t, _)| t != second) {
-            if let Some(rate) = bytes_per_second {
-                self.points.push_back((second, rate));
-            }
+        self.total = total;
+        if now.completed == previous.completed {
+            return;
+        }
+        self.last_advance = now;
+        let Some(total) = total.filter(|&v| v > 0) else {
+            return;
+        };
+        let scaled = |bytes: u64| u128::from(bytes.min(total)) * BUCKETS as u128;
+        let start = scaled(previous.completed);
+        let end = scaled(now.completed);
+        let seconds = now.elapsed.saturating_sub(previous.elapsed).as_secs_f64();
+        if end <= start || seconds == 0.0 {
+            return;
+        }
+        // A worker update can cross several buckets. Split both elapsed time
+        // and decoded bytes by their overlap in completed storage-byte space.
+        let width = u128::from(total);
+        let first = (start / width) as usize;
+        let last = end.div_ceil(width) as usize;
+        for index in first..last {
+            let left = start.max(index as u128 * width);
+            let right = end.min((index + 1) as u128 * width);
+            let fraction = (right - left) as f64 / (end - start) as f64;
+            self.buckets[index].bytes += (now.decoded - previous.decoded) as f64 * fraction;
+            self.buckets[index].seconds += seconds * fraction;
         }
     }
 
-    fn bars(&self, second: u64) -> String {
-        const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-        let mut bars = [' '; TREND_SECONDS];
-        let peak = self
-            .points
-            .iter()
-            .map(|&(_, rate)| rate)
-            .fold(0.0, f64::max);
-        for &(t, rate) in &self.points {
-            let index = TREND_SECONDS - 1 - (second - t) as usize;
-            bars[index] = if rate > 0.0 {
-                LEVELS[((rate / peak) * 7.0).round() as usize]
+    fn dots(&self) -> String {
+        const LEFT: [u32; 5] = [0, 0x40, 0x44, 0x46, 0x47];
+        const RIGHT: [u32; 5] = [0, 0x80, 0xa0, 0xb0, 0xb8];
+        let rates = self.buckets.map(|bucket| {
+            if bucket.seconds > 0.0 {
+                bucket.bytes / bucket.seconds
             } else {
-                '·'
-            };
-        }
-        bars.iter().collect()
+                0.0
+            }
+        });
+        let peak = rates.iter().copied().fold(0.0, f64::max);
+        let level = |rate: f64| {
+            if rate > 0.0 {
+                (4.0 * rate / peak).ceil().min(4.0) as usize
+            } else {
+                0
+            }
+        };
+        rates
+            .chunks_exact(2)
+            .map(|pair| {
+                let mask = LEFT[level(pair[0])] | RIGHT[level(pair[1])];
+                if mask == 0 {
+                    ' '
+                } else {
+                    char::from_u32(0x2800 + mask).expect("Braille cell")
+                }
+            })
+            .collect()
     }
 }
 
 #[derive(Default)]
 struct DisplayState {
     samples: VecDeque<Sample>,
-    trend: ThroughputTrend,
-    continuous_since: Duration,
+    profile: ThroughputProfile,
 }
 
 impl DisplayState {
@@ -103,12 +162,16 @@ impl DisplayState {
             bytes: p.bytes_scanned,
         };
         let previous = self.samples.back().copied().unwrap_or_default();
-        if elapsed.saturating_sub(previous.elapsed) > WINDOW {
-            self.continuous_since = elapsed;
-        }
-        if now.bytes < previous.bytes || now.rows < previous.rows {
-            self.trend.points.clear();
-            self.continuous_since = elapsed;
+        if styled {
+            self.profile.observe(
+                p.planned_scan_bytes.filter(|&n| n > 0),
+                ScanPoint {
+                    elapsed,
+                    completed: p.completed_scan_bytes,
+                    decoded: now.bytes,
+                },
+                now.bytes < previous.bytes || now.rows < previous.rows,
+            );
         }
         if self.samples.is_empty() {
             self.samples.push_back(Sample::default());
@@ -138,12 +201,6 @@ impl DisplayState {
             }
         };
         let bytes_per_second = rate(|s| s.bytes);
-        if styled && !finished {
-            // A lost poll or restarted execution leaves a gap until a full second is observed.
-            let valid = elapsed.saturating_sub(self.continuous_since) >= WINDOW;
-            self.trend
-                .sample(elapsed.as_secs(), valid.then_some(bytes_per_second));
-        }
         if elapsed <= FIRST {
             return None;
         }
@@ -172,8 +229,8 @@ impl DisplayState {
                 crate::output::bytes(p.bytes_scanned)
             )
         };
-        if styled && !finished {
-            Some(format!("[{}] {label}", self.trend.bars(elapsed.as_secs())))
+        if styled && percent.is_some() {
+            Some(format!("[{}] {label}", self.profile.dots()))
         } else if let Some(percent) = percent {
             let fill = percent as usize / 10;
             Some(format!(
@@ -196,47 +253,15 @@ fn scan_percent(p: &ExecutionProgressSnapshot, finished: bool) -> Option<u64> {
     })
 }
 
-// The glyphs encode throughput. The background encodes completed scan bytes.
-// An underline pulses at the frontier, or travels the track when its total is unknown.
-fn paint_line(visible: &str, percent: Option<u64>, elapsed: Duration, finished: bool) -> String {
-    if finished {
-        let end = visible
-            .find(']')
-            .map(|i| i + 1)
-            .or_else(|| visible.find(' '))
-            .unwrap_or(visible.len());
-        return format!("\x1b[32m{}\x1b[0m{}", &visible[..end], &visible[end..]);
-    }
-    let filled = percent.unwrap_or(0) as usize * TREND_SECONDS / 100;
-    let tick = elapsed.as_millis() / 500;
-    let pulse = if percent.is_some() {
-        tick.is_multiple_of(2).then_some(filled)
+fn paint_line(visible: &str, finished: bool) -> String {
+    let end = if visible.starts_with('[') {
+        visible.find(']').map(|i| i + 1)
     } else {
-        Some((tick % TREND_SECONDS as u128) as usize)
-    };
-    let mut out = String::from("\x1b[36m");
-    if let Some(inside) = visible.strip_prefix('[') {
-        out.push('[');
-        let (cells, rest) = inside
-            .split_once(']')
-            .map_or((inside, None), |(cells, rest)| (cells, Some(rest)));
-        for (i, ch) in cells.chars().enumerate() {
-            let style = match (i < filled, pulse == Some(i)) {
-                (true, _) => "\x1b[0;97;44m",
-                (false, true) => "\x1b[0;4;36m",
-                (false, false) => "\x1b[0;36m",
-            };
-            out.push_str(style);
-            out.push(ch);
-        }
-        if let Some(rest) = rest {
-            out.push_str("\x1b[0;36m]\x1b[0m");
-            out.push_str(rest);
-            return out;
-        }
+        visible.find(" · ")
     }
-    out.push_str("\x1b[0m");
-    out
+    .unwrap_or(visible.len());
+    let color = if finished { "\x1b[32m" } else { "\x1b[36m" };
+    format!("{color}{}\x1b[0m{}", &visible[..end], &visible[end..])
 }
 
 pub(crate) struct ProgressLine {
@@ -292,7 +317,7 @@ impl ProgressLine {
         let visible = &line[..end];
         let _ = write!(stderr, "{CLEAR}");
         if self.styled {
-            let painted = paint_line(visible, scan_percent(progress, finished), elapsed, finished);
+            let painted = paint_line(visible, finished);
             let _ = stderr.write_all(painted.as_bytes());
         } else {
             let _ = write!(stderr, "{visible}");
@@ -364,41 +389,50 @@ mod tests {
     }
 
     #[test]
-    fn trend_preserves_direction_zero_missing_seconds_and_window_size() {
-        let mut trend = ThroughputTrend::default();
-        for (sec, value) in [0.0, 1.0, 4.0, 8.0, 4.0, 1.0, 0.0].into_iter().enumerate() {
-            trend.sample(sec as u64, Some(value));
-        }
-        trend.sample(6, Some(500.0));
-        assert_eq!(trend.bars(6), " ·▂▅█▅▂·");
-        trend.sample(9, None);
-        assert_eq!(trend.bars(9), "▅█▅▂·   ");
-        trend.sample(20, Some(0.0));
-        assert_eq!(trend.bars(20), "       ·");
+    fn progress_buckets_keep_their_position_and_split_sparse_updates() {
+        let mut profile = ThroughputProfile::default();
+        let point = |milliseconds, completed, decoded| ScanPoint {
+            elapsed: Duration::from_millis(milliseconds),
+            completed,
+            decoded,
+        };
+        profile.observe(Some(3200), point(400, 400, 4000), false);
+        profile.observe(Some(3200), point(500, 400, 4000), false);
+        profile.observe(Some(3200), point(1200, 600, 6000), false);
+        assert_eq!(profile.dots(), format!("⣿⣿⣀{}", " ".repeat(13)));
+        profile.observe(Some(3200), point(1400, 800, 8000), false);
+        assert_eq!(profile.dots(), format!("⣿⣿⣀⣿{}", " ".repeat(12)));
+        // Finishing a join after the scan stops cannot change earlier rates.
+        profile.observe(Some(3200), point(2400, 800, 8000), false);
+        assert_eq!(profile.dots(), format!("⣿⣿⣀⣿{}", " ".repeat(12)));
+        profile.observe(Some(6400), point(2500, 800, 8000), false);
+        assert_eq!(profile.dots().trim(), "");
+        profile.observe(Some(6400), point(2600, 1000, 9000), false);
+        assert_eq!(profile.dots().trim_end(), "  ⡇");
+        profile.observe(Some(6400), point(2700, 10, 1), true);
+        assert_eq!(profile.dots().trim(), "");
     }
 
     #[test]
-    fn history_is_inside_the_progress_bar_and_activity_does_not_change_its_values() {
+    fn late_or_unknown_totals_and_skipped_ranges_do_not_invent_throughput() {
         let mut display = DisplayState::default();
-        for sec in 0..=3 {
-            let p = snapshot(sec * 1_000_000, Some(60_000));
-            let line = display.line(Duration::from_secs(sec), &p, false, true);
-            if sec == 3 {
-                let line = line.unwrap();
-                assert!(line.starts_with("[     ███] 50%"), "{line}");
-                assert!(line.ends_with("1.0 MB/s"), "{line}");
-                let painted = paint_line(&line, Some(50), Duration::from_secs(3), false);
-                assert_eq!(painted.matches("\x1b[0;97;44m").count(), 4);
-                assert_eq!(painted.matches("\x1b[0;4;36m").count(), 1);
-                assert!(painted.contains("]\x1b[0m 50%"));
-            }
-        }
-        let clipped = paint_line("[▂█", None, Duration::ZERO, false);
-        assert!(clipped.contains("\x1b[0;4;36m▂"));
-        assert!(clipped.ends_with("\x1b[0m"));
-        let next = paint_line("[▂█", None, Duration::from_millis(500), false);
-        assert!(next.contains("\x1b[0;4;36m█"));
-        assert!(!next.contains("44m"));
+        let mut p = snapshot(4_000_000, None);
+        let unknown = display
+            .line(Duration::from_secs(3), &p, false, true)
+            .unwrap();
+        assert!(!unknown.starts_with('['));
+        p.planned_scan_bytes = Some(p.completed_scan_bytes * 2);
+        let known = display
+            .line(Duration::from_secs(4), &p, false, true)
+            .unwrap();
+        assert!(known.starts_with(&format!("[{}] 50%", " ".repeat(16))));
+        p.completed_scan_bytes *= 2;
+        let done = display
+            .line(Duration::from_secs(5), &p, true, true)
+            .unwrap();
+        assert!(done.starts_with(&format!("[{}] 100%", " ".repeat(16))));
+        assert_eq!(paint_line("[⣿⣀", false), "\x1b[36m[⣿⣀\x1b[0m");
+        assert!(paint_line(&done, true).starts_with("\x1b[32m"));
     }
 
     #[test]
