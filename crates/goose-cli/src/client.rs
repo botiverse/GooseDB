@@ -236,6 +236,7 @@ impl Remote {
     fn scan_progress(p: &Value) -> goose_dataframe::ExecutionProgressSnapshot {
         let n = |key: &str| p[key].as_u64().unwrap_or(0);
         goose_dataframe::ExecutionProgressSnapshot {
+            cpu: p["cpu_ns"].as_u64().zip(p["cpu_capacity"].as_u64()),
             phase: p["phase"].as_str().unwrap_or("running").to_owned(),
             current_stage: n("current_stage"),
             total_stages: n("total_stages"),

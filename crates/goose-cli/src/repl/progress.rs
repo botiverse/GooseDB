@@ -33,135 +33,96 @@ struct Sample {
     bytes: u64,
 }
 
-// Two adjacent scan-progress buckets fit in one four-dot-high Braille cell.
-const BUCKETS: usize = 32;
-
-#[derive(Clone, Copy, Default)]
-struct Bucket {
-    bytes: f64,
-    seconds: f64,
-}
-
-#[derive(Clone, Copy, Default)]
-struct ScanPoint {
-    elapsed: Duration,
-    completed: u64,
-    decoded: u64,
-}
+// Two half-second samples share one four-dot-high Braille cell.
+const CPU_STEP: Duration = Duration::from_millis(500);
+const CPU_COLUMNS: usize = 16;
 
 #[derive(Default)]
-struct ThroughputProfile {
-    total: Option<u64>,
-    last_advance: ScanPoint,
-    buckets: [Bucket; BUCKETS],
-    display_scale: Option<f64>,
+struct CpuWindow {
+    last: Option<(Duration, Option<(u64, u64)>)>,
+    // CPU readings at exact half-second boundaries. Two form one interval.
+    edges: VecDeque<Option<(u64, u64)>>,
 }
 
-impl ThroughputProfile {
-    fn observe(&mut self, total: Option<u64>, now: ScanPoint, restarted: bool) {
-        let previous = self.last_advance;
-        // Keep startup time in the first measured interval. If a plan changes
-        // or the total arrives late, leave unobserved earlier buckets empty.
-        if restarted
-            || now.completed < previous.completed
-            || now.decoded < previous.decoded
-            || (self.total != total && (self.total.is_some() || previous.completed > 0))
-        {
-            *self = Self {
-                total,
-                last_advance: now,
-                ..Self::default()
-            };
-            return;
-        }
-        self.total = total;
-        if now.completed == previous.completed {
-            return;
-        }
-        self.last_advance = now;
-        let Some(total) = total.filter(|&v| v > 0) else {
+impl CpuWindow {
+    fn observe(&mut self, elapsed: Duration, cpu: Option<(u64, u64)>) {
+        let previous = self.last.replace((elapsed, cpu));
+        let Some((then, prior)) = previous else {
             return;
         };
-        let scaled = |bytes: u64| u128::from(bytes.min(total)) * BUCKETS as u128;
-        let start = scaled(previous.completed);
-        let end = scaled(now.completed);
-        let seconds = now.elapsed.saturating_sub(previous.elapsed).as_secs_f64();
-        if end <= start || seconds == 0.0 {
-            return;
-        }
-        // A worker update can cross several buckets. Split both elapsed time
-        // and decoded bytes by their overlap in completed storage-byte space.
-        let width = u128::from(total);
-        let first = (start / width) as usize;
-        let last = end.div_ceil(width) as usize;
-        for (index, bucket) in self.buckets.iter_mut().enumerate().take(last).skip(first) {
-            let left = start.max(index as u128 * width);
-            let right = end.min((index + 1) as u128 * width);
-            let fraction = (right - left) as f64 / (end - start) as f64;
-            bucket.bytes += (now.decoded - previous.decoded) as f64 * fraction;
-            bucket.seconds += seconds * fraction;
+        let tick = |t: Duration| t.as_millis() / CPU_STEP.as_millis();
+        let end = tick(elapsed);
+        let first = (tick(then) + 1).max(end.saturating_sub(CPU_COLUMNS as u128));
+        for edge in first..=end {
+            let point = prior.zip(cpu).and_then(|((old, capacity), (new, cores))| {
+                if new < old || capacity != cores || cores == 0 || elapsed - then > WINDOW {
+                    return None;
+                }
+                let offset = edge * CPU_STEP.as_nanos() - then.as_nanos();
+                let delta = (new - old) as u128 * offset / (elapsed - then).as_nanos();
+                Some((old + delta as u64, capacity))
+            });
+            if self.edges.len() == CPU_COLUMNS + 1 {
+                self.edges.pop_front();
+            }
+            self.edges.push_back(point);
         }
     }
 
-    fn dots(&mut self) -> String {
+    fn interval(&self, index: usize) -> Option<(f64, u64)> {
+        let (start, cores) = self.edges.get(index).copied().flatten()?;
+        let (end, next_cores) = self.edges.get(index + 1).copied().flatten()?;
+        (cores > 0 && cores == next_cores && end >= start)
+            .then(|| ((end - start) as f64 / CPU_STEP.as_nanos() as f64, cores))
+    }
+
+    fn dots(&self) -> String {
         const LEFT: [u32; 5] = [0, 0x40, 0x44, 0x46, 0x47];
         const RIGHT: [u32; 5] = [0, 0x80, 0xa0, 0xb0, 0xb8];
-        let rates = self.buckets.map(|bucket| {
-            if bucket.seconds > 0.0 {
-                bucket.bytes / bucket.seconds
-            } else {
-                0.0
-            }
-        });
-        // Exclude the startup bucket and partial buckets. A later burst must
-        // never change the height of a previously displayed column.
-        if self.display_scale.is_none() {
-            let completed = self.total.filter(|&n| n > 0).map_or(0, |n| {
-                (u128::from(self.last_advance.completed.min(n)) * BUCKETS as u128 / u128::from(n))
-                    as usize
-            });
-            let mut samples = rates
-                .iter()
-                .take(completed)
-                .skip(1)
-                .copied()
-                .filter(|&r| r > 0.0);
-            if let (Some(a), Some(b), Some(c)) = (samples.next(), samples.next(), samples.next()) {
-                let mut first = [a, b, c];
-                first.sort_unstable_by(f64::total_cmp);
-                self.display_scale = Some(first[1]);
-            }
-        }
-        let Some(baseline) = self.display_scale else {
-            return " ".repeat(BUCKETS / 2);
+        let padding = (CPU_COLUMNS + 1).saturating_sub(self.edges.len());
+        let level = |col: usize| {
+            col.checked_sub(padding)
+                .and_then(|i| self.interval(i))
+                .map_or(0, |(used, cores)| {
+                    (4.0 * used / cores as f64).ceil().clamp(0., 4.) as usize
+                })
         };
-        let level = |rate: f64| {
-            if rate > 0.0 {
-                (2.0 + (rate / baseline).log2()).round().clamp(1.0, 4.0) as usize
-            } else {
-                0
-            }
-        };
-        rates
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| {
-                let mask = LEFT[level(pair[0])] | RIGHT[level(pair[1])];
-                if mask == 0 {
+        (0..CPU_COLUMNS)
+            .step_by(2)
+            .map(|i| {
+                let dots = LEFT[level(i)] | RIGHT[level(i + 1)];
+                if dots == 0 {
                     ' '
                 } else {
-                    char::from_u32(0x2800 + mask).expect("Braille cell")
+                    char::from_u32(0x2800 + dots).expect("Braille")
                 }
             })
             .collect()
+    }
+
+    fn label(&self, styled: bool) -> Option<String> {
+        let latest = self
+            .edges
+            .len()
+            .checked_sub(2)
+            .and_then(|i| self.interval(i));
+        let reading = match (latest, self.last) {
+            (Some((used, cores)), Some((_, Some(_)))) => format!("{used:.1}/{cores} cores"),
+            _ if self.edges.iter().any(Option::is_some) => "—".to_owned(),
+            _ => return None,
+        };
+        Some(if styled {
+            format!("CPU [{}] {reading}", self.dots())
+        } else {
+            format!("CPU {reading}")
+        })
     }
 }
 
 #[derive(Default)]
 struct DisplayState {
     samples: VecDeque<Sample>,
-    profile: ThroughputProfile,
+    cpu: CpuWindow,
 }
 
 impl DisplayState {
@@ -185,18 +146,7 @@ impl DisplayState {
             rows: p.rows_scanned,
             bytes: p.bytes_scanned,
         };
-        let previous = self.samples.back().copied().unwrap_or_default();
-        if styled {
-            self.profile.observe(
-                p.planned_scan_bytes.filter(|&n| n > 0),
-                ScanPoint {
-                    elapsed,
-                    completed: p.completed_scan_bytes,
-                    decoded: now.bytes,
-                },
-                now.bytes < previous.bytes || now.rows < previous.rows,
-            );
-        }
+        self.cpu.observe(elapsed, p.cpu);
         if self.samples.is_empty() {
             self.samples.push_back(Sample::default());
         }
@@ -236,35 +186,24 @@ impl DisplayState {
         );
         let stage = format!("stage {}/{}", p.current_stage, p.total_stages);
         let percent = scan_percent(p, finished);
-        let label = if let Some(percent) = percent {
-            let finishing = if !finished
+        let position = if let Some(percent) = percent {
+            if !finished
                 && p.planned_scan_bytes
                     .is_some_and(|n| p.completed_scan_bytes >= n)
             {
-                " · finishing"
+                format!("{percent}% · finishing")
             } else {
-                ""
-            };
-            format!("{percent}% · {stage}{finishing} · {rates}")
+                format!("{percent}%")
+            }
         } else {
             let status = if finished { "done · " } else { "" };
-            format!(
-                "{status}{} read · {stage} · {rates}",
-                crate::output::bytes(p.bytes_scanned)
-            )
+            format!("{status}{} read", crate::output::bytes(p.bytes_scanned))
         };
-        if styled && percent.is_some() {
-            Some(format!("[{}] {label}", self.profile.dots()))
-        } else if let Some(percent) = percent {
-            let fill = percent as usize / 10;
-            Some(format!(
-                "[{}{}] {label}",
-                "=".repeat(fill),
-                " ".repeat(10 - fill)
-            ))
-        } else {
-            Some(label)
-        }
+        let cpu = self
+            .cpu
+            .label(styled)
+            .map_or_else(String::new, |s| format!(" · {s}"));
+        Some(format!("{position}{cpu} · {stage} · {rates}"))
     }
 }
 
@@ -277,28 +216,13 @@ fn scan_percent(p: &ExecutionProgressSnapshot, finished: bool) -> Option<u64> {
     })
 }
 
-fn paint_line(visible: &str, finished: bool, frontier: Option<usize>) -> String {
-    let end = if visible.starts_with('[') {
-        visible.find(']').map(|i| i + 1)
-    } else {
-        visible.find(" · ")
-    }
-    .unwrap_or(visible.len());
+fn paint_line(visible: &str, finished: bool) -> String {
+    let end = visible
+        .find(" · stage ")
+        .or_else(|| visible.find(" · "))
+        .unwrap_or(visible.len());
     let color = if finished { "\x1b[32m" } else { "\x1b[36m" };
-    let prefix = &visible[..end];
-    if let Some((start, cell)) = frontier
-        .filter(|_| visible.starts_with('['))
-        .and_then(|i| prefix.char_indices().nth(i + 1))
-    {
-        let stop = start + cell.len_utf8();
-        return format!(
-            "{color}{}\x1b[4m{cell}\x1b[24m{}\x1b[0m{}",
-            &prefix[..start],
-            &prefix[stop..],
-            &visible[end..]
-        );
-    }
-    format!("{color}{prefix}\x1b[0m{}", &visible[end..])
+    format!("{color}{}\x1b[0m{}", &visible[..end], &visible[end..])
 }
 
 pub(crate) struct ProgressLine {
@@ -354,16 +278,7 @@ impl ProgressLine {
         let visible = &line[..end];
         let _ = write!(stderr, "{CLEAR}");
         if self.styled {
-            let frontier = if !finished && elapsed.as_millis() % 1000 < 500 {
-                progress.planned_scan_bytes.filter(|&n| n > 0).map(|n| {
-                    ((u128::from(progress.completed_scan_bytes) * (BUCKETS / 2) as u128
-                        / u128::from(n))
-                    .min((BUCKETS / 2 - 1) as u128)) as usize
-                })
-            } else {
-                None
-            };
-            let painted = paint_line(visible, finished, frontier);
+            let painted = paint_line(visible, finished);
             let _ = stderr.write_all(painted.as_bytes());
         } else {
             let _ = write!(stderr, "{visible}");
@@ -392,6 +307,7 @@ mod tests {
 
     fn snapshot(bytes: u64, total: Option<u64>) -> ExecutionProgressSnapshot {
         ExecutionProgressSnapshot {
+            cpu: None,
             phase: "running".into(),
             current_stage: 2,
             total_stages: 3,
@@ -435,89 +351,21 @@ mod tests {
     }
 
     #[test]
-    fn progress_buckets_keep_their_position_and_split_sparse_updates() {
-        let mut profile = ThroughputProfile::default();
-        let point = |milliseconds, completed, decoded| ScanPoint {
-            elapsed: Duration::from_millis(milliseconds),
-            completed,
-            decoded,
-        };
-        profile.observe(Some(3200), point(400, 400, 4000), false);
-        profile.observe(Some(3200), point(500, 400, 4000), false);
-        profile.observe(Some(3200), point(1200, 600, 6000), false);
-        assert_eq!(profile.dots(), format!("⣤⣤⣀{}", " ".repeat(13)));
-        profile.observe(Some(3200), point(1400, 800, 8000), false);
-        assert_eq!(profile.dots(), format!("⣤⣤⣀⣤{}", " ".repeat(12)));
-        // Finishing a join after the scan stops cannot change earlier rates.
-        profile.observe(Some(3200), point(2400, 800, 8000), false);
-        assert_eq!(profile.dots(), format!("⣤⣤⣀⣤{}", " ".repeat(12)));
-        profile.observe(Some(3200), point(2410, 1000, 108000), false);
-        assert_eq!(profile.dots(), format!("⣤⣤⣀⣤⣿{}", " ".repeat(11)));
-        profile.observe(Some(6400), point(2500, 800, 8000), false);
-        assert_eq!(profile.dots().trim(), "");
-        profile.observe(Some(6400), point(2600, 1000, 9000), false);
-        assert_eq!(profile.dots().trim(), "");
-        profile.observe(Some(6400), point(2700, 10, 1), true);
-        assert_eq!(profile.dots().trim(), "");
-    }
-
-    #[test]
-    fn startup_and_late_spikes_do_not_set_the_scale() {
-        let mut profile = ThroughputProfile::default();
-        for (end, ms) in [
-            (1, 10_000),
-            (2, 10_100),
-            (3, 10_200),
-            (4, 10_300),
-            (5, 10_301),
-        ] {
-            profile.observe(
-                Some(32),
-                ScanPoint {
-                    elapsed: Duration::from_millis(ms),
-                    completed: end,
-                    decoded: end * 100,
-                },
-                false,
-            );
-            let dots = profile.dots();
-            if end < 4 {
-                assert!(dots.trim().is_empty());
-            } else {
-                // First pair = slow startup + steady; second pair = two steady buckets.
-                assert!(dots.starts_with("⣠⣤"), "{dots}");
-                if end == 5 {
-                    assert_eq!(dots.chars().nth(2), Some('⡇'));
-                }
-            }
+    fn cpu_history_tracks_time_and_capacity_across_scan_stalls() {
+        let mut window = CpuWindow::default();
+        for i in 0..=18 {
+            window.observe(CPU_STEP * i, Some((u64::from(i) * 1_000_000_000, 4)));
         }
-    }
-
-    #[test]
-    fn late_or_unknown_totals_and_skipped_ranges_do_not_invent_throughput() {
-        let mut display = DisplayState::default();
-        let mut p = snapshot(4_000_000, None);
-        let unknown = display
-            .line(Duration::from_secs(3), &p, false, true)
-            .unwrap();
-        assert!(!unknown.starts_with('['));
-        p.planned_scan_bytes = Some(p.completed_scan_bytes * 2);
-        let known = display
-            .line(Duration::from_secs(4), &p, false, true)
-            .unwrap();
-        assert!(known.starts_with(&format!("[{}] 50%", " ".repeat(16))));
-        p.completed_scan_bytes *= 2;
-        let done = display
-            .line(Duration::from_secs(5), &p, true, true)
-            .unwrap();
-        assert!(done.starts_with(&format!("[{}] 100%", " ".repeat(16))));
-        assert_eq!(paint_line("[⣿⣀", false, None), "\x1b[36m[⣿⣀\x1b[0m");
-        assert_eq!(
-            paint_line("[⣿ ⣀]", false, Some(1)),
-            "\x1b[36m[⣿\x1b[4m \x1b[24m⣀]\x1b[0m"
-        );
-        assert!(!paint_line("12.3 GiB read · stage 1/2", false, Some(2)).contains("\x1b[4m"));
-        assert!(paint_line(&done, true, None).starts_with("\x1b[32m"));
+        assert_eq!(window.dots(), "⣤".repeat(8));
+        assert_eq!(window.label(false).as_deref(), Some("CPU 2.0/4 cores"));
+        window.observe(CPU_STEP * 19, None);
+        assert!(window.label(true).unwrap().ends_with("—"));
+        window.observe(CPU_STEP * 20, Some((30, 2)));
+        window.observe(CPU_STEP * 21, Some((30, 2)));
+        window.observe(CPU_STEP * 22, Some((30, 2)));
+        assert_eq!(window.label(false).as_deref(), Some("CPU 0.0/2 cores"));
+        window.observe(CPU_STEP * 43, Some((30, 2)));
+        assert!(window.dots().trim().is_empty());
     }
 
     #[test]
@@ -528,7 +376,7 @@ mod tests {
         assert!(first.contains("99%") && !first.contains("finishing"));
         p.completed_scan_bytes = 100_000;
         let tail = state.line(Duration::from_secs(4), &p, false, true).unwrap();
-        assert!(tail.contains("99% · stage 2/3 · finishing"));
+        assert!(tail.contains("99% · finishing · stage 2/3"));
         let done = state.line(Duration::from_secs(5), &p, true, true).unwrap();
         assert!(done.contains("100%") && done.ends_with("MB/s"));
         assert!(!done.contains("finishing"));

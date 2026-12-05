@@ -1008,6 +1008,9 @@ impl ControlPlane {
         exec_cfg
             .scan_byte_budget
             .register_scan_plan(|| Some(phys_plan.scan_count()));
+        exec_cfg
+            .scan_byte_budget
+            .set_cpu_capacity(exec_cfg.num_drivers);
         let _local_admission = crate::local_admission::acquire(
             &opt_plan,
             estimated_scan_bytes,
