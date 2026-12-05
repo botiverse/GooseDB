@@ -116,11 +116,24 @@ mod tests {
                 Some("T0103"),
             ),
             (
-                "SELECT TIMESTAMPTZ(3) '2001-02-03 04:05:06+00'",
-                "TIMESTAMPTZ(3)",
+                "SELECT TIMESTAMPTZ '2001-02-03 04:05:06.1234567+00'",
+                "'2001-02-03 04:05:06.1234567+00'",
                 None,
                 Some("T0103"),
             ),
+            (
+                "SELECT '雪',\nCAST(1 AS DECIMAL)",
+                "DECIMAL",
+                None,
+                Some("T0107"),
+            ),
+            (
+                "SELECT TRY_CAST(1 AS NUMERIC)",
+                "NUMERIC",
+                None,
+                Some("T0107"),
+            ),
+            ("CREATE TEMP TABLE t (v DEC)", "DEC", None, Some("T0107")),
             ("SELECT abs(\n  \"不存在\")", "\"不存在\"", None, None),
             (
                 "CREATE TEMP TABLE x AS\n SELECT abs(缺列)",
@@ -150,6 +163,82 @@ mod tests {
                 "{sql}"
             );
             assert_eq!(err.diagnostic.map(|d| d.id()), id, "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn sql_numeric_type_declarations() {
+        let sql = "SELECT 1::FLOAT, 1::REAL, 1::FLOAT(1), 1::FLOAT(24), 1::FLOAT(25),
+                          1::FLOAT(53), 1::DOUBLE, 1::DECIMAL(10), 1::NUMERIC(10,2)";
+        let SqlStatement::Query(plan) = sql_to_plan(sql, &test_catalog()).unwrap() else {
+            panic!("expected a query")
+        };
+        let types: Vec<_> = plan
+            .schema()
+            .fields
+            .into_iter()
+            .map(|f| f.data_type)
+            .collect();
+        assert_eq!(
+            types,
+            [
+                DataType::Float64,
+                DataType::Float32,
+                DataType::Float32,
+                DataType::Float32,
+                DataType::Float64,
+                DataType::Float64,
+                DataType::Float64,
+                DataType::Decimal(10, 0),
+                DataType::Decimal(10, 2)
+            ]
+        );
+        for ty in ["FLOAT(0)", "FLOAT(54)"] {
+            let sql = format!("SELECT CAST(1 AS {ty})");
+            let error = sql_to_plan(&sql, &test_catalog()).unwrap_err();
+            let span = error.span.unwrap();
+            assert_eq!(&sql[span.start..span.end], ty);
+            assert!(error.message.contains("between 1 and 53 bits"), "{error}");
+        }
+    }
+
+    #[test]
+    fn timestamp_precision_matches_storage_in_every_declaration() {
+        let catalog = test_catalog();
+        for ty in [
+            "TIMESTAMP",
+            "TIMESTAMPTZ",
+            "TIMESTAMP(6)",
+            "TIMESTAMPTZ(6)",
+            "TIMESTAMP(6) WITH TIME ZONE",
+        ] {
+            for sql in [
+                format!("SELECT {ty} '2024-01-01'"),
+                format!("SELECT CAST('2024-01-01' AS {ty})"),
+                format!("CREATE TEMP TABLE t (v {ty})"),
+            ] {
+                sql_to_plan(&sql, &catalog).unwrap_or_else(|error| panic!("{sql}: {error}"));
+            }
+        }
+        for ty in [
+            "TIMESTAMPTZ(3)",
+            "TIMESTAMP(0)",
+            "TIMESTAMP(7) WITH TIME ZONE",
+        ] {
+            for sql in [
+                format!("SELECT {ty} '2024-01-01'"),
+                format!("SELECT TRY_CAST('2024-01-01' AS {ty})"),
+                format!("CREATE TEMP TABLE t (v {ty})"),
+            ] {
+                let error = sql_to_plan(&sql, &catalog).unwrap_err();
+                let span = error.span.unwrap();
+                assert_eq!(&sql[span.start..span.end], ty);
+                assert_eq!(error.diagnostic, None);
+                assert!(
+                    error.message.contains("microsecond precision (6)"),
+                    "{error}"
+                );
+            }
         }
     }
 
