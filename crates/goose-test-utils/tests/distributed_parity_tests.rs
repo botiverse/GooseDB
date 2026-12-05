@@ -187,42 +187,16 @@ fn correlated_membership_partitions_by_domain_and_keeps_null_members() {
             aqe_broadcast_join_threshold_bytes: 0,
             ..ExecutionConfig::default().with_num_drivers(1)
         };
-        let workers =
-            TestWorkerCluster::with_storage(Some(2), &config, &goose_io::io_storage_provider());
+        let workers = TestWorkerCluster::with_storage(2, &config, &goose_io::io_storage_provider());
         let mut local = SessionContext::with_config(config);
         local.register_parquet("probes", probes.clone()).unwrap();
         local.register_parquet("members", members.clone()).unwrap();
         let tcp = tcp_with_catalog(&local, &workers, 2);
-        let unknown = Null(DataType::Boolean);
-        let t = Boolean(true);
-        let f = Boolean(false);
+        let t = Some(true);
+        let f = Some(false);
         for (correlation, hashable, expected_marks) in [
-            (
-                "i.g = o.g",
-                true,
-                [
-                    t.clone(),
-                    t,
-                    unknown.clone(),
-                    unknown.clone(),
-                    f.clone(),
-                    f.clone(),
-                    f.clone(),
-                ],
-            ),
-            (
-                "i.g > o.g",
-                false,
-                [
-                    f.clone(),
-                    f.clone(),
-                    f.clone(),
-                    unknown,
-                    f.clone(),
-                    f.clone(),
-                    f,
-                ],
-            ),
+            ("i.g = o.g", true, [t, t, None, None, f, f, f]),
+            ("i.g > o.g", false, [f, f, f, None, f, f, f]),
         ] {
             let sql = format!(
                 "SELECT o.g, o.v, o.v IN (SELECT i.v FROM members i WHERE {correlation}) AS m
@@ -274,7 +248,7 @@ fn correlated_membership_partitions_by_domain_and_keeps_null_members() {
             assert_eq!(actual, expected);
             assert_eq!(
                 actual.iter().map(|r| r[2].clone()).collect::<Vec<_>>(),
-                expected_marks
+                expected_marks.map(|v| v.map_or(Null(DataType::Boolean), Boolean))
             );
         }
     }
