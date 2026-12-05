@@ -379,7 +379,9 @@ impl CustomMorsel for TextMorsel {
     }
 
     fn planned_scan_bytes(&self) -> Option<u64> {
-        Some(self.byte_end.saturating_sub(self.byte_start))
+        // Buffered stripes of a compressed input use decompressed byte offsets.
+        (self.compression == TextCompression::None || self.buffered_text.is_none())
+            .then(|| self.byte_end.saturating_sub(self.byte_start))
     }
 
     fn estimated_storage_bytes(&self) -> Option<u64> {

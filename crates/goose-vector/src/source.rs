@@ -313,6 +313,14 @@ impl IoMorsel {
         matches!(self, Self::Custom(morsel) if morsel.waiting_for_io())
     }
 
+    /// Physical storage work for this range, if the source exposes it.
+    pub fn planned_scan_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Custom(split) => split.planned_scan_bytes(),
+            Self::Memory(_) => None,
+        }
+    }
+
     pub fn estimated_rows(&self) -> usize {
         match self {
             Self::Memory(m) => m.len,

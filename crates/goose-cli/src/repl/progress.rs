@@ -159,7 +159,7 @@ impl ProgressLine {
         else {
             return;
         };
-        let width = crate::output::tty_columns(true, true, 80).saturating_sub(1);
+        let width = crate::output::tty_columns(true, true, 80).saturating_sub(3);
         let end = line
             .char_indices()
             .nth(width)

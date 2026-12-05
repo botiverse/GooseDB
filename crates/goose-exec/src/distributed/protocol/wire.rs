@@ -1078,10 +1078,13 @@ fn write_stage_snapshot(w: &mut BufWriter, snapshot: &goose_vector::WorkerScanSn
     for value in snapshot.counters {
         w.u64(value);
     }
-    w.write_slice(&snapshot.shards, |w, &(stage, shard, bytes)| {
-        w.u64(stage);
-        w.u64(shard);
-        w.u64(bytes);
+    w.write_slice(&snapshot.shards, |w, sample| {
+        w.u64(sample.stage);
+        w.u64(sample.shard);
+        w.u64(sample.width);
+        w.u64(sample.plan.scans);
+        w.opt_u64(sample.plan.bytes);
+        w.u64(sample.completed);
     });
 }
 
@@ -1090,7 +1093,18 @@ fn read_stage_snapshot(
 ) -> exn::Result<goose_vector::WorkerScanSnapshot, DistributedError> {
     Ok(goose_vector::WorkerScanSnapshot {
         counters: [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?],
-        shards: r.read_vec(|r| Ok((r.u64()?, r.u64()?, r.u64()?)))?,
+        shards: r.read_vec(|r| {
+            Ok(goose_vector::ShardSnapshot {
+                stage: r.u64()?,
+                shard: r.u64()?,
+                width: r.u64()?,
+                plan: goose_vector::ScanInventory {
+                    scans: r.u64()?,
+                    bytes: r.opt_u64()?,
+                },
+                completed: r.u64()?,
+            })
+        })?,
     })
 }
 

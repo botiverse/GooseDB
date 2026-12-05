@@ -475,10 +475,7 @@ fn on_disk_bloom_skips_absent_equalities_with_overlapping_bounds() {
     let (ranges, stats) = table.plan_morsels(Some(&[0]), &[], 1).unwrap();
     let completed = ranges
         .iter()
-        .map(|m| match m {
-            IoMorsel::Custom(split) => split.planned_scan_bytes().unwrap(),
-            IoMorsel::Memory(_) => unreachable!(),
-        })
+        .map(|m| m.planned_scan_bytes().unwrap())
         .sum::<u64>();
     assert_eq!(completed, stats.bytes_scanned);
     assert_eq!(completed, full);

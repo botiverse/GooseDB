@@ -455,10 +455,17 @@ fn surviving_groups_bound_split_size_and_preserve_delete_positions() {
         .unwrap();
     let source = IcebergTableSource::open("r", &dir, None).unwrap();
     for (drivers, minimum, expected_splits) in [(3, 0, 6), (4, 0, 12), (2, 48, 4), (1, 48, 2)] {
-        let (tasks, _) = source
+        let (tasks, stats) = source
             .plan_morsels_for_drivers(None, &[col("id").gte(lit(minimum))], &[], 8, drivers)
             .unwrap();
         assert_eq!(tasks.len(), expected_splits);
+        assert_eq!(
+            tasks
+                .iter()
+                .map(|m| m.planned_scan_bytes().unwrap())
+                .sum::<u64>(),
+            stats.bytes_scanned
+        );
         let mut rows = Vec::new();
         for task in tasks {
             for batch in source.read_morsel(&task, 8).unwrap() {
@@ -534,7 +541,14 @@ fn same_file_planned_compressed_bytes_include_filter_only_leaves() {
             ),
             (Some(&[][..]), &[][..], 0),
         ] {
-            let (_, stats) = source.plan_morsels(projection, filters, 1024).unwrap();
+            let (ranges, stats) = source.plan_morsels(projection, filters, 1024).unwrap();
+            assert_eq!(
+                ranges
+                    .iter()
+                    .map(|m| m.planned_scan_bytes().unwrap())
+                    .sum::<u64>(),
+                bytes
+            );
             assert_eq!(stats.bytes_scanned, bytes, "{projection:?} {filters:?}");
         }
     }

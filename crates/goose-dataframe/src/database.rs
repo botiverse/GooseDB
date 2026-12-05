@@ -290,9 +290,6 @@ impl Database {
             );
         }
         let state = Arc::new(QueryState::default());
-        if prior.len() > 0 {
-            state.scans.register_scan_plan(|| None);
-        }
         ctx.cancel_flag = Some(state.cancel.clone());
         Ok(Session {
             db: self.clone(),
@@ -540,6 +537,9 @@ impl Session {
         // Progress, cancellation and the producer belong to one query generation.
         // Releasing an older handle therefore cannot cancel its successor.
         let state = Arc::new(QueryState::default());
+        if prior.len() > 0 {
+            state.scans.register_scan_plan(|| None);
+        }
         let limits = ctx
             .workspace()
             .read_limits()

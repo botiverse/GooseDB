@@ -365,19 +365,21 @@ fn dispatch_worker_request(
             job_id,
             stage_id,
             worker_id,
+            num_workers,
             ..
         }
         | WireMessage::RunSinkStage {
             job_id,
             stage_id,
             worker_id,
+            num_workers,
             ..
         } => state
             .inbox
             .static_progress(*job_id)
             .expect("active stage owns job")
             .with_stage_limit(msg.stage_scan_limit())
-            .with_scan_shard(*stage_id, *worker_id),
+            .with_scan_shard(*job_id, *stage_id, *worker_id, *num_workers),
         _ => Default::default(),
     };
     let scan_budget = match msg.stage_identity() {

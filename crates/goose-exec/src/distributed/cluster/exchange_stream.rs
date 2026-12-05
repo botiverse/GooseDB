@@ -657,7 +657,6 @@ impl CompletedExchange {
 pub(super) struct StageExchanges<'a> {
     pub(super) coordinator_pool: Arc<MemoryPool>,
     pub(super) filter_state: Mutex<MemoryReservation>,
-    pub(super) shard_scan_bytes: Mutex<HashMap<(u64, u64), u64>>,
     pub(super) static_progress: Mutex<HashMap<String, [u64; 5]>>,
     pub(super) catalog: &'a HashMap<String, Arc<dyn TableSource>>,
     pub(super) next_exchange: AtomicU64,
@@ -693,7 +692,6 @@ impl<'a> StageExchanges<'a> {
             coordinator_pool,
             catalog,
             static_progress: Mutex::default(),
-            shard_scan_bytes: Mutex::default(),
             next_exchange: 1.into(),
             next_stage: 1.into(),
             task_origin: fastant::Instant::now(),

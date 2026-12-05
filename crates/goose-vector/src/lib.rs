@@ -28,6 +28,8 @@ pub use scan_budget::ReadLimits;
 pub use scan_budget::RemoteScanCharge;
 pub use scan_budget::ScanBudgetScope;
 pub use scan_budget::ScanByteBudget;
+pub use scan_budget::ScanInventory;
+pub use scan_budget::ShardSnapshot;
 pub use scan_budget::WorkerScanSnapshot;
 pub mod batch;
 pub mod bitmap;

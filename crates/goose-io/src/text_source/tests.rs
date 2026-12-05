@@ -922,6 +922,14 @@ fn hive_pruned_text_and_worker_plan_identical_driver_stripes() {
     let remote = worker
         .plan_morsels_for_drivers(None, &filters, &[], 1_000_000, 1)
         .unwrap();
+    let planned = |ranges: &[goose_vector::IoMorsel]| {
+        ranges
+            .iter()
+            .map(|m| m.planned_scan_bytes().unwrap())
+            .sum::<u64>()
+    };
+    assert_eq!(planned(&plan.0), planned(&remote.0));
+    assert_eq!(planned(&plan.0), plan.1.bytes_scanned);
     assert_eq!(plan.0.len(), remote.0.len());
     std::fs::remove_dir_all(root).unwrap();
 }

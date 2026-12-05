@@ -1419,6 +1419,15 @@ fn build_scan_source(
     if let ScanMorsels::Fixed(fixed) = &morsels {
         ts.arm_morsels(fixed);
     }
+    // Weight exactly the ranges retained by file, Bloom, page, runtime and shard pruning.
+    ctx.config
+        .scan_byte_budget
+        .register_scan_ranges(|| match &morsels {
+            ScanMorsels::Fixed(fixed) => fixed.iter().try_fold(0_u64, |sum, range| {
+                sum.checked_add(range.planned_scan_bytes()?)
+            }),
+            ScanMorsels::Deferred(_) => None,
+        });
     let report_scan_stats = ctx.worker_shard.is_none_or(|(wid, _)| wid == 0);
     if report_scan_stats {
         metrics.add_bytes_scanned(scan_stats.bytes_scanned);
@@ -2391,10 +2400,8 @@ fn run_table_source<'a>(
             return Err(err);
         }
         io.map_err(ExecError::from_io)?;
-        if let IoMorsel::Custom(split) = morsel {
-            if let Some(bytes) = split.planned_scan_bytes() {
-                budget.complete_scan_range(bytes);
-            }
+        if let Some(bytes) = morsel.planned_scan_bytes() {
+            budget.complete_scan_range(bytes);
         }
         budget.finish_split();
         Ok(())
