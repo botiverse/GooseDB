@@ -384,7 +384,7 @@ SELECT time AS "12:00", "timestamptz" 'stamp' FROM (VALUES (7,8)) t(time,timesta
 7 8
 
 query TIT nosort
-SELECT DATE_ADD('day',2,d)=DATEADD(day,2,d),CHAR_LENGTH(LOWER(s)),CEIL(POWER(2e0,-1e0))=1e0
+SELECT DATE_ADD(day,2,d)=DATEADD(day,2,d),CHAR_LENGTH(LOWER(s)),CEIL(POWER(2e0,-1e0))=1e0
 FROM (VALUES ('year',DATE '2019-04-27','A界🌙')) t(day,d,s)
 ----
 true 3 true
@@ -415,3 +415,8 @@ SELECT DATE_ADD(day,2,d)=DATE '2019-04-29',
        date_add(month,1,DATE '2024-01-31')=DATE '2024-02-29' FROM t
 ----
 true true true true
+
+query TT nosort
+SELECT LOWER(s)=CONCAT('i','̇'),CHAR_LENGTH(LOWER(s))=2 FROM (VALUES ('İ')) t(s)
+----
+true true

@@ -728,3 +728,10 @@ SELECT g,COUNT(*),SUM(n) FROM c GROUP BY g ORDER BY g
 1 17 5000
 2 3 5000
 3 1 5000
+
+query TTTT nosort
+WITH t(i,s,sep) AS (VALUES (1,'p','!'),(2,NULL,'#'),(3,'','?'),(4,'q','+'))
+SELECT STRING_AGG(s,',' ORDER BY i),STRING_AGG(s,NULL ORDER BY i),
+       LISTAGG(s,'→' ORDER BY i),STRING_AGG(s,sep ORDER BY i) FROM t
+----
+p,,q pq p→→q p?+q

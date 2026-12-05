@@ -537,3 +537,15 @@ ON l.k=r.k AND l.b IS NOT DISTINCT FROM r.b ORDER BY l.i
 1 6
 2 NULL
 3 NULL
+
+query II nosort
+WITH l(k,i) AS (SELECT 8,i FROM range(300) t(i)), r(k) AS (SELECT 8 FROM range(2000) t(i))
+SELECT COUNT(*),SUM(l.i) FROM l INNER JOIN r ON l.k=r.k
+----
+600000 89700000
+
+query II nosort
+WITH l(k) AS (SELECT CAST(NULL AS INT) FROM range(5000) t(i)), r(k) AS (SELECT 8 WHERE false)
+SELECT COUNT(*),COUNT(r.k) FROM l FULL JOIN r ON l.k=r.k
+----
+5000 0

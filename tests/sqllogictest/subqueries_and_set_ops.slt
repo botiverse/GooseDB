@@ -754,3 +754,18 @@ SELECT (SELECT SUM(v) FROM d WHERE d.k=o.k) FROM o ORDER BY k
 12
 12
 14
+
+query II nosort
+WITH o(k) AS (VALUES (5),(8)), d(k,v) AS (VALUES (5,2),(8,3),(8,4))
+SELECT k,CASE WHEN k=5 THEN (SELECT v FROM d WHERE d.k=o.k) END FROM o ORDER BY k
+----
+5 2
+8 NULL
+
+statement error InvalidSql Unsupported nested correlated aggregation
+WITH d(k,v) AS (VALUES (5,3),(5,7),(8,2))
+SELECT k,(SELECT SUM(d.v)) FROM d GROUP BY k ORDER BY k
+
+statement error InvalidSql Unsupported subquery or outer reference after decorrelation
+WITH a(k) AS (VALUES (5),(8)), b(k,n) AS (VALUES (5,3),(8,12)), c(k,v) AS (VALUES (5,3),(8,4))
+SELECT a.k,b.n FROM a LEFT JOIN b ON a.k=b.k AND b.n=(SELECT MAX(v) FROM c WHERE c.k=a.k)
