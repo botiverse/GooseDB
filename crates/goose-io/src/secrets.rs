@@ -20,9 +20,6 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
-use crate::aws_credentials::aws_credentials_from_file;
-use crate::aws_credentials::resolve_aws_credentials;
-use crate::aws_credentials::resolve_aws_environment;
 use crate::aws_credentials::AwsCredentials;
 use crate::credentials::canonicalize_location_for_prefix;
 use crate::credentials::StorageCredentials;
@@ -86,41 +83,11 @@ impl SecretType {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SecretProvider {
-    Config,
-    Env,
-    File,
-    CredentialChain,
-}
-
-impl SecretProvider {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Config => "config",
-            Self::Env => "env",
-            Self::File => "file",
-            Self::CredentialChain => "credential_chain",
-        }
-    }
-
-    fn parse(value: &str) -> exn::Result<Self, IoError> {
-        Ok(match value.to_ascii_lowercase().as_str() {
-            "config" => Self::Config,
-            "env" => Self::Env,
-            "file" => Self::File,
-            "credential_chain" => Self::CredentialChain,
-            _ => exn::bail!(IoError::invalid_sql("Unknown secret PROVIDER")),
-        })
-    }
-}
-
 /// Secret definitions have no serialization and expose only redacted diagnostics.
 #[derive(Clone)]
 pub struct SecretSpec {
     name: String,
     kind: SecretType,
-    provider: SecretProvider,
     scope: Option<String>,
     options: BTreeMap<String, String>,
     http_policy: HttpUrlPolicy,
@@ -131,7 +98,6 @@ impl fmt::Debug for SecretSpec {
         f.debug_struct("SecretSpec")
             .field("name", &self.name)
             .field("kind", &self.kind)
-            .field("provider", &self.provider)
             .finish_non_exhaustive()
     }
 }
@@ -146,7 +112,6 @@ impl fmt::Display for SecretSpec {
 pub struct SecretMetadata<'a> {
     pub name: &'a str,
     pub kind: SecretType,
-    pub provider: SecretProvider,
     pub scope: Option<&'a str>,
 }
 
@@ -173,11 +138,14 @@ impl SecretSpec {
         }
         let mut options = canonical;
         let kind = SecretType::parse(options.remove("type").as_deref().unwrap_or("s3"))?;
-        let provider =
-            SecretProvider::parse(options.remove("provider").as_deref().unwrap_or("config"))?;
+        if options
+            .remove("provider")
+            .is_some_and(|p| !p.eq_ignore_ascii_case("config"))
+        {
+            exn::bail!(IoError::invalid_sql("Secret PROVIDER must be config"));
+        }
         let scope = options.remove("scope");
         const ALLOWED: &[&str] = &[
-            "profile",
             "key_id",
             "secret",
             "session_token",
@@ -207,13 +175,6 @@ impl SecretSpec {
         }) {
             exn::bail!(IoError::invalid_sql("Invalid secret scope"));
         }
-        if provider == SecretProvider::CredentialChain
-            && !matches!(kind, SecretType::Aws | SecretType::S3 | SecretType::R2)
-        {
-            exn::bail!(IoError::invalid_sql(
-                "Credential chain requires an AWS-compatible secret"
-            ));
-        }
         if options.get("url_style").is_some_and(|v| {
             !matches!(
                 v.to_ascii_lowercase().as_str(),
@@ -225,7 +186,6 @@ impl SecretSpec {
         let spec = Self {
             name,
             kind,
-            provider,
             scope,
             options,
             http_policy: HttpUrlPolicy::default(),
@@ -236,10 +196,7 @@ impl SecretSpec {
 
     /// Rejects local or ambient authentication when the definition comes from confined SQL.
     pub fn confined(mut self) -> exn::Result<Self, IoError> {
-        if self.provider != SecretProvider::Config
-            || self.options.contains_key("token_file")
-            || self.options.contains_key("credential_path")
-        {
+        if self.options.contains_key("token_file") || self.options.contains_key("credential_path") {
             exn::bail!(IoError::access_denied(
                 "This session cannot use local or ambient secrets"
             ));
@@ -285,7 +242,6 @@ impl SecretSpec {
         SecretMetadata {
             name: &self.name,
             kind: self.kind,
-            provider: self.provider,
             scope: self.scope.as_deref(),
         }
     }
@@ -295,20 +251,6 @@ impl SecretSpec {
             .get(key)
             .map(String::as_str)
             .filter(|s| !s.is_empty())
-    }
-
-    fn option_or_env(&self, option: &str, variable: &str) -> Option<String> {
-        self.option(option).map(str::to_owned).or_else(|| {
-            if !matches!(
-                self.provider,
-                SecretProvider::Env | SecretProvider::CredentialChain
-            ) {
-                return None;
-            }
-            goose_ir::GlobalContext::current()
-                .env_var(variable)
-                .filter(|s| !s.is_empty())
-        })
     }
 
     fn check_scope(&self, location: &str) -> exn::Result<(), IoError> {
@@ -325,49 +267,30 @@ impl SecretSpec {
     }
 
     fn optional_aws_identity(&self) -> exn::Result<Option<AwsCredentials>, IoError> {
-        let profile = self.option("profile");
-        let credentials = match self.provider {
-            SecretProvider::CredentialChain => resolve_aws_credentials(profile)?,
-            SecretProvider::Env => resolve_aws_environment()?,
-            SecretProvider::File => {
-                let path = self.option("credential_path").ok_or_else(|| {
-                    IoError::invalid_sql("AWS file secrets require CREDENTIAL_PATH")
-                })?;
-                aws_credentials_from_file(Path::new(path), profile)?
-            }
-            SecretProvider::Config => match (self.option("key_id"), self.option("secret")) {
-                (Some(id), Some(secret)) => AwsCredentials {
-                    access_key_id: id.into(),
-                    secret_access_key: secret.into(),
-                    session_token: self.option("session_token").map(str::to_owned),
-                    region: None,
-                },
-                (None, None) if self.option("session_token").is_none() => return Ok(None),
-                _ => exn::bail!(IoError::auth_required("Incomplete AWS secret")),
-            },
-        };
-        Ok(Some(AwsCredentials {
-            region: self
-                .option("region")
-                .map(str::to_owned)
-                .or(credentials.region),
-            ..credentials
-        }))
+        match (self.option("key_id"), self.option("secret")) {
+            (Some(id), Some(secret)) => Ok(Some(AwsCredentials {
+                access_key_id: id.into(),
+                secret_access_key: secret.into(),
+                session_token: self.option("session_token").map(str::to_owned),
+                region: self.option("region").map(str::to_owned),
+            })),
+            (None, None) if self.option("session_token").is_none() => Ok(None),
+            _ => exn::bail!(IoError::auth_required("Incomplete AWS secret")),
+        }
     }
 
     pub fn rest_auth(&self, location: &str) -> exn::Result<RestCatalogAuth, IoError> {
         self.check_scope(location)?;
         if self.kind == SecretType::OAuth2
-            || (self.kind == SecretType::Iceberg
-                && self
-                    .option_or_env("client_id", "GOOSE_OAUTH2_CLIENT_ID")
-                    .is_some())
+            || (self.kind == SecretType::Iceberg && self.option("client_id").is_some())
         {
             let id = self
-                .option_or_env("client_id", "GOOSE_OAUTH2_CLIENT_ID")
+                .option("client_id")
+                .map(str::to_owned)
                 .ok_or_else(|| IoError::auth_required("Missing catalog OAuth2 client ID"))?;
             let secret = self
-                .option_or_env("client_secret", "GOOSE_OAUTH2_CLIENT_SECRET")
+                .option("client_secret")
+                .map(str::to_owned)
                 .ok_or_else(|| IoError::auth_required("Missing catalog OAuth2 client secret"))?;
             return Ok(RestCatalogAuth::OAuth2(OAuthClientCredentials {
                 client_id: id,
@@ -384,10 +307,10 @@ impl SecretSpec {
             {
                 return Ok(RestCatalogAuth::BearerFile(path.into()));
             }
-            if let Some(token) = self.option_or_env("token", "GOOSE_CATALOG_TOKEN") {
+            if let Some(token) = self.option("token").map(str::to_owned) {
                 return Ok(RestCatalogAuth::Bearer(token));
             }
-            if self.kind == SecretType::Iceberg && self.provider == SecretProvider::Config {
+            if self.kind == SecretType::Iceberg {
                 return Ok(RestCatalogAuth::None);
             }
         }
@@ -420,10 +343,7 @@ impl SecretSpec {
                 } else {
                     put("s3.region", region);
                 }
-                put(
-                    "s3.endpoint",
-                    self.option_or_env("endpoint", "AWS_ENDPOINT_URL"),
-                );
+                put("s3.endpoint", self.option("endpoint").map(str::to_owned));
                 put(
                     "s3.path-style-access",
                     self.option("url_style")
@@ -433,29 +353,26 @@ impl SecretSpec {
             SecretType::Azure => {
                 put(
                     "azure.account-name",
-                    self.option_or_env("account_name", "AZURE_STORAGE_ACCOUNT_NAME")
+                    self.option("account_name")
+                        .map(str::to_owned)
                         .or_else(|| self.option("key_id").map(str::to_owned)),
                 );
                 put(
                     "azure.account-key",
-                    self.option_or_env("secret", "AZURE_STORAGE_ACCOUNT_KEY"),
+                    self.option("secret").map(str::to_owned),
                 );
                 put(
                     "azure.sas-token",
-                    self.option_or_env("sas_token", "AZURE_STORAGE_SAS_TOKEN")
+                    self.option("sas_token")
+                        .map(str::to_owned)
                         .or_else(|| self.option("token").map(str::to_owned)),
                 );
-                put(
-                    "azure.endpoint",
-                    self.option_or_env("endpoint", "AZURE_STORAGE_ENDPOINT"),
-                );
+                put("azure.endpoint", self.option("endpoint").map(str::to_owned));
             }
             SecretType::Gcs => {
-                if let Some(token) = self.option_or_env("token", "GOOGLE_OAUTH_ACCESS_TOKEN") {
+                if let Some(token) = self.option("token").map(str::to_owned) {
                     put("gcs.oauth2.token", Some(token));
-                } else if let Some(path) =
-                    self.option_or_env("credential_path", "GOOGLE_APPLICATION_CREDENTIALS")
-                {
+                } else if let Some(path) = self.option("credential_path").map(str::to_owned) {
                     put(
                         "gcs.credential",
                         Some(base64(&read_credential_file(Path::new(&path))?)),
@@ -747,10 +664,11 @@ mod tests {
 
     #[test]
     fn restricted_secrets_reject_ambient_and_file_sources_and_block_local_endpoints() {
+        for provider in ["credential_chain", "env", "file"] {
+            let error = SecretSpec::new("bad", entries([("provider", provider)])).unwrap_err();
+            assert_eq!(error.message, "Secret PROVIDER must be config");
+        }
         for (key, value) in [
-            ("provider", "credential_chain"),
-            ("provider", "env"),
-            ("provider", "file"),
             ("credential_path", "/operator/identity"),
             ("token_file", "/operator/token"),
             ("endpoint", "http://127.0.0.1:9000"),

@@ -116,6 +116,19 @@ Omit `token_exchange_uri` to forward the caller JWT directly; see [Security & De
 - **File vs. REPL**: Files anchor relative paths to the `Goosefile` directory, reject duplicate names, and forbid `unmount`/`unset`; interactive REPL statements anchor to CWD and overwrite duplicate names.
 - **`goose sql`**: Loads `-w` / `--workspace <FILE>` (`GOOSE_WORKSPACE`), or auto-discovers `./Goosefile` then `~/.config/goose/workspace.goose` for local SQL unless `--no-workspace` is passed. Remote SQL (`--endpoint` or `GOOSE_ENDPOINT`) skips auto-discovery and loads a client workspace only when `-w` or `GOOSE_WORKSPACE` is set. Scaffold a starter file with `goose sql --init-workspace [PATH]`.
 - **`goose serve`**: Loads `-w` / `--workspace <FILE>`, `GOOSE_WORKSPACE`, or `[server].workspace` (never auto-loading `./Goosefile`). Unix `SIGHUP` validates and swaps the updated file atomically.
+
+To fetch a private remote Goosefile on a trusted host, set `GOOSE_WORKSPACE_AUTH_FILE` to the path of a local Goosefile containing a secret scoped to the remote object. For example:
+
+```goose
+secret bootstrap s3 {
+  scope = "s3://config-bucket/workspaces"
+  key_id = file("/run/secrets/workspace-id")
+  secret = file("/run/secrets/workspace-key")
+}
+```
+
+Without a bootstrap file, remote workspace reads are anonymous. Remote client sessions cannot load host bootstrap credentials. For ordinary secrets, supply values explicitly or use trusted Goosefile field expressions such as `env(...)` and `file(...)`. The legacy `env`, `file` and `credential_chain` provider names have been removed.
+
 - **REPL**: Run workspace statements inline, use `.workspace [show|init [path]|load <file>|reset]`, or switch targets with `.connect <url>`. Literal `secret` blocks never write to `~/.goose_history`.
 
 ## Host vs. Remote Policy & JSON Envelope
