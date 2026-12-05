@@ -1338,7 +1338,10 @@ mod typed_comparison_tests {
         assert_eq!(product.get_scalar(0).to_string(), "-1.23");
         assert!(product.is_null(2));
         let division = super::super::eval_binary(&decimal, BinaryOp::Div, &same).unwrap();
-        assert_eq!(division.data_type(), DataType::Float64);
-        assert_eq!(division.get_scalar(0), ScalarValue::Float64(1.0));
+        assert_eq!(division.data_type(), DataType::Decimal(38, 6));
+        assert_eq!(
+            division.get_scalar(0),
+            ScalarValue::Decimal128(1_000_000, 38, 6)
+        );
     }
 }

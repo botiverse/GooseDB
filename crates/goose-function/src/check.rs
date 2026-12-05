@@ -743,7 +743,7 @@ fn check_binary(l: Expr, op: BinaryOp, r: Expr) -> exn::Result<Expr, FunctionErr
             });
         }
         // Decimal fixed-point arithmetic:
-        // - Division or float mix produces Float64 -> explicitly cast both sides to Float64.
+        // - A float mix produces Float64 -> explicitly cast both sides to Float64.
         // - Decimal op Int -> explicitly cast Int side to Decimal(10|19, 0) (preserving exact
         //   scale/precision derivation).
         if matches!(result_type, DataType::Decimal(..))
