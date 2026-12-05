@@ -1713,7 +1713,9 @@ impl Coordinator {
             pipeline,
         } = super::stage_dag::StageDag::resolve_tcp(&plan, env, Self::can_overlap_pipeline(env))?;
         run_staged_sink(&stage_plan, sink_runtime, env.stages, |spec, run_id| {
-            let credentials = sink_runtime.sink_credentials_wire(spec);
+            let credentials = sink_runtime
+                .try_sink_credentials_wire(spec)
+                .map_err(|error| DistributedError::from_io_value(&error))?;
             let ((_, profile, _), outcomes) = Self::run_tcp_fragment(
                 &stage_plan,
                 pipeline,
