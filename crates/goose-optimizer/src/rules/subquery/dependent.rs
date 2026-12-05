@@ -66,14 +66,20 @@ fn collect_bindings(plan: &LogicalPlan, level: usize, out: &mut Vec<Expr>) {
     });
 }
 
-pub(super) fn has_deep_binding(plan: &LogicalPlan) -> bool {
+pub(super) fn has_deep_binding(plan: &LogicalPlan, source: &Schema) -> bool {
     plan.any_expr(&mut |expr| match expr {
+        Expr::InSubquery { expr: probe, .. } if super::has_outer(probe) => {
+            probe.any_expr(&mut |e| {
+                matches!(e, Expr::OuterColumn { id, qualifier, name, depth: 1, .. }
+                if source.resolve_column(*id, qualifier.as_deref(), name).is_some())
+            })
+        }
         Expr::ScalarSubquery(q)
         | Expr::Exists { subquery: q, .. }
         | Expr::InSubquery { subquery: q, .. } => {
             let mut refs = std::collections::HashSet::new();
-            q.outer_references(2, &mut refs);
-            !refs.is_empty()
+            q.outer_reference_keys_in(2, source, &mut refs);
+            refs.iter().any(|key| source.index_of_key(key).is_some())
         }
         _ => false,
     })
@@ -96,6 +102,10 @@ impl DependentJoin {
                 return true;
             }
         }
+        if matches!(plan, LogicalPlan::Sort {exprs,..} | LogicalPlan::TopN {exprs,..} if exprs.iter().any(|key| super::has_outer(&key.expr)))
+        {
+            return true;
+        }
         if matches!(plan, LogicalPlan::Project {exprs,..} if exprs.iter().any(super::has_outer)) {
             return true;
         }
@@ -105,7 +115,7 @@ impl DependentJoin {
                 | LogicalPlan::Union { .. }
                 | LogicalPlan::Window { .. }
                 | LogicalPlan::Join {
-                    join_type: JoinType::Full | JoinType::Right,
+                    join_type: JoinType::Left | JoinType::Full | JoinType::Right,
                     ..
                 }
         ) || (aggregate && above_aggregate))
@@ -253,6 +263,9 @@ impl DependentJoin {
                     }
                 }
                 let (source, order) = if let LogicalPlan::Sort { input, exprs } = input.as_mut() {
+                    for key in exprs.iter_mut() {
+                        key.expr = self.rebind(key.expr.take(), 1)?.data;
+                    }
                     (input.take(), std::mem::take(exprs))
                 } else {
                     (input.take(), vec![])
