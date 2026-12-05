@@ -727,7 +727,7 @@ fn check_binary(
                 });
             }
         }
-        // The floating-point domain can absorb an exact numeric literal.
+        // Arithmetic rounds a numeric literal to the floating-point input type.
         // Converting a typed integer or decimal to a float requires a SQL cast.
         if !matches!(op, BinaryOp::IntDiv)
             && op.is_arithmetic()
@@ -740,10 +740,7 @@ fn check_binary(
             } else {
                 (&l, &rt, sites[0], sites[1])
             };
-            if exact_site.literal
-                && (matches!(exact, Expr::Literal(ScalarValue::Decimal128(..)))
-                    || try_coerce_literal(exact, float).is_some())
-            {
+            if exact_site.literal && matches!(exact, Expr::Literal(_)) {
                 return Ok(Expr::BinaryExpr {
                     left: Box::new(coerce_to(l, float)),
                     op,

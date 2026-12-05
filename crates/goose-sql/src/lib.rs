@@ -122,8 +122,8 @@ mod tests {
                 Some("T0105"),
             ),
             (
-                "SELECT 1e0 + 9007199254740993",
-                "9007199254740993",
+                "SELECT 1e0 + CAST(9007199254740993 AS BIGINT)",
+                "CAST(9007199254740993 AS BIGINT)",
                 Some("1e0"),
                 Some("T0105"),
             ),

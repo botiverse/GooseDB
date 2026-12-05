@@ -31,6 +31,6 @@ True division converts each operand to DOUBLE. Above 2^53, some integers round t
 
 Integer and decimal division by zero raise a division-by-zero error. `TRY(1 / 0)` returns NULL. Explicitly floating-point division follows IEEE 754 for signed infinity and NaN.
 
-In arithmetic with floating-point input, a decimal literal takes the floating-point type and rounds to the nearest representable value. For example, `0.2 * AVG(amount)` accepts a DOUBLE average. Integer and decimal columns require an explicit cast to participate in floating-point arithmetic. The exact-literal rules in §3.2 continue to apply to common types used by CASE, IN, COALESCE, and set operations.
+In arithmetic with floating-point input, an integer or decimal literal takes the floating-point type and rounds to the nearest representable value. For example, `0.2 * AVG(amount)` accepts a DOUBLE average. Integer and decimal columns require an explicit cast to participate in floating-point arithmetic. The exact-literal rules in §3.2 continue to apply to common types used by CASE, IN, COALESCE, and set operations.
 
 The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Use `->>` to extract text from a VARIANT.

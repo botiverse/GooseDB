@@ -461,3 +461,8 @@ Decimal(38,0) 1
 
 statement error
 SELECT 3e0 DIV 2
+
+query II
+SELECT 0e0 + 9007199254740993 = 0e0 + 9007199254740992, 0.2 * AVG(x) = 0.2e0 FROM (VALUES (1),(1)) t(x)
+----
+true true
