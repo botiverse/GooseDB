@@ -725,7 +725,7 @@ pub(super) enum FloatAtom<T> {
     InSet(Vec<T>),
 }
 
-impl<T: Copy + PartialOrd> FloatAtom<T> {
+impl<T: Copy + Ord> FloatAtom<T> {
     #[inline(always)]
     pub(super) fn matches(&self, v: T) -> bool {
         match self {
@@ -744,7 +744,7 @@ pub(super) enum CompiledFloat<T> {
     Multi(Vec<FloatAtom<T>>),
 }
 
-fn compile_float<T: PartialOrd>(
+fn compile_float<T: Ord>(
     preds: &[EarlyPredicate],
     literal: impl Fn(&ScalarValue) -> Option<T>,
 ) -> Option<CompiledFloat<T>> {
@@ -810,8 +810,8 @@ fn compile_float<T: PartialOrd>(
 pub(super) enum CompiledPreds<'a> {
     I32(CompiledI32<'a>),
     I64(CompiledI64<'a>),
-    F32(CompiledFloat<f32>),
-    F64(CompiledFloat<f64>),
+    F32(CompiledFloat<goose_vector::OrderedF32>),
+    F64(CompiledFloat<goose_vector::OrderedF64>),
 }
 
 /// Intersect SQL bounds once, including open endpoints outside the physical
@@ -859,14 +859,14 @@ impl<'a> CompiledPreds<'a> {
                 CompiledI64::compile(preds).map(Self::I64)
             }
             DataType::Float32 => compile_float(preds, |v| match v {
-                ScalarValue::Float32(x) => Some(*x),
+                ScalarValue::Float32(x) => Some(goose_vector::OrderedF32(*x)),
                 _ => None,
             })
             .map(Self::F32),
             DataType::Float64 => compile_float(preds, |v| match v {
-                ScalarValue::Float64(x) => Some(*x),
-                ScalarValue::Float32(x) => Some(f64::from(*x)),
-                ScalarValue::Int32(x) => Some(f64::from(*x)),
+                ScalarValue::Float64(x) => Some(goose_vector::OrderedF64(*x)),
+                ScalarValue::Float32(x) => Some(goose_vector::OrderedF64(f64::from(*x))),
+                ScalarValue::Int32(x) => Some(goose_vector::OrderedF64(f64::from(*x))),
                 // Wider integer comparisons use the vector kernel's exact mixed-type semantics.
                 _ => None,
             })
@@ -1035,14 +1035,18 @@ pub(super) fn eval_compiled_on_raw_dict(
             }
             CompiledFloat::SingleBetween { lo, hi } => {
                 let (lo, hi) = (*lo, *hi);
-                run_raw::<f32>(raw_buf, num_values, words, move |v| v >= lo && v <= hi)
+                run_raw::<f32>(raw_buf, num_values, words, move |v| {
+                    (lo..=hi).contains(&goose_vector::OrderedF32(v))
+                })
             }
             CompiledFloat::SingleCmp { op, lit } => {
                 let (op, lit) = (*op, *lit);
-                run_raw::<f32>(raw_buf, num_values, words, move |v| cmp_ord(v, op, lit))
+                run_raw::<f32>(raw_buf, num_values, words, move |v| {
+                    cmp_ord(goose_vector::OrderedF32(v), op, lit)
+                })
             }
             CompiledFloat::Multi(atoms) => run_raw::<f32>(raw_buf, num_values, words, |v| {
-                atoms.iter().all(|a| a.matches(v))
+                atoms.iter().all(|a| a.matches(goose_vector::OrderedF32(v)))
             }),
         },
         CompiledPreds::F64(c) => match c {
@@ -1064,14 +1068,18 @@ pub(super) fn eval_compiled_on_raw_dict(
             }
             CompiledFloat::SingleBetween { lo, hi } => {
                 let (lo, hi) = (*lo, *hi);
-                run_raw::<f64>(raw_buf, num_values, words, move |v| v >= lo && v <= hi)
+                run_raw::<f64>(raw_buf, num_values, words, move |v| {
+                    (lo..=hi).contains(&goose_vector::OrderedF64(v))
+                })
             }
             CompiledFloat::SingleCmp { op, lit } => {
                 let (op, lit) = (*op, *lit);
-                run_raw::<f64>(raw_buf, num_values, words, move |v| cmp_ord(v, op, lit))
+                run_raw::<f64>(raw_buf, num_values, words, move |v| {
+                    cmp_ord(goose_vector::OrderedF64(v), op, lit)
+                })
             }
             CompiledFloat::Multi(atoms) => run_raw::<f64>(raw_buf, num_values, words, |v| {
-                atoms.iter().all(|a| a.matches(v))
+                atoms.iter().all(|a| a.matches(goose_vector::OrderedF64(v)))
             }),
         },
     }

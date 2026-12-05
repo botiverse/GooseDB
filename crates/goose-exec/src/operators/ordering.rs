@@ -124,24 +124,14 @@ pub(super) fn sort_row_indices<T: Copy + Send + Sync>(
 /// greater than `+inf`.
 #[inline]
 pub(crate) fn sql_cmp_f64(a: f64, b: f64) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
-    }
+    goose_ir::types::OrderedF64(a).cmp(&goose_ir::types::OrderedF64(b))
 }
 
 /// Canonical SQL `f32` total ordering: `-0.0 == +0.0`, all `NaN`s compare equal and sort
 /// greater than `+inf`.
 #[inline]
 pub(crate) fn sql_cmp_f32(a: f32, b: f32) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
-    }
+    goose_ir::types::OrderedF32(a).cmp(&goose_ir::types::OrderedF32(b))
 }
 
 // Resolve the physical type once per key. Use the canonical SQL float contract:

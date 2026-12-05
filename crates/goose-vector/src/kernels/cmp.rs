@@ -180,15 +180,6 @@ fn compare_constants(
     if let Some(order) = lhs.sql_partial_cmp(rhs) {
         return Ok(op_matches_ord(op, order));
     }
-    let is_nan = |value: &ScalarValue| {
-        matches!(value, ScalarValue::Float32(v) if v.is_nan())
-            || matches!(value, ScalarValue::Float64(v) if v.is_nan())
-    };
-    let lhs_type = lhs.data_type();
-    let rhs_type = rhs.data_type();
-    if lhs_type.is_numeric() && rhs_type.is_numeric() && (is_nan(lhs) || is_nan(rhs)) {
-        return Ok(op == BinaryOp::NotEq && !is_exact_float_mix(&lhs_type, &rhs_type));
-    }
     Err(VectorError::type_mismatch(format!(
         "Cannot compare {lhs:?} and {rhs:?}"
     )))
@@ -443,28 +434,30 @@ pub fn eval_between_selection(
 
     let active_bm = active.and_then(|s| s.as_bitmap());
     macro_rules! between_prim {
-        ($vals:expr, $nulls:expr, $ty:ty, $lo:expr, $hi:expr) => {{
+        ($vals:expr, $nulls:expr, $ty:ty, $lo:expr, $hi:expr, $key:path) => {{
             let lo: $ty = $lo;
             let hi: $ty = $hi;
+            let (lo, hi) = ($key(lo), $key(hi));
             if lo > hi {
                 return Ok(SelectivityVector::empty(len));
             }
             let bm =
                 eval_prim_slice_words($vals.as_slice(), active_bm, $nulls.as_ref(), true, |v| {
-                    v >= lo && v <= hi
+                    let value = $key(v);
+                    value >= lo && value <= hi
                 });
             Ok(SelectivityVector::from_bitmap(bm))
         }};
     }
 
     macroweave::splice!(
-        (Variant, Prim) in [
-            (Int32, i32),
-            (Date32, i32),
-            (Int64, i64),
-            (TimestampMicros, i64),
-            (Float32, f32),
-            (Float64, f64),
+        (Variant, Prim, Key) in [
+            (Int32, i32, std::convert::identity),
+            (Date32, i32, std::convert::identity),
+            (Int64, i64, std::convert::identity),
+            (TimestampMicros, i64, std::convert::identity),
+            (Float32, f32, crate::OrderedF32),
+            (Float64, f64, crate::OrderedF64),
         ] {
             match (v_flat, &lo_cast, &hi_cast) {
                 #(
@@ -472,7 +465,7 @@ pub fn eval_between_selection(
                         FlatVector::Variant { values, nulls },
                         ScalarValue::Variant(lo),
                         ScalarValue::Variant(hi),
-                    ) => between_prim!(values, nulls, Prim, *lo, *hi),
+                    ) => between_prim!(values, nulls, Prim, *lo, *hi, Key),
                 )*
                 _ => unreachable!(),
             }
@@ -722,7 +715,10 @@ fn eval_cmp_bitmaps_inner(
     };
 
     macro_rules! cmp_prim {
-        ($variant:ident, $ty:ty, $lvec:expr, $rvec:expr) => {{
+        ($variant:ident, $ty:ty, $lvec:expr, $rvec:expr) => {
+            cmp_prim!($variant, $ty, $lvec, $rvec, std::convert::identity)
+        };
+        ($variant:ident, $ty:ty, $lvec:expr, $rvec:expr, $key:path) => {{
             let l_holder;
             let (l_vals_buf, l_nulls) = match &$lvec {
                 Vector::Flat(FlatVector::$variant { values, nulls }) => (values, nulls),
@@ -740,7 +736,7 @@ fn eval_cmp_bitmaps_inner(
                     if c.value.is_null() {
                         return Ok((Bitmap::new_all_unset(len), Some(Bitmap::new_all_unset(len))));
                     }
-                    let rv: $ty = extract_prim(&c.value);
+                    let rv = $key(extract_prim::<$ty>(&c.value));
                     macro_rules! slice_op {
                         ($cmp_fn:expr) => {
                             eval_prim_slice_words(
@@ -753,12 +749,12 @@ fn eval_cmp_bitmaps_inner(
                         };
                     }
                     let bm = match op {
-                        BinaryOp::Eq => slice_op!(|lv| lv == rv),
-                        BinaryOp::NotEq => slice_op!(|lv| lv != rv),
-                        BinaryOp::Lt => slice_op!(|lv| lv < rv),
-                        BinaryOp::LtEq => slice_op!(|lv| lv <= rv),
-                        BinaryOp::Gt => slice_op!(|lv| lv > rv),
-                        BinaryOp::GtEq => slice_op!(|lv| lv >= rv),
+                        BinaryOp::Eq => slice_op!(|lv| $key(lv) == rv),
+                        BinaryOp::NotEq => slice_op!(|lv| $key(lv) != rv),
+                        BinaryOp::Lt => slice_op!(|lv| $key(lv) < rv),
+                        BinaryOp::LtEq => slice_op!(|lv| $key(lv) <= rv),
+                        BinaryOp::Gt => slice_op!(|lv| $key(lv) > rv),
+                        BinaryOp::GtEq => slice_op!(|lv| $key(lv) >= rv),
                         _ => unreachable!(),
                     };
                     let ret_nulls = if fuse_nulls_and_active {
@@ -795,12 +791,12 @@ fn eval_cmp_bitmaps_inner(
                         };
                     }
                     let bm = match op {
-                        BinaryOp::Eq => pair_op!(|lv, rv| lv == rv),
-                        BinaryOp::NotEq => pair_op!(|lv, rv| lv != rv),
-                        BinaryOp::Lt => pair_op!(|lv, rv| lv < rv),
-                        BinaryOp::LtEq => pair_op!(|lv, rv| lv <= rv),
-                        BinaryOp::Gt => pair_op!(|lv, rv| lv > rv),
-                        BinaryOp::GtEq => pair_op!(|lv, rv| lv >= rv),
+                        BinaryOp::Eq => pair_op!(|lv, rv| $key(lv) == $key(rv)),
+                        BinaryOp::NotEq => pair_op!(|lv, rv| $key(lv) != $key(rv)),
+                        BinaryOp::Lt => pair_op!(|lv, rv| $key(lv) < $key(rv)),
+                        BinaryOp::LtEq => pair_op!(|lv, rv| $key(lv) <= $key(rv)),
+                        BinaryOp::Gt => pair_op!(|lv, rv| $key(lv) > $key(rv)),
+                        BinaryOp::GtEq => pair_op!(|lv, rv| $key(lv) >= $key(rv)),
                         _ => unreachable!(),
                     };
                     let ret_nulls = if fuse_nulls_and_active { None } else { nulls };
@@ -822,8 +818,8 @@ fn eval_cmp_bitmaps_inner(
         DataType::Date32 => cmp_prim!(Date32, i32, lhs_cast, rhs_cast),
         DataType::Int64 => cmp_prim!(Int64, i64, lhs_cast, rhs_cast),
         DataType::TimestampMicros => cmp_prim!(TimestampMicros, i64, lhs_cast, rhs_cast),
-        DataType::Float32 => cmp_prim!(Float32, f32, lhs_cast, rhs_cast),
-        DataType::Float64 => cmp_prim!(Float64, f64, lhs_cast, rhs_cast),
+        DataType::Float32 => cmp_prim!(Float32, f32, lhs_cast, rhs_cast, crate::OrderedF32),
+        DataType::Float64 => cmp_prim!(Float64, f64, lhs_cast, rhs_cast, crate::OrderedF64),
         DataType::Boolean => {
             let (
                 FlatVector::Boolean {
@@ -1281,7 +1277,7 @@ mod typed_comparison_tests {
             eval_cmp_selection(&floats, BinaryOp::Gt, &integer)
                 .unwrap()
                 .to_indices(),
-            [0]
+            [0, 3]
         );
         let eq = eval_comparison(&integer, BinaryOp::Eq, &floats).unwrap();
         assert_eq!(eq.get_scalar(2), ScalarValue::Boolean(true));

@@ -574,13 +574,72 @@ pub fn canonical_f64_bits(v: f64) -> u64 {
     }
 }
 
+macro_rules! impl_ordered_float {
+    ($Name:ident, $Float:ty, $canon:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Debug, Clone, Copy)]
+        pub struct $Name(pub $Float);
+
+        impl $Name {
+            #[inline]
+            pub fn into_inner(self) -> $Float {
+                self.0
+            }
+        }
+
+        impl PartialEq for $Name {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                $canon(self.0) == $canon(other.0)
+            }
+        }
+        impl Eq for $Name {}
+
+        impl Hash for $Name {
+            #[inline]
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                $canon(self.0).hash(state);
+            }
+        }
+
+        impl PartialOrd for $Name {
+            #[inline]
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for $Name {
+            #[inline]
+            fn cmp(&self, other: &Self) -> Ordering {
+                self.0
+                    .partial_cmp(&other.0)
+                    .unwrap_or_else(|| self.0.is_nan().cmp(&other.0.is_nan()))
+            }
+        }
+    };
+}
+
+impl_ordered_float!(
+    OrderedF32,
+    f32,
+    canonical_f32_bits,
+    "Canonical SQL-ordered `f32` wrapper (`-0.0 == +0.0`, `NaN == NaN` and sorts last)."
+);
+impl_ordered_float!(
+    OrderedF64,
+    f64,
+    canonical_f64_bits,
+    "Canonical SQL-ordered `f64` wrapper (`-0.0 == +0.0`, `NaN == NaN` and sorts last)."
+);
+
 const MICROS_PER_DAY_I64: i64 = 86_400_000_000;
 const MICROS_PER_DAY_I128: i128 = 86_400_000_000;
 
 #[inline]
 pub fn cmp_i64_f64(a: i64, b: f64) -> Option<Ordering> {
     if b.is_nan() {
-        return None;
+        return Some(Ordering::Less);
     }
     // i64::MIN == -2^63 is exactly representable in f64; 2^63 == 9223372036854775808.0 is exact
     // and strictly greater than i64::MAX (2^63 - 1).
@@ -605,7 +664,7 @@ pub fn cmp_u64_f64(a: u64, b: f64) -> Option<Ordering> {
 #[inline]
 fn cmp_integer_f64(a: i128, b: f64) -> Option<Ordering> {
     if b.is_nan() {
-        return None;
+        return Some(Ordering::Less);
     }
     // Every accepted integer is representable in i128. Saturation of an out-of-range
     // float is still far beyond the range of any signed or unsigned 64-bit operand.
@@ -741,17 +800,21 @@ impl ScalarValue {
                 (Self::Float64(a), Self::Float64(b))
                     if self.data_type().is_numeric() && other.data_type().is_numeric() =>
                 {
-                    a.partial_cmp(&b)
+                    Some(OrderedF64(a).cmp(&OrderedF64(b)))
                 }
                 _ => None,
             };
         }
         match (self, other) {
             (ScalarValue::Boolean(a), ScalarValue::Boolean(b)) => Some(a.cmp(b)),
-            (Self::Float32(a), Self::Float32(b)) => a.partial_cmp(b),
-            (Self::Float32(a), Self::Float64(b)) => f64::from(*a).partial_cmp(b),
-            (Self::Float64(a), Self::Float32(b)) => a.partial_cmp(&f64::from(*b)),
-            (Self::Float64(a), Self::Float64(b)) => a.partial_cmp(b),
+            (Self::Float32(a), Self::Float32(b)) => Some(OrderedF32(*a).cmp(&OrderedF32(*b))),
+            (Self::Float32(a), Self::Float64(b)) => {
+                Some(OrderedF64(f64::from(*a)).cmp(&OrderedF64(*b)))
+            }
+            (Self::Float64(a), Self::Float32(b)) => {
+                Some(OrderedF64(*a).cmp(&OrderedF64(f64::from(*b))))
+            }
+            (Self::Float64(a), Self::Float64(b)) => Some(OrderedF64(*a).cmp(&OrderedF64(*b))),
             (Self::Float64(a), b) => cmp_integer_f64(b.as_integer()?, *a).map(Ordering::reverse),
             (Self::Float32(a), b) => {
                 cmp_integer_f64(b.as_integer()?, f64::from(*a)).map(Ordering::reverse)
@@ -990,12 +1053,10 @@ impl Ord for ScalarValue {
             (ScalarValue::Int32(a), ScalarValue::Int32(b)) => a.cmp(b),
             (ScalarValue::Int64(a), ScalarValue::Int64(b)) => a.cmp(b),
             (ScalarValue::Float32(a), ScalarValue::Float32(b)) => {
-                f32::from_bits(canonical_f32_bits(*a))
-                    .total_cmp(&f32::from_bits(canonical_f32_bits(*b)))
+                OrderedF32(*a).cmp(&OrderedF32(*b))
             }
             (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
-                f64::from_bits(canonical_f64_bits(*a))
-                    .total_cmp(&f64::from_bits(canonical_f64_bits(*b)))
+                OrderedF64(*a).cmp(&OrderedF64(*b))
             }
             (ScalarValue::Utf8(a), ScalarValue::Utf8(b)) => a.cmp(b),
             (ScalarValue::Date32(a), ScalarValue::Date32(b)) => a.cmp(b),
