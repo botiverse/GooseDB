@@ -1525,6 +1525,36 @@ impl ObjectStore for OpenDalObjectStore {
         }))
     }
 
+    /// Reads a whole object with one request. The default would ask for the length
+    /// first and then read exactly that many bytes, which costs a round trip on a
+    /// small document that is about to be read in full anyway.
+    fn read_all_with_hint<'a>(
+        &'a self,
+        key: &'a str,
+        _hint: crate::CacheHint,
+    ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
+        Box::pin(before_deadline(io_deadline(), async move {
+            match self.resolve_target(key)? {
+                ResolvedTarget::HttpDirect(url) => self.http_direct_get(&url, None).await,
+                ResolvedTarget::OpenDal(op, parsed, _) => {
+                    // Admission control needs a size, and asking for it here would be
+                    // the round trip this avoids; a whole-object read is admitted as
+                    // it arrives.
+                    let t0 = fastant::Instant::now();
+                    let _inflight = is_local_location(key).then(|| self.metrics.enter_inflight());
+                    let res = op.read(&parsed.rel_key).await;
+                    let buf = res.map_err(|e| map_opendal_error(e, "read_all", key))?;
+                    let bytes = buf.to_bytes();
+                    self.metrics
+                        .bytes_requested
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    self.metrics.record_timed_get(bytes.len(), t0);
+                    Ok(bytes)
+                }
+            }
+        }))
+    }
+
     fn metrics(&self) -> Option<&ObjectStoreMetrics> {
         Some(&self.metrics)
     }
