@@ -913,3 +913,17 @@ ON b.v=(SELECT MAX(x) FROM (VALUES (2)) seq(x)) ORDER BY a.k
 
 statement error TypeMismatch
 SELECT CASE WHEN FALSE THEN 'x' < ANY (SELECT 1) ELSE FALSE END
+
+query II nosort
+SELECT k,(SELECT (SELECT o.k)+y FROM (VALUES (1)) l(x) CROSS JOIN LATERAL (SELECT l.x y) r)
+FROM (VALUES (1),(2)) o(k) ORDER BY k
+----
+1 2
+2 3
+
+query IT nosort
+SELECT o.k,CAST(o.k AS DOUBLE)>ANY(WITH c AS (SELECT CAST(1 AS SMALLINT) v)
+SELECT v FROM c WHERE o.k>0) FROM (VALUES (1),(2)) o(k) ORDER BY k
+----
+1 false
+2 true

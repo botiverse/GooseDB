@@ -252,7 +252,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                 left: probe,
                 right: value,
                 ..
-            } = check_binary(
+            } = &mut check_binary(
                 typed_expr,
                 *comparison,
                 goose_ir::col_ref(right.field(0)),
@@ -275,13 +275,13 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                     .with_id(goose_ir::next_column_id());
                 plan = goose_ir::LogicalPlan::Project {
                     input: Box::new(plan),
-                    exprs: vec![value.alias(name)],
+                    exprs: vec![value.take().alias(name)],
                     schema: Schema::new(vec![output]),
                 };
             }
             Ok(Expr::InSubquery {
                 comparison: *comparison,
-                expr: probe,
+                expr: Box::new(probe.take()),
                 subquery: Box::new(plan),
                 negated: *negated,
             })

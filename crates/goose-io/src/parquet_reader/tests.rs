@@ -707,6 +707,49 @@ fn sparse_integer_domain_prunes_parquet_row_groups_without_expanding_literals() 
 }
 
 #[test]
+fn overlapping_row_groups_keep_a_point_and_a_separate_ceiling() {
+    use parquet::data_type::Int32Type;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    use crate::ParquetTableSource;
+    use crate::TableSource;
+
+    let schema = parse_message_type("message data { REQUIRED INT32 k; }").unwrap();
+    let mut writer =
+        SerializedFileWriter::new(Vec::new(), std::sync::Arc::new(schema), Default::default())
+            .unwrap();
+    // The first two row groups overlap completely. The last has a disjoint domain.
+    for values in [[1, 1, 3, 3], [1, 1, 3, 3], [10, 10, 12, 12]] {
+        let mut group = writer.next_row_group().unwrap();
+        let mut col = group.next_column().unwrap().unwrap();
+        col.typed::<Int32Type>()
+            .write_batch_with_statistics(
+                &values,
+                None,
+                None,
+                Some(&values[0]),
+                Some(&values[3]),
+                Some(2),
+            )
+            .unwrap();
+        col.close().unwrap();
+        group.close().unwrap();
+    }
+    let source =
+        ParquetTableSource::from_bytes("data", writer.into_inner().unwrap().into()).unwrap();
+    let ndv = source.distinct_estimate("k").unwrap();
+    assert_eq!(ndv.upper_bound(), Some(6));
+    assert!((2..6).contains(&ndv.costing_value()));
+    for (value, expected) in [(1, 4.0), (10, 2.0), (8, 0.0)] {
+        assert_eq!(
+            source.estimated_equality_rows("k", &ScalarValue::Int32(value)),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn parquet_distinct_counts_require_evidence_for_every_non_null_group() {
     use std::sync::Arc;
 
