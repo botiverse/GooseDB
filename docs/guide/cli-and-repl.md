@@ -22,7 +22,7 @@ File diagnostics use the original filename and line number, including earlier st
 
 | Subcommand | Role |
 | --- | --- |
-| `sql` | Execute SQL non-interactively or open a local/remote interactive REPL (default) |
+| `sql` | Execute SQL non-interactively or open a local/remote interactive REPL |
 | `profile` | Run one local SQL statement in a dedicated process and capture thread intervals and CPU stack samples |
 | `serve` | Run a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and Web Console |
 | `worker` | Join a coordinator as a stateless direct-TCP worker |
@@ -89,7 +89,8 @@ counters over the same execution window.
 
 ## Configuration Precedence & Sizes
 
-SQL and serve load `/etc/goose/config.toml`, `$XDG_CONFIG_HOME/goose/config.toml` (default `~/.config/goose/config.toml`), `./goose.toml`, then `--config FILE` or `GOOSE_CONFIG`. Later layers override individual options. Environment variables override TOML and command-line flags override the environment. Use `--no-config` or `GOOSE_NO_CONFIG=1` to skip the three implicit files. Workers accept an explicit deployment file. Existing server and worker deployments can use `GOOSE_SERVER_CONFIG`.
+SQL and serve load `/etc/goose/config.toml` and `$XDG_CONFIG_HOME/goose/config.toml` (default `~/.config/goose/config.toml`). SQL then loads `./goose.toml`. Both commands accept an explicit `--config FILE` or `GOOSE_CONFIG`. For serve, `GOOSE_SERVER_CONFIG` takes precedence over `GOOSE_CONFIG`. Environment variables override file settings, and flags override the environment. Use `--no-config` or `GOOSE_NO_CONFIG=1` to skip implicit files. Workers accept an explicit deployment file. Use `[client]` for SQL warehouse, scratch and workspace settings and `[server]` for deployments. Relative XDG directories are ignored.
+
 
 ```toml
 [execution]
@@ -114,7 +115,7 @@ history_size = 2000
 color = true
 ```
 
-Select a coordinator with `goose sql --connection dev` or `GOOSE_CONNECTION`. A higher-layer connection entry replaces the whole entry, including its credential. Connection token files and history paths resolve relative to the declaring file. Keep authenticated defaults and history-file paths in user or explicit configuration. An implicit project file can define and select anonymous connections and change display or execution limits. It cannot redefine or silently select an authenticated connection. Existing explicit server files still accept `[auth].token`; prefer `token_file`. Unknown TOML options produce an error.
+Select a coordinator with `goose sql --connection dev` or `GOOSE_CONNECTION`. A higher-layer connection entry replaces the whole entry, including its credential. Connection token files and history paths resolve relative to the declaring file. Keep authenticated defaults and history-file paths in user or explicit configuration. An implicit project file can define and select anonymous connections and change display or execution limits. It cannot redefine or silently select an authenticated connection. An explicit token requires a trusted or explicitly selected endpoint. A project-selected coordinator is announced on stderr. Keep token files readable only by their owner (on Unix, mode 0600). Use `--no-timing` to override configured timing. Existing explicit server files still accept `[auth].token`; prefer `token_file`. Unknown TOML options produce an error.
 
 `goose config show` displays effective client values and their sources, including connection name and endpoint, without loading token contents. `goose --no-config config show --config my.toml` inspects a single file with the current environment. `--timing`, `GOOSE_TIMING=1`, or `[output] timing = true` prints each completed query's elapsed milliseconds to stderr for all result formats.
 

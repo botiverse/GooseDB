@@ -60,7 +60,10 @@ impl Settings {
     pub fn load(flags: &ConfigFiles, server: bool) -> exn::Result<Self, CliError> {
         let mut paths = Vec::new();
         let disabled = flags.no_config
-            || match non_empty_env("GOOSE_NO_CONFIG").as_deref() {
+            || match non_empty_env("GOOSE_NO_CONFIG")
+                .map(|v| v.to_ascii_lowercase())
+                .as_deref()
+            {
                 None | Some("0" | "false") => false,
                 Some("1" | "true") => true,
                 _ => exn::bail!(CliError::invalid_arg(
@@ -71,6 +74,7 @@ impl Settings {
             paths.push((Layer::System, PathBuf::from("/etc/goose/config.toml")));
             let user = non_empty_env("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
                 .or_else(|| {
                     GlobalContext::current()
                         .home_dir()
@@ -79,18 +83,20 @@ impl Settings {
             if let Some(user) = user {
                 paths.push((Layer::User, user.join("goose/config.toml")));
             }
-            paths.push((Layer::Project, PathBuf::from("goose.toml")));
+            if !server {
+                paths.push((Layer::Project, PathBuf::from("goose.toml")));
+            }
         }
         let explicit = flags
             .config
             .clone()
-            .or_else(|| non_empty_env("GOOSE_CONFIG").map(PathBuf::from))
             .or_else(|| {
                 server
                     .then(|| non_empty_env("GOOSE_SERVER_CONFIG"))
                     .flatten()
                     .map(PathBuf::from)
-            });
+            })
+            .or_else(|| non_empty_env("GOOSE_CONFIG").map(PathBuf::from));
         if let Some(path) = explicit {
             paths.push((Layer::Explicit, path));
         }
@@ -98,7 +104,8 @@ impl Settings {
     }
 
     pub(super) fn from_paths(paths: Vec<(Layer, PathBuf)>) -> exn::Result<Self, CliError> {
-        let mut merged = Table::new();
+        let mut merged = BTreeMap::<String, Table>::new();
+        let mut auth_locations = BTreeMap::new();
         let mut sources = BTreeMap::new();
         for (layer, path) in paths {
             let text = match GlobalContext::current().read_host_to_string(&path) {
@@ -111,24 +118,15 @@ impl Settings {
                     path.display()
                 ))),
             };
-            let invalid = |e: toml::de::Error| {
-                let reason = if e.message().starts_with("unknown field") {
-                    "unknown field"
-                } else {
-                    "invalid field or value"
-                };
-                CliError::invalid_arg(format!(
-                    "Invalid configuration in {}: {reason}",
-                    path.display()
-                ))
-            };
-            let mut table: Table = toml::from_str(&text).map_err(invalid)?;
-            let parsed: ServerConfigFile = table.clone().try_into().map_err(invalid)?;
+            let (mut table, parsed) = super::diagnostic::parse(&text, &path)?;
             if layer == Layer::Project {
                 if table.contains_key("auth")
                     || table.contains_key("pool")
                     || table.contains_key("server")
                     || parsed.connection.values().any(|c| c.token_file.is_some())
+                    || parsed.client.warehouse.is_some()
+                    || parsed.client.workspace.is_some()
+                    || parsed.client.scratch_dir.is_some()
                     || parsed.cache.cache_dir.is_some()
                     || parsed.repl.history_file.is_some()
                 {
@@ -149,15 +147,17 @@ impl Settings {
             }
             let base = path.parent().unwrap_or(Path::new("."));
             for (section, fields) in &mut table {
-                let fields = fields
-                    .as_table_mut()
-                    .expect("typed configuration consists of TOML sections");
-                let target = merged
-                    .entry(section.clone())
-                    .or_insert_with(|| Value::Table(Table::new()))
-                    .as_table_mut()
-                    .expect("section is a table");
+                let fields = fields.as_table_mut().ok_or_else(|| {
+                    CliError::invalid_arg(format!("{}: {section} must be a table", path.display()))
+                })?;
+                let target = merged.entry(section.clone()).or_default();
                 for (name, value) in fields {
+                    if section == "auth" && matches!(name.as_str(), "token" | "token_file") {
+                        auth_locations.insert(
+                            name.clone(),
+                            super::diagnostic::field_location(&text, &path, section, name),
+                        );
+                    }
                     if (section == "auth"
                         && matches!(
                             name.as_str(),
@@ -170,7 +170,8 @@ impl Settings {
                         if let Some(file) = value.get_mut("token_file") {
                             qualify(file, base)?;
                         }
-                    } else if section == "server" && name == "workspace" {
+                    } else if matches!(section.as_str(), "client" | "server") && name == "workspace"
+                    {
                         if let Some(workspace) = value.as_str().filter(|s| {
                             !goose_io::is_remote_uri(s)
                                 && !s.to_ascii_lowercase().starts_with("file://")
@@ -185,25 +186,32 @@ impl Settings {
                 }
             }
         }
-        let file: ServerConfigFile = merged
+        let table: Table = merged
+            .into_iter()
+            .map(|(section, fields)| (section, Value::Table(fields)))
+            .collect();
+        let file: ServerConfigFile = table
             .try_into()
             .map_err(|_| CliError::invalid_arg("Invalid merged configuration"))?;
         if file.auth.token.is_some() && file.auth.token_file.is_some() {
-            exn::bail!(CliError::invalid_arg(
-                "Server configuration [auth] cannot set both 'token' and 'token_file'"
-            ));
+            exn::bail!(CliError::invalid_arg(format!(
+                "{}: auth.token conflicts with {}: auth.token_file",
+                auth_locations["token"], auth_locations["token_file"]
+            )));
         }
         if file.auth.token.is_some()
             && sources.get(&("auth".into(), "token".into())) != Some(&Layer::Explicit)
         {
-            exn::bail!(CliError::invalid_arg("Use token_file in implicit TOML files; plaintext [auth].token is only supported in explicit server configuration"));
+            exn::bail!(CliError::invalid_arg(format!("{}: auth.token requires an explicit server configuration; use token_file in implicit TOML files", auth_locations["token"])));
         }
         Ok(Self { file, sources })
     }
 }
 
 fn qualify(value: &mut Value, base: &Path) -> exn::Result<(), CliError> {
-    let path = value.as_str().expect("validated credential path");
+    let path = value
+        .as_str()
+        .ok_or_else(|| CliError::invalid_arg("Expected a file path"))?;
     *value = Value::String(
         resolve_config_path(Path::new(path), base)?
             .to_string_lossy()
@@ -218,6 +226,42 @@ mod tests {
     use crate::cli::parse_cli_from;
     use crate::cli::Command;
     use crate::config::client::ClientSettings;
+
+    #[test]
+    fn service_and_client_load_independent_settings() {
+        let context = GlobalContext::isolated()
+            .host_file("/etc/goose/config.toml", Vec::new())
+            .home_dir("/home/test".into())
+            .host_file(
+                "/home/test/.config/goose/config.toml",
+                b"[server]\nwarehouse='deployment'".to_vec(),
+            )
+            .host_file("relative/goose/config.toml", b"invalid".to_vec())
+            .host_file("goose.toml", b"[output]\ntiming=true".to_vec())
+            .host_file("/common", b"[execution]\nthreads=2".to_vec())
+            .host_file("/service", b"[execution]\nthreads=3".to_vec())
+            .env("XDG_CONFIG_HOME", "relative")
+            .env("GOOSE_CONFIG", "/common")
+            .env("GOOSE_SERVER_CONFIG", "/service")
+            .build();
+        let _scope = context.enter();
+        let flags = ConfigFiles::default();
+        let client = Settings::load(&flags, false).unwrap();
+        assert_eq!(client.file.client.warehouse, None);
+        assert_eq!(client.file.output.timing, Some(true));
+        assert_eq!(client.file.execution.threads, Some(2));
+        let server = Settings::load(&flags, true).unwrap();
+        assert_eq!(server.file.server.warehouse.as_deref(), Some("deployment"));
+        assert_eq!(server.file.output.timing, None);
+        assert_eq!(server.file.execution.threads, Some(3));
+        let flags = ConfigFiles {
+            config: Some("/common".into()),
+            no_config: true,
+        };
+        let server = Settings::load(&flags, true).unwrap();
+        assert_eq!(server.file.server.warehouse, None);
+        assert_eq!(server.file.execution.threads, Some(2));
+    }
 
     #[test]
     fn configuration_reports_each_winning_layer() {

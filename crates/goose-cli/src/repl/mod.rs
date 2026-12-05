@@ -574,9 +574,10 @@ impl Session {
             }
             ".headers" => toggle(value, &mut self.settings.render.headers, output)?,
             ".set" => {
-                let (key, raw) = value.split_once('=').or_else(||value.split_once(char::is_whitespace))
+                let (key, raw) = value.split_once(|c:char|c=='=' || c.is_whitespace())
                     .ok_or_else(|| CliError::invalid_arg("Usage: .set history_hints|edit_mode|history_file|history_size|format|timing|color VALUE"))?;
-                let value = commands::unquote(raw.trim());
+                let raw = raw.trim_start();
+                let value = commands::unquote(raw.strip_prefix('=').unwrap_or(raw).trim());
                 match key.trim() {
                     "format" => self.settings.render.format = OutputFormat::parse(value)?,
                     "timing" => toggle(value, &mut self.settings.timer, output)?,
@@ -587,11 +588,7 @@ impl Session {
                     }
                     "history_hints" => toggle(value, &mut self.settings.editor.hints, output)?,
                     "edit_mode" => {
-                        self.settings.editor.edit_mode = match value {
-                            "emacs" => crate::config::EditMode::Emacs,
-                            "vi" => crate::config::EditMode::Vi,
-                            _ => exn::bail!(CliError::invalid_arg("edit_mode expects emacs or vi")),
-                        }
+                        self.settings.editor.edit_mode = crate::config::EditMode::parse(value)?;
                     }
                     "history_size" => {
                         let size = parse_limit(value, &[])?;

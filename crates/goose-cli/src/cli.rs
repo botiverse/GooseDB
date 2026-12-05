@@ -270,7 +270,7 @@ pub struct ConfigFiles {
 
 pub const CONFIG_ORDER: &str = "Configuration (later settings override earlier ones): defaults, /etc/goose/config.toml, user config.toml, ./goose.toml, --config FILE, GOOSE_* variables, command-line flags. --no-config or GOOSE_NO_CONFIG=1 disables implicit files.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutputFormat {
     Box,
@@ -282,6 +282,13 @@ pub enum OutputFormat {
     Csv,
     Tsv,
     Line,
+}
+
+impl<'de> Deserialize<'de> for OutputFormat {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(d)?;
+        Self::from_str(&value, true).map_err(|_| serde::de::Error::custom("unknown output format"))
+    }
 }
 
 impl OutputFormat {
@@ -416,6 +423,9 @@ pub struct SqlOptions {
     /// Write one elapsed time per completed query to stderr.
     #[arg(long, help_heading = "Execution & Output")]
     pub timing: bool,
+    /// Suppress elapsed time even when enabled in configuration.
+    #[arg(long, conflicts_with = "timing", help_heading = "Execution & Output")]
+    pub no_timing: bool,
 }
 
 #[derive(Args)]

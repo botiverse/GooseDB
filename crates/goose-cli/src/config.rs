@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 pub(crate) mod client;
+mod diagnostic;
 pub(crate) mod layers;
 
 use std::collections::BTreeMap;
@@ -207,6 +208,9 @@ pub struct ServerConfigFile {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientSection {
+    pub warehouse: Option<String>,
+    pub workspace: Option<String>,
+    pub scratch_dir: Option<PathBuf>,
     pub connection: Option<String>,
     pub format: Option<crate::cli::OutputFormat>,
 }
@@ -222,7 +226,7 @@ pub struct ReplSection {
     pub color: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum EditMode {
     #[default]
@@ -230,7 +234,18 @@ pub enum EditMode {
     Vi,
 }
 
+impl<'de> Deserialize<'de> for EditMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::parse(&text).map_err(|_| serde::de::Error::custom("invalid edit mode"))
+    }
+}
+
 impl EditMode {
+    pub fn parse(value: &str) -> exn::Result<Self, CliError> {
+        <Self as clap::ValueEnum>::from_str(value, true)
+            .map_err(|_| CliError::invalid_arg("edit_mode expects emacs or vi").into())
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Emacs => "emacs",
@@ -550,6 +565,16 @@ pub fn cluster_credential(
 }
 
 pub fn read_token(path: &Path) -> exn::Result<String, CliError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o044 != 0) {
+            eprintln!(
+                "Warning: credential file {} can be read by other users; use chmod 600.",
+                path.display()
+            );
+        }
+    }
     const MAX: usize = 32 * 1024;
     let bytes = goose_ir::GlobalContext::current()
         .read_host_file_limited(path, MAX + 3)

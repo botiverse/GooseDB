@@ -85,7 +85,7 @@ impl ClientSettings {
             .warehouse
             .clone()
             .or(env_warehouse.clone())
-            .or_else(|| file.server.warehouse.clone());
+            .or_else(|| file.client.warehouse.clone());
         // Choose local warehouse, URL or named connection at each precedence level.
         let (direct, named) = if let Some(url) = &opts.endpoint {
             (Some(Value::new(url.clone(), "command line")), None)
@@ -127,6 +127,21 @@ impl ClientSettings {
         // cannot pick up a token belonging to the environment's coordinator.
         let project_target = named.as_ref().is_some_and(|v| v.source == "project")
             || endpoint.as_ref().is_some_and(|v| v.source == "project");
+        if project_target {
+            if opts.token.is_some() || opts.token_file.is_some() {
+                exn::bail!(CliError::invalid_arg(
+                    "Explicit credentials require an explicitly selected or trusted endpoint"
+                ));
+            }
+            if let Some(destination) = endpoint.as_ref().filter(|_| !describe) {
+                eprintln!(
+                    "Queries will be sent to {} (from ./goose.toml)",
+                    crate::client::coordinator_url(&destination.value)?
+                        .origin()
+                        .ascii_serialization()
+                );
+            }
+        }
         let credential = if endpoint.is_none() || project_target {
             None
         } else {
@@ -168,8 +183,8 @@ impl ClientSettings {
         } else {
             file.client.format.unwrap_or(OutputFormat::Table)
         };
-        let timing = if opts.timing {
-            true
+        let timing = if opts.timing || opts.no_timing {
+            opts.timing
         } else {
             match non_empty_env("GOOSE_TIMING").as_deref() {
                 None => file.output.timing.unwrap_or(false),
@@ -201,12 +216,12 @@ impl ClientSettings {
         )?;
         let scratch = platform::resolve_scratch_dir(
             opts.common.scratch_dir.as_deref(),
-            file.server.scratch_dir.as_deref(),
+            file.client.scratch_dir.as_deref(),
         );
         let cache = platform::resolve_cache_settings(&opts.cache, &file.cache, scratch.as_deref())?;
         let workspace = crate::workspace::location(
             opts.workspace.clone(),
-            file.server.workspace.clone(),
+            file.client.workspace.clone(),
             endpoint.is_none() && !opts.no_workspace,
         );
         let mut rows = Vec::new();
@@ -243,7 +258,7 @@ impl ClientSettings {
                 source(
                     opts.warehouse.is_some(),
                     "GOOSE_WAREHOUSE",
-                    "server",
+                    "client",
                     "warehouse",
                 ),
             );
@@ -255,7 +270,7 @@ impl ClientSettings {
                 source(
                     opts.workspace.is_some(),
                     "GOOSE_WORKSPACE",
-                    "server",
+                    "client",
                     "workspace",
                 ),
             );
@@ -277,7 +292,12 @@ impl ClientSettings {
             add(
                 "output.timing",
                 timing.to_string(),
-                source(opts.timing, "GOOSE_TIMING", "output", "timing"),
+                source(
+                    opts.timing || opts.no_timing,
+                    "GOOSE_TIMING",
+                    "output",
+                    "timing",
+                ),
             );
             add(
                 "repl.format",
@@ -344,7 +364,7 @@ impl ClientSettings {
                 source(
                     opts.common.scratch_dir.is_some(),
                     "GOOSE_SCRATCH_DIR",
-                    "server",
+                    "client",
                     "scratch_dir",
                 ),
             );

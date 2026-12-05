@@ -464,19 +464,38 @@ fn settings_keep_credentials_with_the_named_coordinator() {
     assert!(report.status.success());
     let text = String::from_utf8(report.stdout).unwrap();
     assert!(text.contains("https://b.invalid") && !text.contains("a.token"));
-    for invalid in [
-        "[client]\nconnection='private'",
-        "[connection.private]\nendpoint='https://b.invalid'",
-        "[connection.unknown]\nendpoint='https://b.invalid'\ntoken='forbidden-value'",
+    for (invalid, reason) in [
+        (
+            "[client]\nconnection='private'",
+            "Select the authenticated connection",
+        ),
+        (
+            "[connection.private]\nendpoint='https://b.invalid'",
+            "cannot redefine authenticated connection",
+        ),
+        (
+            "[connection.unknown]\nendpoint='https://b.invalid'\ntoken='forbidden-value'",
+            "connection.unknown.token",
+        ),
+        (
+            "[connection]\nprivate=['https://b.invalid','forbidden-value']",
+            "connection.private: expected a named connection table",
+        ),
     ] {
         std::fs::write(&project, invalid).unwrap();
         let report = run(&["config", "show"]);
         assert!(!report.status.success());
-        assert!(!String::from_utf8(report.stderr)
-            .unwrap()
-            .contains("forbidden-value"));
+        let error = String::from_utf8(report.stderr).unwrap();
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("forbidden-value"));
         assert!(run(&["--no-config", "config", "show"]).status.success());
     }
+    std::fs::write(&project, "[client]\nconnection='public'").unwrap();
+    let report = run(&["sql", "--token", "forbidden-value", "SELECT 1"]);
+    let error = String::from_utf8(report.stderr).unwrap();
+    assert!(!report.status.success());
+    assert!(error.contains("Explicit credentials require"), "{error}");
+    assert!(!error.contains("forbidden-value"));
 }
 
 #[test]
@@ -493,7 +512,9 @@ fn bare_command_and_timing_work_without_a_terminal() {
     assert!(String::from_utf8(directory.stderr)
         .unwrap()
         .contains("goose sql <directory>"));
-    for fmt in ["jsonl", "csv", "table"] {
+    for fmt in [
+        "box", "table", "markdown", "json", "jsonl", "csv", "tsv", "line",
+    ] {
         let output = command(&fixture.0)
             .args(["sql", "--timing", "--format", fmt, "SELECT 42 AS n"])
             .output()
@@ -502,6 +523,13 @@ fn bare_command_and_timing_work_without_a_terminal() {
         assert!(!String::from_utf8(output.stdout).unwrap().contains("Time:"));
         assert!(String::from_utf8(output.stderr).unwrap().contains("Time:"));
     }
+    let off = command(&fixture.0)
+        .env("GOOSE_TIMING", "1")
+        .args(["sql", "--no-timing", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(off.status.success());
+    assert!(!String::from_utf8(off.stderr).unwrap().contains("Time:"));
     let invalid = command(&fixture.0)
         .args(["sql", "nonsense"])
         .output()

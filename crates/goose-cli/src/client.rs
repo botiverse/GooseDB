@@ -109,6 +109,22 @@ pub struct Remote {
     workspace: WorkspaceSpec,
 }
 
+pub(crate) fn coordinator_url(endpoint: &str) -> exn::Result<Url, CliError> {
+    let url = Url::parse(endpoint).map_err(|_| CliError::invalid_arg("Invalid coordinator URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(CliError::invalid_arg(
+            "Expected an HTTP(S) endpoint without embedded credentials, query, or fragment",
+        )
+        .into());
+    }
+    Ok(url)
+}
+
 impl Remote {
     pub fn from_target(target: &CoordinatorTarget) -> exn::Result<Self, CliError> {
         Self::from_endpoint_and_token(&target.endpoint, target.token.clone())
@@ -118,19 +134,7 @@ impl Remote {
         endpoint: &str,
         token: Option<String>,
     ) -> exn::Result<Self, CliError> {
-        let url =
-            Url::parse(endpoint).map_err(|_| CliError::invalid_arg("Invalid coordinator URL"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(CliError::invalid_arg(
-                "Expected an HTTP(S) endpoint without embedded credentials, query, or fragment",
-            )
-            .into());
-        }
+        let url = coordinator_url(endpoint)?;
         let http = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(15))
