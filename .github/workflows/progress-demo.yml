@@ -1,0 +1,25 @@
+name: Record interactive progress
+on:
+  push:
+    branches: [skyzh/test-cpu-progress]
+permissions:
+  contents: read
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - run: cargo +stable build --locked -p goose-cli
+      - run: python3 -m pip install pyarrow --quiet
+      - run: python3 .github/progress-demo/record.py
+      - name: Print observed terminal frames
+        run: |
+          python3 - <<'PYTHON'
+          import json, re
+          record = json.load(open('repl-record.json'))
+          for frame in record['frames']:
+              print("PTY_FRAME", json.dumps(frame, ensure_ascii=False))
+          print("Rows", record["rows"], "answer", record["answer"])
+          PYTHON
