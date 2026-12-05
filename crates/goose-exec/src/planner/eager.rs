@@ -739,10 +739,12 @@ mod tests {
             left: Box::new(col("x")),
             op: BinaryOp::Div,
             right: Box::new(right),
-            data_type: DataType::Float64,
+            data_type: DataType::Decimal(38, 6),
         };
         assert!(total_argument(&divide(lit(2i64)), &schema));
         assert!(!total_argument(&divide(lit(0i64)), &schema));
+        let wide = Schema::new(vec![Field::new("x", DataType::Decimal(38, 2), true)]);
+        assert!(!total_argument(&divide(lit(2i64)), &wide));
         assert!(!total_argument(&divide(col("x")), &schema));
         assert!(!total_argument(
             &goose_ir::cast(col("text"), DataType::Int64),

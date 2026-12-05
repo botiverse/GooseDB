@@ -481,6 +481,30 @@ impl Expr {
                                         | DataType::Decimal(1..=37, _)
                                 )
                             ),
+                            BinaryOp::Div if matches!(native, Some(DataType::Decimal(..))) => {
+                                match (crate::decimal::parts(&a), &native, right.as_ref()) {
+                                    (
+                                        Some((p @ 1..=38, sx)),
+                                        Some(DataType::Decimal(q, s)),
+                                        Self::Literal(v),
+                                    ) => {
+                                        // For a fixed divisor the largest input magnitude also
+                                        // gives the largest rounded output magnitude.
+                                        let limit = 10_i128.pow(u32::from(p)) - 1;
+                                        crate::decimal::coefficient(v).is_some_and(|denominator| {
+                                            crate::decimal::fixed_arithmetic(
+                                                (limit, sx),
+                                                *op,
+                                                denominator,
+                                                *q,
+                                                *s,
+                                            )
+                                            .is_ok()
+                                        })
+                                    }
+                                    _ => false,
+                                }
+                            }
                             BinaryOp::Div if native == Some(DataType::Float64) => {
                                 matches!(right.as_ref(), Self::Literal(v) if matches!(
                                     v.cast_to(&DataType::Float64),
