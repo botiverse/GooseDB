@@ -438,3 +438,20 @@ SELECT MEDIAN(DATE '2025-02-01')
 
 statement error Invalid arguments
 SELECT PERCENTILE_CONT(0.3) WITHIN GROUP (ORDER BY d) FROM (VALUES (DATE '2025-02-01')) t(d)
+
+# The sum of twenty maximum BIGINTs needs 21 decimal digits.
+query T
+SELECT AVG(v)=CAST('9223372036854775807' AS DOUBLE)
+FROM (SELECT CAST('9223372036854775807' AS BIGINT) AS v FROM range(20)) t
+----
+true
+
+# A wide positive prefix cancels against twenty minimum BIGINTs.
+query R
+SELECT AVG(v) FROM (
+    SELECT CASE WHEN i<20 THEN CAST('9223372036854775807' AS BIGINT)
+                ELSE CAST('-9223372036854775808' AS BIGINT) END AS v
+    FROM range(40) t(i)
+) t
+----
+-0.5
