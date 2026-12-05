@@ -1001,9 +1001,42 @@ fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedE
 /// Current worker RPC envelope version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+fn write_shuffle_counters(w: &mut BufWriter, counters: &crate::metrics::shuffle::ShuffleCounters) {
+    w.u32(counters.len() as u32);
+    for (metric, value) in counters {
+        w.u8(*metric as u8);
+        w.u64(*value);
+    }
+}
+
+fn read_shuffle_counters(
+    r: &mut BufReader,
+) -> exn::Result<crate::metrics::shuffle::ShuffleCounters, DistributedError> {
+    use crate::metrics::shuffle::ShuffleCounters;
+    use crate::metrics::shuffle::ShuffleMetric;
+    let mut counters = ShuffleCounters::new();
+    let count = r.collection_len()?;
+    if count > ShuffleMetric::ALL.len() {
+        exn::bail!(DistributedError::data_corruption(
+            "Too many shuffle metrics"
+        ));
+    }
+    for _ in 0..count {
+        let metric = *ShuffleMetric::ALL
+            .get(usize::from(r.u8()?))
+            .ok_or_else(|| DistributedError::data_corruption("Unknown shuffle metric"))?;
+        if counters.insert(metric, r.u64()?).is_some() {
+            exn::bail!(DistributedError::data_corruption(
+                "Duplicate shuffle metric"
+            ));
+        }
+    }
+    Ok(counters)
+}
+
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3S1 adds per-job shuffle profiling to the worker handshake.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3S1");
+/// X3S2 adds per-job shuffle profiling to the worker handshake.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3S2");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1293,16 +1326,18 @@ impl WireMessage {
                 w.u8(Self::SHUFFLE_PROFILE_TAG);
                 w.u64(*instance_id);
                 w.u32(*active_tasks);
-                w.u32(edges.len() as u32);
-                for (edge, counters) in edges {
+                w.u32(edges.edges.len() as u32);
+                for (edge, counters) in &edges.edges {
                     w.u64(edge.exchange);
                     w.write_opt(edge.sender, BufWriter::u32);
                     w.write_opt(edge.receiver, BufWriter::u32);
-                    w.u32(counters.len() as u32);
-                    for (metric, value) in counters {
-                        w.u8(*metric as u8);
-                        w.u64(*value);
-                    }
+                    write_shuffle_counters(&mut w, counters);
+                }
+                write_shuffle_counters(&mut w, &edges.omitted);
+                w.bool(edges.omitted_edges.approximate);
+                w.u32(edges.omitted_edges.smallest.len() as u32);
+                for &hash in &edges.omitted_edges.smallest {
+                    w.u64(hash);
                 }
             }
             WireMessage::OpenJob {
@@ -1641,30 +1676,45 @@ impl WireMessage {
             }),
             Self::SHUFFLE_PROFILE_TAG => {
                 use crate::metrics::shuffle::ShuffleEdge;
-                use crate::metrics::shuffle::ShuffleMetric;
+                use crate::metrics::shuffle::ShuffleProfile;
+                use crate::metrics::shuffle::HASH_SAMPLE;
+                use crate::metrics::shuffle::MAX_PEERS;
                 let instance_id = r.u64()?;
                 let active_tasks = r.u32()?;
-                let edges = r.read_vec(|r| {
+                let mut edges = ShuffleProfile::default();
+                let count = r.collection_len()?;
+                if count > MAX_PEERS {
+                    exn::bail!(DistributedError::data_corruption("Too many shuffle edges"));
+                }
+                for _ in 0..count {
                     let edge = ShuffleEdge {
                         exchange: r.u64()?,
                         sender: r.read_opt(BufReader::u32)?,
                         receiver: r.read_opt(BufReader::u32)?,
                     };
-                    let counters = r.read_vec(|r| {
-                        let metric =
-                            *ShuffleMetric::ALL
-                                .get(usize::from(r.u8()?))
-                                .ok_or_else(|| {
-                                    DistributedError::data_corruption("Unknown shuffle metric")
-                                })?;
-                        Ok((metric, r.u64()?))
-                    })?;
-                    Ok((edge, counters.into_iter().collect()))
-                })?;
+                    if edges
+                        .edges
+                        .insert(edge, read_shuffle_counters(&mut r)?)
+                        .is_some()
+                    {
+                        exn::bail!(DistributedError::data_corruption("Duplicate shuffle edge"));
+                    }
+                }
+                edges.omitted = read_shuffle_counters(&mut r)?;
+                edges.omitted_edges.approximate = r.bool()?;
+                let count = r.collection_len()?;
+                if count > HASH_SAMPLE || edges.omitted_edges.approximate && count != HASH_SAMPLE {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Invalid omitted-edge sample"
+                    ));
+                }
+                for _ in 0..count {
+                    edges.omitted_edges.insert(r.u64()?);
+                }
                 Ok(Self::ShuffleProfile {
                     instance_id,
                     active_tasks,
-                    edges: edges.into_iter().collect(),
+                    edges,
                 })
             }
             // Reject older admissions before interpreting the version-specific fields.

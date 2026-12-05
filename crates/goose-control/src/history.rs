@@ -96,6 +96,14 @@ pub struct ShuffleEdgeDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShuffleProfileDto {
     pub edges: Vec<ShuffleEdgeDto>,
+    #[serde(default)]
+    pub omitted_edge_count: u64,
+    #[serde(default)]
+    pub omitted_edge_count_estimated: bool,
+    #[serde(default)]
+    pub omitted_counters: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub prior_attempt_missing: bool,
     pub missing_workers: Vec<String>,
 }
 
@@ -238,7 +246,16 @@ pub fn execution_profile_to_dto(profile: &ExecutionProfile) -> Option<ProfileNod
     let mut stages: std::collections::HashMap<_, _> = profile.exchange_profiles.iter().collect();
     let mut root = build_profile_tree(profile.root.as_ref()?, &mut stages);
     root.shuffle = profile.shuffle.as_ref().map(|edges| ShuffleProfileDto {
+        prior_attempt_missing: edges.prior_attempt_missing,
+        omitted_edge_count: edges.omitted_edges.count(),
+        omitted_edge_count_estimated: edges.omitted_edges.is_estimate(),
+        omitted_counters: edges
+            .omitted
+            .iter()
+            .map(|(m, n)| (m.label().to_owned(), *n))
+            .collect(),
         edges: edges
+            .edges
             .iter()
             .map(|(edge, counters)| ShuffleEdgeDto {
                 exchange: edge.exchange.to_string(),

@@ -1000,7 +1000,7 @@ impl Coordinator {
                 drop(credit_server);
                 let collect_shuffle = res.is_ok() && crate::metrics::shuffle::enabled();
                 let totals =
-                    parking_lot::Mutex::new(crate::metrics::shuffle::ShuffleProfile::new());
+                    parking_lot::Mutex::new(crate::metrics::shuffle::ShuffleProfile::default());
                 let missing = parking_lot::Mutex::new(Vec::new());
                 if !cancelled_broadcast.load(Ordering::Acquire) {
                     super::broadcast_job_control_observed(
@@ -1057,7 +1057,7 @@ impl Coordinator {
                             drop(stages);
                             drop(_shuffle_cleanup);
                             goose_vector::ScanByteBudget::current().restore_checkpoint(checkpoint);
-                            return self.execute_plan_with_output(
+                            let (rows, mut profile) = self.execute_plan_with_output(
                                 plan,
                                 &retry,
                                 catalog,
@@ -1065,7 +1065,11 @@ impl Coordinator {
                                 effective_sink_runtime,
                                 membership,
                                 output,
-                            );
+                            )?;
+                            if let Some(shuffle) = &mut profile.shuffle {
+                                shuffle.prior_attempt_missing = true;
+                            }
+                            return Ok((rows, profile));
                         }
                     }
                 }

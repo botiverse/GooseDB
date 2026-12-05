@@ -15,11 +15,15 @@
 //! Additive per-exchange measurements. A shared endpoint denotes work performed
 //! once for several peers, for example encoding a broadcast before fan-out.
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::hash::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ShuffleEdge {
     pub exchange: u64,
     pub sender: Option<u32>,
@@ -199,41 +203,143 @@ impl ShuffleMetric {
 }
 
 pub type ShuffleCounters = BTreeMap<ShuffleMetric, u64>;
-pub type ShuffleProfile = BTreeMap<ShuffleEdge, ShuffleCounters>;
+// Bound both live peer handles and the ClearJob payload. Eight dense edges encode
+// to less than 16 KiB of JSON even with every counter set to u64::MAX.
+pub(crate) const MAX_PEERS: usize = 192;
+const PER_EXCHANGE: usize = 8;
+pub(crate) const HASH_SAMPLE: usize = 256;
 
-pub fn merge(profile: &mut ShuffleProfile, other: &ShuffleProfile) {
-    for (edge, counters) in other {
-        let totals = profile.entry(*edge).or_default();
-        for (metric, value) in counters {
-            let count = totals.entry(*metric).or_default();
-            *count = count.saturating_add(*value);
+fn admit<T>(edges: &BTreeMap<ShuffleEdge, T>, edge: ShuffleEdge) -> bool {
+    if edges.contains_key(&edge) {
+        return true;
+    }
+    let start = ShuffleEdge {
+        exchange: edge.exchange,
+        sender: None,
+        receiver: None,
+    };
+    edges.len() < MAX_PEERS
+        && edges
+            .range(start..)
+            .take_while(|(e, _)| e.exchange == edge.exchange)
+            .take(PER_EXCHANGE)
+            .count()
+            < PER_EXCHANGE
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct OmittedEdges {
+    // Keep the k smallest consistent hashes for a mergeable distinct count.
+    pub(crate) smallest: BTreeSet<u64>,
+    pub(crate) approximate: bool,
+}
+
+impl OmittedEdges {
+    pub(crate) fn insert(&mut self, hash: u64) {
+        if self.smallest.len() < HASH_SAMPLE {
+            self.smallest.insert(hash);
+            return;
         }
+        if self.smallest.contains(&hash) {
+            return;
+        }
+        self.approximate = true;
+        if self.smallest.last().is_some_and(|last| hash < *last) {
+            self.smallest.pop_last();
+            self.smallest.insert(hash);
+        }
+    }
+    fn observe(&mut self, edge: ShuffleEdge) {
+        let mut hash = DefaultHasher::new();
+        edge.hash(&mut hash);
+        self.insert(hash.finish());
+    }
+    pub fn count(&self) -> u64 {
+        if self.approximate {
+            let limit = self.smallest.last().copied().unwrap_or(u64::MAX).max(1);
+            (((HASH_SAMPLE - 1) as f64) * u64::MAX as f64 / limit as f64).round() as u64
+        } else {
+            self.smallest.len() as u64
+        }
+    }
+    pub fn is_estimate(&self) -> bool {
+        self.approximate
     }
 }
 
-/// Bind one handle per stream or producer bucket, outside the row loop. The
-/// map lock is used to find handles and to collect the completed job only.
-#[derive(Default)]
-pub(crate) struct ShuffleRecorder {
-    peers: Mutex<BTreeMap<ShuffleEdge, PeerCounters>>,
+#[derive(Debug, Default, Clone)]
+pub struct ShuffleProfile {
+    pub edges: BTreeMap<ShuffleEdge, ShuffleCounters>,
+    pub omitted: ShuffleCounters,
+    pub omitted_edges: OmittedEdges,
+    pub prior_attempt_missing: bool,
 }
 
+fn add_counts(dst: &mut ShuffleCounters, src: &ShuffleCounters) {
+    for (metric, value) in src {
+        let n = dst.entry(*metric).or_default();
+        *n = n.saturating_add(*value);
+    }
+}
+
+pub fn merge(profile: &mut ShuffleProfile, other: &ShuffleProfile) {
+    for (edge, counters) in &other.edges {
+        if admit(&profile.edges, *edge) {
+            add_counts(profile.edges.entry(*edge).or_default(), counters);
+        } else {
+            profile.omitted_edges.observe(*edge);
+            add_counts(&mut profile.omitted, counters);
+        }
+    }
+    for &hash in &other.omitted_edges.smallest {
+        profile.omitted_edges.insert(hash);
+    }
+    profile.omitted_edges.approximate |= other.omitted_edges.approximate;
+    add_counts(&mut profile.omitted, &other.omitted);
+    profile.prior_attempt_missing |= other.prior_attempt_missing;
+}
+
+#[derive(Default)]
+struct PeerMap {
+    details: BTreeMap<ShuffleEdge, PeerCounters>,
+    omitted_edges: OmittedEdges,
+    omitted: PeerCounters,
+}
+
+/// Peer handles are resolved per stream; observations after the detail cap
+/// accumulate in the shared counter set without growing the worker reply.
+#[derive(Default)]
+pub(crate) struct ShuffleRecorder {
+    peers: Mutex<PeerMap>,
+}
 pub(crate) type PeerCounters = Arc<Mutex<ShuffleCounters>>;
 
 impl ShuffleRecorder {
     pub(crate) fn peer(&self, edge: ShuffleEdge) -> PeerCounters {
-        self.peers.lock().entry(edge).or_default().clone()
+        let mut peers = self.peers.lock();
+        if admit(&peers.details, edge) {
+            return peers.details.entry(edge).or_default().clone();
+        }
+        peers.omitted_edges.observe(edge);
+        peers.omitted.clone()
     }
 
     pub(crate) fn snapshot(&self) -> ShuffleProfile {
-        self.peers
-            .lock()
-            .iter()
-            .filter_map(|(edge, peer)| {
-                let counters = peer.lock();
-                (!counters.is_empty()).then(|| (*edge, counters.clone()))
-            })
-            .collect()
+        let peers = self.peers.lock();
+        let omitted = peers.omitted.lock().clone();
+        ShuffleProfile {
+            edges: peers
+                .details
+                .iter()
+                .filter_map(|(edge, peer)| {
+                    let counters = peer.lock();
+                    (!counters.is_empty()).then(|| (*edge, counters.clone()))
+                })
+                .collect(),
+            omitted,
+            omitted_edges: peers.omitted_edges.clone(),
+            prior_attempt_missing: false,
+        }
     }
 }
 
@@ -322,4 +428,54 @@ pub(crate) fn observe_store(
     store
         .with_request_observer(observer)
         .unwrap_or_else(|| store.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::distributed::protocol::WireMessage;
+
+    #[test]
+    fn detail_limits_preserve_totals_through_wire_and_merge() {
+        let mut combined = ShuffleProfile::default();
+        for sender in 0..3 {
+            let recorder = ShuffleRecorder::default();
+            for exchange in 0..40 {
+                for receiver in 0..20 {
+                    let peer = recorder.peer(ShuffleEdge {
+                        exchange,
+                        sender: Some(sender),
+                        receiver: Some(receiver),
+                    });
+                    record(&peer, &[(ShuffleMetric::SentWireBytes, 100)]);
+                }
+            }
+            let snapshot = recorder.snapshot();
+            assert!(snapshot.edges.len() <= MAX_PEERS);
+            let wire = WireMessage::ShuffleProfile {
+                instance_id: 3,
+                active_tasks: 0,
+                edges: snapshot,
+            }
+            .encode();
+            assert!(wire.len() < 1 << 20);
+            let WireMessage::ShuffleProfile { edges, .. } = WireMessage::decode(&wire).unwrap()
+            else {
+                panic!("profile")
+            };
+            merge(&mut combined, &edges);
+        }
+        assert!(combined.edges.len() <= MAX_PEERS);
+        assert!(combined.omitted_edges.is_estimate());
+        assert!(combined.omitted_edges.count() > 0);
+        let sum: u64 = combined
+            .edges
+            .values()
+            .map(|v| v[&ShuffleMetric::SentWireBytes])
+            .sum();
+        assert_eq!(
+            sum + combined.omitted[&ShuffleMetric::SentWireBytes],
+            3 * 40 * 20 * 100
+        );
+    }
 }

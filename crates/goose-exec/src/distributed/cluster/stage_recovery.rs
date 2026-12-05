@@ -717,7 +717,7 @@ mod tests {
         let _scope = budget.enter();
         for plan in [root_pair(), interior_pair()] {
             lost.store(false, Ordering::Release);
-            let (rows, _) = crate::Coordinator::default()
+            let (rows, profile) = crate::Coordinator::default()
                 .execute_plan_with_stage_membership(
                     &plan,
                     &cfg,
@@ -727,6 +727,7 @@ mod tests {
                     Some(membership),
                 )
                 .unwrap();
+            assert!(profile.shuffle.as_ref().unwrap().prior_attempt_missing);
             assert!(lost.load(Ordering::Acquire));
             assert_ne!(
                 first.load(Ordering::Relaxed),

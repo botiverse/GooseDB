@@ -40,7 +40,13 @@ shared work. A broadcast can encode once for several destinations, a packed
 object can contain several destination buckets, and a consumer can wait for
 any producer. Count those shared observations once. `EXPLAIN ANALYZE` shows
 producer measurements at `ShuffleExchange` and consumer measurements at
-`ExchangeSource`. A missing worker marks the collection as incomplete.
+`ExchangeSource`. A missing worker marks the collection as incomplete. A root retry which discards an earlier attempt also
+invalidates the CPU percentage. Each worker and coordinator retains at most
+eight detailed peers per exchange and 192 across the query. Excess records
+contribute to `omitted_counters`; include these exactly once in query totals.
+The omitted identity count is exact through 256 distinct hashes; beyond that
+the smallest-256-hash estimate has about 6.3% relative standard error.
+A partially retained edge can also contribute to the overflow totals.
 
 | Counter | Unit and scope |
 | --- | --- |

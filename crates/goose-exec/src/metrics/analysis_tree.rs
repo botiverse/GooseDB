@@ -103,6 +103,18 @@ pub(super) fn render(
     out.push_str(
         "Timing is summed per operator across threads. A dash marks an unmeasured field.\n",
     );
+    if let Some(shuffle) = &profile.shuffle {
+        if shuffle.prior_attempt_missing {
+            out.push_str("Shuffle CPU incomplete: an earlier query attempt was discarded.\n");
+        }
+        if shuffle.omitted_edges.count() != 0 {
+            writeln!(out, "Shuffle edge details truncated ({} omitted identities{}); aggregate overflow counters follow.",
+                shuffle.omitted_edges.count(), if shuffle.omitted_edges.is_estimate() { ", estimated" } else { "" }).unwrap();
+            for (metric, value) in &shuffle.omitted {
+                writeln!(out, "    {}={}", metric.label(), value).unwrap();
+            }
+        }
+    }
     if !profile.missing_shuffle_workers.is_empty() {
         writeln!(
             out,
@@ -331,7 +343,7 @@ impl Tree<'_, '_> {
         let Some(profile) = &self.profile.shuffle else {
             return;
         };
-        for (edge, counters) in profile.iter().filter(|(edge, _)| edge.exchange == id) {
+        for (edge, counters) in profile.edges.iter().filter(|(edge, _)| edge.exchange == id) {
             let mut values = counters
                 .iter()
                 .filter(|(metric, _)| metric.receiver_side() == receiver)

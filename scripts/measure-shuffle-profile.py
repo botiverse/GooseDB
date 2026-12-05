@@ -58,10 +58,11 @@ def main():
     shuffle = profile.get("shuffle")
     counters = collections.Counter()
     if shuffle is not None:
+        counters.update(shuffle.get("omitted_counters", {}))
         for edge in shuffle["edges"]:
             counters.update(edge["counters"])
     cpu = sum(value for key, value in counters.items() if key.endswith("_cpu_ns"))
-    complete = shuffle is not None and not shuffle["missing_workers"]
+    complete = shuffle is not None and not shuffle["missing_workers"] and not shuffle["prior_attempt_missing"]
     has_cpu = complete and not counters["unavailable_cpu_samples"]
     total = sum(process_ns.values())
     print(json.dumps({

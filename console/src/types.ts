@@ -166,7 +166,7 @@ export interface ShuffleEdge {
 }
 
 export interface ProfileNodeDto {
-  shuffle?: { edges: ShuffleEdge[]; missing_workers: string[] };
+  shuffle?: { edges: ShuffleEdge[]; missing_workers: string[]; omitted_edge_count?: number; omitted_edge_count_estimated?: boolean; prior_attempt_missing?: boolean };
   local_operator_ids?: string[];
   operator: string;
   metrics: MetricsDto;

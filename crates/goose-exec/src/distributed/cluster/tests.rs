@@ -984,7 +984,7 @@ fn two_workers_return_exchange_profile_by_peer() {
     assert!(profile.missing_shuffle_workers.is_empty());
     let edges = profile.shuffle.unwrap();
     let mut wire_bytes = 0;
-    for counts in edges.values() {
+    for counts in edges.edges.values() {
         assert_eq!(counts.get(&M::SentFrames), counts.get(&M::ReceivedFrames));
         assert_eq!(counts.get(&M::SentBytes), counts.get(&M::ReceivedBytes));
         assert_eq!(

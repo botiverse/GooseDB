@@ -220,6 +220,8 @@ export function OfflineProfile({ report }: { report: OfflineReport }) {
     {report.sql && <details className="offline-sql"><summary>SQL statement</summary><pre>{report.sql}</pre></details>}
     {report.profile?.shuffle && <section>
       <h2>Shuffle exchanges</h2>
+      {report.profile.shuffle.prior_attempt_missing && <p>Shuffle CPU is incomplete because an earlier query attempt was discarded.</p>}
+      {Boolean(report.profile.shuffle.omitted_edge_count) && <p>Detail limit reached. {report.profile.shuffle.omitted_edge_count_estimated ? "Approximately " : ""}{number(report.profile.shuffle.omitted_edge_count)} edge identities contributed to the overflow totals.</p>}
       {report.profile.shuffle.missing_workers.length > 0 && <p>Missing measurements from {report.profile.shuffle.missing_workers.length} workers.</p>}
       {report.profile.shuffle.edges.length === 0 && <p>No shuffle measurements recorded.</p>}
       {report.profile.shuffle.edges.map(({exchange, sender, receiver, counters}) =>
