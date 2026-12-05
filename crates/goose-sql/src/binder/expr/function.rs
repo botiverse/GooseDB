@@ -394,7 +394,12 @@ impl SqlBinder<'_> {
             }
         }
         let mut bound_args = self.lower_fn_args(args_list, scope, aliases)?;
-        if matches!(fname, "COALESCE" | "GREATEST" | "LEAST" | "IF") {
+        let spec = scalar_function_spec(fname);
+        if fname == "IF"
+            || spec
+                .and_then(|(func, _)| goose_function::FuncRegistry::get().scalar(func))
+                .is_some_and(|entry| entry.needs_argument_spans())
+        {
             for (arg, source) in bound_args.iter_mut().zip(args_list) {
                 if let FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) = source {
                     *arg = Self::locate_operand(arg.take(), expr);
@@ -446,7 +451,7 @@ impl SqlBinder<'_> {
                 })
             }
             _ => {
-                let Some((func, arity)) = scalar_function_spec(fname) else {
+                let Some((func, arity)) = spec else {
                     exn::bail!(SqlError::invalid_sql(format!(
                         "Unsupported SQL function: {fname}"
                     )));
