@@ -148,53 +148,95 @@ impl DisplayState {
             return None;
         }
         let rate_label = if finished { "avg " } else { "" };
-        let mut rates = format!(
+        let rates = format!(
             "{rate_label}{} rows/s · {:.1} MB/s",
             crate::output::rows_count(rate(|s| s.rows).round() as u64),
             bytes_per_second / 1e6
         );
-        let pulse = if styled && !finished {
-            // A quiet heartbeat remains visible while no scan bytes are arriving.
-            let mark = if elapsed.subsec_millis() < 500 {
-                " ·"
-            } else {
-                " •"
-            };
-            let sec = elapsed.as_secs();
-            rates.push(' ');
-            rates.push_str(&self.trend.bars(sec));
-            mark
-        } else {
-            ""
-        };
         let stage = format!("stage {}/{}", p.current_stage, p.total_stages);
-        if let Some(total) = p.planned_scan_bytes.filter(|v| *v > 0) {
-            let percent = if finished {
-                100
+        let percent = scan_percent(p, finished);
+        let label = if let Some(percent) = percent {
+            let finishing = if !finished
+                && p.planned_scan_bytes
+                    .is_some_and(|n| p.completed_scan_bytes >= n)
+            {
+                " · finishing"
             } else {
-                ((u128::from(p.completed_scan_bytes) * 100 / u128::from(total)).min(99)) as u64
+                ""
             };
-            // A fallback execution can restart at a lower byte count or with a new plan.
-            let fill = percent as usize / 10;
-            let activity = if !finished && p.completed_scan_bytes >= total {
-                format!(" · finishing{pulse}")
-            } else {
-                String::new()
-            };
-            Some(format!(
-                "[{}{}] {}% · {stage}{activity} · {rates}",
-                "=".repeat(fill),
-                " ".repeat(10 - fill),
-                percent
-            ))
+            format!("{percent}% · {stage}{finishing} · {rates}")
         } else {
             let status = if finished { "done · " } else { "" };
-            Some(format!(
-                "{status}{} read · {stage}{pulse} · {rates}",
+            format!(
+                "{status}{} read · {stage} · {rates}",
                 crate::output::bytes(p.bytes_scanned)
+            )
+        };
+        if styled && !finished {
+            Some(format!("[{}] {label}", self.trend.bars(elapsed.as_secs())))
+        } else if let Some(percent) = percent {
+            let fill = percent as usize / 10;
+            Some(format!(
+                "[{}{}] {label}",
+                "=".repeat(fill),
+                " ".repeat(10 - fill)
             ))
+        } else {
+            Some(label)
         }
     }
+}
+
+fn scan_percent(p: &ExecutionProgressSnapshot, finished: bool) -> Option<u64> {
+    let total = p.planned_scan_bytes.filter(|&n| n > 0)?;
+    Some(if finished {
+        100
+    } else {
+        ((u128::from(p.completed_scan_bytes) * 100 / u128::from(total)).min(99)) as u64
+    })
+}
+
+// The glyphs encode throughput. The background encodes completed scan bytes.
+// An underline pulses at the frontier, or travels the track when its total is unknown.
+fn paint_line(visible: &str, percent: Option<u64>, elapsed: Duration, finished: bool) -> String {
+    if finished {
+        let end = visible
+            .find(']')
+            .map(|i| i + 1)
+            .or_else(|| visible.find(' '))
+            .unwrap_or(visible.len());
+        return format!("\x1b[32m{}\x1b[0m{}", &visible[..end], &visible[end..]);
+    }
+    let filled = percent.unwrap_or(0) as usize * TREND_SECONDS / 100;
+    let tick = elapsed.as_millis() / 500;
+    let pulse = if percent.is_some() {
+        tick.is_multiple_of(2).then_some(filled)
+    } else {
+        Some((tick % TREND_SECONDS as u128) as usize)
+    };
+    let mut out = String::from("\x1b[36m");
+    if let Some(inside) = visible.strip_prefix('[') {
+        out.push('[');
+        let (cells, rest) = inside
+            .split_once(']')
+            .map_or((inside, None), |(cells, rest)| (cells, Some(rest)));
+        for (i, ch) in cells.chars().enumerate() {
+            let style = match (i < filled, pulse == Some(i)) {
+                (true, _) => "\x1b[0;97;44m",
+                (false, true) => "\x1b[0;4;36m",
+                (false, false) => "\x1b[0;36m",
+            };
+            out.push_str(style);
+            out.push(ch);
+        }
+        if let Some(rest) = rest {
+            out.push_str("\x1b[0;36m]\x1b[0m");
+            out.push_str(rest);
+            return out;
+        }
+    }
+    out.push_str("\x1b[0m");
+    out
 }
 
 pub(crate) struct ProgressLine {
@@ -237,10 +279,8 @@ impl ProgressLine {
         if !self.enabled {
             return;
         }
-        let Some(line) = self
-            .display
-            .line(self.started.elapsed(), progress, finished, self.styled)
-        else {
+        let elapsed = self.started.elapsed();
+        let Some(line) = self.display.line(elapsed, progress, finished, self.styled) else {
             return;
         };
         let width = crate::output::tty_columns(true, true, 80).saturating_sub(3);
@@ -252,19 +292,8 @@ impl ProgressLine {
         let visible = &line[..end];
         let _ = write!(stderr, "{CLEAR}");
         if self.styled {
-            let accent = if finished { "\x1b[32m" } else { "\x1b[36m" };
-            // Clip the plain text first. Always reset color before printing anything else.
-            let split = visible
-                .find(']')
-                .map(|i| i + 1)
-                .or_else(|| visible.find(" · "))
-                .unwrap_or(visible.len());
-            let _ = write!(
-                stderr,
-                "{accent}{}\x1b[0m{}",
-                &visible[..split],
-                &visible[split..]
-            );
+            let painted = paint_line(visible, scan_percent(progress, finished), elapsed, finished);
+            let _ = stderr.write_all(painted.as_bytes());
         } else {
             let _ = write!(stderr, "{visible}");
         }
@@ -346,6 +375,30 @@ mod tests {
         assert_eq!(trend.bars(9), "▅█▅▂·   ");
         trend.sample(20, Some(0.0));
         assert_eq!(trend.bars(20), "       ·");
+    }
+
+    #[test]
+    fn history_is_inside_the_progress_bar_and_activity_does_not_change_its_values() {
+        let mut display = DisplayState::default();
+        for sec in 0..=3 {
+            let p = snapshot(sec * 1_000_000, Some(60_000));
+            let line = display.line(Duration::from_secs(sec), &p, false, true);
+            if sec == 3 {
+                let line = line.unwrap();
+                assert!(line.starts_with("[     ███] 50%"), "{line}");
+                assert!(line.ends_with("1.0 MB/s"), "{line}");
+                let painted = paint_line(&line, Some(50), Duration::from_secs(3), false);
+                assert_eq!(painted.matches("\x1b[0;97;44m").count(), 4);
+                assert_eq!(painted.matches("\x1b[0;4;36m").count(), 1);
+                assert!(painted.contains("]\x1b[0m 50%"));
+            }
+        }
+        let clipped = paint_line("[▂█", None, Duration::ZERO, false);
+        assert!(clipped.contains("\x1b[0;4;36m▂"));
+        assert!(clipped.ends_with("\x1b[0m"));
+        let next = paint_line("[▂█", None, Duration::from_millis(500), false);
+        assert!(next.contains("\x1b[0;4;36m█"));
+        assert!(!next.contains("44m"));
     }
 
     #[test]
