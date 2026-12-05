@@ -6,6 +6,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Add LEFT and RIGHT for taking a Unicode prefix or suffix by character count.
 - Load layered TOML settings for SQL and serve. Select named coordinator connections with `--connection` and inspect client settings with `goose config show`. Bare `goose` shows usage; `goose sql` opens a terminal session or reads piped SQL. Use `goose sql` for piped input. Query timing (including `.timer`) goes to stderr in every output format. The REPL accepts `?` for help, and an invalid statement start points to the offending SQL. Shared deployment files keep the SQL database and workspace under `[client]` and server defaults under `[server]`.
+- Create and populate Iceberg tables by name on local and object-store catalog mounts using `CREATE TABLE`, `CREATE TABLE AS` and `INSERT`.
 - Use `REGISTER TABLE … USING ICEBERG LOCATION` to give an existing Iceberg table a SQL name in a local or object-store warehouse. Queries by that name read the table revision selected during planning.
 
 - Report ambiguous scalar function overloads as T0202 with their candidate signatures. Text, byte and JSON accessors preserve NULL results for untyped NULL arguments.

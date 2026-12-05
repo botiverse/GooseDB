@@ -91,6 +91,17 @@ SHOW TABLES FROM lake.sales;
 SELECT * FROM lake.sales.events LIMIT 10;
 ```
 
+Create a new table directly on the mount, or use `LOCATION` to choose an empty directory under that warehouse. The default for `lake.sales.clicks` is `sales/clicks` under the warehouse.
+
+```sql
+CREATE TABLE lake.sales.clicks (id BIGINT);
+INSERT INTO lake.sales.clicks VALUES (42);
+CREATE TABLE lake.sales.archive LOCATION 's3://analytics/warehouse/imports/archive'
+AS SELECT * FROM lake.sales.clicks;
+```
+
+Each write publishes a single table revision. A concurrent writer that loses the commit receives a conflict. Submit the SQL again to use the new revision.
+
 Use a table directory to discover its current revision or supply an exact `*.metadata.json` file to pin one. Registration returns the table name and Iceberg UUID, and leaves the data files in place. Coordinate the handover with the previous writer before registration. Subsequent changes by an independent writer do not advance the catalog pointer. Repeating registration for the same name, location and UUID preserves the published revision.
 
 Every session mounts `sample` (`sample.tpch.*`, `sample.telemetry.*`, `sample.market.*` at `sf = 0.01`) unless shadowed by `mount sample ...`. Unquoted SQL names resolve catalog tables only; use `'path'` or `read_*()` for file scans.
