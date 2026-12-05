@@ -104,6 +104,72 @@ fn local_scan_samples_reach_sql_and_cli_profiles() {
 }
 
 #[tokio::test]
+async fn detached_job_can_be_observed_and_read_from_another_client() {
+    let home = CliFixture::new();
+    let (_server, endpoint) = start_server(command(&home.0), &[]);
+    let run = |args: &[&str]| {
+        checked_output(
+            command(&home.0)
+                .env("GOOSE_ENDPOINT", &endpoint)
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    let job_id = run(&["sql", "--detach", "SELECT 42 AS n"]);
+    let id = job_id.trim();
+    let numeric: u64 = id.parse().unwrap();
+    let wait: Value = serde_json::from_str(&run(&["job", "--no-config", "wait", id])).unwrap();
+    assert_eq!(wait["state"], "SUCCEEDED");
+    assert_eq!(wait["job_id"], numeric);
+    let status: Value = serde_json::from_str(&run(&[
+        "job",
+        "show",
+        id,
+        "--no-config",
+        "--endpoint",
+        &endpoint,
+    ]))
+    .unwrap();
+    assert_eq!(status["job_id"], numeric);
+    let list: Value = serde_json::from_str(&run(&["job", "ls"])).unwrap();
+    assert!(list["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|j| j["job_id"] == numeric));
+    assert_eq!(
+        run(&["job", "result", id, "--format", "jsonl"]).trim(),
+        r#"{"n":42}"#
+    );
+    let pending = run(&[
+        "sql",
+        "--detach",
+        "SELECT SUM(a.i * b.i) FROM range(100000) a(i) CROSS JOIN range(100000) b(i)",
+    ]);
+    let cancelled: Value = serde_json::from_str(&run(&["job", "cancel", pending.trim()])).unwrap();
+    assert_eq!(cancelled["state"], "CANCELLED");
+    let output = command(&home.0)
+        .env("GOOSE_ENDPOINT", &endpoint)
+        .args(["job", "wait", pending.trim()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    // A local invocation cannot submit or inspect a remote job.
+    for args in [vec!["sql", "--detach", "SELECT 1"], vec!["job", "show", id]] {
+        let output = command(&home.0)
+            .env("GOOSE_NO_CONFIG", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("coordinator"));
+    }
+}
+
+#[tokio::test]
 async fn remote_workspace_selects_operator_mount_for_durable_ddl() {
     let home = CliFixture::new();
     let warehouse = home.0.join("warehouse.goose");
@@ -164,7 +230,7 @@ async fn remote_sql_sends_workspace_with_each_job() {
             .spawn()
             .unwrap(),
     );
-    let sql="mount example sample \"sample://tpch\"\nuse main\nSELECT * FROM items;\nSHOW DATABASES;\n.quit\n";
+    let sql = "mount example sample \"sample://tpch\"\nuse main\nSELECT * FROM items;\nSHOW DATABASES;\n.quit\n";
     let mut input = cli.0.stdin.take().unwrap();
     input.write_all(sql.as_bytes()).unwrap();
     drop(input);

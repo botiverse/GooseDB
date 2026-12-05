@@ -156,7 +156,7 @@ impl Remote {
         Ok(self)
     }
 
-    async fn call(
+    pub(crate) async fn call(
         &self,
         method: Method,
         path: &str,
@@ -233,7 +233,7 @@ impl Remote {
         })
     }
 
-    async fn wait(&self, id: u64) -> exn::Result<Value, CliError> {
+    pub(crate) async fn wait(&self, id: u64) -> exn::Result<Value, CliError> {
         let mut progress = repl::ProgressLine::new();
         let wait_ms = if progress.enabled() { 150 } else { 1000 };
         loop {
@@ -325,6 +325,13 @@ impl Remote {
         self.run_query(sql, settings, out, interrupt).await
     }
 
+    pub(crate) async fn submit(&self, sql: &str) -> exn::Result<u64, CliError> {
+        let body = json!({"sql": sql, "workspace": self.workspace, "wait_ms": 0});
+        self.call(Method::POST, "/api/v1/jobs", Some(&body)).await?["job_id"]
+            .as_u64()
+            .ok_or_else(|| CliError::internal("Missing job ID").into())
+    }
+
     async fn run_query(
         &self,
         sql: &str,
@@ -332,13 +339,10 @@ impl Remote {
         out: &mut dyn Write,
         interrupt: Option<&mut repl::Interrupt>,
     ) -> exn::Result<Option<f64>, CliError> {
-        let body = json!({"sql": sql, "workspace": self.workspace, "wait_ms": 0});
-        let submitted = self.call(Method::POST, "/api/v1/jobs", Some(&body));
+        let submitted = self.submit(sql);
         tokio::pin!(submitted);
         let Some(interrupt) = interrupt else {
-            let id = submitted.await?["job_id"]
-                .as_u64()
-                .ok_or_else(|| CliError::internal("Missing job ID"))?;
+            let id = submitted.await?;
             return self.render_waited_job(id, settings, out).await;
         };
         let id = tokio::select! {
@@ -347,17 +351,14 @@ impl Remote {
                 received?;
                 // Reservation can already have reached the server. Give the immediate
                 // submission response time to deliver its ID so the job can be cancelled.
-                if let Ok(Ok(job)) = tokio::time::timeout(
+                if let Ok(Ok(id)) = tokio::time::timeout(
                     std::time::Duration::from_secs(2), &mut submitted
                 ).await {
-                    if let Some(id) = job["job_id"].as_u64() {
-                        self.cancel_interrupted_job(id).await;
-                    }
+                    self.cancel_interrupted_job(id).await;
                 }
                 exn::bail!(CliError::interrupted());
             }
-            response = &mut submitted => response?["job_id"].as_u64()
-                .ok_or_else(|| CliError::internal("Missing job ID"))?,
+            response = &mut submitted => response?,
         };
 
         tokio::select! {
@@ -380,7 +381,7 @@ impl Remote {
         .await;
     }
 
-    async fn render_waited_job(
+    pub(crate) async fn render_waited_job(
         &self,
         id: u64,
         settings: &repl::ReplSettings,
