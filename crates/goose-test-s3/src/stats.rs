@@ -23,7 +23,20 @@ use hyper::Method;
 use serde_json::json;
 
 /// The kinds of request the store reports separately.
-pub const KINDS: [&str; 5] = ["head", "get", "range", "list", "other"];
+/// Every request type a caller can select in the statistics. `put_conditional` is a
+/// write that carried a precondition and succeeded; `put_rejected` is one that lost and
+/// answered 412.
+pub const KINDS: [&str; 9] = [
+    "head",
+    "get",
+    "range",
+    "list",
+    "put",
+    "put_conditional",
+    "put_rejected",
+    "delete",
+    "other",
+];
 
 #[derive(Default, Debug, Clone)]
 pub struct Totals {
@@ -132,6 +145,10 @@ pub fn request_kind(method: &Method, query: &str, ranged: bool) -> &'static str 
         } else {
             "get"
         }
+    } else if *method == Method::PUT {
+        "put"
+    } else if *method == Method::DELETE {
+        "delete"
     } else {
         "other"
     }
