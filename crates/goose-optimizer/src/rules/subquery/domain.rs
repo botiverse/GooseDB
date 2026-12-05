@@ -90,8 +90,14 @@ fn needs_domain(plan: &LogicalPlan, per_binding: bool) -> bool {
 
 impl Rewrite {
     fn share_outer(&mut self, outer: &mut LogicalPlan) {
-        if matches!(outer, LogicalPlan::CteRef { .. }) {
-            return;
+        if let LogicalPlan::CteRef { id, .. } = outer {
+            if self
+                .lifted_ctes
+                .iter()
+                .any(|cte| cte.id == *id && cte.materialized)
+            {
+                return;
+            }
         }
         // Both consumers read the same outer rows, including any non-deterministic outputs.
         let mut id = self.cte_ids.len() as u64;
@@ -100,7 +106,7 @@ impl Rewrite {
         }
         let schema = outer.schema();
         self.lifted_ctes.push(CteDef {
-            materialized: false,
+            materialized: true,
             id,
             plan: outer.take(),
         });
@@ -317,5 +323,28 @@ impl Rewrite {
             schema: merged,
         };
         Ok(matches)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binding_domain_and_outer_rows_share_one_materialized_input() {
+        let mut rewrite = Rewrite::default();
+        let mut outer = LogicalPlan::CteRef {
+            id: 42,
+            schema: LogicalPlan::default().schema(),
+        };
+        reserve_cte_ids(&outer, &mut rewrite.cte_ids);
+        rewrite.share_outer(&mut outer);
+        rewrite.share_outer(&mut outer);
+        let [cte] = rewrite.lifted_ctes.as_slice() else {
+            panic!("expected one shared outer input")
+        };
+        assert!(cte.materialized);
+        assert!(matches!(&cte.plan, LogicalPlan::CteRef { id: 42, .. }));
+        assert!(matches!(outer, LogicalPlan::CteRef { id, .. } if id == cte.id));
     }
 }
