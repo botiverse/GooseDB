@@ -711,7 +711,7 @@ async fn check_isolated_remote_cache() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coordinator_cache_counts_remote_parquet_gets_and_bytes_seen_by_s1() {
+async fn coordinator_cache_counts_parquet_and_iceberg_source_reads_seen_by_s1() {
     goose_ir::GlobalContext::builder_from_host()
         .build()
         .scope(check_remote_origin_counters())
@@ -723,6 +723,17 @@ async fn check_remote_origin_counters() {
     let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
     let batch = rows_from_columns(&schema, &[&[ScalarValue::Int64(2), ScalarValue::Int64(40)]]);
     write_parquet_file(&dir.path().join("input.parquet"), &schema, &[batch], 1024).unwrap();
+    let table = dir.path().join("orders");
+    let metadata_path = goose_io::IcebergTableWriter::create_empty_table_location(
+        table.to_str().unwrap(),
+        &schema,
+        &[],
+        2,
+        false,
+        &Default::default(),
+    )
+    .unwrap();
+    let metadata_bytes = std::fs::metadata(&metadata_path).unwrap().len();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap();
     let stats = Arc::new(s1::Stats::new());
@@ -755,10 +766,10 @@ async fn check_remote_origin_counters() {
         r#"secret fixture s3 {{scope="s3://fixture/" access_key_id="test" secret_access_key="test" endpoint="http://{endpoint}" region="us-east-1" url_style="path"}}"#
     ));
     control.reload_workspace(None, Some(&workspace)).unwrap();
-    let counters = || {
+    let counters = |prefix: &str| {
         let cache = control.cache_stats();
         let process = &cache["coordinator"];
-        let service = stats.snapshot(Some("input.parquet"));
+        let service = stats.snapshot(Some(prefix));
         let totals = |key: &str| {
             ["get", "range"]
                 .iter()
@@ -777,6 +788,7 @@ async fn check_remote_origin_counters() {
             (totals("requests"), totals("body_bytes")),
         )
     };
+    let delta = |a: (u64, u64), b: (u64, u64)| (b.0 - a.0, b.1 - a.1);
     for (first, sql) in [
         (
             true,
@@ -787,21 +799,46 @@ async fn check_remote_origin_counters() {
             "SELECT SUM(k) AS again FROM read_parquet('s3://fixture/input.parquet')",
         ),
     ] {
-        let before = counters();
+        let before = counters("input.parquet");
         let ctrl = control.session_overlay();
         let result = spawn_with_test_context(move || ctrl.execute_sql(sql, Some(1)))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(result.rows, vec![vec![json!(42)]]);
-        let after = counters();
-        let delta = |a: (u64, u64), b: (u64, u64)| (b.0 - a.0, b.1 - a.1);
+        let after = counters("input.parquet");
         let sent = delta(before.1, after.1);
         assert_eq!(delta(before.0, after.0), sent);
         if first {
             assert!(sent.0 > 0 && sent.1 > 0);
         }
     }
+    let before = counters("orders/metadata/");
+    spawn_with_test_context(move || {
+        let creds = StorageCredentials::from_properties(
+            "s3://fixture/orders".to_owned(),
+            HashMap::from([
+                ("s3.endpoint".into(), format!("http://{endpoint}")),
+                ("s3.access-key-id".into(), "test".into()),
+                ("s3.secret-access-key".into(), "test".into()),
+                ("s3.region".into(), "us-east-1".into()),
+            ]),
+        )
+        .unwrap();
+        let table = goose_io::IcebergTableSource::open_location(
+            "orders",
+            "s3://fixture/orders",
+            None,
+            creds,
+        )
+        .unwrap();
+        assert_eq!(table.current_snapshot_id(), None);
+    })
+    .await
+    .unwrap();
+    let after = counters("orders/metadata/");
+    assert_eq!(delta(before.1, after.1), (1, metadata_bytes));
+    assert_eq!(delta(before.0, after.0), (1, metadata_bytes));
     close_process_cache().await.unwrap();
     service.abort();
 }

@@ -468,39 +468,28 @@ impl IcebergTableSource {
                 location,
                 credentials.clone(),
             )?);
-            let metadata_location = if location.trim_end_matches('/').ends_with(".json") {
-                location.to_owned()
-            } else {
-                let Some((_, meta_uri, metadata)) =
-                    crate::iceberg::metadata::find_latest_metadata_location_in_store(
-                        &opendal, location,
-                    )?
-                else {
-                    return Err(exn::Exn::new(IoError::table_not_found(format!(
-                        "No Iceberg *.metadata.json found under '{}'",
-                        crate::redact_uri(location)
-                    ))));
-                };
-                // Reuse the metadata that discovery just parsed instead of
-                // reading the same object a second time.
-                let store =
-                    crate::caching::wrap_with_process_cache(opendal as Arc<dyn ObjectStore>);
-                return Self::open_loaded_metadata(
-                    name,
-                    &meta_uri,
-                    snapshot_id,
-                    store,
-                    credentials,
-                    metadata,
-                );
+            // Share the meter before discovery, which reads metadata using this raw store.
+            let store = crate::caching::wrap_with_process_cache(opendal.clone());
+            if location.trim_end_matches('/').ends_with(".json") {
+                return Self::open_with_store(name, location, snapshot_id, store, credentials);
+            }
+            let Some((_, meta_uri, metadata)) =
+                crate::iceberg::metadata::find_latest_metadata_location_in_store(
+                    &opendal, location,
+                )?
+            else {
+                return Err(exn::Exn::new(IoError::table_not_found(format!(
+                    "No Iceberg *.metadata.json found under '{}'",
+                    crate::redact_uri(location)
+                ))));
             };
-            let store = crate::caching::wrap_with_process_cache(opendal as Arc<dyn ObjectStore>);
-            return Self::open_with_store(
+            return Self::open_loaded_metadata(
                 name,
-                &metadata_location,
+                &meta_uri,
                 snapshot_id,
                 store,
                 credentials,
+                metadata,
             );
         }
         let local_path = crate::absolute_local_path(location)?;
@@ -548,6 +537,7 @@ impl IcebergTableSource {
             location,
             credentials.clone(),
         )?);
+        let store = crate::caching::wrap_with_process_cache(opendal.clone());
         let Some((_, _, metadata)) =
             crate::iceberg::metadata::find_latest_metadata_location_in_store(&opendal, location)?
         else {
@@ -556,7 +546,6 @@ impl IcebergTableSource {
                 crate::redact_uri(location)
             ))));
         };
-        let store = crate::caching::wrap_with_process_cache(opendal as Arc<dyn ObjectStore>);
         Self::from_metadata_filtered(IcebergOpenContext {
             name,
             table_dir: PathBuf::new(),
