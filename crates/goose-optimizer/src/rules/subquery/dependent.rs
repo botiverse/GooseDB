@@ -42,6 +42,43 @@ pub(super) struct DependentJoin {
     bindings: Vec<(Expr, Field)>,
 }
 
+// Normalize each reference to the boundary being eliminated. Other query levels
+// retain their own bindings, even when two levels use the same column name.
+#[stacksafe::stacksafe]
+fn collect_bindings(plan: &LogicalPlan, level: usize, out: &mut Vec<Expr>) {
+    plan.any_expr(&mut |expr| {
+        match expr {
+            Expr::OuterColumn { depth, .. } if *depth == level => {
+                let mut key = expr.clone();
+                if let Expr::OuterColumn { depth, .. } = &mut key {
+                    *depth = 1;
+                }
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+            Expr::ScalarSubquery(q)
+            | Expr::Exists { subquery: q, .. }
+            | Expr::InSubquery { subquery: q, .. } => collect_bindings(q, level + 1, out),
+            _ => {}
+        }
+        false
+    });
+}
+
+pub(super) fn has_deep_binding(plan: &LogicalPlan) -> bool {
+    plan.any_expr(&mut |expr| match expr {
+        Expr::ScalarSubquery(q)
+        | Expr::Exists { subquery: q, .. }
+        | Expr::InSubquery { subquery: q, .. } => {
+            let mut refs = std::collections::HashSet::new();
+            q.outer_references(2, &mut refs);
+            !refs.is_empty()
+        }
+        _ => false,
+    })
+}
+
 impl DependentJoin {
     #[stacksafe::stacksafe]
     pub(super) fn required(plan: &LogicalPlan, above_aggregate: bool) -> bool {
@@ -75,12 +112,7 @@ impl DependentJoin {
     ) -> Result<Self, IrError> {
         let outer_schema = source.schema();
         let mut refs = Vec::new();
-        inner.any_expr(&mut |e| {
-            if matches!(e, Expr::OuterColumn { depth: 1, .. }) && !refs.contains(e) {
-                refs.push(e.clone());
-            }
-            false
-        });
+        collect_bindings(inner, 1, &mut refs);
         let mut exprs = Vec::new();
         let mut bindings = Vec::new();
         for reference in refs {
@@ -140,6 +172,41 @@ impl DependentJoin {
         Ok(result)
     }
 
+    #[stacksafe::stacksafe]
+    fn rebind(&self, expr: Expr, level: usize) -> Result<Transformed<Expr>, IrError> {
+        transform_expr_up(expr, &mut |mut node| match &mut node {
+            Expr::OuterColumn { depth, .. } if *depth == level => {
+                *depth = 1;
+                let field = self
+                    .bindings
+                    .iter()
+                    .find_map(|(reference, f)| (reference == &node).then_some(f))
+                    .ok_or_else(|| IrError::invalid_plan("Unknown dependent join binding"))?;
+                if level == 1 {
+                    return Ok(Transformed::yes(col_ref(field)));
+                }
+                return Ok(Transformed::yes(Expr::OuterColumn {
+                    id: field.id.unwrap_or_default(),
+                    qualifier: field.qualifier.clone(),
+                    name: field.name.clone(),
+                    data_type: field.data_type.clone(),
+                    nullable: field.nullable,
+                    depth: level - 1,
+                }));
+            }
+            Expr::ScalarSubquery(q)
+            | Expr::Exists { subquery: q, .. }
+            | Expr::InSubquery { subquery: q, .. } => {
+                **q = goose_ir::transform_plan_up(q.take(), &mut |plan| {
+                    transform_plan_exprs(plan, &mut |e| self.rebind(e, level + 1))
+                })?
+                .data;
+                Ok(Transformed::yes(node))
+            }
+            _ => Ok(Transformed::no(node)),
+        })
+    }
+
     // Each operator returns its original visible columns, followed by the binding tuple.
     #[stacksafe::stacksafe]
     fn push(&self, plan: LogicalPlan, rewrite: &mut Rewrite) -> Result<LogicalPlan, IrError> {
@@ -154,15 +221,7 @@ impl DependentJoin {
                 schema: self.extended(original),
             });
         }
-        let mut plan = transform_plan_exprs(plan, &mut |expr| {
-            transform_expr_up(expr, &mut |node| {
-                Ok(match self.bindings.iter().find(|(key, _)| key == &node) {
-                    Some((_, field)) => Transformed::yes(col_ref(field)),
-                    None => Transformed::no(node),
-                })
-            })
-        })?
-        .data;
+        let mut plan = transform_plan_exprs(plan, &mut |expr| self.rebind(expr, 1))?.data;
         match &mut plan {
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Distinct { input }

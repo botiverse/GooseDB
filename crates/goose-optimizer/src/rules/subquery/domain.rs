@@ -89,7 +89,7 @@ fn needs_domain(plan: &LogicalPlan, per_binding: bool) -> bool {
 }
 
 impl Rewrite {
-    fn share_outer(&mut self, outer: &mut LogicalPlan) {
+    pub(super) fn share_outer(&mut self, outer: &mut LogicalPlan) {
         if let LogicalPlan::CteRef { id, .. } = outer {
             if self
                 .lifted_ctes

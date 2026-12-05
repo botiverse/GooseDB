@@ -536,7 +536,7 @@ SELECT CAST(NULL AS BIGINT) = ANY (SELECT SUM(x) FROM (VALUES (6)) t(x) WHERE FA
 ----
 NULL
 
-statement error InvalidSql Unsupported subquery or outer reference after decorrelation
+query II nosort
 WITH code(id,pair) AS (VALUES (6,43),(18,72)),
      item(id,pair) AS (VALUES (21,43),(28,43),(34,72),(97,72)),
      route(id,code_id) AS (VALUES (15,18),(50,6),(64,93))
@@ -544,6 +544,10 @@ SELECT route.id,
        (SELECT MIN(item.id) FROM item WHERE item.pair=
          (SELECT code.pair FROM code WHERE code.id=route.code_id))
 FROM route ORDER BY route.id
+----
+15 34
+50 21
+64 NULL
 
 query III nosort
 WITH q(x) AS (VALUES (4),(4),(NULL)), u AS (

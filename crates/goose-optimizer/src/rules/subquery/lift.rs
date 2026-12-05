@@ -516,9 +516,18 @@ impl Rewrite {
             (Kind::Exists, LogicalPlan::Project { input, .. }) => input.take(),
             _ => inner,
         };
+        let original = inner.schema();
+        let (inner, deep_keys) = if super::dependent::has_deep_binding(&inner) {
+            self.share_outer(&mut left);
+            let source = wrap_filter(left.clone(), guard.cloned().into_iter().collect());
+            let binding = super::dependent::DependentJoin::new(source, &inner, self)?;
+            let lowered = binding.eliminate(inner, self)?;
+            (lowered.plan, Some(lowered.predicates))
+        } else {
+            (inner, None)
+        };
         let inner = self.plan(inner)?;
         let inner = self.lift_subquery_ctes(inner)?;
-        let original = inner.schema();
         if kind != Kind::Exists && original.len() != 1 {
             return Err(IrError::invalid_sql(
                 "Subquery requires exactly one output column",
@@ -545,13 +554,18 @@ impl Rewrite {
         }
         let mut outer = HashSet::new();
         inner.outer_references(1, &mut outer);
-        let correlated = !outer.is_empty();
+        let correlated = !outer.is_empty() || deep_keys.is_some();
         let Pulled {
             mut plan,
             predicates,
             empty,
             valid,
-        } = if correlated {
+        } = if let Some(predicates) = deep_keys {
+            Pulled {
+                predicates,
+                ..Pulled::plain(inner)
+            }
+        } else if correlated {
             self.pull_for_outer(&mut left, inner, guard)?
         } else {
             Pulled::plain(match guard {
