@@ -228,6 +228,56 @@ impl DependentJoin {
             | LogicalPlan::Sort { input, .. } => {
                 **input = self.push(input.take(), rewrite)?;
             }
+            LogicalPlan::Limit { input, skip, fetch } => {
+                if let LogicalPlan::Project { input: child, .. } = input.as_mut() {
+                    if matches!(**child, LogicalPlan::Sort { .. }) {
+                        **child = LogicalPlan::Limit {
+                            input: Box::new(child.take()),
+                            skip: *skip,
+                            fetch: *fetch,
+                        };
+                        return self.push(input.take(), rewrite);
+                    }
+                }
+                let (source, order) = if let LogicalPlan::Sort { input, exprs } = input.as_mut() {
+                    (input.take(), std::mem::take(exprs))
+                } else {
+                    (input.take(), vec![])
+                };
+                let expanded = self.push(source, rewrite)?;
+                return rewrite.rank_limit(
+                    expanded,
+                    self.fields().map(|f| col_ref(&f)).collect(),
+                    order,
+                    *skip,
+                    *fetch,
+                );
+            }
+            LogicalPlan::TopN {
+                input,
+                exprs,
+                fetch,
+            } => {
+                let expanded = self.push(input.take(), rewrite)?;
+                return rewrite.rank_limit(
+                    expanded,
+                    self.fields().map(|f| col_ref(&f)).collect(),
+                    std::mem::take(exprs),
+                    0,
+                    Some(*fetch),
+                );
+            }
+            LogicalPlan::Expand {
+                input,
+                projections,
+                schema,
+            } => {
+                **input = self.push(input.take(), rewrite)?;
+                for set in projections {
+                    set.extend(self.fields().map(|f| col_ref(&f)));
+                }
+                *schema = self.extended(original);
+            }
             LogicalPlan::Project {
                 input,
                 exprs,
