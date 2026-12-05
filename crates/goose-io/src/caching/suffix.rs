@@ -43,6 +43,7 @@ impl CachingObjectStore {
         cache_key: &[u8],
         max_bytes: usize,
         leased: Option<ObjectReadMetadata>,
+        admission_rejected: &mut bool,
     ) -> exn::Result<Option<(ObjectReadMetadata, Bytes)>, IoError> {
         // Only recover an existing tier here. A cold unversioned suffix never
         // creates cache files or repeats the filesystem probe.
@@ -75,6 +76,7 @@ impl CachingObjectStore {
                 Ok(Some(record)) => record,
                 Ok(None) => return Ok(None),
                 Err(error) => {
+                    *admission_rejected = error.kind() == cache2::ErrorKind::Overloaded;
                     self.record_cache_error("get suffix", &error);
                     return Ok(None);
                 }
@@ -121,9 +123,10 @@ impl CachingObjectStore {
             .opened
             .get()
             .is_none_or(|(cache, _)| cache.startup_mode() == cache2::StartupMode::Warm);
+        let mut admission_rejected = false;
         if leased.is_some() || probe.is_none() || recovered {
             if let Some((meta, bytes)) = self
-                .cached_suffix(key, &cache_key, max_bytes, leased)
+                .cached_suffix(key, &cache_key, max_bytes, leased, &mut admission_rejected)
                 .await?
             {
                 if let Some(probe) = probe.filter(|_| leased.is_none()) {
@@ -133,7 +136,9 @@ impl CachingObjectStore {
             }
         }
         let Some((meta, bytes)) = self
-            .read_origin(
+            .read_after_lookup(
+                &self.hot,
+                admission_rejected,
                 max_bytes as u64,
                 self.inner.try_read_suffix_with_metadata(key, max_bytes),
             )
