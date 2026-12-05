@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Use exact integer membership when its bitmap fits the query budget and costs less than the hash lookup it replaces. A selective inner join can also filter the preceding join’s build scan. In a single-process SF100 run, forwarding customer keys to the orders scan reduced TPC-H Q8 from 3.947 to 3.505 seconds.
+
 - Fit selective integer join filters within the existing memory budget. On single-process TPC-H SF100 Q3 this reduced rows passed from the lineitem scan to the join by 96% and query time by 11%.
 - Retain small Parquet decimal dictionaries through row-group scanning and expand their values in execution batches.
 

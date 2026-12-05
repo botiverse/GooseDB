@@ -495,6 +495,70 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         );
     }
     let local = cfg.clone().with_morsel_size(8);
+    // The upper join constrains a payload of the preceding build, not its join
+    // key. Its membership must be applied to that specific scan occurrence.
+    let order_schema = fields(&["order_id", "customer_id"]);
+    let ids: Vec<_> = (0..512).map(ScalarValue::Int64).collect();
+    let customers: Vec<_> = (0..512).map(|i| ScalarValue::Int64(i % 100)).collect();
+    let order_batch = RowVector::new(
+        Arc::new(order_schema.clone()),
+        vec![
+            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+            Arc::new(Vector::from_scalars(&DataType::Int64, &customers).unwrap()),
+        ],
+    )
+    .unwrap();
+    let path = dir.join("orders.parquet");
+    write_parquet_file(&path, &order_schema, &[order_batch], 16).unwrap();
+    catalog.insert(
+        "orders".into(),
+        Arc::new(ParquetTableSource::open("orders", vec![path]).unwrap()),
+    );
+    let orders = PhysicalPlan::Scan {
+        spec: TableScanSpec::new("orders", order_schema),
+    };
+    let fact_orders = inner(scan_plan("fk"), orders, "fk", "order_id");
+    let few = col("dk").lt(lit(4i64));
+    for (kind, predicate, estimated_small, count, routed) in [
+        (JoinType::Inner, few.clone(), true, 24, true),
+        (JoinType::Left, few.clone(), true, 512, false),
+        // The estimate allows reordering, but 500 of the 512 build rows survive.
+        (JoinType::Inner, col("dk").lt(lit(500i64)), true, 512, false),
+        // Only four survive, but the estimated union covers over half the input.
+        (
+            JoinType::Inner,
+            few.or(col("dk").lt(lit(2i64))),
+            false,
+            24,
+            false,
+        ),
+    ] {
+        let dimension = PhysicalPlan::Filter {
+            input: Box::new(scan_plan("dk")),
+            predicate,
+        };
+        assert_eq!(
+            cardinality::estimated_filter_rows(&dimension, &catalog).unwrap() < 256.0,
+            estimated_small
+        );
+        let mut chain = inner(fact_orders.clone(), dimension, "customer_id", "dk");
+        if let PhysicalPlan::HashJoin { join_type, .. } = &mut chain {
+            *join_type = kind;
+        }
+        let (out, profile) = Coordinator::execute(&chain, &local, &catalog).unwrap();
+        assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), count);
+        let tree = profile.format_tree();
+        let scan = tree
+            .lines()
+            .find(|l| l.contains("MorselScanExec (orders)"))
+            .unwrap();
+        assert_eq!(scan.contains("customer_id exact"), routed, "{tree}");
+        let expected_scan_rows = if routed { 24 } else { 512 };
+        assert!(
+            scan.contains(&format!("rows_out={expected_scan_rows},")),
+            "{tree}"
+        );
+    }
     for kind in [JoinType::Inner, JoinType::LeftSemi] {
         let mut nested = inner(scan_plan("sk"), scan_plan("dk"), "sk", "dk");
         if let PhysicalPlan::HashJoin {

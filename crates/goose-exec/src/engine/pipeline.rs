@@ -1784,21 +1784,52 @@ fn decompose_for_sink<'plan>(
     }
 
     // Large multi-morsel builds saturate the persistent global pool internally without nesting.
-    for spec in large_joins {
-        built_joins[spec.rev_idx] = Some(build_one_join(
+    let build = |spec: &filter_lineage::JoinFilterSpec,
+                 completed: &[Option<BuiltJoin>],
+                 extra: Option<RuntimeFilter>| {
+        let mut filters =
+            sibling_filters(&rev_nodes, completed, spec, scan_proj_schema.as_ref(), ctx);
+        filters.extend(extra);
+        build_one_join(
             rev_nodes[spec.rev_idx],
             spec,
             scan_proj_schema.as_ref(),
             scan_table_source,
-            sibling_filters(
-                &rev_nodes,
-                &built_joins,
-                spec,
-                scan_proj_schema.as_ref(),
-                ctx,
-            ),
+            filters,
             ctx,
-        )?);
+        )
+    };
+    let mut pending = large_joins.into_iter().peekable();
+    while let Some(spec) = pending.next() {
+        let mut incoming = None;
+        // Grace can drop an upper table and rebuild it after replay. Only reuse
+        // its membership when the original table will also check the final join.
+        let following = pending
+            .peek()
+            .filter(|next| ctx.spill_runtime.is_none() && next.keys.is_empty());
+        if let Some((next, (field, source))) = following.and_then(|&next| {
+            filter_lineage::preceding_build_key(
+                rev_nodes[spec.rev_idx],
+                rev_nodes[next.rev_idx],
+                ctx,
+            )
+            .map(|key| (next, key))
+        }) {
+            pending.next();
+            let producer = build(next, &built_joins, None)?;
+            if let BuiltJoin::Full { table, .. } = &producer {
+                let base = plan_base_rows(source, ctx.catalog);
+                let selectivity =
+                    base.map_or(1.0, |n| table.build_batch.num_rows as f64 / n.max(1) as f64);
+                if selectivity < 0.9 {
+                    incoming = table
+                        .build_runtime_filter_at(0, &field.name, &field.data_type, selectivity)
+                        .map(|f| f.with_producer_join_id(table.metrics.join_id).advisory());
+                }
+            }
+            built_joins[next.rev_idx] = Some(producer);
+        }
+        built_joins[spec.rev_idx] = Some(build(spec, &built_joins, incoming)?);
     }
 
     // If any join in the spine overflowed into Grace Hash Join, execute the highest spilled join

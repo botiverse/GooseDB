@@ -695,6 +695,36 @@ fn parallel_exact_filter_respects_selections_nulls_and_span_boundary() {
 }
 
 #[test]
+fn exact_elision_can_replace_a_larger_hash_lookup() {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let keys: Vec<_> = (0..8193).map(|k| ScalarValue::Int64(k * 128)).collect();
+    let batch = scalar_batch(schema, &[&keys]);
+    let filter = HashJoinTable::try_build_exact_rf_only(
+        &[batch],
+        &col("k"),
+        JoinType::Inner,
+        "pk",
+        &DataType::Int64,
+        0.1,
+        &OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(filter.is_exact());
+    assert_eq!(filter.allocated_bytes(), 131_080);
+    let probe = Vector::from_scalars(
+        &DataType::Int64,
+        &[
+            ScalarValue::Int64(128),
+            ScalarValue::Int64(129),
+            ScalarValue::Int64(8192 * 128),
+        ],
+    )
+    .unwrap();
+    assert_eq!(filter.eval_on_vector(&probe, None).to_indices(), [0, 2]);
+}
+
+#[test]
 fn exact_join_elision_respects_the_query_filter_budget() {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false)]));
     // 600,000 populated 64-bit words span more than the default 4 MiB bitset.
