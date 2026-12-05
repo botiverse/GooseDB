@@ -577,6 +577,17 @@ pub(crate) fn eval_numeric_func(
                     ))),
                 }
             }
+            (ScalarFunc::Trunc, [value]) => match value {
+                ScalarValue::Float32(x) => ScalarValue::Float32(x.trunc()),
+                ScalarValue::Float64(x) => ScalarValue::Float64(x.trunc()),
+                ScalarValue::Decimal128(coef, precision, scale) => {
+                    let units = coef / 10_i128.pow(*scale as u32);
+                    goose_ir::decimal::checked(units, *precision, 0)
+                        .map_err(FunctionError::from_ir)?
+                }
+                v if v.data_type().is_integer() => v.clone(),
+                _ => exn::bail!(FunctionError::type_mismatch("TRUNC expects a number")),
+            },
             (ScalarFunc::Sign, [value]) => {
                 let sign = match value {
                     ScalarValue::Int32(x) => x.signum(),

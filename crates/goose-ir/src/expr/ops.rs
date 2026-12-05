@@ -271,6 +271,7 @@ scalar_functions! {
     RegexpReplace => "REGEXP_REPLACE",
     Floor => "FLOOR",
     Ceil => "CEIL",
+    Trunc => "TRUNC",
     Power => "POWER",
     Sqrt => "SQRT",
     Exp => "EXP",
@@ -629,11 +630,13 @@ pub(super) fn scalar_result_type(func: ScalarFunc, args: &[Expr]) -> DataType {
         ScalarFunc::Abs | ScalarFunc::NullIf => {
             args.first().map(Expr::get_type).unwrap_or(DataType::Null)
         }
-        ScalarFunc::Floor | ScalarFunc::Ceil => match args.first().map(Expr::get_type) {
-            Some(DataType::Decimal(p, _)) => DataType::Decimal(p, 0),
-            Some(dt) => dt,
-            None => DataType::Null,
-        },
+        ScalarFunc::Floor | ScalarFunc::Ceil | ScalarFunc::Trunc => {
+            match args.first().map(Expr::get_type) {
+                Some(DataType::Decimal(p, _)) => DataType::Decimal(p, 0),
+                Some(dt) => dt,
+                None => DataType::Null,
+            }
+        }
         ScalarFunc::Greatest | ScalarFunc::Least => args
             .iter()
             .map(Expr::get_type)

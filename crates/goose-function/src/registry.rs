@@ -552,6 +552,7 @@ impl FuncRegistry {
             scalar_entry!(regex RegexpReplace, Coerce(&[Text]), (3, Some(4))),
             scalar_entry!(numeric Floor, Numeric, (1, Some(1)), true),
             scalar_entry!(numeric Ceil, Numeric, (1, Some(1)), true),
+            scalar_entry!(numeric Trunc, Numeric, (1, Some(1)), true),
             scalar_entry!(numeric Power, Coerce(&[Double]), (2, Some(2)), true),
             scalar_entry!(numeric Sqrt, Coerce(&[Double]), (1, Some(1)), true),
             scalar_entry!(numeric Exp, Coerce(&[Double]), (1, Some(1)), false),

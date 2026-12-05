@@ -40,7 +40,7 @@ For CASE, COALESCE, IN, VALUES, and set operations, see [SQL common types](type-
 ## Checked Overflow, Casts & `TRY(expr)`
 
 - `+`, `-`, `*`, `/`, `%`, unary `-`, `ABS`, and `ROUND` check overflow (SQLSTATE `22003`) and division by zero (`22012`); unary `-` on unsigned types fails at bind time.
-- Casting a float or decimal to an integer rounds to the nearest integer, with ties away from zero. The rounded value must fit the target type.
+- Casting a float or decimal to an integer rounds to the nearest integer, with ties away from zero. The rounded value must fit the target type. Use `TRUNC(x)::BIGINT` to discard the fractional part before casting.
 - `CAST`/`::` fails on out-of-range or non-finite casts; `TRY_CAST` / `SAFE_CAST` yields `NULL`.
 - `TRY(expr)` converts per-row runtime errors (division by zero, overflow, type mismatch, invalid SQL) to `NULL` while propagating cancellation and memory limits:
 

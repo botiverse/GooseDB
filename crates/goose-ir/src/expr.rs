@@ -720,6 +720,7 @@ impl Expr {
                 | ScalarFunc::DateAdd
                 | ScalarFunc::Floor
                 | ScalarFunc::Ceil
+                | ScalarFunc::Trunc
                 | ScalarFunc::Greatest
                 | ScalarFunc::Least => {
                     check_arg_types(args, schema)?;
