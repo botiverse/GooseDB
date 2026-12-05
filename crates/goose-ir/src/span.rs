@@ -42,6 +42,8 @@ impl SourceSpan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypeDiagnostic {
     NoCommonType,
+    ExplicitCastRequired,
+    VariantExtractionRequired,
     InvalidLiteral,
     DecimalPrecisionRequired,
     NoMatchingSignature,
@@ -52,6 +54,8 @@ impl TypeDiagnostic {
     pub fn id(self) -> &'static str {
         match self {
             Self::NoCommonType => "T0101",
+            Self::ExplicitCastRequired => "T0102",
+            Self::VariantExtractionRequired => "T0104",
             Self::InvalidLiteral => "T0103",
             Self::DecimalPrecisionRequired => "T0107",
             Self::NoMatchingSignature => "T0201",

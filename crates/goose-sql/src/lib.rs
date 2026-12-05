@@ -108,6 +108,13 @@ mod tests {
                 None,
                 Some("T0103"),
             ),
+            ("SELECT '雪' || 42", "42", Some("'雪'"), Some("T0102")),
+            (
+                "SELECT parse_json('42') || 'x'",
+                "parse_json('42')",
+                Some("'x'"),
+                Some("T0104"),
+            ),
             ("SELECT TIME '12:00'", "TIME", None, Some("T0103")),
             (
                 "SELECT TIME(3) WITHOUT TIME ZONE '12:00:01.123'",

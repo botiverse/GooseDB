@@ -110,6 +110,7 @@ pub(crate) enum ScalarArguments {
     /// Use the last position for remaining arguments of a variadic function.
     Coerce(&'static [ArgumentType]),
     Any,
+    StringConcat,
     Length,
     Bytes,
     Numeric,
@@ -571,7 +572,7 @@ impl FuncRegistry {
             scalar_entry!(Round, Round, (1, Some(2)), true, arith::eval_round),
             scalar_entry!(string Substring, Coerce(&[NullableText,NullableBigInt]), (2, Some(3)), false),
             scalar_entry!(string Concat, Any, (0, None), true),
-            scalar_entry!(string ConcatStrict, Any, (2, Some(2)), true),
+            scalar_entry!(string ConcatStrict, StringConcat, (2, Some(2)), true),
             scalar_entry!(string Like, Coerce(&[NullableText]), (2, Some(3)), true),
             scalar_entry!(NullIf, NullIf, (2, Some(2)), true, eval_nullif),
             scalar_entry!(

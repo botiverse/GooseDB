@@ -465,7 +465,10 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
         UntypedExpr::ScalarFunction { func, args } => {
             let sites = if matches!(
                 func,
-                ScalarFunc::Coalesce | ScalarFunc::Least | ScalarFunc::Greatest
+                ScalarFunc::Coalesce
+                    | ScalarFunc::Least
+                    | ScalarFunc::Greatest
+                    | ScalarFunc::ConcatStrict
             ) {
                 args.iter().map(InputSite::of).collect()
             } else {
@@ -1111,6 +1114,37 @@ fn check_scalar_function(
             }
         }
         ScalarArguments::Any => {}
+        ScalarArguments::StringConcat => {
+            for (index, arg) in args.iter().enumerate() {
+                let ty = arg.get_type();
+                if matches!(ty, DataType::Utf8 | DataType::Null) {
+                    continue;
+                }
+                let other = 1 - index;
+                let (id, help) = if ty == DataType::Variant {
+                    (
+                        goose_ir::TypeDiagnostic::VariantExtractionRequired,
+                        "Extract the string with ->> or use an explicit CAST to VARCHAR",
+                    )
+                } else {
+                    (
+                        goose_ir::TypeDiagnostic::ExplicitCastRequired,
+                        "Use an explicit CAST to VARCHAR",
+                    )
+                };
+                let mut error = FunctionError::type_mismatch(format!(
+                    "String concatenation (||) requires VARCHAR, got {ty}. {help}."
+                ));
+                error.diagnostic = Some(id);
+                error.span = sites[index].span;
+                error.related_span = sites[other].span;
+                error.conflicting_types = Some(Box::new([ty, args[other].get_type()]));
+                exn::bail!(error);
+            }
+            for arg in &mut args {
+                coerce_in_place(arg, &DataType::Utf8);
+            }
+        }
         ScalarArguments::Length => {
             if !matches!(args[0].get_type(), DataType::Binary | DataType::Null) {
                 coerce_in_place(&mut args[0], &DataType::Utf8);

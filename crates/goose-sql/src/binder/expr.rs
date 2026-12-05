@@ -406,8 +406,8 @@ impl SqlBinder<'_> {
             BinaryOperator::StringConcat => Ok(UntypedExpr::ScalarFunction {
                 func: ScalarFunc::ConcatStrict,
                 args: vec![
-                    self.lower_expr(left, scope, aliases)?,
-                    self.lower_expr(right, scope, aliases)?,
+                    self.lower_type_operand(left, scope, aliases)?,
+                    self.lower_type_operand(right, scope, aliases)?,
                 ],
             }),
             BinaryOperator::Arrow | BinaryOperator::LongArrow => {

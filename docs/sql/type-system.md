@@ -32,3 +32,5 @@ Integer `/` converts both inputs to DOUBLE. Above 2^53, some integers round to t
 Fixed-point division treats integers as having scale zero and rounds to the nearest representable value with ties away from zero. A result with scale `s` has room for `38 - s` integer digits. The scale stays fixed. If the rounded coefficient exceeds 38 digits, the operation raises an overflow error. The reference comparison uses exact rational quotients and the same tie rule.
 
 Integer and fixed-point division by zero raise a division-by-zero error. `TRY(1 / 0)` returns NULL. Floating-point division follows IEEE 754 for signed infinity and NaN.
+
+The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Use `->>` to extract text from a VARIANT.
