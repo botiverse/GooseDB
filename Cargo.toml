@@ -27,6 +27,7 @@ members = [
   "crates/goose-cli",
   "crates/goose-test-utils",
   "crates/goose-bench",
+  "crates/goose-test-s3",
 ]
 resolver = "2"
 
