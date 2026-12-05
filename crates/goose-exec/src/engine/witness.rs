@@ -219,6 +219,18 @@ fn repeated_probes_favor_exact(
         })
 }
 
+/// Price candidate replay and index growth against the currently free pool. The index
+/// retains one key and two extrema per slot and temporarily owns both tables on growth.
+pub(super) fn estimated_build_bytes(spec: &Spec) -> usize {
+    let index = WitnessGroups::slots_for(spec.candidate_rows)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(size_of::<(i64, Extrema)>());
+    spec.candidate_rows
+        .saturating_mul(spec.candidate_width)
+        .saturating_add(index)
+        .saturating_add(index / 2)
+}
+
 impl CandidateIndex {
     fn create(
         spec: Spec,
@@ -467,7 +479,9 @@ pub(super) fn build(
     };
     let metrics = OperatorMetrics::new_join();
     let start = Instant::now();
-    let index = if batches.num_rows() as u64 <= spec.witness_rows / 4 {
+    let actual_rows = batches.num_rows();
+    let within_ratio = actual_rows as u64 <= spec.witness_rows / 4;
+    let index = if within_ratio {
         CandidateIndex::create(spec, &batches, ctx, Arc::clone(&metrics))?
     } else {
         None
@@ -493,7 +507,14 @@ pub(super) fn build(
         ExecutionProfileNode {
             kind: Kind::Other,
             rf_meta: Default::default(),
-            operator: "CandidateReplay (regular join fallback)".into(),
+            operator: format!(
+                "CandidateReplay (regular join fallback, reason={})",
+                if within_ratio {
+                    "index headroom"
+                } else {
+                    "observed row ratio"
+                }
+            ),
             metrics: metrics.snapshot(),
             children: vec![left_result.profile],
         }
@@ -515,7 +536,7 @@ pub(super) fn build(
         run_pipeline_with_filters(right, PipelineSinkKind::Witness(&index), ctx, filters)?;
     drop(filter_charge);
     let name = format!(
-        "HashJoinExec ({join_type}, candidate extrema, keys={})",
+        "HashJoinExec ({join_type}, candidate extrema, rows={actual_rows}, keys={})",
         index.groups.len()
     );
     Ok((

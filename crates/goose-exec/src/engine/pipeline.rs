@@ -1655,12 +1655,12 @@ fn decompose_for_sink<'plan>(
             {
                 use crate::planner::LeftBuild;
                 let admitted = match build {
-                    LeftBuild::Witness(_) => {
+                    LeftBuild::Witness(spec) => {
                         ctx.spill_runtime.is_some()
-                            || ctx
-                                .memory_pool
-                                .as_ref()
-                                .is_none_or(|p| p.limit_bytes() == usize::MAX)
+                            || ctx.memory_pool.as_ref().is_none_or(|p| {
+                                super::witness::estimated_build_bytes(spec)
+                                    <= p.available_bytes() / 2
+                            })
                     }
                     LeftBuild::Membership { replay_bytes, .. } => {
                         ctx.spill_runtime.is_none()
@@ -1670,6 +1670,11 @@ fn decompose_for_sink<'plan>(
                                 .is_none_or(|p| *replay_bytes <= p.available_bytes() / 2)
                     }
                 };
+                if !admitted {
+                    let _event = goose_ir::timeline::phase(
+                        "candidate build fallback: insufficient headroom",
+                    );
+                }
                 if admitted {
                     preserved_build = Some(build);
                     break;
