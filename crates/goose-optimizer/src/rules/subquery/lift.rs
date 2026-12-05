@@ -341,7 +341,11 @@ impl Rewrite {
         self.guarded_expr(e, input, None)
     }
 
-    fn guard_slot(&mut self, input: &mut LogicalPlan, value: Expr) -> Result<Expr, IrError> {
+    pub(super) fn guard_slot(
+        &mut self,
+        input: &mut LogicalPlan,
+        value: Expr,
+    ) -> Result<Expr, IrError> {
         let mut schema = input.schema();
         let mut exprs: Vec<_> = schema.fields.iter().map(col_ref).collect();
         let value = value.alias(self.fresh());

@@ -982,3 +982,16 @@ FROM o ORDER BY id
 2 1 0
 3 1 0
 4 1 0
+
+query II nosort
+WITH o(id,k) AS (VALUES (1,1),(2,2),(3,NULL),(4,2))
+SELECT id,(WITH c AS MATERIALIZED (
+  SELECT v FROM (VALUES (1),(2),(NULL)) i(v) WHERE v=o.k
+) SELECT COUNT(*)+10*COUNT(z) FROM (VALUES (1),(2)) j(x)
+  LEFT JOIN LATERAL (SELECT v+x z FROM c WHERE v=x) d ON TRUE)
+FROM o ORDER BY id
+----
+1 12
+2 12
+3 2
+4 12
