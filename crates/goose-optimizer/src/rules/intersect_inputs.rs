@@ -99,6 +99,31 @@ mod tests {
     use crate::test_utils::MockStats;
 
     #[test]
+    fn unknown_tuple_domain_keeps_the_original_input() {
+        // Catalog statistics exist for the fact but not the projected dimension.
+        let stats = MockStats::rows([("sales", 40_000)]);
+        let projected = project(
+            inner_join(
+                scan("sales", &["sku"]),
+                scan("items", &["id", "tag"]),
+                vec![(col("sku"), col("id"))],
+            ),
+            vec![col("tag")],
+        );
+        let plan = LogicalPlan::SetOperation {
+            op: SetOp::Intersect,
+            all: false,
+            schema: projected.schema(),
+            inputs: vec![projected.clone(), projected],
+        };
+        let (optimized, changed) = IntersectInputs
+            .optimize_with_stats(plan.clone(), Some(&stats))
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(optimized, plan);
+    }
+
+    #[test]
     fn only_shrinks_repetitive_inputs_of_distinct_intersections() {
         let stats = MockStats::rows([("sales", 40_000), ("items", 100)])
             .with_ndvs([("sales", "sku", 100), ("items", "id", 100)]);
