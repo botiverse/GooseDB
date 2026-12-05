@@ -19,7 +19,7 @@ jobs:
           import subprocess, duckdb, pathlib, re, os
           root = pathlib.Path.cwd()
           db = duckdb.connect()
-          db.execute('install tpch; load tpch; call dbgen(sf=0.2)')
+          db.execute('install tpch; load tpch; call dbgen(sf=1.0)')
           names = [v[0] for v in db.execute('show tables').fetchall()]
           for table in names:
               db.execute(f"copy {table} to '{table}.parquet' (format parquet, row_group_size 10240)")
@@ -27,9 +27,9 @@ jobs:
               for limit in ('12MiB','48MiB','128MiB'):
                   sql=(root/f'crates/goose-io/src/sample/tpch_sql/q{q}.sql').read_text()
                   for t in names:
-                      sql=re.sub(r'\b'+t+r'\b',f"read_parquet('{t}.parquet')",sql)
+                      sql='\n'.join(re.sub(r'\b'+t+r'\b',f"read_parquet('{t}.parquet')",line) if line.lstrip().startswith('FROM ') else line for line in sql.splitlines())
                   args=['target/debug/goose','sql','--no-workspace','--threads','4','--memory-limit',limit,'--scratch-dir','./scratch','--format','jsonl','-c',sql]
                   r=subprocess.run(['script','-qefc', __import__('shlex').join(args),'/dev/null'],capture_output=True, timeout=180)
                   data=r.stdout.decode(errors='replace')
                   print(q,limit,r.returncode,re.findall(r'INVENTORY[^\r\n]*',data),flush=True)
-                  if not 'INVENTORY' in data:print(data[-900:])
+                  if not 'INVENTORY' in data:raise RuntimeError(data[-900:])
