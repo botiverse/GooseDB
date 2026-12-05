@@ -224,6 +224,44 @@ impl PhysicalPlan {
         n
     }
 
+    /// Freeze the input size before executing joins that can replay a build or probe.
+    /// For a single source the final pruned range inventory is available when it opens.
+    pub fn register_scan_progress(
+        &self,
+        budget: &goose_vector::ScanByteBudget,
+        catalog: &HashMap<String, Arc<dyn TableSource>>,
+    ) {
+        budget.register_scan_inventory(|| {
+            let mut scans = Vec::new();
+            self.visit(&mut |node| {
+                if let Self::Scan { spec } = node {
+                    scans.push(spec);
+                }
+            });
+            let bytes = if scans.len() > 1 {
+                scans.iter().try_fold(0u64, |sum, spec| {
+                    let source = catalog.get(&spec.table_name)?;
+                    let mut projection = spec.projection.clone();
+                    if let Some(columns) = &mut projection {
+                        let mut names = HashSet::new();
+                        for predicate in &spec.filters {
+                            predicate.referenced_columns(&mut names);
+                        }
+                        columns.extend(names.iter().filter_map(|name| spec.schema.index_of(name)));
+                        columns.sort_unstable();
+                        columns.dedup();
+                    }
+                    sum.checked_add(
+                        source.estimated_scan_input_bytes(projection.as_deref(), &spec.filters)?,
+                    )
+                })
+            } else {
+                None
+            };
+            Some((scans.len(), bytes))
+        });
+    }
+
     pub fn base_tables(&self) -> Vec<String> {
         let mut names = Vec::new();
         self.visit(&mut |node| {

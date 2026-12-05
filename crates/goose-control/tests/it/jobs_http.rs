@@ -686,6 +686,72 @@ async fn bounded_cluster_job_uses_one_scan_ledger_for_both_statements() {
     assert_eq!(unlimited.progress.planned_scan_bytes, Some(total));
     assert_eq!(unlimited.progress.completed_scan_bytes, total);
 
+    // Three separately aggregated inputs feed a distributed join. Sample the same job
+    // snapshots that the remote terminal uses and follow its denominator through completion.
+    let input = dir.path().display();
+    let branch =
+        |id| format!("(SELECT v, COUNT(*) AS n FROM read_json('{input}/{id}.jsonl') GROUP BY v)");
+    let sql = format!(
+        "SELECT SUM(a.n + b.n + c.n) FROM {} a JOIN {} b ON a.v = b.v JOIN {} c ON c.v = b.v",
+        branch(0),
+        branch(1),
+        branch(2)
+    );
+    let job = control
+        .jobs
+        .submit(
+            control.clone(),
+            goose_control::JobRequest {
+                sql,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let total = 3 * data.len() as u64;
+    let mut running_total = false;
+    let mut previous = 0;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let sample = control
+                .jobs
+                .wait(job.job_id, std::time::Duration::from_millis(1))
+                .await
+                .unwrap();
+            if sample.progress.planned_scan_bytes.is_some() || running_total {
+                assert_eq!(sample.progress.planned_scan_bytes, Some(total));
+                assert!(sample.progress.completed_scan_bytes >= previous);
+                previous = sample.progress.completed_scan_bytes;
+                running_total |= !sample.state.terminal();
+            }
+            if sample.state.terminal() {
+                assert_eq!(
+                    sample.state,
+                    goose_control::JobState::Succeeded,
+                    "{:?}",
+                    sample.error
+                );
+                assert_eq!(
+                    sample.routing_mode,
+                    Some(goose_control::RoutingMode::DistributedCluster)
+                );
+                assert!(
+                    sample
+                        .physical_plan
+                        .as_deref()
+                        .unwrap()
+                        .matches("ShuffleExchangeExec")
+                        .count()
+                        >= 3
+                );
+                assert!(running_total, "missing a running percentage");
+                assert_eq!(previous, total);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
     let cap = (data.len() * 6) as u64;
     let one = run(query.clone(), Some(cap)).await;
     assert_eq!(

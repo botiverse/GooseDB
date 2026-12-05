@@ -62,6 +62,7 @@ pub(super) enum PipelineSource<'plan> {
     },
     Table {
         scan_table: String,
+        scan_pass: Option<goose_vector::ScanPass>,
         rf_meta: RfMeta,
         source: Arc<dyn TableSource>,
         morsels: ScanMorsels,

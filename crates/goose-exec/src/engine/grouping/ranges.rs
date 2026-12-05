@@ -109,6 +109,7 @@ pub(super) fn try_execute(
 ) -> exn::Result<Option<RangeOutput>, ExecError> {
     let PipelineSource::Table {
         scan_table,
+        scan_pass,
         rf_meta,
         source: table,
         morsels: ScanMorsels::Fixed(morsels),
@@ -195,6 +196,7 @@ pub(super) fn try_execute(
     };
     let _stage = ctx.config.scan_byte_budget.enter_stage();
     let retry = AtomicBool::new(false);
+    let trial = scan_pass.as_ref().map(goose_vector::ScanPass::replay);
     let chunks = MorselThreadPool::global().map(domains.len(), ctx.config.num_drivers, |i| {
         if retry.load(Ordering::Relaxed) {
             return Ok(None);
@@ -202,6 +204,7 @@ pub(super) fn try_execute(
         let domain = &domains[i];
         let source = PipelineSource::Table {
             scan_table: scan_table.clone(),
+            scan_pass: trial.clone(),
             rf_meta: rf_meta.clone(),
             source: table.clone(),
             morsels: ScanMorsels::Fixed(domain.splits.clone()),

@@ -851,6 +851,10 @@ impl JobManager {
         if !job.state.terminal() {
             if let Some(active) = self.active.lock().get(&job.job_id) {
                 job.observe_scan(&active.budget);
+            } else if let Some(finished) = self.store.get(job.job_id) {
+                // Publication can complete after the caller reads the running record.
+                // The terminal record already contains the final observation.
+                job = finished;
             }
         }
         job.public()

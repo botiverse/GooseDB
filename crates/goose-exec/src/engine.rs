@@ -210,6 +210,8 @@ impl CteResults {
 
 #[derive(Clone)]
 pub struct ExecutionContext<'a> {
+    /// Boxed physical scan addresses distinguish occurrences, including self-joins.
+    pub(crate) scan_occurrences: Option<Arc<goose_vector::ScanOccurrences>>,
     pub(crate) cancelled: Option<&'a std::sync::atomic::AtomicBool>,
     pub(crate) parent_cancelled: Option<&'a std::sync::atomic::AtomicBool>,
     pub(crate) shared_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -279,6 +281,7 @@ impl<'a> ExecutionContext<'a> {
         catalog: &'a HashMap<String, Arc<dyn TableSource>>,
     ) -> Self {
         Self {
+            scan_occurrences: config.scan_byte_budget.tracks_progress().then(Arc::default),
             config,
             catalog,
             sink_runtime: None,

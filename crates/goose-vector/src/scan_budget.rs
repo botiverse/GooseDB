@@ -26,6 +26,8 @@ mod work;
 use read_limits::ReadAdmission;
 pub use read_limits::ReadLimits;
 pub use work::ScanInventory;
+pub use work::ScanOccurrences;
+pub use work::ScanPass;
 pub use work::ShardSnapshot;
 pub use work::WorkerScanSnapshot;
 
@@ -527,6 +529,24 @@ mod tests {
         assert_eq!(coordinator.scan_bytes().0, 110);
         coordinator.restore_checkpoint(&checkpoint);
         assert_eq!(coordinator.scan_bytes().0, 0);
+    }
+
+    #[test]
+    fn whole_plan_size_survives_late_scans_replayed_builds_and_checkpoint_restore() {
+        let budget = ScanByteBudget::tracked(None);
+        budget.register_scan_inventory(|| Some((3, Some(600))));
+        let checkpoint = budget.checkpoint();
+        let scans = ScanOccurrences::default();
+        // The first input is reopened before the third input even starts.
+        for (id, size, expected) in [(0, 100, 100), (1, 200, 300), (0, 100, 300), (2, 300, 600)] {
+            let pass = scans.open(id, &budget, || Some(size));
+            pass.complete(&budget, size);
+            assert_eq!(budget.scan_bytes(), (expected, Some(600)));
+        }
+        budget.restore_checkpoint(&checkpoint);
+        assert_eq!(budget.scan_bytes(), (0, Some(600)));
+        budget.register_scan_plan(|| None);
+        assert_eq!(budget.scan_bytes().1, None);
     }
 
     #[test]
