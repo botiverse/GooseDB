@@ -91,6 +91,56 @@ pub(super) struct ShardAttempt {
     shared: Arc<Shard>,
 }
 
+/// Tracks scan occurrences within the lifetime of one physical plan on one shard.
+#[derive(Debug, Default)]
+pub struct ScanOccurrences(Mutex<BTreeMap<usize, Arc<AtomicU64>>>);
+
+impl ScanOccurrences {
+    pub fn open(
+        &self,
+        occurrence: usize,
+        budget: &ScanByteBudget,
+        bytes: impl FnOnce() -> Option<u64>,
+    ) -> ScanPass {
+        let mut scans = self.0.lock().expect("physical scan occurrences");
+        let high = scans.entry(occurrence).or_insert_with(|| {
+            budget.register_scan_ranges(bytes);
+            Arc::default()
+        });
+        ScanPass {
+            completed: Arc::default(),
+            high: high.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanPass {
+    completed: Arc<AtomicU64>,
+    high: Arc<AtomicU64>,
+}
+
+impl ScanPass {
+    /// An alternative execution of the same scan, such as speculative grouping.
+    pub fn replay(&self) -> Self {
+        Self {
+            completed: Arc::default(),
+            high: self.high.clone(),
+        }
+    }
+
+    pub fn complete(&self, budget: &ScanByteBudget, bytes: u64) {
+        let end = self
+            .completed
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        let prior = self.high.fetch_max(end, Ordering::Relaxed);
+        if end > prior {
+            budget.complete_scan_range(end - prior);
+        }
+    }
+}
+
 // A new physical execution gets a distinct ID, including fallback from pipelined to batch.
 // Equivalent retries within that execution keep their stage and logical shard identifiers.
 #[derive(Debug, Default)]

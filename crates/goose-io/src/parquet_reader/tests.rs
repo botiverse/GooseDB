@@ -479,6 +479,22 @@ fn on_disk_bloom_skips_absent_equalities_with_overlapping_bounds() {
         .sum::<u64>();
     assert_eq!(completed, stats.bytes_scanned);
     assert_eq!(completed, full);
+    // The projection returns time; v is fetched for its predicate. Check both
+    // leaves of a self-join independently, including the filter-only column.
+    let mut measured = 0;
+    let mut estimated = 0;
+    for value in [0i32, 1i32] {
+        let predicates = [col("v").eq(lit(value))];
+        let planned = table
+            .estimated_scan_input_bytes(Some(&[0, 1]), &predicates)
+            .unwrap();
+        let (ranges, _) = table.plan_morsels(Some(&[1]), &predicates, 1).unwrap();
+        let actual: u64 = ranges.iter().map(|r| r.planned_scan_bytes().unwrap()).sum();
+        assert_eq!(actual, planned);
+        measured += actual;
+        estimated += planned;
+    }
+    assert_eq!(measured, estimated);
     assert!(input(0i32) > 0 && input(0i32) < full);
     assert_eq!(input(50i32), full);
     for (val, groups) in [(50i32, 2usize), (1i32, 1usize)] {
