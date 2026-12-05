@@ -95,7 +95,10 @@ pub fn queries(direction: &str, rng: &mut SplitMixRng) -> Vec<String> {
                 let parent = if i==1 || rng.gen_range(0,2)==0 { "a".into() } else { format!("j{}",i-1) };
                 chain.push_str(&format!(" JOIN t{i} j{i} ON {parent}.id=j{i}.id"));
             }
+            let outer = ["LEFT", "RIGHT", "FULL"][rng.gen_range(0, 3) as usize];
             vec![
+                format!("SELECT a.id FROM {chain} WHERE a.k=j{}.k AND a.v>{k}", tables-1),
+                format!("SELECT a.id,b.id FROM t0 a {outer} JOIN t1 b ON a.k=b.k AND a.v+b.v>{n}"),
                 format!("SELECT a.id FROM {chain} WHERE a.k={k} AND j1.v>0"),
                 format!("SELECT a.id FROM t0 a LEFT JOIN t1 b ON a.k=b.k WHERE b.k={k}"),
                 format!("SELECT id FROM (SELECT id,v FROM t0 WHERE v>0) q WHERE v<{n}+5"),

@@ -23,6 +23,9 @@ use std::sync::Arc;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
 use goose_exec::PhysicalPlanner;
+use goose_ir::stats::cardinality::estimate_cardinality;
+use goose_ir::BinaryOp;
+use goose_ir::Expr;
 use goose_ir::GlobalContext;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
@@ -110,6 +113,20 @@ impl Input {
             sql,
             "optimize",
         );
+        if self.direction == "predicates" && sql.starts_with("SELECT a.id,b.id") {
+            let mut scans = BTreeMap::new();
+            collect_scans(&optimized.plan, &mut scans);
+            let pushed = scans.get("t0").into_iter().flatten().any(|node| {
+                matches!(node, LogicalPlan::TableScan(scan) if scan.filters.iter().any(positive_v))
+            });
+            assert!(
+                pushed,
+                "common disjunct predicate missing from t0 scan, seed {}\n{}\n{sql}\n{}",
+                self.seed,
+                self.setup,
+                optimized.plan.display_tree()
+            );
+        }
         let actual = self.physical_rows(ctx, &optimized.plan, sql, "default rules");
         assert_eq!(
             actual, expected,
@@ -133,7 +150,9 @@ impl Input {
             );
             // Without mandatory subquery lowering a bound correlated expression can still
             // be present. The interpreter can execute this logical representation directly.
-            let rows = if rule == "SubqueryDecorrelation" {
+            let rows = if rule == "SubqueryDecorrelation"
+                && alternate.any_expr(&mut Expr::contains_subquery)
+            {
                 let mut rows = self.checked(eval_oracle(&alternate, ctx), sql, rule);
                 rows.sort();
                 rows
@@ -148,7 +167,7 @@ impl Input {
         }
     }
 
-    fn check_filter(&self, ctx: &SessionContext, source: &str, limit: u64) {
+    fn check_filter(&self, ctx: &SessionContext, source: &str, limit: u64) -> usize {
         let condition = format!("probe<{limit}");
         let filtered = format!("SELECT COUNT(*) FROM ({source}) q WHERE {condition}");
         let projected = format!("SELECT COUNT(CASE WHEN {condition} THEN 1 END) FROM ({source}) q");
@@ -171,19 +190,75 @@ impl Input {
         );
         let unrestricted = format!("SELECT probe FROM ({source}) q");
         let restricted = format!("{unrestricted} WHERE {condition}");
-        let estimate = |sql: &str| {
+        let optimized = |sql: &str| {
             let q = self.checked(ctx.fixture_query(sql), sql, "CERT");
-            let p = self.checked(q.optimized_plan(), sql, "CERT");
-            goose_ir::stats::cardinality::estimate_cardinality(&p, Some(ctx)).est_rows
+            self.checked(q.optimized_plan(), sql, "CERT")
         };
-        let before = estimate(&unrestricted);
-        let after = estimate(&restricted);
-        assert!(after<=before,"CERT {} seed {}: restricted estimate {after} exceeds {before}\n{}\n{unrestricted}\n{restricted}",self.direction,self.seed,self.setup);
+        let before = optimized(&unrestricted);
+        let after = optimized(&restricted);
+        let mut violations = 0;
+        let mut compare = |label: &str, a: &LogicalPlan, b: &LogicalPlan| {
+            let baseline = estimate_cardinality(a, Some(ctx)).est_rows;
+            let estimate = estimate_cardinality(b, Some(ctx)).est_rows;
+            if estimate > baseline {
+                violations += 1;
+                if violations == 1 {
+                    eprintln!("CERT {} seed {} at {label}: {baseline} -> {estimate}\n{}\n{unrestricted}\n{restricted}\n{}\n{}", self.direction, self.seed, self.setup, before.display_tree(), after.display_tree());
+                }
+            }
+        };
+        compare("query result", &before, &after);
+        // Only pair scans of a relation referenced exactly once on each side.
+        // Predicate pushdown can move filters and change the depth of the scan.
+        let mut left = BTreeMap::new();
+        let mut right = BTreeMap::new();
+        collect_scans(&before, &mut left);
+        collect_scans(&after, &mut right);
+        for (name, nodes) in left {
+            if let ([a], Some([b])) = (nodes.as_slice(), right.get(name).map(Vec::as_slice)) {
+                compare(name, a, b);
+            }
+        }
+        violations
+    }
+}
+
+fn positive_v(expr: &Expr) -> bool {
+    match expr {
+        Expr::BinaryExpr {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => positive_v(left) || positive_v(right),
+        Expr::BinaryExpr {
+            left,
+            op: BinaryOp::Gt,
+            right,
+            ..
+        } => {
+            matches!(&**left, Expr::Column { name, .. } if name == "v")
+                && matches!(
+                    &**right,
+                    Expr::Literal(ScalarValue::Int64(0) | ScalarValue::Int32(0))
+                )
+        }
+        _ => false,
+    }
+}
+
+fn collect_scans<'a>(plan: &'a LogicalPlan, scans: &mut BTreeMap<&'a str, Vec<&'a LogicalPlan>>) {
+    if let LogicalPlan::TableScan(scan) = plan {
+        scans.entry(&scan.table_name).or_default().push(plan);
+    }
+    for child in plan.children() {
+        collect_scans(child, scans);
     }
 }
 
 fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshold: u64) {
     let mut totals = BTreeMap::new();
+    let mut estimate_violations = 0;
     for offset in 0..count {
         let seed = start.wrapping_add(offset);
         let mut rng = generator::stream(direction, seed);
@@ -218,7 +293,7 @@ fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshol
             }
             _ => "SELECT v AS probe FROM t0 WHERE k IS NOT NULL",
         };
-        input.check_filter(&ctx, probe, rng.gen_range(2, 6));
+        estimate_violations += input.check_filter(&ctx, probe, rng.gen_range(2, 6));
         for rule in hits {
             *totals.entry(rule).or_insert(0u64) += 1;
         }
@@ -229,6 +304,10 @@ fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshol
             totals.get(name).unwrap_or(&0)
         );
     }
+    assert_eq!(
+        estimate_violations, 0,
+        "CERT {direction} start={start} workers={workers} threshold={threshold}"
+    );
     for &(name, percent) in generator::thresholds(direction) {
         let hits = totals.get(name).copied().unwrap_or_default();
         assert!(u128::from(hits)*100>=u128::from(count)*u128::from(percent),
