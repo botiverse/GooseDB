@@ -1650,6 +1650,7 @@ fn decompose_for_sink<'plan>(
         if runtime_filters.is_empty() && !crossed_mark {
             if let PhysicalPlan::HashJoin {
                 build_side: crate::planner::BuildSide::Left(build),
+                join_type,
                 ..
             } = plan
             {
@@ -1670,7 +1671,13 @@ fn decompose_for_sink<'plan>(
                                 .is_none_or(|p| *replay_bytes <= p.available_bytes() / 2)
                     }
                 };
-                if admitted {
+                // An enclosing join can publish filters while its build runs
+                // below. Leave those filters on the ordinary grouped pipeline.
+                let nested_grouped = *join_type == JoinType::Inner
+                    && rev_nodes
+                        .iter()
+                        .any(|node| matches!(node, PhysicalPlan::HashJoin { .. }));
+                if admitted && !nested_grouped {
                     preserved_build = Some(build);
                     break;
                 }

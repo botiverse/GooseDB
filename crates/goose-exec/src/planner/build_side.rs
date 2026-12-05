@@ -274,6 +274,18 @@ pub(crate) fn small_preserved(rows: f64, base: f64) -> bool {
     base >= 4096.0 && selective(rows, base)
 }
 
+pub(super) fn prepare_grouped_probe(
+    plan: &mut PhysicalPlan,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+    groups: f64,
+) {
+    if let Some(selected) = membership(plan, catalog, groups) {
+        if let PhysicalPlan::HashJoin { build_side, .. } = plan {
+            *build_side = BuildSide::Left(selected);
+        }
+    }
+}
+
 fn membership(
     p: &PhysicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
@@ -282,7 +294,7 @@ fn membership(
     let PhysicalPlan::HashJoin {
         left,
         right,
-        join_type: JoinType::LeftSemi | JoinType::LeftAnti | JoinType::Left,
+        join_type,
         on,
         null_equals_null,
         ..
@@ -294,7 +306,24 @@ fn membership(
         return None;
     }
     let base = crate::engine::plan_base_rows(right, catalog)?;
-    if !small_preserved(preserved, base as f64) {
+    let eligible = match join_type {
+        JoinType::Inner => {
+            matches!(
+                left.as_ref(),
+                PhysicalPlan::HashAgg {
+                    mode: HashAggMode::Partial,
+                    ..
+                }
+            ) && base >= 4096
+                && super::cardinality::estimated_filter_rows(right, catalog)
+                    .is_some_and(|rows| preserved < rows)
+        }
+        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::Left => {
+            small_preserved(preserved, base as f64)
+        }
+        _ => false,
+    };
+    if !eligible {
         return None;
     }
     let left_schema = left.schema();
