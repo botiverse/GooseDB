@@ -459,3 +459,58 @@ fn optimizer_rule_coverage_and_differential_results() {
         }
     }
 }
+
+#[test]
+fn physical_join_changes_distribution_at_the_build_size_boundary() {
+    use goose_exec::ExecutionMode;
+    use goose_exec::PhysicalPlan;
+    use goose_ir::Partitioning;
+
+    // The four-row build side fits the higher broadcast budget. The probe
+    // side is deliberately larger and has duplicate keys to expose lost rows.
+    let probe = (0..128)
+        .map(|id| format!("({id},{})", id % 7))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT p.id,b.v FROM (VALUES {probe}) p(id,k) JOIN (VALUES (0,11),(1,12),(2,13),(2,14)) b(k,v) ON p.k=b.k"
+    );
+    for (budget, broadcast) in [(0, false), (256, true)] {
+        let mut config = ExecutionConfig::default()
+            .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+        config.broadcast_threshold_bytes = budget;
+        let ctx = SessionContext::with_config(config);
+        let q = ctx.fixture_query(&sql).unwrap();
+        let mut expected = eval_oracle(q.logical_plan(), &ctx).unwrap();
+        expected.sort();
+        let plan = q.physical_plan().unwrap();
+        let mut broadcast_exchanges = 0;
+        let mut hash_exchanges = 0;
+        plan.visit(&mut |node| {
+            if let PhysicalPlan::Exchange { partitioning, .. } = node {
+                match partitioning {
+                    Partitioning::Broadcast => broadcast_exchanges += 1,
+                    Partitioning::Hash(..) => hash_exchanges += 1,
+                    _ => {}
+                }
+            }
+        });
+        assert_eq!(
+            broadcast_exchanges > 0,
+            broadcast,
+            "budget={budget}\n{}",
+            plan.display_tree()
+        );
+        if !broadcast {
+            assert!(
+                hash_exchanges >= 2,
+                "budget={budget}\n{}",
+                plan.display_tree()
+            );
+        }
+        let (batches, _) = ctx.execute_physical(&plan).unwrap();
+        let mut actual = concat_batches_to_rows(Arc::new(q.schema()), &batches).unwrap();
+        actual.sort();
+        assert_eq!(expected, actual, "budget={budget}");
+    }
+}
