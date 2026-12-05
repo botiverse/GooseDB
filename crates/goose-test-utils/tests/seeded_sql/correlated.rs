@@ -55,7 +55,16 @@ fn correlated_subqueries_match_per_outer_row_evaluation() {
         let inclusive = rng.gen_range(0, 2) != 0;
         let op = if inclusive { "<=" } else { "=" };
         let rhs = format!("FROM {} WHERE i.k {op} o.k", relation(&inner, "i"));
-        let sql = format!("SELECT o.k, o.v, EXISTS (SELECT 1 {rhs}), o.v IN (SELECT i.v {rhs}), (SELECT COUNT(i.v) {rhs}), (SELECT MIN(i.v) {rhs}) FROM {}",relation(&outer,"o"));
+        let comparison = rng.gen_range(0, 6);
+        let symbol = ["=", "<>", "<", "<=", ">", ">="][comparison as usize];
+        let sql = format!(
+            "SELECT o.k, o.v, EXISTS (SELECT 1 {rhs}), o.v IN (SELECT i.v {rhs}),
+             (SELECT COUNT(i.v) {rhs}), (SELECT MIN(i.v) {rhs}),
+             o.v {symbol} ANY (SELECT i.v {rhs}), o.v {symbol} ALL (SELECT i.v {rhs}),
+             (SELECT MAX(g.n) FROM (SELECT COUNT(*) n {rhs}) g)
+             FROM {}",
+            relation(&outer, "o")
+        );
         let case = Case {
             seed,
             drivers: ctx.config().num_drivers,
@@ -90,6 +99,28 @@ fn correlated_subqueries_match_per_outer_row_evaluation() {
             } else {
                 ScalarValue::Boolean(false)
             };
+            let comparisons: Vec<_> = values
+                .iter()
+                .map(|&item| {
+                    v.zip(item).map(|(left, right)| match comparison {
+                        0 => left == right,
+                        1 => left != right,
+                        2 => left < right,
+                        3 => left <= right,
+                        4 => left > right,
+                        _ => left >= right,
+                    })
+                })
+                .collect();
+            let quantified = |all: bool| {
+                if comparisons.contains(&Some(!all)) {
+                    ScalarValue::Boolean(!all)
+                } else if comparisons.contains(&None) {
+                    ScalarValue::Null(goose_ir::DataType::Boolean)
+                } else {
+                    ScalarValue::Boolean(all)
+                }
+            };
             expected.push(vec![
                 integer(k),
                 integer(v),
@@ -97,6 +128,9 @@ fn correlated_subqueries_match_per_outer_row_evaluation() {
                 is_member,
                 ScalarValue::Int64(values.iter().flatten().count() as i64),
                 integer(values.iter().flatten().min().copied()),
+                quantified(false),
+                quantified(true),
+                integer(Some(values.len() as i64)),
             ]);
         }
         actual.sort();

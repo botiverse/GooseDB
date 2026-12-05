@@ -19,7 +19,6 @@ use goose_ir::lit;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 use goose_ir::DataType;
-use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::IrError;
 use goose_ir::JoinType;
