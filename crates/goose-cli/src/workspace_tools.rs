@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io;
 use std::io::Write;
-use std::io::{self};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -73,6 +73,23 @@ fn rewrite(path: &Path, text: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn report(file: &Path, format: Format, message: &str) {
+    match format {
+        Format::Text => eprintln!("{}: {message}", file.display()),
+        Format::Json => {
+            let site = message
+                .strip_prefix("Workspace line ")
+                .and_then(|s| s.split_once(": "))
+                .and_then(|(prefix, _)| prefix.split_once(", column "))
+                .and_then(|(l, c)| Some((l.parse::<usize>().ok()?, c.parse::<usize>().ok()?)));
+            println!(
+                "{}",
+                json!({"file":file,"valid":false,"diagnostics":[{"message":message,"line":site.map(|p|p.0),"column":site.map(|p|p.1)}]})
+            );
+        }
+    }
+}
+
 pub fn run(args: &Tools) -> i32 {
     let (file, posture, format) = match args {
         Tools::Plan(opts) | Tools::Check(opts) => (&opts.file, opts.posture, opts.format),
@@ -85,20 +102,14 @@ pub fn run(args: &Tools) -> i32 {
     let input = match crate::workspace::read_local_script(file) {
         Ok(input) => input,
         Err(err) => {
-            eprintln!("{err}");
+            report(file, format, &err.message);
             return 2;
         }
     };
     let inspection = match Document::inspect(&input, posture) {
         Ok(doc) => doc,
         Err(e) => {
-            match format {
-                Format::Text => eprintln!("{}: {}", file.display(), e.message),
-                Format::Json => println!(
-                    "{}",
-                    json!({"file":file,"valid":false,"diagnostics":[{"message":e.message}]})
-                ),
-            }
+            report(file, format, &e.message);
             return 1;
         }
     };

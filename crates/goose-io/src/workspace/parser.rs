@@ -61,9 +61,7 @@ struct Parser<'a> {
 }
 impl<'a> Parser<'a> {
     fn error_at(&self, offset: usize, message: &str) -> IoError {
-        let prefix = &self.input[..offset];
-        let line = 1 + prefix.bytes().filter(|b| *b == b'\n').count();
-        let col = 1 + prefix.rsplit('\n').next().unwrap_or("").chars().count();
+        let (line, col) = super::document::position(self.input, offset);
         IoError::invalid_sql(format!("Workspace line {line}, column {col}: {message}"))
     }
     fn error(&self, message: &str) -> IoError {
@@ -334,6 +332,38 @@ impl<'a> Parser<'a> {
                 Expression::Literal(value) => value,
             };
             values.insert(key, value);
+        }
+        // The explicit AWS provider checks STS host and region together. When one
+        // side is dynamic, validate the known side without assuming a host value.
+        if let Some(fields) = self
+            .document
+            .as_ref()
+            .and_then(|doc| doc.sources.get(&(mount, name.into())))
+        {
+            if !mount && aws.is_some() && values.contains_key("sources") {
+                if fields.contains_key("sts_endpoint") {
+                    values.remove("sts_endpoint");
+                } else if fields.contains_key("region") {
+                    if let Some(endpoint) = values.get("sts_endpoint").and_then(Value::as_str) {
+                        let host = reqwest::Url::parse(endpoint)
+                            .ok()
+                            .and_then(|url| url.host_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        let region = host
+                            .strip_prefix("sts.")
+                            .and_then(|s| {
+                                s.strip_suffix(".amazonaws.com.cn")
+                                    .or_else(|| s.strip_suffix(".amazonaws.com"))
+                            })
+                            .unwrap_or(if host.ends_with(".cn") {
+                                "cn-north-1"
+                            } else {
+                                "us-east-1"
+                            });
+                        values.insert("region".into(), Value::String(region.into()));
+                    }
+                }
+            }
         }
         if let Some(profile) = aws {
             if values.contains_key("sources") {

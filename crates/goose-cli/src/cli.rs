@@ -244,9 +244,6 @@ fn is_warehouse_shorthand(arg: &str) -> bool {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Check, format, or inspect a Goosefile offline
-    #[command(subcommand)]
-    Workspace(crate::workspace_tools::Tools),
     /// Run SQL or open a local or remote SQL REPL
     #[command(after_help = CONFIG_ORDER)]
     Sql(SqlArgs),
@@ -262,6 +259,9 @@ pub enum Command {
     /// Inspect the effective client configuration
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Check, format, or inspect a Goosefile offline
+    #[command(subcommand)]
+    Workspace(crate::workspace_tools::Tools),
 }
 
 #[derive(Debug, Subcommand)]

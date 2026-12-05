@@ -40,7 +40,9 @@ pub struct Document {
 pub(super) fn deferred_value(field: &str) -> &'static str {
     match field {
         "endpoint" => "https://s3.oss-cn-hangzhou.aliyuncs.com",
-        "token_url" | "oauth2_server_uri" | "token_exchange_uri" => "https://example.invalid/",
+        "token_url" | "oauth2_server_uri" | "token_exchange_uri" | "sts_endpoint" => {
+            "https://example.invalid/"
+        }
         "scope" => "s3://deferred/",
         "url_style" => "virtual",
         "refresh_before" | "duration" => "1h",
@@ -110,13 +112,11 @@ impl Document {
                 let canonical =
                     scope.and_then(crate::credentials::canonicalize_location_for_prefix);
                 if let Some(previous) = scopes.insert((family, canonical), name) {
-                    let line = |n: &String| {
-                        1 + input[..doc.secret_sites[n]]
-                            .bytes()
-                            .filter(|b| *b == b'\n')
-                            .count()
-                    };
-                    exn::bail!(IoError::invalid_sql(format!("Workspace line {}, column 1: scope of secret '{name}' conflicts with '{previous}' on line {}",line(name),line(previous))));
+                    let (line, column) = position(input, doc.secret_sites[name]);
+                    let (other_line, other_column) = position(input, doc.secret_sites[previous]);
+                    exn::bail!(IoError::invalid_sql(format!(
+                        "Workspace line {line}, column {column}: scope of secret '{name}' conflicts with '{previous}' on line {other_line}, column {other_column}"
+                    )));
                 }
             }
             let mut sources: Vec<String> = secret
@@ -239,6 +239,13 @@ impl Document {
     }
 }
 
+pub(super) fn position(input: &str, byte: usize) -> (usize, usize) {
+    let prefix = &input[..byte];
+    let line = 1 + prefix.bytes().filter(|b| *b == b'\n').count();
+    let column = 1 + prefix.rsplit('\n').next().unwrap_or("").chars().count();
+    (line, column)
+}
+
 fn trivia(gap: &str, out: &mut String, indent: usize) {
     for (i, line) in gap.split('\n').enumerate() {
         let text = line.trim();
@@ -255,5 +262,43 @@ fn trivia(gap: &str, out: &mut String, indent: usize) {
         }
         out.push_str(text);
         out.push('\n');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkspacePosture::RemoteUntrusted;
+    use super::WorkspacePosture::TrustedHost;
+    use super::*;
+
+    #[test]
+    fn scope_resolution_uses_components_and_reports_both_conflict_sites() {
+        let input = r#"secret wide s3 {scope="s3://logs/d"}
+secret narrow aws {scope="s3a://logs/d/v1"}
+mount versions directory "s3://logs/d/v1/files"
+mount other directory "s3://logs/d/v10""#;
+        let plan = Document::inspect(input, TrustedHost).unwrap().plan;
+        assert_eq!(plan.mounts[0].auth, "secret.wide");
+        assert_eq!(plan.mounts[1].auth, "secret.narrow");
+        let err = Document::inspect(
+            &input.replace("s3a://logs/d/v1", "s3a://logs/d/"),
+            TrustedHost,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            err.message.contains("line 1") && err.message.contains("line 2"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn oss_policy_is_applied_offline() {
+        let input = r#"secret analytics s3 {auth=aws_chain() sources=["aliyun_ecs"] endpoint="https://s3.oss-cn-hangzhou.aliyuncs.com"}"#;
+        let plan = Document::inspect(input, TrustedHost).unwrap().plan;
+        assert_eq!(plan.secrets[0].sources, ["aliyun_ecs"]);
+        assert!(Document::inspect(input, RemoteUntrusted).is_err());
+        assert!(Document::inspect(&input.replace("s3.oss-", "oss-"), TrustedHost).is_err());
     }
 }
