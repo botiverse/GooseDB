@@ -22,17 +22,15 @@ A missing common type raises `T0101`. Decimal precision above 38 raises `T0203` 
 
 | Expression | Result type | Example |
 | --- | --- | --- |
-| Integer `a / b` | DOUBLE | `-7 / 2` gives `-3.5` |
+| Integer or decimal `a / b` | DOUBLE | `-7 / 2` gives `-3.5` |
 | Integer `a DIV b` | Common integer type, or DECIMAL(20,0) for a signed integer with UBIGINT | `-7 DIV 2` gives `-3` |
+| `a DIV b` with a decimal operand and an integer or decimal on the other side | DECIMAL(38,0) | `-7.25 DIV 2.5` gives `-2` |
 | Integer `a % b` | Common type | `-7 % 2` and `-7 % -2` both give `-1` |
-| Decimal divided by decimal or integer | DECIMAL(38, max(left scale, right scale, 6)) | `1.00 / 128` gives `0.007813` |
 
-Integer `/` converts both inputs to DOUBLE. Above 2^53, some integers round to the same floating-point value. Use `DIV` for an exact integer quotient or cast to DECIMAL for a fixed-point quotient. `DIV` truncates toward zero and follows the common type rule for integer arithmetic, including mixed signed and unsigned operands. The quotient of the smallest BIGINT and −1 overflows BIGINT with `DIV`. The corresponding remainder is zero.
+True division converts each operand to DOUBLE. Above 2^53, some integers round to the same floating-point value. A subsequent CAST uses that computed value, including when the quotient is read from a subquery. For an exact integer quotient use `DIV`. To obtain additional decimal digits, scale the numerator before applying `DIV`, within the input's precision limit. `DIV` truncates toward zero. Its mixed signed and unsigned integer result follows the common type rule for integer arithmetic. The smallest BIGINT divided by −1 with `DIV` overflows BIGINT. The corresponding remainder is zero.
 
-Fixed-point division treats integers as having scale zero and rounds to the nearest representable value with ties away from zero. A result with scale `s` has room for `38 - s` integer digits. The scale stays fixed. If the rounded coefficient exceeds 38 digits, the operation raises an overflow error. The reference comparison uses exact rational quotients and the same tie rule.
+Integer and decimal division by zero raise a division-by-zero error. `TRY(1 / 0)` returns NULL. Explicitly floating-point division follows IEEE 754 for signed infinity and NaN.
 
-Integer and fixed-point division by zero raise a division-by-zero error. `TRY(1 / 0)` returns NULL. Floating-point division follows IEEE 754 for signed infinity and NaN.
-
-An integer or decimal column requires an explicit cast to participate in floating-point arithmetic. A numeric literal can take the floating-point type if the conversion preserves its exact value. For example, `1e0 + 9007199254740992` succeeds and `1e0 + 9007199254740993` raises `T0105`.
+In arithmetic with floating-point input, a decimal literal takes the floating-point type and rounds to the nearest representable value. For example, `0.2 * AVG(amount)` accepts a DOUBLE average. Integer and decimal columns require an explicit cast to participate in floating-point arithmetic. The exact-literal rules in §3.2 continue to apply to common types used by CASE, IN, COALESCE, and set operations.
 
 The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Use `->>` to extract text from a VARIANT.

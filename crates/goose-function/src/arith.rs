@@ -91,8 +91,8 @@ pub fn eval_binary_arith(
     }
 
     if matches!(op, BinaryOp::Div | BinaryOp::IntDiv)
-        && lhs.data_type().is_integer()
-        && rhs.data_type().is_integer()
+        && goose_ir::decimal::parts(&lhs.data_type()).is_some()
+        && goose_ir::decimal::parts(&rhs.data_type()).is_some()
     {
         return vec_eval_binary(&mask_vector(lhs, active)?, op, rhs)
             .map_err(FunctionError::from_vector);

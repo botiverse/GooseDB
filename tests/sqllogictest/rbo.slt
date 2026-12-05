@@ -104,7 +104,7 @@ Window:
 plan_optimized
 SELECT o.o_orderkey FROM orders o, customer c
 WHERE o.o_custkey = c.c_custkey AND c.c_mktsegment='BUILDING' AND o.o_orderkey < (
-  SELECT 0.2e0 * AVG(CAST(i.o_orderkey AS DECIMAL(20,0))) FROM orders i WHERE i.o_custkey = c.c_custkey
+  SELECT 0.2 * AVG(CAST(i.o_orderkey AS DECIMAL(20,0))) FROM orders i WHERE i.o_custkey = c.c_custkey
 )
 ----
 Window:

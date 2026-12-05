@@ -740,7 +740,10 @@ fn check_binary(
             } else {
                 (&l, &rt, sites[0], sites[1])
             };
-            if exact_site.literal && try_coerce_literal(exact, float).is_some() {
+            if exact_site.literal
+                && (matches!(exact, Expr::Literal(ScalarValue::Decimal128(..)))
+                    || try_coerce_literal(exact, float).is_some())
+            {
                 return Ok(Expr::BinaryExpr {
                     left: Box::new(coerce_to(l, float)),
                     op,
@@ -778,8 +781,8 @@ fn check_binary(
         // integer zero from IEEE floating-point zero even when the output is DOUBLE.
         if lt == DataType::Null
             || rt == DataType::Null
-            || (lt.is_integer()
-                && rt.is_integer()
+            || (goose_ir::decimal::parts(&lt).is_some()
+                && goose_ir::decimal::parts(&rt).is_some()
                 && matches!(op, BinaryOp::Div | BinaryOp::IntDiv))
         {
             return Ok(Expr::BinaryExpr {

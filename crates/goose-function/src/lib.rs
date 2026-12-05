@@ -277,19 +277,19 @@ mod tests {
             Expr::BinaryExpr { left, .. } if matches!(left.as_ref(), Expr::Cast { data_type: DataType::Int64, .. })
         ));
 
-        // Decimal division keeps its exact operands and widens only the integer column.
+        // Decimal division returns DOUBLE and keeps the original operand types for zero checks.
         let dec_div = UntypedExpr::BinaryExpr {
             left: Box::new(ucol("dec_col")),
             op: BinaryOp::Div,
             right: Box::new(ucol("i32_col")),
         };
         let checked_div = type_check(dec_div, &schema).unwrap();
-        assert_eq!(checked_div.get_type(), DataType::Decimal(38, 6));
+        assert_eq!(checked_div.get_type(), DataType::Float64);
         assert!(matches!(
             &checked_div,
             Expr::BinaryExpr { left, right, .. }
                 if matches!(left.as_ref(), Expr::Column { .. })
-                    && matches!(right.as_ref(), Expr::Cast { data_type: DataType::Decimal(10, 0), .. })
+                    && matches!(right.as_ref(), Expr::Column { .. })
         ));
 
         // CASE widens integer branches and requires an explicit cast across numeric families.

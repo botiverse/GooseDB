@@ -478,6 +478,9 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                         BinaryOp::Add => x + y,
                         BinaryOp::Sub => x - y,
                         BinaryOp::Mul => x * y,
+                        BinaryOp::Div if !lt.is_float() && !rt.is_float() && y == 0.0 => {
+                            exn::bail!(VectorError::division_by_zero("Division by zero"));
+                        }
                         BinaryOp::Div => x / y,
                         BinaryOp::Mod => x % y,
                         _ => unreachable!(),

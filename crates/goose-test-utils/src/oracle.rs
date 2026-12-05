@@ -1402,7 +1402,10 @@ fn scalar_binary(
     if left.is_null() || right.is_null() {
         return Ok(ScalarValue::Null(dt));
     }
-    if op == Div && left.data_type().is_integer() && right.as_integer() == Some(0) {
+    if op == Div
+        && goose_ir::decimal::coefficient(left).is_some()
+        && goose_ir::decimal::coefficient(right).is_some_and(|(c, _)| c == 0)
+    {
         exn::bail!(TestUtilError::division_by_zero("Division by zero"));
     }
     if let DataType::Decimal(p, s) = dt {
