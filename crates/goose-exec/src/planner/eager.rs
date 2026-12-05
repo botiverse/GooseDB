@@ -737,6 +737,9 @@ fn conditional_join(
     let mut fields = schema.fields[..groups.len()].to_vec();
     let mut exprs: Vec<_> = fields.iter().map(col_ref).collect();
     let start = |i: usize| keys.len() + widths[..i].iter().sum::<usize>();
+    // Signed SUM carries the full i128 accumulator as two nullable i64 limbs.
+    // A partial can exceed the SQL result range even when CASE discards it.
+    // Mask every limb before the final aggregate narrows the selected sum.
     for (k, i, population, count, null_else) in masks {
         for (j, state) in schema.fields[start(i)..start(i) + widths[i]]
             .iter()

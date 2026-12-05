@@ -2469,6 +2469,7 @@ fn fact_partial_preserves_conditional_sum_and_count_states() {
     let fact = Schema::new(vec![
         Field::new("fk", DataType::Int64, false),
         Field::new("v", DataType::Int64, true),
+        Field::new("large", DataType::Int64, false),
     ]);
     let dim = Schema::new(vec![
         Field::new("dk", DataType::Int64, false),
@@ -2487,6 +2488,16 @@ fn fact_partial_preserves_conditional_sum_and_count_states() {
                     } else {
                         ScalarValue::Int64(7)
                     }
+                })
+                .collect(),
+            (0..1024)
+                .map(|i| {
+                    ScalarValue::Int64(match i {
+                        n if n % 2 == 0 => i64::MAX,
+                        1 | 3 => i64::MAX,
+                        5 | 7 => -i64::MAX,
+                        _ => 7,
+                    })
                 })
                 .collect(),
         ],
@@ -2521,5 +2532,32 @@ fn fact_partial_preserves_conditional_sum_and_count_states() {
             ["2", "7168", "7168", "1024", "1024"],
             ["3", "NULL", "0", "0", "512"]
         ]
+    );
+
+    // Key 0's partial exceeds i64 before either dimension match tests week = 2.
+    let masked = "SELECT week, SUM(CASE WHEN week=2 THEN large END),
+                         SUM(CASE WHEN week=2 THEN large ELSE CAST(0 AS BIGINT) END)
+                  FROM f JOIN d ON fk=dk GROUP BY week ORDER BY week";
+    let profile = ctx
+        .fixture_query(masked)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap()
+        .1
+        .format_tree();
+    assert!(profile.contains("(Partial)"), "{profile}");
+    assert_eq!(
+        collect_formatted(&ctx, masked),
+        [
+            ["1", "NULL", "0"],
+            ["2", "7112", "7112"],
+            ["3", "NULL", "0"]
+        ]
+    );
+    let selected = masked.replace("week=2", "week=1");
+    let err = ctx.fixture_query(&selected).unwrap().collect().unwrap_err();
+    assert!(
+        format!("{err:?}").to_lowercase().contains("overflow"),
+        "{err:?}"
     );
 }
