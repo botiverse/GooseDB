@@ -423,30 +423,82 @@ impl OpenDalObjectStore {
                     .bucket(bucket)
                     .disable_config_load()
                     .disable_ec2_metadata();
-                let region = prop("s3.region")
-                    .or_else(|| prop("client.region"))
-                    .unwrap_or("us-east-1");
-                builder = builder.region(region);
-                if let Some(endpoint) = prop("s3.endpoint") {
-                    endpoint_policy.validate_http_url(endpoint)?;
-                    builder = builder.endpoint(endpoint);
+                // A scoped secret always wins and is never merged with the environment.
+                let scoped = match (
+                    prop("s3.access-key-id").filter(|s| !s.is_empty()),
+                    prop("s3.secret-access-key").filter(|s| !s.is_empty()),
+                ) {
+                    (Some(id), Some(secret)) => Some((
+                        id.to_owned(),
+                        secret.to_owned(),
+                        prop("s3.session-token")
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        prop("s3.region")
+                            .or_else(|| prop("client.region"))
+                            .map(str::to_owned),
+                    )),
+                    (None, None)
+                        if prop("s3.session-token").filter(|s| !s.is_empty()).is_none() =>
+                    {
+                        None
+                    }
+                    _ => exn::bail!(IoError::auth_required("Incomplete scoped S3 credentials")),
+                };
+                // No scoped secret: a local session that was allowed to may use the
+                // ambient AWS environment (`AWS_*` or the profile named by `AWS_PROFILE`).
+                let ambient = s3_ambient_credentials(
+                    scoped.is_some(),
+                    self.credentials.allows_ambient_credentials(),
+                )?;
+                let region = scoped
+                    .as_ref()
+                    .and_then(|(_, _, _, region)| region.clone())
+                    .or_else(|| ambient.as_ref().and_then(|a| a.region.clone()))
+                    .unwrap_or_else(|| "us-east-1".to_owned());
+                builder = builder.region(&region);
+                // The user's own ambient keys must never sign a request to an endpoint
+                // that came from the workspace: a cloned project could point s3:// at a
+                // third-party host and receive the access key and session token. When
+                // ambient credentials are used the endpoint comes from AWS_ENDPOINT_URL
+                // only; a scoped endpoint alongside them is a conflict we refuse.
+                let scoped_endpoint = prop("s3.endpoint").map(str::to_owned);
+                let endpoint = match (&ambient, scoped_endpoint) {
+                    (Some(_), Some(_)) => exn::bail!(IoError::invalid_sql(
+                        "This location sets an endpoint and the session is also allowed to use AWS \
+                         credentials from the environment; drop the endpoint or unset \
+                         GOOSE_AMBIENT_CREDENTIALS so the keys are never sent to a configured host"
+                    )),
+                    (Some(_), None) => ambient_aws_endpoint(),
+                    (None, endpoint) => endpoint,
+                };
+                if let Some(endpoint) = endpoint {
+                    endpoint_policy.validate_http_url(&endpoint)?;
+                    builder = builder.endpoint(&endpoint);
                 }
                 if prop("s3.path-style-access").is_some_and(|v| v.eq_ignore_ascii_case("false")) {
                     builder = builder.enable_virtual_host_style();
                 }
-                let token = prop("s3.session-token").filter(|s| !s.is_empty());
-                match (
-                    prop("s3.access-key-id").filter(|s| !s.is_empty()),
-                    prop("s3.secret-access-key").filter(|s| !s.is_empty()),
-                ) {
-                    (Some(id), Some(secret)) => {
-                        builder = builder.access_key_id(id).secret_access_key(secret);
+                match scoped {
+                    Some((id, secret, token, _)) => {
+                        builder = builder.access_key_id(&id).secret_access_key(&secret);
                         if let Some(token) = token {
-                            builder = builder.session_token(token);
+                            builder = builder.session_token(&token);
                         }
                     }
-                    (None, None) if token.is_none() => builder = builder.skip_signature(),
-                    _ => exn::bail!(IoError::auth_required("Incomplete scoped S3 credentials")),
+                    None => match ambient {
+                        Some(credentials) => {
+                            builder = builder
+                                .access_key_id(&credentials.access_key_id)
+                                .secret_access_key(&credentials.secret_access_key);
+                            if let Some(token) = credentials.session_token {
+                                builder = builder.session_token(&token);
+                            }
+                        }
+                        // Nothing configured: an unsigned request can still read a
+                        // public bucket, and a 403 names the missing credentials.
+                        None => builder = builder.skip_signature(),
+                    },
                 }
                 Operator::new(builder).map_err(|e| map_opendal_error(e, "init(s3)", raw_key))?
             }
@@ -1563,4 +1615,46 @@ impl Drop for RemoteCommitArtifacts {
             let _ = crate::object_store::block_on_cleanup_io(self.store.delete_object(key));
         }
     }
+}
+
+/// Ambient credentials to sign with, given whether a scoped secret matched and
+/// whether this session may read the environment.
+///
+/// A scoped secret always wins: when one matched, the environment is not even
+/// consulted, so the two are never merged.
+fn s3_ambient_credentials(
+    scoped: bool,
+    allowed: bool,
+) -> exn::Result<Option<crate::aws_credentials::AwsCredentials>, IoError> {
+    match (scoped, allowed) {
+        (false, true) => ambient_aws_credentials(),
+        _ => Ok(None),
+    }
+}
+
+/// AWS credentials already present in this process's environment.
+///
+/// Reached only through [`crate::credentials::StorageCredentials::with_ambient_credentials`],
+/// which the local session entry point sets; a worker or remote workspace never sets it.
+fn ambient_aws_credentials() -> exn::Result<Option<crate::aws_credentials::AwsCredentials>, IoError>
+{
+    let host = goose_ir::GlobalContext::current();
+    let has_id = host.non_empty_env("AWS_ACCESS_KEY_ID").is_some();
+    let has_secret = host.non_empty_env("AWS_SECRET_ACCESS_KEY").is_some();
+    if has_id != has_secret {
+        // A half-set pair is a mistake worth reporting; nothing set at all means
+        // the request stays unsigned, so public buckets keep working.
+        exn::bail!(IoError::auth_required(
+            "Incomplete AWS environment credentials: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must both be set"
+        ));
+    }
+    if !has_id && host.non_empty_env("AWS_PROFILE").is_none() {
+        return Ok(None);
+    }
+    crate::aws_credentials::resolve_aws_credentials(None).map(Some)
+}
+
+/// Endpoint override for ambient credentials (`AWS_ENDPOINT_URL`).
+fn ambient_aws_endpoint() -> Option<String> {
+    goose_ir::GlobalContext::current().non_empty_env("AWS_ENDPOINT_URL")
 }

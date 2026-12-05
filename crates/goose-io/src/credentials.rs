@@ -20,7 +20,31 @@ use serde::Deserialize;
 use crate::error::IoError;
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub struct StorageCredentials(Vec<(ScopedGrant, Option<i64>)>, crate::LocationPolicy);
+pub struct StorageCredentials(
+    Vec<(ScopedGrant, Option<i64>)>,
+    crate::LocationPolicy,
+    AmbientCredentials,
+);
+
+/// Whether a *local* session may fall back to credentials already present in the
+/// environment (`AWS_ACCESS_KEY_ID` and friends, or `AWS_PROFILE`).
+///
+/// This is deliberately not part of any wire format: [`StorageCredentials::from_wire_entries`]
+/// never sets it, so a worker or a remote workspace cannot obtain it from a coordinator, and
+/// the only way to turn it on is `StorageCredentials::with_ambient_credentials`, which is
+/// crate-private and called only by the local session entry point.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct AmbientCredentials(bool);
+
+impl AmbientCredentials {
+    pub(crate) fn enabled() -> Self {
+        Self(true)
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self.0
+    }
+}
 
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
@@ -224,6 +248,41 @@ pub(crate) fn current_epoch_ms() -> i64 {
 /// Serde-free wire representation of a single scoped grant for coordinator-to-worker RPCs.
 pub use goose_vector::WireGrantEntry;
 
+/// Credentials for a session that runs on this machine for this user.
+///
+/// This is the only door to `StorageCredentials::with_ambient_credentials`: a session that
+/// runs locally may fall back to credentials already in the environment, and only when the
+/// workspace opts in (`allow_ambient_credentials = true`) or `GOOSE_AMBIENT_CREDENTIALS=1` is
+/// set. A remote or otherwise untrusted posture never gets them, whatever the switch says.
+///
+/// Worker and coordinator paths must keep using `StorageCredentials::default()`: the flag is
+/// not part of the wire format, so nothing that arrives from a coordinator can turn it on.
+pub fn local_session_credentials(
+    posture: crate::workspace::WorkspacePosture,
+) -> StorageCredentials {
+    local_session_credentials_from(StorageCredentials::default(), posture)
+}
+
+/// Re-derives the ambient flag on credentials a session already holds, so the rest
+/// of them (location and endpoint policies) survive a workspace change.
+pub fn local_session_credentials_from(
+    mut credentials: StorageCredentials,
+    posture: crate::workspace::WorkspacePosture,
+) -> StorageCredentials {
+    credentials.2 = AmbientCredentials::default();
+    if posture == crate::workspace::WorkspacePosture::RemoteUntrusted {
+        return credentials;
+    }
+    if goose_ir::GlobalContext::current()
+        .non_empty_env("GOOSE_AMBIENT_CREDENTIALS")
+        .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "True"))
+    {
+        credentials.with_ambient_credentials()
+    } else {
+        credentials
+    }
+}
+
 impl StorageCredentials {
     pub fn from_catalog(
         mut grants: Vec<ScopedGrant>,
@@ -245,7 +304,11 @@ impl StorageCredentials {
             parsed.push((grant, exp));
         }
         parsed.sort_by_key(|(g, _)| std::cmp::Reverse(g.prefix.trim_end_matches('/').len()));
-        Ok(Self(parsed, Default::default()))
+        Ok(Self(
+            parsed,
+            Default::default(),
+            AmbientCredentials::default(),
+        ))
     }
 
     pub fn from_properties(
@@ -357,12 +420,31 @@ impl StorageCredentials {
             ));
         }
         parsed.sort_by_key(|(g, _)| std::cmp::Reverse(g.prefix.trim_end_matches('/').len()));
-        Ok(Self(parsed, Default::default()))
+        Ok(Self(
+            parsed,
+            Default::default(),
+            AmbientCredentials::default(),
+        ))
     }
 
     pub fn with_location_policy(mut self, policy: crate::LocationPolicy) -> Self {
         self.1 = policy;
         self
+    }
+
+    /// Lets this session fall back to credentials already in the environment.
+    ///
+    /// Crate-private on purpose: `local_session_credentials_from` is the only caller outside
+    /// tests, and `from_wire_entries` / `from_properties` never set it, so nothing that arrives
+    /// over the wire can enable it.
+    pub(crate) fn with_ambient_credentials(mut self) -> Self {
+        self.2 = AmbientCredentials::enabled();
+        self
+    }
+
+    /// Whether the session may read credentials from the environment.
+    pub fn allows_ambient_credentials(&self) -> bool {
+        self.2.is_enabled()
     }
 
     /// Applies endpoint confinement to these grants, including on workers.
@@ -467,5 +549,104 @@ impl StorageCredentials {
     /// Look up the active grant for `location` using the current wall clock.
     pub fn for_location_now(&self, location: &str) -> Option<&ScopedGrant> {
         self.for_location(location, current_epoch_ms())
+    }
+}
+
+#[cfg(test)]
+mod ambient_tests {
+    use super::*;
+    use crate::workspace::WorkspacePosture;
+
+    /// Runs the current test in a child process with the switch set, because the
+    /// host environment is read through the global context and must not be mutated
+    /// in-process. Returns true in the parent once the child has passed.
+    fn ran_in_child(test: &str, switch: Option<&str>) -> bool {
+        const MARKER: &str = "GOOSE_TEST_AMBIENT_CHILD";
+        if goose_ir::GlobalContext::current()
+            .env_var_os(MARKER)
+            .is_some()
+        {
+            return false;
+        }
+        let name = format!("credentials::ambient_tests::{test}");
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", &name]).env(MARKER, "1");
+        match switch {
+            Some(value) => command.env("GOOSE_AMBIENT_CREDENTIALS", value),
+            None => command.env_remove("GOOSE_AMBIENT_CREDENTIALS"),
+        };
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    #[test]
+    fn ambient_credentials_are_off_by_default() {
+        if ran_in_child("ambient_credentials_are_off_by_default", None) {
+            return;
+        }
+        assert!(!StorageCredentials::default().allows_ambient_credentials());
+        assert!(
+            !local_session_credentials(WorkspacePosture::TrustedHost).allows_ambient_credentials()
+        );
+    }
+
+    #[test]
+    fn the_environment_switch_enables_them_for_a_trusted_local_session() {
+        if ran_in_child(
+            "the_environment_switch_enables_them_for_a_trusted_local_session",
+            Some("1"),
+        ) {
+            return;
+        }
+        assert!(
+            local_session_credentials(WorkspacePosture::TrustedHost).allows_ambient_credentials()
+        );
+    }
+
+    #[test]
+    fn an_untrusted_posture_never_enables_them() {
+        if ran_in_child("an_untrusted_posture_never_enables_them", Some("1")) {
+            return;
+        }
+        assert!(
+            !local_session_credentials(WorkspacePosture::RemoteUntrusted)
+                .allows_ambient_credentials()
+        );
+    }
+
+    #[test]
+    fn the_wire_format_cannot_carry_them() {
+        if ran_in_child("the_wire_format_cannot_carry_them", Some("1")) {
+            return;
+        }
+        let credentials = local_session_credentials(WorkspacePosture::TrustedHost);
+        assert!(credentials.allows_ambient_credentials());
+        let restored =
+            StorageCredentials::from_wire_entries(credentials.to_wire_entries()).unwrap();
+        assert!(
+            !restored.allows_ambient_credentials(),
+            "a worker built from wire credentials must not read the environment"
+        );
+    }
+
+    #[test]
+    fn re_deriving_the_flag_keeps_the_rest_of_the_credentials() {
+        if ran_in_child(
+            "re_deriving_the_flag_keeps_the_rest_of_the_credentials",
+            None,
+        ) {
+            return;
+        }
+        let policy = crate::LocationPolicy::confined(Vec::new());
+        let credentials = StorageCredentials::default().with_location_policy(policy.clone());
+        let derived = local_session_credentials_from(credentials, WorkspacePosture::TrustedHost);
+        assert_eq!(derived.location_policy().http, policy.http);
+        assert!(!derived.allows_ambient_credentials());
     }
 }

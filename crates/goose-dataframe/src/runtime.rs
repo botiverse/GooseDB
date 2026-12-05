@@ -682,6 +682,13 @@ impl SessionContext {
             posture
         };
         spec.validate(posture).map_err(DataFrameError::from_io)?;
+        // A session that runs on this machine for this user may fall back to the
+        // environment's AWS credentials, but only when it opted in; an untrusted
+        // posture never gets them (see `local_session_credentials`).
+        self.default_storage_credentials = goose_io::credentials::local_session_credentials_from(
+            self.default_storage_credentials.clone(),
+            posture,
+        );
         let mut runtime = self
             .workspace_baseline
             .as_deref()
