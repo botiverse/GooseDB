@@ -51,6 +51,10 @@ impl DependentJoin {
             LogicalPlan::SetOperation { .. }
                 | LogicalPlan::Union { .. }
                 | LogicalPlan::Window { .. }
+                | LogicalPlan::Join {
+                    join_type: JoinType::Full | JoinType::Right,
+                    ..
+                }
         ) || (aggregate && above_aggregate))
             && has_parent_reference(plan)
         {
@@ -181,6 +185,74 @@ impl DependentJoin {
                     *branch = self.push(branch.take(), rewrite)?;
                 }
                 *schema = self.extended(original);
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                join_type,
+                on,
+                filter,
+                schema,
+            } => {
+                let kind = *join_type;
+                let right_visible = right.schema();
+                let expanded_left = self.push(left.take(), rewrite)?;
+                let expanded_right = self.push(right.take(), rewrite)?;
+                // Each side owns a separate copy of the binding fields. In a FULL join,
+                // an independent right row may be matched for one binding and padded for another.
+                let mut right_fields = right_visible.fields;
+                let mut right_exprs: Vec<_> = right_fields.iter().map(col_ref).collect();
+                let mut aliases = std::collections::HashMap::new();
+                let mut conditions: Vec<_> = filter.take().into_iter().collect();
+                let mut output: Vec<_> = original.fields.iter().map(col_ref).collect();
+                for left_key in self.fields() {
+                    let mut right_key = left_key.clone().with_id(next_column_id());
+                    right_key.name = rewrite.fresh();
+                    let l = col_ref(&left_key);
+                    let r = col_ref(&right_key);
+                    right_exprs.push(l.clone().alias(&right_key.name));
+                    aliases.insert(left_key.key(), r.clone());
+                    conditions.push(binary(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()));
+                    output.push(match kind {
+                        JoinType::Full => conditional(is_null(l.clone()), r, l),
+                        JoinType::Right => r,
+                        _ => l,
+                    });
+                    right_fields.push(right_key);
+                }
+                for (_, right_key) in on.iter_mut() {
+                    *right_key = super::substitute(right_key.take(), &aliases)?;
+                }
+                let right_schema = Schema::new(right_fields);
+                **right = LogicalPlan::Project {
+                    input: Box::new(expanded_right),
+                    exprs: right_exprs,
+                    schema: right_schema.clone(),
+                };
+                **left = expanded_left;
+                if kind == JoinType::Cross {
+                    *join_type = JoinType::Inner;
+                }
+                *filter = combine_conjunction(conditions);
+                let mut fields =
+                    kind.output_columns(left.schema().fields, right_schema.fields, |f| {
+                        f.nullable = true
+                    });
+                if kind.appends_subquery_value() {
+                    fields.push(
+                        original
+                            .fields
+                            .last()
+                            .ok_or_else(|| IrError::invalid_plan("Missing subquery join output"))?
+                            .clone(),
+                    );
+                }
+                *schema = Schema::new(fields);
+                return Ok(LogicalPlan::Project {
+                    input: Box::new(plan),
+                    exprs: output,
+                    schema: self.extended(original),
+                });
             }
             LogicalPlan::Window {
                 input,

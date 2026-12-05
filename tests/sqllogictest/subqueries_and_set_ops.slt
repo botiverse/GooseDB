@@ -803,3 +803,15 @@ SELECT o.k,(SELECT v FROM (SELECT v, ROW_NUMBER() OVER (ORDER BY v DESC) AS r
 ----
 1 1
 3 3
+
+# An independent right row has its own match status within every binding.
+query II nosort
+WITH o(id,k) AS (VALUES (1,1),(2,2),(3,2),(4,CAST(NULL AS BIGINT))),
+     l(v) AS (VALUES (1)), r(v) AS (VALUES (1))
+SELECT id,(SELECT COUNT(*) FROM l FULL JOIN r ON l.v=r.v AND l.v=o.k)
+FROM o ORDER BY id
+----
+1 1
+2 2
+3 2
+4 2
