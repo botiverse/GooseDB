@@ -20,7 +20,11 @@ jobs:
           git rev-parse HEAD
           rustc -Vv
           lscpu
-          cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max
+          nproc
+          free -b
+          for file in /sys/fs/cgroup/{cpu.max,memory.max,cpu/cpu.cfs_quota_us,cpu/cpu.cfs_period_us,memory/memory.limit_in_bytes}; do
+            if [ -r "$file" ]; then echo "$file=$(cat "$file")"; fi
+          done
       - name: Verify both distributions and collect eight profiles
         run: GOOSE_MARK_RESOURCE_REPORT="$GITHUB_WORKSPACE/comparison.json" cargo test --locked -p goose-test-utils --test mark_resources -- --nocapture
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
