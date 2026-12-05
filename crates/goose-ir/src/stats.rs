@@ -69,6 +69,11 @@ pub trait StatisticsProvider: Send + Sync {
     fn ignored_statistics(&self, _table: &str) -> Vec<&'static str> {
         Vec::new()
     }
+    /// Inclusive non-NULL integer bounds certified for the complete bound source.
+    fn integer_bounds(&self, _table: &str, _column: &str) -> Option<(i128, i128)> {
+        None
+    }
+
     fn table_stats(&self, table_name: &str) -> Option<TableStatistics>;
     fn column_stats(&self, _table: &str, _column: &str) -> Option<ColumnStatistics> {
         None
