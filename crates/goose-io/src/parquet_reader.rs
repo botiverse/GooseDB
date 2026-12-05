@@ -1071,7 +1071,9 @@ impl ParquetTableSource {
         let mut distinct_sum = Some(0u64);
         let mut largest_group = 0;
         let mut previous_max: Option<&ScalarValue> = None;
-        let mut disjoint = true;
+        // Nondecreasing integer ranges can share their boundary key. Subtract
+        // it once at each transition to retain a lower estimate for the union.
+        let mut shared_endpoints = Some(0_u64);
         let mut proven_null = false;
         let mut has_null = false;
         for file in &self.files {
@@ -1123,20 +1125,21 @@ impl ParquetTableSource {
                         .then(|| rg.column(leaves.start).statistics())?
                         .and_then(|s| s.distinct_count_opt())
                 });
-                if disjoint {
-                    disjoint = st
-                        .min
-                        .as_ref()
-                        .zip(st.max.as_ref())
-                        .is_some_and(|(low, high)| {
-                            let separated = !low.data_type().is_float()
-                                && previous_max.is_none_or(|last| {
-                                    low.sql_partial_cmp(last).is_some_and(|order| order.is_gt())
-                                });
-                            previous_max = Some(high);
-                            separated
-                        });
-                }
+                shared_endpoints = shared_endpoints.and_then(|shared| {
+                    let low = st.min.as_ref()?;
+                    let high = st.max.as_ref()?;
+                    if low.data_type().is_float() {
+                        return None;
+                    }
+                    let last = previous_max.replace(high);
+                    match last.map(|v| low.sql_partial_cmp(v)) {
+                        None | Some(Some(std::cmp::Ordering::Greater)) => Some(shared),
+                        Some(Some(std::cmp::Ordering::Equal)) if integer(low).is_some() => {
+                            shared.checked_add(1)
+                        }
+                        _ => None,
+                    }
+                });
                 largest_group = largest_group.max(count.unwrap_or(0));
                 distinct_sum = distinct_sum
                     .zip(count)
@@ -1165,11 +1168,11 @@ impl ParquetTableSource {
                 source: Provenance::ParquetFooter,
             });
         }
-        let lower = if disjoint {
-            distinct_sum.unwrap_or(largest_group)
-        } else {
-            largest_group
-        };
+        let lower = shared_endpoints
+            .zip(distinct_sum)
+            .map_or(largest_group, |(shared, sum)| {
+                sum.saturating_sub(shared).max(largest_group)
+            });
         let lower = lower.saturating_add(u64::from(proven_null)).min(limit);
         Some(Estimate::Capped {
             point: lower,
