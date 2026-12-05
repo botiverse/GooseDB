@@ -148,13 +148,15 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
         "SELECT SUM(a.i * b.i) FROM range(100000) a(i) CROSS JOIN range(100000) b(i)",
     ]);
     let cancelled: Value = serde_json::from_str(&run(&["job", "cancel", pending.trim()])).unwrap();
-    assert_eq!(cancelled["state"], "CANCELLED");
+    assert_eq!(cancelled["job_id"], pending.trim().parse::<u64>().unwrap());
     let output = command(&home.0)
         .env("GOOSE_ENDPOINT", &endpoint)
         .args(["job", "wait", pending.trim()])
         .output()
         .unwrap();
     assert!(!output.status.success());
+    let terminal: Value = serde_json::from_str(&run(&["job", "show", pending.trim()])).unwrap();
+    assert_eq!(terminal["state"], "CANCELLED");
     // A local invocation cannot submit or inspect a remote job.
     for args in [vec!["sql", "--detach", "SELECT 1"], vec!["job", "show", id]] {
         let output = command(&home.0)
