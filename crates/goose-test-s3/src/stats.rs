@@ -237,6 +237,8 @@ impl Stats {
         let prefix = prefix.unwrap_or("");
 
         let mut kinds: BTreeMap<&'static str, Totals> = BTreeMap::new();
+        // What each key was asked for, so a caller can tell a length probe from a read.
+        let mut per_key_kinds: BTreeMap<String, BTreeMap<&'static str, u64>> = BTreeMap::new();
         let mut selected: BTreeMap<String, Totals> = BTreeMap::new();
         let mut matched = Totals::default();
         for (key, per_kind) in &by_key {
@@ -245,6 +247,12 @@ impl Stats {
             }
             let mut key_total = Totals::default();
             for (kind, totals) in per_kind {
+                if totals.requests > 0 {
+                    per_key_kinds
+                        .entry(key.clone())
+                        .or_default()
+                        .insert(kind, totals.requests);
+                }
                 kinds.entry(kind).or_default().merge(totals);
                 key_total.merge(totals);
             }
@@ -266,6 +274,7 @@ impl Stats {
             "by_request_type": kind_json,
             "by_prefix": matched.to_json(),
             "by_key": key_json,
+            "by_key_request_type": per_key_kinds,
         })
     }
 }
