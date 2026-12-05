@@ -72,8 +72,9 @@ def repl(binary, endpoint):
             wait_for(fd, b"\x1b[?2026l", data, pos, dsr_state)
 
         wait_prompt(local, 0)
-        for item in [b"CALL tpch(6)", b"./data/*.parquet", b".workspace init"]:
+        for item in [b"catalogs: sample", b".help", b".quit"]:
             assert item in data
+        assert b"CALL tpch(6)" not in data
 
         def enter(statement, expected):
             start = len(data)
@@ -84,6 +85,10 @@ def repl(binary, endpoint):
                 wait_for(fd, expected, data, start, dsr_state)
             return start
 
+        for alias in [b"?", b"help", b"\\?"]:
+            example = b"CALL tpch(6)"
+            start = enter(alias, example)
+            wait_prompt(local, data.index(example, start) + len(example))
         enter(b'mount demo sample "tpch" {', b"   ..> ")
         enter(b" sf=0.01 }", local)
         enter(b"SELECT", b"   ..> ")

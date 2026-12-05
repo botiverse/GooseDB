@@ -128,6 +128,9 @@ impl SyntaxError {
         }
         e
     }
+    pub(super) fn at_start(&self, i: Grammar<'_>) -> bool {
+        self.span.start == i.peek().map_or(i.end, |token| token.span.start)
+    }
     fn into_sql(self, sql: &str) -> SqlError {
         let detail = self.detail.unwrap_or_default();
         let mut message = match detail.message {

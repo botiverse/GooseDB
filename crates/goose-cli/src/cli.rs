@@ -28,19 +28,20 @@ use crate::error::CliError;
 #[command(
     name = "goose",
     version,
-    about = "Zero-Trust SQL Sandbox & Serverless Open-Data Compute Engine",
+    about = "Analytical SQL engine: run queries in-process or on a coordinator/worker cluster",
     propagate_version = true,
-    after_help = r#"Shorthands:
-  goose "<SQL>"
-  goose [sql] <WAREHOUSE> ["<SQL>"]
-  goose --endpoint <URL> ["<SQL>"]"#
+    after_help = r#"Examples:
+  goose sql
+  goose "SELECT 1"
+  goose sql data.goose
+  goose serve --http 127.0.0.1:8080"#
 )]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
 }
 
-const KNOWN_SUBCOMMANDS: &[&str] = &["sql", "serve", "worker", "profile"];
+const KNOWN_SUBCOMMANDS: &[&str] = &["sql", "serve", "worker", "profile", "config"];
 
 /// Parses SQL shorthand and opens a positional Goose database or warehouse.
 pub fn parse_cli_from<I, T>(itr: I) -> Result<Cli, clap::Error>
@@ -49,6 +50,9 @@ where
     T: Into<std::ffi::OsString> + Clone,
 {
     let mut raw: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
+    if raw.len() == 1 {
+        raw.push("--help".into());
+    }
     let first = raw.get(1).and_then(|arg| arg.to_str()).unwrap_or_default();
     if first == "sql" {
         promote_sql_warehouse(&mut raw);
@@ -66,31 +70,54 @@ where
     // Accept connection flags before an explicit sql subcommand.
     let mut index = 1;
     while let Some(arg) = raw.get(index).and_then(|arg| arg.to_str()) {
-        if matches!(arg, "--endpoint" | "--token" | "--token-file") {
+        if arg == "--no-config" {
+            index += 1;
+        } else if matches!(
+            arg,
+            "--endpoint" | "--token" | "--token-file" | "--config" | "--connection"
+        ) {
             index += 2;
-        } else if ["--endpoint=", "--token=", "--token-file="]
-            .iter()
-            .any(|flag| arg.starts_with(flag))
+        } else if [
+            "--endpoint=",
+            "--token=",
+            "--token-file=",
+            "--config=",
+            "--connection=",
+        ]
+        .iter()
+        .any(|flag| arg.starts_with(flag))
         {
             index += 1;
         } else {
             break;
         }
     }
-    if index > 1
-        && raw
-            .get(index)
-            .and_then(|arg| arg.to_str())
-            .is_some_and(|arg| arg == "sql")
+    if let Some(subcommand) = raw
+        .get(index)
+        .filter(|_| index > 1)
+        .and_then(|arg| arg.to_str())
     {
-        let command = raw.remove(index);
-        raw.insert(1, command);
-        promote_sql_warehouse(&mut raw);
-        return Cli::try_parse_from(raw);
+        let command_len = match subcommand {
+            "sql" | "serve" | "worker" => 1,
+            "config" if raw.get(index + 1).is_some_and(|v| v == "show") => 2,
+            _ => 0,
+        };
+        if command_len > 0 {
+            raw[1..index + command_len].rotate_right(command_len);
+            if raw[1] == "sql" {
+                promote_sql_warehouse(&mut raw);
+            }
+            return Cli::try_parse_from(raw);
+        }
     }
+    let shorthand_directory = raw.len() == 2 && std::path::Path::new(&raw[1]).is_dir();
     raw.insert(1, "sql".into());
     promote_sql_warehouse(&mut raw);
-    Cli::try_parse_from(raw)
+    let mut cli = Cli::try_parse_from(raw)?;
+    if let Command::Sql(args) = &mut cli.command {
+        args.shorthand_directory = shorthand_directory;
+    }
+    Ok(cli)
 }
 
 fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
@@ -98,6 +125,8 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         "-w",
         "--workspace",
         "--endpoint",
+        "--config",
+        "--connection",
         "--token",
         "--token-file",
         "--format",
@@ -208,16 +237,41 @@ fn is_warehouse_shorthand(arg: &str) -> bool {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Run SQL or open a local or remote SQL REPL
+    #[command(after_help = CONFIG_ORDER)]
     Sql(SqlArgs),
     /// Profile a single local query with a timeline and CPU samples
     Profile(crate::profile::Args),
     /// Serve SQL over HTTP with an embedded console
+    #[command(after_help = CONFIG_ORDER)]
     Serve(Box<ServeArgs>),
     /// Join a coordinator as an elastic worker
     Worker(WorkerArgs),
+    /// Inspect the effective client configuration
+    #[command(subcommand)]
+    Config(ConfigCommand),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Show the effective SQL client settings and where they came from
+    #[command(after_help = CONFIG_ORDER)]
+    Show(Box<SqlOptions>),
+}
+
+#[derive(Debug, Default, Args)]
+pub struct ConfigFiles {
+    /// Read this TOML file after the system, user and project files.
+    #[arg(long, value_name = "FILE", help_heading = "Configuration")]
+    pub config: Option<PathBuf>,
+    /// Skip implicit config files. Explicit files, GOOSE_* variables and flags still apply.
+    #[arg(long, help_heading = "Configuration")]
+    pub no_config: bool,
+}
+
+pub const CONFIG_ORDER: &str = "Configuration (later settings override earlier ones): defaults, /etc/goose/config.toml, user config.toml, ./goose.toml, --config FILE, GOOSE_* variables, command-line flags. --no-config or GOOSE_NO_CONFIG=1 disables implicit files.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OutputFormat {
     Box,
     Table,
@@ -228,6 +282,13 @@ pub enum OutputFormat {
     Csv,
     Tsv,
     Line,
+}
+
+impl<'de> Deserialize<'de> for OutputFormat {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(d)?;
+        Self::from_str(&value, true).map_err(|_| serde::de::Error::custom("unknown output format"))
+    }
 }
 
 impl OutputFormat {
@@ -304,10 +365,12 @@ pub struct ObjectCacheArgs {
 }
 
 #[derive(Args)]
-pub struct SqlArgs {
-    /// Write a starter workspace (default: ./Goosefile), then exit.
-    #[arg(help_heading = "Workspace & Data", long, num_args=0..=1, value_name="PATH", default_missing_value="Goosefile", conflicts_with_all=["file", "command", "sql", "warehouse", "workspace", "endpoint", "no_workspace"])]
-    pub init_workspace: Option<PathBuf>,
+pub struct SqlOptions {
+    #[command(flatten)]
+    pub files: ConfigFiles,
+    /// Select a named coordinator connection (env: GOOSE_CONNECTION).
+    #[arg(long, value_name = "NAME", help_heading = "Configuration", conflicts_with_all=["endpoint","warehouse"])]
+    pub connection: Option<String>,
     /// Read a declarative workspace from a file or URI (env: GOOSE_WORKSPACE).
     #[arg(
         help_heading = "Workspace & Data",
@@ -357,6 +420,23 @@ pub struct SqlArgs {
     /// Output format (defaults to box in an interactive terminal and table otherwise)
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub format: Option<OutputFormat>,
+    /// Write one elapsed time per completed query to stderr.
+    #[arg(long, help_heading = "Execution & Output")]
+    pub timing: bool,
+    /// Suppress elapsed time even when enabled in configuration.
+    #[arg(long, conflicts_with = "timing", help_heading = "Execution & Output")]
+    pub no_timing: bool,
+}
+
+#[derive(Args)]
+pub struct SqlArgs {
+    #[arg(skip)]
+    pub shorthand_directory: bool,
+    /// Write a starter workspace (default: ./Goosefile), then exit.
+    #[arg(help_heading = "Workspace & Data", long, num_args=0..=1, value_name="PATH", default_missing_value="Goosefile", conflicts_with_all=["file", "command", "sql", "warehouse", "workspace", "endpoint", "no_workspace"])]
+    pub init_workspace: Option<PathBuf>,
+    #[command(flatten)]
+    pub options: SqlOptions,
     /// Print logical, optimized, and physical plans
     #[arg(help_heading = "Execution & Output", long)]
     pub explain: bool,
@@ -412,9 +492,8 @@ pub struct ServeArgs {
     /// Allow a specific CORS origin. Repeat the option or separate origins with commas.
     #[arg(help_heading = "Network & Auth", long, value_delimiter = ',')]
     pub cors_allow_origin: Vec<String>,
-    /// Explicit server TOML configuration file (env: GOOSE_SERVER_CONFIG)
-    #[arg(help_heading = "Workspace & Data", long, value_name = "FILE")]
-    pub config: Option<PathBuf>,
+    #[command(flatten)]
+    pub files: ConfigFiles,
     /// Automatically compact fragmented Iceberg tables while the server has zero active queries
     #[arg(hide = true, long)]
     pub auto_compact: bool,
@@ -541,6 +620,12 @@ pub struct WorkerArgs {
     pub memory_limit: Option<ByteSize>,
 }
 
+impl std::fmt::Debug for SqlOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlOptions").finish_non_exhaustive()
+    }
+}
+
 impl std::fmt::Debug for SqlArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqlArgs").finish_non_exhaustive()
@@ -581,11 +666,11 @@ mod tests {
         };
         for location in [missing, existing, dir_name] {
             assert_eq!(
-                parse_sql(&["goose", location]).warehouse.as_deref(),
+                parse_sql(&["goose", location]).options.warehouse.as_deref(),
                 Some(location)
             );
             let flag = parse_sql(&["goose", location, "-c", "SELECT 1"]);
-            assert_eq!(flag.warehouse.as_deref(), Some(location));
+            assert_eq!(flag.options.warehouse.as_deref(), Some(location));
             assert_eq!(flag.command.as_deref(), Some("SELECT 1"));
             let file = parse_sql(&["goose", location, "-f", "setup.sql"]);
             assert_eq!(file.file.unwrap(), std::path::Path::new("setup.sql"));
@@ -593,10 +678,10 @@ mod tests {
             assert_eq!(positional.sql.as_deref(), Some("SELECT 2"));
         }
         let explicit = parse_sql(&["goose", "sql", "--database", missing, "SELECT 3"]);
-        assert_eq!(explicit.warehouse.as_deref(), Some(missing));
+        assert_eq!(explicit.options.warehouse.as_deref(), Some(missing));
         let select = parse_sql(&["goose", "SELECT * FROM app.goose"]);
         assert_eq!(select.sql.as_deref(), Some("SELECT * FROM app.goose"));
-        assert!(select.warehouse.is_none());
+        assert!(select.options.warehouse.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -621,7 +706,7 @@ mod tests {
         let Command::Sql(args) = cli.command else {
             panic!("Expected SQL command");
         };
-        assert_eq!(args.warehouse.as_deref(), Some(warehouse));
+        assert_eq!(args.options.warehouse.as_deref(), Some(warehouse));
         assert_eq!(args.sql.as_deref(), Some(call));
 
         for sql in [
@@ -634,7 +719,7 @@ mod tests {
             let Command::Sql(args) = cli.command else {
                 panic!("Expected SQL command");
             };
-            assert!(args.warehouse.is_none(), "{sql:?}");
+            assert!(args.options.warehouse.is_none(), "{sql:?}");
             assert_eq!(args.sql.as_deref(), Some(sql));
         }
 
@@ -652,7 +737,7 @@ mod tests {
             Command::Sql(args) => {
                 assert_eq!(args.sql.as_deref(), Some("SELECT 1 AS a"));
                 assert!(args.command.is_none());
-                assert_eq!(args.format, Some(OutputFormat::Json));
+                assert_eq!(args.options.format, Some(OutputFormat::Json));
             }
             other => panic!("expected Sql command, got {other:?}"),
         }
@@ -669,7 +754,7 @@ mod tests {
             let cli_jl = parse_cli_from(["goose", "SELECT 1 AS a", "--format", fmt_flag]).unwrap();
             match cli_jl.command {
                 Command::Sql(args) => {
-                    assert_eq!(args.format, Some(OutputFormat::Jsonl));
+                    assert_eq!(args.options.format, Some(OutputFormat::Jsonl));
                 }
                 other => panic!("expected Sql command for --format {fmt_flag}, got {other:?}"),
             }

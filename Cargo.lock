@@ -1322,6 +1322,7 @@ dependencies = [
  "rustyline",
  "serde",
  "serde_json",
+ "strsim",
  "tokio",
  "toml",
  "unicode-width",

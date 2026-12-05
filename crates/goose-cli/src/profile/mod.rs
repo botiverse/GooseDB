@@ -61,7 +61,7 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
     fs::create_dir(&args.out)?;
     let out = args.out.canonicalize()?;
     let exe = std::env::current_exe()?;
-    let mut sql_args: Vec<OsString> = ["sql", "--format", "json", "--profile"]
+    let mut sql_args: Vec<OsString> = ["sql", "--no-config", "--format", "json", "--profile"]
         .map(Into::into)
         .into();
     match &args.workspace {
@@ -124,6 +124,8 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         .args(&sql_args)
         .env(CAPTURE_DIR, &out)
         .env_remove("GOOSE_ENDPOINT")
+        .env_remove("GOOSE_CONNECTION")
+        .env_remove("GOOSE_CONFIG")
         .stdout(Stdio::from(fs::File::create(out.join("result.json"))?))
         .status()?;
     if !status.success() || !out.join("trace.json").is_file() {

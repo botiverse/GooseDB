@@ -546,7 +546,10 @@ fn server_auth(
 }
 
 pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
-    let server_file = ServerConfigFile::load(args.config.as_deref())?;
+    let server_file = config::layers::Settings::load(&args.files, true)?.file;
+    if server_file.auth.token.is_some() {
+        crate::output::stderr_line(format_args!("Warning: plaintext [auth].token in server configuration; use token_file or a scoped token hash."))?;
+    }
     let mut resolved = resolve_serve_config(&args, &server_file)?;
 
     let ServerAuth {

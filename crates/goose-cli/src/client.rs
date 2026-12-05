@@ -24,7 +24,6 @@ use reqwest::Url;
 use serde_json::json;
 use serde_json::Value;
 
-use crate::cli::OutputFormat;
 use crate::config::CoordinatorTarget;
 use crate::error::CliError;
 use crate::repl;
@@ -110,6 +109,22 @@ pub struct Remote {
     workspace: WorkspaceSpec,
 }
 
+pub(crate) fn coordinator_url(endpoint: &str) -> exn::Result<Url, CliError> {
+    let url = Url::parse(endpoint).map_err(|_| CliError::invalid_arg("Invalid coordinator URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(CliError::invalid_arg(
+            "Expected an HTTP(S) endpoint without embedded credentials, query, or fragment",
+        )
+        .into());
+    }
+    Ok(url)
+}
+
 impl Remote {
     pub fn from_target(target: &CoordinatorTarget) -> exn::Result<Self, CliError> {
         Self::from_endpoint_and_token(&target.endpoint, target.token.clone())
@@ -119,19 +134,7 @@ impl Remote {
         endpoint: &str,
         token: Option<String>,
     ) -> exn::Result<Self, CliError> {
-        let url =
-            Url::parse(endpoint).map_err(|_| CliError::invalid_arg("Invalid coordinator URL"))?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(CliError::invalid_arg(
-                "Expected an HTTP(S) endpoint without embedded credentials, query, or fragment",
-            )
-            .into());
-        }
+        let url = coordinator_url(endpoint)?;
         let http = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(15))
@@ -284,19 +287,18 @@ impl Remote {
     pub async fn query(
         &mut self,
         sql: &str,
-        fmt: OutputFormat,
-        explain: bool,
-        profile: bool,
+        options: &repl::ReplSettings,
     ) -> exn::Result<(), CliError> {
         let mut interrupt = repl::Interrupt::new()?;
         let stdout = io::stdout();
-        let mut settings = repl::ReplSettings::new(fmt, explain, profile, false);
+        let mut settings = options.clone();
         settings.render.terminal = stdout.is_terminal();
         let mut out = io::BufWriter::with_capacity(64 * 1024, stdout);
-        self.query_timed(sql, &settings, &mut out, Some(&mut interrupt))
+        let elapsed = self
+            .query_timed(sql, &settings, &mut out, Some(&mut interrupt))
             .await?;
         out.flush().map_err(repl::output_error)?;
-        Ok(())
+        options.report_time(elapsed)
     }
 
     pub(crate) async fn query_timed(

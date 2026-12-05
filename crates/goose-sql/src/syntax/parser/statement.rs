@@ -20,7 +20,12 @@ const TRANSACTION: &str =
     "Multi-statement transactions are not supported; each statement commits atomically";
 
 pub(super) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    rule! {#explain | #statement_body}.parse(i)
+    match rule! {#explain | #statement_body}.parse(i) {
+        Err(nom::Err::Error(error)) if error.at_start(i) => Err(nom::Err::Error(
+            SyntaxError::message(i, "Expected a SQL statement"),
+        )),
+        result => result,
+    }
 }
 
 fn explain(i: Grammar<'_>) -> Parsed<'_, Statement> {

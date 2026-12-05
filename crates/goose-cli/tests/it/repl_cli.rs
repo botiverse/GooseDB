@@ -188,7 +188,8 @@ fn local_and_remote_repls_share_settings_and_output_destinations() {
             result.starts_with("table\n0\nauto\nNULL\non\noff\noff\noff\noff\nstdout\n"),
             "{result}"
         );
-        assert!(result.contains("66\nTime: "));
+        assert!(result.contains("66\n"));
+        assert!(!result.contains("Time: "));
         assert!(
             result.contains("┌") && result.contains("value") && result.contains("77"),
             "{result}"
@@ -435,4 +436,107 @@ fn piped_read_reports_file_error_once_and_continues() {
     assert!(String::from_utf8(result.stdout)
         .unwrap()
         .contains(r#"{"answer":42}"#));
+}
+
+#[test]
+fn settings_keep_credentials_with_the_named_coordinator() {
+    let fixture = CliFixture::new();
+    let user_dir = fixture.0.join("config/goose");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("config.toml"),
+        "[client]\nconnection='private'\n[connection.private]\nendpoint='https://a.invalid'\ntoken_file='a.token'\n[connection.public]\nendpoint='https://b.invalid'").unwrap();
+    let project = fixture.0.join("goose.toml");
+    let run = |args: &[&str]| {
+        command(&fixture.0)
+            .env("XDG_CONFIG_HOME", fixture.0.join("config"))
+            .env_remove("GOOSE_CONNECTION")
+            .env_remove("GOOSE_NO_CONFIG")
+            .env_remove("GOOSE_CONFIG")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let report = run(&["config", "show"]);
+    assert!(report.status.success());
+    let text = String::from_utf8(report.stdout).unwrap();
+    assert!(text.contains("a.token") && text.contains("(user)"));
+    let report = run(&["config", "show", "--connection", "public"]);
+    assert!(report.status.success());
+    let text = String::from_utf8(report.stdout).unwrap();
+    assert!(text.contains("https://b.invalid") && !text.contains("a.token"));
+    for (invalid, reason) in [
+        (
+            "[client]\nconnection='private'",
+            "Select the authenticated connection",
+        ),
+        (
+            "[connection.private]\nendpoint='https://b.invalid'",
+            "cannot redefine authenticated connection",
+        ),
+        (
+            "[connection.unknown]\nendpoint='https://b.invalid'\ntoken='forbidden-value'",
+            "connection.unknown.token",
+        ),
+        (
+            "[connection]\nprivate=['https://b.invalid','forbidden-value']",
+            "connection.private: expected a named connection table",
+        ),
+    ] {
+        std::fs::write(&project, invalid).unwrap();
+        let report = run(&["config", "show"]);
+        assert!(!report.status.success());
+        let error = String::from_utf8(report.stderr).unwrap();
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("forbidden-value"));
+        assert!(run(&["--no-config", "config", "show"]).status.success());
+    }
+    std::fs::write(&project, "[client]\nconnection='public'").unwrap();
+    let report = run(&["sql", "--token", "forbidden-value", "SELECT 1"]);
+    let error = String::from_utf8(report.stderr).unwrap();
+    assert!(!report.status.success());
+    assert!(error.contains("Explicit credentials require"), "{error}");
+    assert!(!error.contains("forbidden-value"));
+}
+
+#[test]
+fn bare_command_and_timing_work_without_a_terminal() {
+    let fixture = CliFixture::new();
+    let bare = command(&fixture.0).output().unwrap();
+    assert!(bare.status.success());
+    assert!(String::from_utf8(bare.stdout)
+        .unwrap()
+        .contains("goose sql"));
+    std::fs::create_dir(fixture.0.join("events")).unwrap();
+    let directory = command(&fixture.0).arg("./events").output().unwrap();
+    assert!(!directory.status.success());
+    assert!(String::from_utf8(directory.stderr)
+        .unwrap()
+        .contains("goose sql <directory>"));
+    for fmt in [
+        "box", "table", "markdown", "json", "jsonl", "csv", "tsv", "line",
+    ] {
+        let output = command(&fixture.0)
+            .args(["sql", "--timing", "--format", fmt, "SELECT 42 AS n"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(!String::from_utf8(output.stdout).unwrap().contains("Time:"));
+        assert!(String::from_utf8(output.stderr).unwrap().contains("Time:"));
+    }
+    let off = command(&fixture.0)
+        .env("GOOSE_TIMING", "1")
+        .args(["sql", "--no-timing", "SELECT 1"])
+        .output()
+        .unwrap();
+    assert!(off.status.success());
+    assert!(!String::from_utf8(off.stderr).unwrap().contains("Time:"));
+    let invalid = command(&fixture.0)
+        .args(["sql", "nonsense"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8(invalid.stderr).unwrap();
+    assert!(
+        error.contains("command beginning with '.'") && error.contains("nonsense"),
+        "{error}"
+    );
 }

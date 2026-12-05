@@ -72,7 +72,11 @@ impl SqlDiagnostic {
                 .map(|c| if c.is_control() { '�' } else { c })
                 .collect::<String>()
         };
-        let title = visible(&self.message);
+        let title = if self.message == "SQL parse error: Expected a SQL statement" {
+            "Expected a SQL statement or a command beginning with '.'".to_owned()
+        } else {
+            visible(&self.message)
+        };
         let name = visible(name);
         if !crate::repl::safe_to_echo_sql(source) {
             let (line, col) = SourceSpan {
