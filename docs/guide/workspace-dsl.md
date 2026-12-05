@@ -79,9 +79,19 @@ Longest path-component `scope` prefix wins (unscoped object secrets narrow to th
 | --- | --- | --- | --- |
 | `goose` | Single-file `.goose` columnar database | Optional (`read_only = true`) | `read_only`, `auth` |
 | `directory` | Local or object-store directory (`.parquet`, `.csv`, `.tsv`, `.jsonl`, `.ndjson`, `.goose`, custom plugins) | Optional (`read_only = true`) | `read_only`, `auth` |
-| `iceberg` | Registered Iceberg tables in a local or object-store warehouse | Supports named reads | `read_only`, `auth` |
+| `iceberg` | Registered Iceberg tables in a local or object-store warehouse | Optional (`read_only = true`) | `read_only`, `auth` |
 | `iceberg_rest` | Apache Iceberg REST catalog (`None`, `Bearer`, `OAuth2`, `vended-credentials`) | Optional (`read_only = true`) | `read_only`, `warehouse`, `prefix`, `endpoint`, `auth` (`secret.<id>` or `auth.passthrough`) |
 | `sample` | Built-in sample dataset (`tpch`, `telemetry`, `market`) | **Always `true`** | `read_only`, `sf` (`scale_factor`), `seed` |
+
+A writable `iceberg` mount can register existing tables anywhere under its warehouse. After `mount lake iceberg "s3://analytics/warehouse"`, run:
+
+```sql
+REGISTER TABLE lake.sales.events USING ICEBERG LOCATION 's3://analytics/warehouse/events';
+SHOW TABLES FROM lake.sales;
+SELECT * FROM lake.sales.events LIMIT 10;
+```
+
+Use a table directory to discover its current revision or supply an exact `*.metadata.json` file to pin one. Registration returns the table name and Iceberg UUID, and leaves the data files in place. Coordinate the handover with the previous writer before registration. Subsequent changes by an independent writer do not advance the catalog pointer. Repeating registration for the same name, location and UUID preserves the published revision.
 
 Every session mounts `sample` (`sample.tpch.*`, `sample.telemetry.*`, `sample.market.*` at `sf = 0.01`) unless shadowed by `mount sample ...`. Unquoted SQL names resolve catalog tables only; use `'path'` or `read_*()` for file scans.
 
