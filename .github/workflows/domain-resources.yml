@@ -1,0 +1,30 @@
+name: Two-worker correlated membership measurements
+on:
+  push:
+    branches: [skyzh/correlated-resource-check]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_INCREMENTAL: "0"
+      GOOSE_MARK_RESOURCE_REPORT: comparison.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Record toolchain and runner capacity
+        run: |
+          git rev-parse HEAD
+          rustc -Vv
+          lscpu
+          cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/memory.max
+      - name: Verify both distributions and collect eight profiles
+        run: GOOSE_MARK_RESOURCE_REPORT="$GITHUB_WORKSPACE/comparison.json" cargo test --locked -p goose-test-utils --test mark_resources -- --nocapture
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: two-worker-membership
+          path: comparison.json
+          if-no-files-found: error
