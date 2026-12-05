@@ -40,3 +40,34 @@ jobs:
           FILTER: ${{ matrix.filter }}
           GOOSE_SQL_TEST_CASES: '512'
         run: cargo test --locked -p "$PACKAGE" --test "$TARGET" "$FILTER" -- --nocapture
+  reference:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Export GooseDB SF0.01 fixture and collect independent reference answers
+        run: |
+          cargo build --locked --bin goose
+          target/debug/goose sql -c "CALL dbgen(0.01, format = 'parquet', location = './reference_input')"
+          python3 -m venv "$RUNNER_TEMP/reference"
+          "$RUNNER_TEMP/reference/bin/pip" install duckdb==1.4.3
+          "$RUNNER_TEMP/reference/bin/python" - <<'PY'
+          import duckdb, pathlib, json
+          con = duckdb.connect()
+          tables = ('region','nation','part','partsupp','supplier','customer','orders','lineitem')
+          for table in tables:
+              paths = list(pathlib.Path('reference_input').glob(f'{table}.parquet'))
+              if not paths:
+                  paths = list((pathlib.Path('reference_input') / table).rglob('*.parquet'))
+              assert paths, list(pathlib.Path('reference_input').rglob('*'))[:30]
+              con.read_parquet([str(path) for path in paths]).create_view(table)
+          answers = {}
+          for sql in sorted(pathlib.Path('crates/goose-control/tests/it/subqueries').glob('q*.sql')):
+              answers[sql.stem] = con.execute(sql.read_text()).fetchall()
+              print(sql.stem, len(answers[sql.stem]), answers[sql.stem][:1])
+          pathlib.Path('answers.json').write_text(json.dumps(answers,default=str))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: independent-answers
+          path: answers.json
