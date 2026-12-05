@@ -750,10 +750,7 @@ async fn check_remote_origin_counters() {
     .await
     .unwrap();
     install_process_cache(Arc::new(cache)).unwrap();
-    let control = ControlPlane::new(ControlPlaneConfig {
-        allow_local_paths: true,
-        ..Default::default()
-    });
+    let control = ControlPlane::new(ControlPlaneConfig::default());
     let workspace = common::workspace(&format!(
         r#"secret fixture s3 {{scope="s3://fixture/" access_key_id="test" secret_access_key="test" endpoint="http://{endpoint}" region="us-east-1" url_style="path"}}"#
     ));
@@ -791,7 +788,7 @@ async fn check_remote_origin_counters() {
         ),
     ] {
         let before = counters();
-        let ctrl = control.clone();
+        let ctrl = control.session_overlay();
         let result = spawn_with_test_context(move || ctrl.execute_sql(sql, Some(1)))
             .await
             .unwrap()
