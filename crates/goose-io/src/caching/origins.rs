@@ -92,3 +92,37 @@ impl CacheOrigins {
         (requests, bytes)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::caching::LocalFileStore;
+
+    #[test]
+    fn shared_meter_survives_parallel_reads_resets_and_last_detach() {
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileStore::default());
+        let meter = store.metrics().unwrap();
+        let origins = CacheOrigins::default();
+        meter.record_timed_get(7, fastant::Instant::now());
+        origins.attach(&store);
+        origins.attach(&store);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..100 {
+                        meter.record_timed_get(11, fastant::Instant::now());
+                    }
+                });
+            }
+            scope.spawn(|| meter.reset());
+        });
+        origins.detach(&store);
+        assert_eq!(origins.totals(), (400, 4400));
+        meter.record_timed_get(23, fastant::Instant::now());
+        origins.detach(&store);
+        meter.reset();
+        origins.attach(&store);
+        assert_eq!(origins.totals(), (401, 4423));
+        origins.detach(&store);
+    }
+}
