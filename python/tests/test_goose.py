@@ -240,7 +240,9 @@ class DatabaseTest(unittest.TestCase):
         parent.children = children
         parent.n_children = 1
         self.assertEqual(list(_stream.QueryResult._batch_rows(parent, [field])), [(30,), (None,), (50,)])
-        child.null_count = parent.null_count = 0
+        parent.null_count = 0
+        self.assertEqual(list(_stream.QueryResult._batch_rows(parent, [field], eager=True)), [(30,), (None,), (50,)])
+        child.null_count = 0
         self.assertEqual(list(_stream.QueryResult._batch_rows(parent, [field], eager=True)), [(30,), (40,), (50,)])
 
         offsets = (C.c_int32 * 6)(0, 1, 3, 3, 6, 7)
@@ -249,6 +251,31 @@ class DatabaseTest(unittest.TestCase):
         child.n_buffers, child.buffers = 3, buffers
         text = _stream.SchemaField("x", "u", False, {})
         self.assertEqual(list(_stream.QueryResult._batch_rows(parent, [text], eager=True)), [("",), ("XYZ",), ("d",)])
+
+    def test_nullable_column_batch_preserves_decimal_and_skips_null_bytes(self):
+        # Sliced input, one absent entry with invalid UTF-8 and a decimal that
+        # exceeds 64 bits in each direction. Precision follows Arrow's schema.
+        values = [0, -(10**37 + 10), 0, 10**37 + 20, 0]
+        raw = C.create_string_buffer(b"".join(n.to_bytes(16, sys.byteorder, signed=True) for n in values))
+        validity = C.c_ubyte(0b11011)
+        decimals = (C.c_void_p * 2)(C.addressof(validity), C.addressof(raw))
+        offsets = (C.c_int32 * 6)(0, 1, 2, 3, 4, 5)
+        data = C.create_string_buffer(b"xa\xffcz")
+        strings = (C.c_void_p * 3)(C.addressof(validity), C.addressof(offsets), C.addressof(data))
+        text = _ffi.ArrowArray(length=4, offset=1, null_count=1, n_buffers=3, buffers=strings)
+        decimal = _ffi.ArrowArray(length=4, offset=1, null_count=1, n_buffers=2, buffers=decimals)
+        children = (C.POINTER(_ffi.ArrowArray) * 2)(C.pointer(text), C.pointer(decimal))
+        batch = _ffi.ArrowArray(length=4, n_children=2, children=children)
+        for scale in (-2, 2):
+            fields = [_stream.SchemaField("s", "u", True, {}),
+                      _stream.SchemaField("d", f"d:38,{scale}", True, {})]
+            with localcontext() as ctx:
+                ctx.prec = 2
+                rows = list(_stream.QueryResult._batch_rows(batch, fields, eager=True))
+            self.assertEqual([s for s, _ in rows], ["a", None, "c", "z"])
+            self.assertEqual([d.as_tuple() if d is not None else None for _, d in rows],
+                             [Decimal(f"{n}e{-scale}").as_tuple() if i != 2 else None
+                              for i, n in enumerate(values[1:], 1)])
 
     def test_builtin_sample_load_and_query(self):
         with goose.connect(num_threads=2) as db:
