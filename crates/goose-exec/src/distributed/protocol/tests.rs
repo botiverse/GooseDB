@@ -851,7 +851,14 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
             output: None,
         }];
         let msg = WireMessage::StageResult {
-            task_path: Some([7, 3, 2, 1]),
+            task_path: Some(goose_ir::task_path::Sample {
+                phases: [7, 3, 2, 1],
+                driver_tail_ns: 4,
+                skew: Some(goose_ir::task_path::DriverSkew {
+                    span_ns: 8,
+                    last_driver: 3,
+                }),
+            }),
             progress: [0; 5],
             batches_bytes: vec![],
             profile: ExecutionProfileNode {
@@ -878,7 +885,17 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
         else {
             unreachable!()
         };
-        assert_eq!(task_path, Some([7, 3, 2, 1]));
+        assert_eq!(
+            task_path,
+            Some(goose_ir::task_path::Sample {
+                phases: [7, 3, 2, 1],
+                driver_tail_ns: 4,
+                skew: Some(goose_ir::task_path::DriverSkew {
+                    span_ns: 8,
+                    last_driver: 3
+                })
+            })
+        );
         assert_eq!(effective_memory_limit_bytes, Some(128 << 20));
         let range = bucket_stats[0].key_range.take().unwrap();
         assert_eq!(range, key);
