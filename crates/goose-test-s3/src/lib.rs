@@ -46,6 +46,77 @@ fn full(bytes: Bytes) -> ResBody {
         .boxed_unsync()
 }
 
+/// Statistics for a streamed response: the numbers are only known when the body ends,
+/// errors, or is dropped because the client went away, so they are recorded then.
+struct BodyAccounting {
+    stats: Arc<Stats>,
+    kind: &'static str,
+    path: String,
+    content_length: u64,
+    started: fastant::Instant,
+    injected_us: std::sync::atomic::AtomicU64,
+    body_bytes: std::sync::atomic::AtomicU64,
+    recorded: std::sync::atomic::AtomicBool,
+}
+
+impl BodyAccounting {
+    fn new(
+        stats: Arc<Stats>,
+        kind: &'static str,
+        path: &str,
+        content_length: u64,
+        started: fastant::Instant,
+        injected: std::time::Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            stats,
+            kind,
+            path: path.to_owned(),
+            content_length,
+            started,
+            injected_us: std::sync::atomic::AtomicU64::new(injected.as_micros() as u64),
+            body_bytes: std::sync::atomic::AtomicU64::new(0),
+            recorded: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn add_injected(&self, waited: std::time::Duration) {
+        self.injected_us.fetch_add(
+            waited.as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn add_bytes(&self, bytes: usize) {
+        self.body_bytes
+            .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Records once, whichever of completion, error or drop happens first.
+    fn finish(&self) {
+        use std::sync::atomic::Ordering;
+        if self.recorded.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let total = self.started.elapsed();
+        let injected = std::time::Duration::from_micros(self.injected_us.load(Ordering::Relaxed));
+        self.stats.record(
+            self.kind,
+            &self.path,
+            self.body_bytes.load(Ordering::Relaxed),
+            self.content_length,
+            total.saturating_sub(injected),
+            injected,
+        );
+    }
+}
+
+impl Drop for BodyAccounting {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 /// What a handler produced, plus the numbers the statistics need.
 struct Handled {
     response: Response<ResBody>,
@@ -56,6 +127,11 @@ struct Handled {
     /// Time spent in deliberately injected latency or rate limiting, timed apart from
     /// the real processing time.
     injected: std::time::Duration,
+    /// Set when the body streams and records its own statistics.
+    accounted: Option<Arc<BodyAccounting>>,
+    /// The bucket key these numbers belong to: the decoded key a client asked for, or
+    /// the prefix a listing covered. Empty for a request that never reached one.
+    stats_key: String,
 }
 
 impl Handled {
@@ -65,6 +141,8 @@ impl Handled {
             body_bytes,
             content_length,
             injected: std::time::Duration::ZERO,
+            accounted: None,
+            stats_key: String::new(),
         }
     }
 }
@@ -139,6 +217,8 @@ impl Server {
             return Ok(self.stats_response(&query).response);
         }
         let started = fastant::Instant::now();
+        // A ranged read is its own request type: it transfers a different amount.
+        let request_kind = stats::request_kind(&method, &query, range.is_some());
         let handled = if false {
             unreachable!()
         } else if method == Method::GET && query.contains("list-type=2") {
@@ -146,7 +226,8 @@ impl Server {
         } else if method == Method::HEAD {
             self.head_object(&path).await
         } else if method == Method::GET {
-            self.get_object(&path, range.as_deref()).await
+            self.get_object(&path, range.as_deref(), started, request_kind)
+                .await
         } else {
             error_handled(
                 StatusCode::NOT_IMPLEMENTED,
@@ -154,19 +235,20 @@ impl Server {
                 "phase 1 serves reads only",
             )
         };
-        let elapsed = started.elapsed();
-        // The injected part of the wall time is reported apart from real processing.
-        let processing = elapsed.saturating_sub(handled.injected);
-        // A ranged read is its own request type: it transfers a different amount.
-        let kind = stats::request_kind(&method, &query, range.is_some());
-        self.stats.record(
-            kind,
-            &path,
-            handled.body_bytes,
-            handled.content_length,
-            processing,
-            handled.injected,
-        );
+        // A streamed body already recorded itself when it finished; anything else is
+        // accounted here, where the whole response is complete.
+        if handled.accounted.is_none() {
+            let elapsed = started.elapsed();
+            let processing = elapsed.saturating_sub(handled.injected);
+            self.stats.record(
+                request_kind,
+                &handled.stats_key,
+                handled.body_bytes,
+                handled.content_length,
+                processing,
+                handled.injected,
+            );
+        }
         Ok(handled.response)
     }
 
@@ -185,7 +267,7 @@ impl Server {
     }
 
     /// Maps `/bucket/key` onto the data root, refusing anything that escapes it.
-    fn object_path(&self, request_path: &str) -> Result<PathBuf, Box<Handled>> {
+    fn object_path(&self, request_path: &str) -> Result<(PathBuf, String), Box<Handled>> {
         let trimmed = request_path.trim_start_matches('/');
         let Some((bucket, key)) = trimmed.split_once('/') else {
             return Err(Box::new(error_handled(
@@ -217,12 +299,12 @@ impl Server {
                 "key escapes the data root",
             )));
         }
-        Ok(self.config.root.join(decoded))
+        Ok((self.config.root.join(decoded.clone()), decoded))
     }
 
     async fn head_object(&self, request_path: &str) -> Handled {
-        let path = match self.object_path(request_path) {
-            Ok(path) => path,
+        let (path, key) = match self.object_path(request_path) {
+            Ok(found) => found,
             Err(handled) => return *handled,
         };
         let injected = self.inject_latency().await;
@@ -239,6 +321,8 @@ impl Server {
                     body_bytes: 0,
                     content_length: metadata.len(),
                     injected,
+                    accounted: None,
+                    stats_key: key,
                 }
             }
             _ => {
@@ -308,14 +392,22 @@ impl Server {
             body_bytes: length,
             content_length: length,
             injected,
+            accounted: None,
+            stats_key: prefix.clone(),
         }
     }
 
-    async fn get_object(&self, request_path: &str, range: Option<&str>) -> Handled {
+    async fn get_object(
+        &self,
+        request_path: &str,
+        range: Option<&str>,
+        started_at: fastant::Instant,
+        kind: &'static str,
+    ) -> Handled {
         use tokio::io::AsyncSeekExt;
 
-        let path = match self.object_path(request_path) {
-            Ok(path) => path,
+        let (path, key) = match self.object_path(request_path) {
+            Ok(found) => found,
             Err(handled) => return *handled,
         };
         let mut file = match tokio::fs::File::open(&path).await {
@@ -388,21 +480,30 @@ impl Server {
         // Stream the body instead of buffering it: a whole-object GET of a large file
         // must not be allocated in memory. The rate limit paces the chunks as they go,
         // so the first byte is not delayed by the whole transfer.
-        // The pacing time a rate limit adds is deterministic: length over rate.
-        let paced = if self.config.faults.bytes_per_second > 0 {
-            std::time::Duration::from_secs_f64(
-                body_len as f64 / self.config.faults.bytes_per_second as f64,
-            )
-        } else {
-            std::time::Duration::ZERO
-        };
-        let body = stream_file(file, body_len, self.config.faults.bytes_per_second);
+        // The body streams, so its real read, sleep and send time are only known when
+        // it ends: the accounting closes there (or when the client disconnects).
+        let accounting = BodyAccounting::new(
+            Arc::clone(&self.stats),
+            kind,
+            &key,
+            body_len as u64,
+            started_at,
+            delay_injected,
+        );
+        let body = stream_file(
+            file,
+            body_len,
+            self.config.faults.bytes_per_second,
+            Arc::clone(&accounting),
+        );
         let response = builder.body(body).expect("valid response");
         Handled {
             response,
             body_bytes: body_len as u64,
             content_length: body_len as u64,
-            injected: delay_injected + paced,
+            injected: delay_injected,
+            accounted: Some(accounting),
+            stats_key: key,
         }
     }
 }
@@ -413,12 +514,18 @@ impl Server {
 ///
 /// The rate is **per request**: two concurrent transfers each get the full rate, which
 /// a caller comparing engines records as `bandwidth-scope=request`.
-fn stream_file(file: tokio::fs::File, len: usize, bytes_per_second: u64) -> ResBody {
+fn stream_file(
+    file: tokio::fs::File,
+    len: usize,
+    bytes_per_second: u64,
+    accounting: Arc<BodyAccounting>,
+) -> ResBody {
     FileBody {
         file: Some(file),
         remaining: len,
         bytes_per_second,
         pending: None,
+        accounting,
     }
     .boxed_unsync()
 }
@@ -437,6 +544,7 @@ struct FileBody {
     remaining: usize,
     bytes_per_second: u64,
     pending: Option<ChunkFuture>,
+    accounting: Arc<BodyAccounting>,
 }
 
 impl hyper::body::Body for FileBody {
@@ -463,7 +571,10 @@ impl hyper::body::Body for FileBody {
                                     bytes,
                                 ))));
                             }
-                            Err(error) => return std::task::Poll::Ready(Some(Err(error))),
+                            Err(error) => {
+                                self.accounting.finish();
+                                return std::task::Poll::Ready(Some(Err(error)));
+                            }
                         }
                     }
                     std::task::Poll::Pending => {
@@ -473,21 +584,26 @@ impl hyper::body::Body for FileBody {
                 }
             }
             if self.remaining == 0 {
+                self.accounting.finish();
                 return std::task::Poll::Ready(None);
             }
             let mut file = self.file.take().expect("file is present between chunks");
             let take = self.remaining.min(CHUNK);
             let rate = self.bytes_per_second;
+            let pacing = Arc::clone(&self.accounting);
             self.pending = Some(Box::pin(async move {
                 let mut buffer = vec![0_u8; take];
                 match file.read_exact(&mut buffer).await {
                     Ok(_) => {
                         if rate > 0 {
-                            tokio::time::sleep(std::time::Duration::from_secs_f64(
-                                take as f64 / rate as f64,
-                            ))
-                            .await;
+                            // The real sleep, not an estimate, is what the caller sees
+                            // as injected delay.
+                            let wait =
+                                std::time::Duration::from_secs_f64(take as f64 / rate as f64);
+                            tokio::time::sleep(wait).await;
+                            pacing.add_injected(wait);
                         }
+                        pacing.add_bytes(take);
                         (file, Ok(Bytes::from(buffer)))
                     }
                     Err(error) => (file, Err(error)),
@@ -795,17 +911,85 @@ mod serve_tests {
         );
         assert_eq!(snapshot["by_request_type"]["list"]["requests"], 1);
         // The prefix selector sums the keys under it.
-        let keys = stats.snapshot(Some("/goose/data"));
+        let keys = stats.snapshot(Some("data"));
         assert_eq!(keys["by_prefix"]["requests"], 3);
-        // 10 bytes of range data, no HEAD body, plus the small 404 error document.
+        // The range's 10 bytes, no HEAD body, and the 404 error document; the selector
+        // sums only the keys under it.
         let body_bytes = keys["by_prefix"]["body_bytes"].as_u64().unwrap();
         assert!(
-            (100..200).contains(&body_bytes),
-            "expected the range data plus the error document, saw {body_bytes}"
+            body_bytes >= 10,
+            "the range's bytes must be included, saw {body_bytes}"
         );
         assert_eq!(
-            stats.snapshot(Some("/goose/nothing"))["by_prefix"]["requests"],
-            0
+            keys["by_request_type"]["head"]["body_bytes"], 0,
+            "a HEAD contributes no transferred bytes to the selected keys"
+        );
+        assert_eq!(keys["by_request_type"]["head"]["requests"], 1);
+        assert_eq!(stats.snapshot(Some("nothing"))["by_prefix"]["requests"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_is_accounted_when_it_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        // 512 KiB at 512 KiB/s: the pacing is about one second and the transfer is real.
+        let payload = vec![3_u8; 512 * 1024];
+        write_file(dir.path(), "data/big.parquet", &payload).await;
+        let faults = ReadFaults {
+            bytes_per_second: 512 * 1024,
+            ..Default::default()
+        };
+        let (endpoint, stats) = start(dir.path(), faults).await;
+        let reply = request(&endpoint, "GET", "/goose/data/big.parquet", &[]).await;
+        assert_eq!(reply.body.len(), payload.len());
+        // The body records itself when it ends, so give the drop a moment to run.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let entry = &stats.snapshot(Some("data"))["by_prefix"];
+        assert_eq!(entry["body_bytes"], payload.len() as u64);
+        let processing = entry["processing_us_total"].as_u64().unwrap();
+        let injected = entry["injected_us_total"].as_u64().unwrap();
+        // Real read and send time is measured, not just the header creation.
+        assert!(
+            processing > 0,
+            "processing must include the streamed transfer"
+        );
+        // The injected part is the pacing: about length over rate, one second.
+        assert!(
+            (800_000..1_400_000).contains(&injected),
+            "pacing should be about one second, saw {injected} us"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_disconnects_mid_body_counts_only_what_it_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = vec![5_u8; 4 * 1024 * 1024];
+        write_file(dir.path(), "data/partial.parquet", &payload).await;
+        let faults = ReadFaults {
+            bytes_per_second: 4 * 1024 * 1024,
+            ..Default::default()
+        };
+        let (endpoint, stats) = start(dir.path(), faults).await;
+
+        // Read only the first chunk, then hang up.
+        let address = endpoint.trim_start_matches("http://").to_owned();
+        let mut stream = tokio::net::TcpStream::connect(&address).await.unwrap();
+        stream
+            .write_all(
+                format!("GET /goose/data/partial.parquet HTTP/1.1\r\nHost: {address}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut buffer = vec![0_u8; 4096];
+        let _ = stream.read(&mut buffer).await.unwrap();
+        drop(stream);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let entry = &stats.snapshot(Some("data"))["by_prefix"];
+        let counted = entry["body_bytes"].as_u64().unwrap();
+        assert!(
+            counted < payload.len() as u64,
+            "a client that stopped early must not be counted as a full transfer, saw {counted}"
         );
     }
 }

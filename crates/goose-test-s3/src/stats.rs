@@ -137,10 +137,11 @@ pub fn request_kind(method: &Method, query: &str, ranged: bool) -> &'static str 
 
 #[derive(Default, Debug)]
 pub struct Stats {
-    by_kind: Mutex<BTreeMap<&'static str, Totals>>,
-    /// One entry per object path so a caller can ask for any prefix and receive the
-    /// sum of the keys under it; one matrix run corresponds to one run prefix.
-    by_key: Mutex<BTreeMap<String, Totals>>,
+    /// Totals per bucket-internal key, and per request type within that key. The key is
+    /// the key the client asked for (`runs/<id>/part-0.parquet`), not the URI path, so a
+    /// caller can select one run by its key prefix; a listing is recorded under the
+    /// prefix it listed.
+    by_key: Mutex<BTreeMap<String, BTreeMap<&'static str, Totals>>>,
 }
 
 impl Stats {
@@ -148,65 +149,68 @@ impl Stats {
         Self::default()
     }
 
-    /// Records one served request. Processing time excludes the injected delay, which
-    /// is passed separately.
+    /// Records one served request against its bucket key. Processing time excludes the
+    /// injected delay, which is passed separately.
     pub fn record(
         &self,
         kind: &'static str,
-        path: &str,
+        key: &str,
         body_bytes: u64,
         content_length: u64,
         processing: Duration,
         injected: Duration,
     ) {
-        if let Ok(mut map) = self.by_kind.lock() {
-            map.entry(kind)
+        if let Ok(mut map) = self.by_key.lock() {
+            map.entry(key.to_owned())
+                .or_default()
+                .entry(kind)
                 .or_default()
                 .record(body_bytes, content_length, processing, injected);
         }
-        if let Ok(mut map) = self.by_key.lock() {
-            map.entry(path.to_owned()).or_default().record(
-                body_bytes,
-                content_length,
-                processing,
-                injected,
-            );
-        }
     }
 
-    /// Totals for every key under `prefix`, or for the whole bucket when it is empty.
+    /// Totals for the keys under `prefix`, for the whole bucket when it is empty.
+    ///
+    /// Both the per-request-type totals and the overall totals are restricted to the
+    /// selected keys, so one run's source reads and its exchange reads can be separated.
     pub fn snapshot(&self, prefix: Option<&str>) -> serde_json::Value {
-        let by_kind = self
-            .by_kind
-            .lock()
-            .map(|map| map.clone())
-            .unwrap_or_default();
         let by_key = self
             .by_key
             .lock()
             .map(|map| map.clone())
             .unwrap_or_default();
+        let prefix = prefix.unwrap_or("");
 
-        let mut kinds = serde_json::Map::new();
-        for kind in KINDS {
-            let totals = by_kind.get(kind).cloned().unwrap_or_default();
-            kinds.insert(kind.to_owned(), totals.to_json());
+        let mut kinds: BTreeMap<&'static str, Totals> = BTreeMap::new();
+        let mut selected: BTreeMap<String, Totals> = BTreeMap::new();
+        let mut matched = Totals::default();
+        for (key, per_kind) in &by_key {
+            if !key.starts_with(prefix) {
+                continue;
+            }
+            let mut key_total = Totals::default();
+            for (kind, totals) in per_kind {
+                kinds.entry(kind).or_default().merge(totals);
+                key_total.merge(totals);
+            }
+            matched.merge(&key_total);
+            selected.insert(key.clone(), key_total);
         }
 
-        let prefix = prefix.unwrap_or("/");
-        let mut matched = Totals::default();
-        let mut keys = serde_json::Map::new();
-        for (key, totals) in &by_key {
-            if key.starts_with(prefix) {
-                matched.merge(totals);
-                keys.insert(key.clone(), totals.to_json());
-            }
+        let mut kind_json = serde_json::Map::new();
+        for kind in KINDS {
+            let totals = kinds.get(kind).cloned().unwrap_or_default();
+            kind_json.insert(kind.to_owned(), totals.to_json());
+        }
+        let mut key_json = serde_json::Map::new();
+        for (key, totals) in selected {
+            key_json.insert(key, totals.to_json());
         }
         json!({
             "prefix": prefix,
-            "by_request_type": kinds,
+            "by_request_type": kind_json,
             "by_prefix": matched.to_json(),
-            "by_key": keys,
+            "by_key": key_json,
         })
     }
 }
