@@ -49,8 +49,8 @@ reqwest = { workspace = true }
 rustyline = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
 strsim = "0.11"
+tokio = { workspace = true }
 toml = "1"
 unicode-width = { workspace = true }
 
