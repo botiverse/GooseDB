@@ -40,8 +40,11 @@ import pyarrow.parquet as pq
 CASES = {
     # A single Parquet file has no metadata to discover: one length probe and one read.
     "parquet": {"total": 2, "target": 2},
-    "iceberg-metadata-json": {"metadata": 6, "target": 3, "data": 1},
-    "iceberg-table-directory": {"metadata": 6, "target": 4, "data": 1},
+    # Measured by CI on the build this limit was set from: a listing, the metadata
+    # document, a length probe plus a read of the manifest list, and a read of the
+    # manifest. The data file costs one request of its own.
+    "iceberg-metadata-json": {"metadata": 5, "target": 3, "data": 1},
+    "iceberg-table-directory": {"metadata": 5, "target": 4, "data": 1},
     "iceberg-by-name-warm": {"metadata": None, "target": 4, "data": None},
     "iceberg-by-name-cold": {"metadata": None, "target": 5, "data": None},
 }
