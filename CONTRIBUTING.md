@@ -134,6 +134,24 @@ The nightly GitHub-hosted workflow builds the test binaries once and divides
 original `seeded_sql` suite across the same seed interval. The workflow run
 number selects the starting offset, so rerunning a job repeats its interval.
 
+To compare the existing directional generator, independent random query trees
+and coverage-guided mutations, run the opt-in planning search on a host with
+a thread CPU clock:
+
+```sh
+GOOSE_SQL_SEARCH_CPU_MS=5000 cargo test --release -p goose-test-utils \
+  --test optimizer_shapes compare_random_and_coverage -- --ignored --nocapture
+```
+
+Each search gets the same planning-thread CPU budget. The report includes
+the number of candidate queries, distinct changed-rule sets and distinct
+parent/child operator pairs. The guided search keeps queries that add coverage
+and mutates their typed layers. After the timed portion, the test checks
+retained queries against the interpreter with all rules enabled and with each
+rule disabled in turn. A result mismatch prints the setup, original query and a
+shorter query when removing layers preserves the optimizer stage and row
+difference.
+
 ## Crate Dependency Boundaries
 
 Enforced mechanically across all 12 workspace crates by `xtask/src/policy.rs`:
