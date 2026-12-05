@@ -203,6 +203,46 @@ fn sparse_row_group_keys_share_the_filter_reservation_and_degrade_to_bloom() {
 }
 
 #[test]
+fn selective_integer_filter_keeps_all_build_keys_at_half_capacity() {
+    let dt = DataType::Int64;
+    let schema = Arc::new(Schema::new(vec![Field::new("k", dt.clone(), true)]));
+    let mut values: Vec<_> = (0..1800)
+        .map(|i| ScalarValue::Int64(i * 1_000_003))
+        .collect();
+    values.extend([ScalarValue::Int64(0), ScalarValue::Null(dt.clone())]);
+    let batch = scalar_batch(schema.clone(), &[&values]);
+    for (budget, expected_bytes) in [(2048, 2048), (2047, 0)] {
+        let pool = MemoryPool::new(4 << 20);
+        let mut table = HashJoinTable::build_with_drivers_and_pool(
+            vec![batch.clone()],
+            schema.clone(),
+            &[col("k")],
+            JoinType::Inner,
+            None,
+            OperatorMetrics::new_arc(),
+            1,
+            Some(pool.clone()),
+            &[],
+        )
+        .unwrap();
+        table.rf_memory_budget = budget;
+        let initial = pool.reserved_bytes();
+        let filter = table.build_runtime_filter("probe", &dt, 0.1).unwrap();
+        assert_eq!(filter.allocated_bytes(), expected_bytes);
+        assert_eq!(pool.reserved_bytes() - initial, expected_bytes);
+        let selected = filter.eval_on_vector(&batch.columns[0], None).to_indices();
+        assert_eq!(selected, (0..(values.len() - 1) as u32).collect::<Vec<_>>());
+        if expected_bytes > 0 {
+            let probes: Vec<_> = (0..1800)
+                .map(|i| ScalarValue::Int64(i * 1_000_003 + 1))
+                .collect();
+            let probes = Vector::from_scalars(&dt, &probes).unwrap();
+            assert!(filter.eval_on_vector(&probes, None).to_indices().len() < 180);
+        }
+    }
+}
+
+#[test]
 fn dense_unfiltered_keys_skip_large_membership_filter_when_bloom_cannot_fit() {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
     let keys: Vec<i64> = (0..=524_288).collect();
