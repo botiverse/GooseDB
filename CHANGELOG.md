@@ -8,6 +8,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Add offline Goosefile check, plan and formatting commands, plus SQL session setting inspection and temporary overrides.
 - Count backing-store GETs and bytes across remote readers sharing a process cache.
+- Reuse preaggregated join keys to filter a local dimension scan. On TPC-H SF100 Q10, the customer scan returns 3.88 million of 15 million rows and the final grouping can reuse verified unique keys.
 - Keep known multi-scan progress totals through joins, shuffle stages and scan replays.
 
 - Long-running CLI queries show scan progress and rows/s and MB/s on terminal stderr.
