@@ -1597,6 +1597,7 @@ fn eval_expr(
             }
         }
         Expr::InSubquery {
+            comparison,
             expr,
             subquery,
             negated,
@@ -1611,7 +1612,18 @@ fn eval_expr(
                 })?,
             )? {
                 unknown |= probe.is_null() || item[0].is_null();
-                if probe.sql_partial_cmp(&item[0]).is_some_and(|o| o.is_eq()) {
+                if probe
+                    .sql_partial_cmp(&item[0])
+                    .is_some_and(|o| match comparison {
+                        BinaryOp::Eq => o.is_eq(),
+                        BinaryOp::NotEq => o.is_ne(),
+                        BinaryOp::Lt => o.is_lt(),
+                        BinaryOp::LtEq => o.is_le(),
+                        BinaryOp::Gt => o.is_gt(),
+                        BinaryOp::GtEq => o.is_ge(),
+                        _ => unreachable!("non-comparison in quantified subquery"),
+                    })
+                {
                     return Ok(ScalarValue::Boolean(!negated));
                 }
             }
