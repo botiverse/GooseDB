@@ -92,11 +92,62 @@ pub(super) struct ShardAttempt {
     shared: Arc<Shard>,
 }
 
+/// Tracks scan occurrences within the lifetime of one physical plan on one shard.
+#[derive(Debug, Default)]
+pub struct ScanOccurrences(Mutex<BTreeMap<usize, Arc<AtomicU64>>>);
+
+impl ScanOccurrences {
+    pub fn open(
+        &self,
+        occurrence: usize,
+        budget: &ScanByteBudget,
+        bytes: impl FnOnce() -> Option<u64>,
+    ) -> ScanPass {
+        let mut scans = self.0.lock().expect("physical scan occurrences");
+        let high = scans.entry(occurrence).or_insert_with(|| {
+            budget.register_scan_ranges(bytes);
+            Arc::default()
+        });
+        ScanPass {
+            completed: Arc::default(),
+            high: high.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanPass {
+    completed: Arc<AtomicU64>,
+    high: Arc<AtomicU64>,
+}
+
+impl ScanPass {
+    /// An alternative execution of the same scan, such as speculative grouping.
+    pub fn replay(&self) -> Self {
+        Self {
+            completed: Arc::default(),
+            high: self.high.clone(),
+        }
+    }
+
+    pub fn complete(&self, budget: &ScanByteBudget, bytes: u64) {
+        let end = self
+            .completed
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        let prior = self.high.fetch_max(end, Ordering::Relaxed);
+        if end > prior {
+            budget.complete_scan_range(end - prior);
+        }
+    }
+}
+
 // A new physical execution gets a distinct ID, including fallback from pipelined to batch.
 // Equivalent retries within that execution keep their stage and logical shard identifiers.
 #[derive(Debug, Default)]
 pub(super) struct ScanWork {
     expected: Option<Option<usize>>,
+    planned_bytes: Option<u64>,
     local: ScanInventory,
     stages: BTreeMap<(u64, u64), BTreeMap<u64, Arc<Shard>>>,
 }
@@ -127,6 +178,7 @@ impl ScanWork {
     pub(super) fn checkpoint(&self) -> Self {
         let mut copy = Self {
             expected: self.expected,
+            planned_bytes: self.planned_bytes,
             local: self.local,
             ..Self::default()
         };
@@ -166,7 +218,9 @@ impl ScanWork {
         }
         (
             done,
-            total.filter(|_| self.expected.flatten().is_some_and(|n| n as u64 == scans)),
+            self.planned_bytes.or_else(|| {
+                total.filter(|_| self.expected.flatten().is_some_and(|n| n as u64 == scans))
+            }),
         )
     }
 }
@@ -200,14 +254,19 @@ impl ScanByteBudget {
     }
 
     pub fn register_scan_plan(&self, scans: impl FnOnce() -> Option<usize>) {
+        self.register_scan_inventory(|| scans().map(|count| (count, None)));
+    }
+
+    pub fn register_scan_inventory(
+        &self,
+        inventory: impl FnOnce() -> Option<(usize, Option<u64>)>,
+    ) {
         if let Some(p) = &self.1 {
             let mut work = p.work.lock().expect("query scan work");
             // Additional statement or independently planned root: no single whole-query total.
-            work.expected = Some(if work.expected.is_none() {
-                scans()
-            } else {
-                None
-            });
+            let plan = work.expected.is_none().then(inventory).flatten();
+            work.expected = Some(plan.map(|(count, _)| count));
+            work.planned_bytes = plan.and_then(|(_, bytes)| bytes);
         }
     }
 

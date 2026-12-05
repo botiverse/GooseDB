@@ -927,3 +927,71 @@ SELECT v FROM c WHERE o.k>0) FROM (VALUES (1),(2)) o(k) ORDER BY k
 ----
 1 false
 2 true
+
+# Repeated consumers share a definition evaluated for the current outer binding.
+query II nosort
+WITH o(id,k) AS (VALUES (1,3),(2,3),(3,0),(4,CAST(NULL AS BIGINT)))
+SELECT id,(WITH c AS MATERIALIZED (SELECT v FROM (VALUES (1),(2)) i(v) WHERE v<o.k),
+                d AS (SELECT v FROM c UNION ALL SELECT v FROM c)
+           SELECT COUNT(*) FROM d) FROM o ORDER BY id
+----
+1 4
+2 4
+3 0
+4 0
+
+query II nosort
+WITH o(k) AS (VALUES (1),(2),(NULL))
+SELECT k,(WITH c AS (SELECT o.k AS v) SELECT (SELECT v FROM c)) FROM o ORDER BY k NULLS LAST
+----
+1 1
+2 2
+NULL NULL
+
+# Inner WITH names shadow outer definitions without capturing their values.
+query II nosort
+WITH o(k) AS (VALUES (1),(2)), c AS (SELECT 90 AS v)
+SELECT k,(WITH c AS MATERIALIZED (SELECT o.k+3 AS v)
+          SELECT c.v+(WITH c AS (SELECT 7 AS v) SELECT v FROM c) FROM c)
+FROM o ORDER BY k
+----
+1 11
+2 12
+
+# Only selected outer bindings may evaluate the definition's fallible expression.
+query II nosort
+WITH o(k) AS (VALUES (0),(2))
+SELECT k,CASE WHEN k<>0 THEN (WITH c AS MATERIALIZED (SELECT 12/o.k AS v)
+                              SELECT v FROM c) ELSE 0 END FROM o ORDER BY k
+----
+0 0
+2 6
+
+# The right side of a preserving join consumes the enclosing SELECT's binding.
+query III nosort
+WITH o(id,k) AS (VALUES (1,1),(2,2),(3,NULL),(4,2))
+SELECT id,(WITH c AS MATERIALIZED (
+    SELECT v FROM (VALUES (1),(2),(NULL)) i(v) WHERE v=o.k
+  ) SELECT COUNT(*) FROM (VALUES (1)) j(x) LEFT JOIN c ON x=v),
+  (WITH c AS MATERIALIZED (
+    SELECT v FROM (VALUES (1),(2),(NULL)) i(v) WHERE v=o.k
+  ) SELECT COUNT(v) FROM (VALUES (1)) j(x) LEFT JOIN c ON x=v)
+FROM o ORDER BY id
+----
+1 1 1
+2 1 0
+3 1 0
+4 1 0
+
+query II nosort
+WITH o(id,k) AS (VALUES (1,1),(2,2),(3,NULL),(4,2))
+SELECT id,(WITH c AS MATERIALIZED (
+  SELECT v FROM (VALUES (1),(2),(NULL)) i(v) WHERE v=o.k
+) SELECT COUNT(*)+10*COUNT(z) FROM (VALUES (1),(2)) j(x)
+  LEFT JOIN LATERAL (SELECT v+x z FROM c WHERE v=x) d ON TRUE)
+FROM o ORDER BY id
+----
+1 12
+2 12
+3 2
+4 12

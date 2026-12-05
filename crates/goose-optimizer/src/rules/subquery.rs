@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Lift predicates across query boundaries before ordinary join and scan optimization.
+mod cte;
 mod decorrelate;
 mod dependent;
 mod domain;
@@ -129,6 +130,15 @@ fn has_parent_reference(plan: &LogicalPlan) -> bool {
     let mut refs = HashSet::new();
     plan.outer_references(1, &mut refs);
     !refs.is_empty()
+}
+
+// An outer reference in the right subtree may belong to an enclosing SELECT.
+// Only the left relation's own columns introduce a lateral join boundary here.
+fn refers_to_left(right: &LogicalPlan, left: &LogicalPlan) -> bool {
+    let schema = left.schema();
+    let mut keys = HashSet::new();
+    right.outer_reference_keys_in(1, &schema, &mut keys);
+    keys.iter().any(|key| schema.index_of_key(key).is_some())
 }
 
 fn has_outer(e: &Expr) -> bool {

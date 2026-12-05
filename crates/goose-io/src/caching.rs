@@ -167,9 +167,12 @@ impl CacheSettings {
             cache_l1_bytes: 0,
             ..self.clone()
         };
-        Ok((hot.config()?, scan.config()?))
+        Ok((
+            hot.config(Duration::from_millis(200))?,
+            scan.config(Duration::from_secs(1))?,
+        ))
     }
-    fn config(&self) -> exn::Result<CacheConfig, IoError> {
+    fn config(&self, read_wait: Duration) -> exn::Result<CacheConfig, IoError> {
         let block = self.cache_block_bytes;
         if !block.is_power_of_two() || !(4096..=(16 << 20)).contains(&block) {
             return Err(exn::Exn::new(IoError::transport(
@@ -213,14 +216,11 @@ impl CacheSettings {
         runtime.append_shards = 1;
         // Each shard must be able to admit a whole metadata block plus its key.
         runtime.l1_shards = (self.cache_l1_bytes / (2 * block)).clamp(1, 32);
-        if self.cache_l1_bytes == 0 {
-            // Concurrent lookups of resident scan pages can exhaust the device's
-            // immediate read slots. Keep a bounded wait before refetching remotely.
-            runtime.read_admission = ReadAdmission::Wait {
-                timeout: Duration::from_secs(1),
-                max_waiters: Some(1024),
-            };
-        }
+        // Wait for a resident L2 page when concurrent readers occupy the device.
+        runtime.read_admission = ReadAdmission::Wait {
+            timeout: read_wait,
+            max_waiters: Some(1024),
+        };
         runtime.l1_eviction_policy = L1EvictionPolicy::S3Fifo;
         runtime.fill_control = FillControlOptions::Adaptive(FillLimits::new(1 << 30, 100000));
         runtime.stats.activity_counters = true;
@@ -250,6 +250,10 @@ pub struct CacheStats {
     pub l2_hits: u64,
     pub l2_misses: u64,
     pub l2_read_overloads: u64,
+    /// Logical backing-store reads started after a metadata L2 admission rejection.
+    pub metadata_read_admission_fallbacks: u64,
+    /// Logical backing-store reads started after a scan L2 admission rejection.
+    pub scan_read_admission_fallbacks: u64,
     pub l2_read_busy_misses: u64,
     pub l2_read_memory_misses: u64,
     pub write_rejections: u64,
@@ -541,6 +545,7 @@ fn invalidation_location(key: &str) -> String {
 }
 
 struct LazyTier {
+    read_admission_fallbacks: AtomicU64,
     path: PathBuf,
     config: CacheConfig,
     persisted: asyncband::once::OnceCell<bool>,
@@ -553,6 +558,7 @@ struct LazyTier {
 impl LazyTier {
     fn new(path: PathBuf, config: CacheConfig) -> Self {
         Self {
+            read_admission_fallbacks: AtomicU64::new(0),
             path,
             config,
             persisted: Default::default(),
@@ -747,6 +753,14 @@ impl CachingObjectStore {
             .unwrap_or_default();
         let mut stats = CacheStats {
             bypasses: self.bypasses.load(Ordering::Relaxed),
+            metadata_read_admission_fallbacks: self
+                .hot
+                .read_admission_fallbacks
+                .load(Ordering::Relaxed),
+            scan_read_admission_fallbacks: self
+                .scan
+                .read_admission_fallbacks
+                .load(Ordering::Relaxed),
             startup_mode: "Unopened".into(),
             inner_get_requests: inner.get_requests,
             inner_bytes_transferred: inner.bytes_transferred,
@@ -808,6 +822,23 @@ impl CachingObjectStore {
             crate::object_store::io_deadline(),
             io.read(self.inner.as_ref(), bytes, read),
         )
+        .await
+    }
+
+    async fn read_after_lookup<T>(
+        &self,
+        tier: &LazyTier,
+        admission_rejected: bool,
+        bytes: u64,
+        read: impl Future<Output = exn::Result<T, IoError>>,
+    ) -> exn::Result<T, IoError> {
+        self.read_origin(bytes, async {
+            if admission_rejected {
+                tier.read_admission_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            read.await
+        })
         .await
     }
 
@@ -1157,6 +1188,7 @@ impl CachingObjectStore {
         // Enroll all keys before yielding. Complete owned fills before awaiting
         // followers, even when two overlapping requests own different blocks.
         let mut missing = Vec::new();
+        let mut admission_rejected = false;
         let mut leaders = leaders.into_iter();
         while leaders.len() > 0 {
             let lookups = leaders
@@ -1202,7 +1234,10 @@ impl CachingObjectStore {
                         continue;
                     }
                     Ok(None) => {}
-                    Err(err) => self.record_cache_error("get", &err),
+                    Err(err) => {
+                        admission_rejected |= err.kind() == CacheErrorKind::Overloaded;
+                        self.record_cache_error("get", &err);
+                    }
                 }
                 missing.push((leader, ByteRange::new(start, expected_len)));
             }
@@ -1222,7 +1257,9 @@ impl CachingObjectStore {
                         .inner
                         .get_ranges_coalesced_with_hint(obj_key, &holes, opts, hint),
                 };
-                let data = self.read_origin(bytes, read).await?;
+                let data = self
+                    .read_after_lookup(tier, admission_rejected, bytes, read)
+                    .await?;
                 if pinned.is_none()
                     && self.read_origin(0, self.inner.version(obj_key)).await?
                         != Some((length, version))
@@ -1777,6 +1814,88 @@ mod tests {
                 assert!(settings.cache_memory_bytes > 0);
             }
         }
+    }
+
+    #[test]
+    fn disk_read_wait_is_selected_by_tier_even_without_an_l1() {
+        for l1 in [0, 2 << 20] {
+            let settings = CacheSettings {
+                cache_l1_bytes: l1,
+                ..test_cache_settings()
+            };
+            let (hot, scan) = settings.configs().unwrap();
+            for (tier, timeout) in [
+                (hot, Duration::from_millis(200)),
+                (scan, Duration::from_secs(1)),
+            ] {
+                assert_eq!(
+                    tier.runtime().read_admission,
+                    ReadAdmission::Wait {
+                        timeout,
+                        max_waiters: Some(1024),
+                    }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn overloaded_metadata_blocks_count_one_origin_batch() {
+        let dir = std::env::temp_dir().join(crate::new_run_id());
+        let inner = Arc::new(ProbeStore::new(true));
+        let page = 128 << 10;
+        let settings = CacheSettings {
+            cache_memory_bytes: 32 << 20,
+            cache_l1_bytes: 0,
+            ..test_cache_settings()
+        };
+        inner.length.store(2 * page as u64, Ordering::Relaxed);
+        let store = CachingObjectStore::open(&dir, &settings, inner.clone())
+            .await
+            .unwrap();
+        let object = "s3://fixture/metadata";
+        let hint = CacheHint::HotMetadata;
+        let ranges = [ByteRange::new(0, 1), ByteRange::new(page as u64, 1)];
+        let expected = vec![Bytes::from_static(&[1]), Bytes::from_static(&[1])];
+        assert_eq!(
+            store
+                .read(object, &ranges, Default::default(), hint, None)
+                .await
+                .unwrap(),
+            expected
+        );
+        let cache = store.hot.open().await.unwrap();
+        cache.drain().await.unwrap();
+        assert_eq!(store.stats().unwrap().metadata_read_admission_fallbacks, 0);
+
+        // With no L1, each live value holds a separate cache2 disk-read buffer.
+        let key = store.block_keys(object, Some("fixture-grant"), 1, hint)(0);
+        let mut held = Vec::new();
+        loop {
+            match cache.get(&key).await {
+                Ok(Some(value)) => {
+                    held.push(value);
+                    assert!(held.len() <= settings.cache_memory_bytes / page);
+                }
+                Err(error) if error.kind() == CacheErrorKind::Overloaded => break,
+                result => panic!("expected a resident metadata block, got {result:?}"),
+            }
+        }
+        let before = store.stats().unwrap();
+        assert_eq!(
+            store
+                .read(object, &ranges, Default::default(), hint, None)
+                .await
+                .unwrap(),
+            expected
+        );
+        let after = store.stats().unwrap();
+        assert_eq!(after.l2_read_overloads - before.l2_read_overloads, 2);
+        assert_eq!(after.metadata_read_admission_fallbacks, 1);
+        assert_eq!(after.scan_read_admission_fallbacks, 0);
+        drop(held);
+        store.close_warm().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

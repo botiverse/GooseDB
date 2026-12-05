@@ -1005,9 +1005,7 @@ impl ControlPlane {
             }
         }
 
-        exec_cfg
-            .scan_byte_budget
-            .register_scan_plan(|| Some(phys_plan.scan_count()));
+        phys_plan.register_scan_progress(&exec_cfg.scan_byte_budget, &catalog_snapshot);
         exec_cfg
             .scan_byte_budget
             .set_cpu_capacity(exec_cfg.num_drivers);
