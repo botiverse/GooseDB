@@ -86,8 +86,9 @@ def repl(binary, endpoint):
             return start
 
         for alias in [b"?", b"help", b"\\?"]:
-            start = enter(alias, local)
-            assert b"CALL tpch(6)" in data[start:]
+            example = b"CALL tpch(6)"
+            start = enter(alias, example)
+            wait_prompt(local, data.index(example, start) + len(example))
         enter(b'mount demo sample "tpch" {', b"   ..> ")
         enter(b" sf=0.01 }", local)
         enter(b"SELECT", b"   ..> ")
