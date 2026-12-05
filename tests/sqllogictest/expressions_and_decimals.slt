@@ -1053,3 +1053,17 @@ SELECT i FROM t ORDER BY k NULLS FIRST,i DESC LIMIT 4
 4986
 4977
 4968
+
+query TTTTTT nosort
+SELECT FALSE AND NULL, NULL AND TRUE, TRUE OR NULL, NULL OR FALSE,
+       NULL AND NULL, NULL OR NULL
+----
+false NULL true NULL NULL NULL
+
+query TTTT nosort
+WITH flags(i,b) AS (VALUES (1,false),(2,true),(3,NULL)), unknown(n) AS (VALUES (NULL))
+SELECT b AND n,n AND b,b OR n,n OR b FROM flags CROSS JOIN unknown ORDER BY i
+----
+false false NULL NULL
+NULL NULL true true
+NULL NULL NULL NULL
