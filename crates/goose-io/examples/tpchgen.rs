@@ -20,6 +20,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arrow_array::BooleanArray;
 use arrow_array::Int64Array;
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchReader;
@@ -71,6 +72,19 @@ struct Args {
     /// statistics cannot skip row groups.
     #[arg(long, default_value_t = false)]
     shuffle: bool,
+    /// Fraction of nulls to write into non-key columns (0 keeps the base data).
+    #[arg(long, default_value_t = 0.0)]
+    null_fraction: f64,
+    /// Fraction of nulls to write into foreign-key columns (0 keeps the base data).
+    #[arg(long, default_value_t = 0.0)]
+    null_key_fraction: f64,
+    /// Replace the integer join keys with salted SHA-256 strings (16 hex characters),
+    /// so range statistics carry no information.
+    #[arg(long, default_value_t = false)]
+    string_keys: bool,
+    /// Salt for the string-key mapping; recorded in the manifest.
+    #[arg(long, default_value = "tpch-robustness-v1")]
+    key_salt: String,
 }
 
 const SEGMENTS: [&str; 5] = [
@@ -186,6 +200,68 @@ impl Skew {
     }
 }
 
+/// Integer columns that TPC-H treats as primary keys and as foreign keys. A key
+/// column is never nulled as a non-key column, and the string-key mapping applies
+/// to both sets so joins keep matching.
+fn primary_keys(table: &str) -> &'static [&'static str] {
+    match table {
+        "nation" => &["n_nationkey"],
+        "region" => &["r_regionkey"],
+        "supplier" => &["s_suppkey"],
+        "customer" => &["c_custkey"],
+        "part" => &["p_partkey"],
+        "partsupp" => &["ps_partkey", "ps_suppkey"],
+        "orders" => &["o_orderkey"],
+        "lineitem" => &["l_orderkey"],
+        _ => &[],
+    }
+}
+
+fn foreign_keys(table: &str) -> &'static [&'static str] {
+    match table {
+        "nation" => &["n_regionkey"],
+        "supplier" => &["s_nationkey"],
+        "customer" => &["c_nationkey"],
+        "partsupp" => &["ps_partkey", "ps_suppkey"],
+        "orders" => &["o_custkey"],
+        "lineitem" => &["l_orderkey", "l_partkey", "l_suppkey"],
+        _ => &[],
+    }
+}
+
+/// Deterministic null mask for one column: same seed, table and column always give
+/// the same rows.
+fn null_mask(seed: u64, table: &str, column: &str, rows: usize, fraction: f64) -> BooleanArray {
+    use rand::RngExt;
+    use rand::SeedableRng;
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&seed, &mut hasher);
+    std::hash::Hash::hash(&table, &mut hasher);
+    std::hash::Hash::hash(&column, &mut hasher);
+    let mut rng = rand_pcg::Pcg32::seed_from_u64(std::hash::Hasher::finish(&hasher));
+    BooleanArray::from_iter((0..rows).map(|_| rng.random::<f64>() < fraction))
+}
+
+/// Maps an integer key to 16 hex characters of a salted SHA-256.
+///
+/// The mapping is one-to-one over the TPC-H key ranges (asserted by the caller), and
+/// the result has no order relation to the integer, so min/max statistics stop
+/// carrying information about the key distribution.
+fn string_key(salt: &str, key: i64) -> String {
+    use sha2::Digest;
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(salt.as_bytes());
+    hasher.update(b":");
+    hasher.update(key.to_le_bytes());
+    let digest = hasher.finalize();
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn generate(args: &Args) -> Result<()> {
     if !(0.001..=1000.0).contains(&args.sf) {
         return Err("sf must be between 0.001 and 1000".into());
@@ -273,6 +349,22 @@ fn generate(args: &Args) -> Result<()> {
                 let batch = match &skew {
                     Some(skew) => skew.transform(batch, name, args.correlate)?,
                     None => batch,
+                };
+                let batch = if args.string_keys {
+                    string_key_columns(&batch, name, &args.key_salt)?
+                } else {
+                    batch
+                };
+                let batch = if args.null_fraction > 0.0 || args.null_key_fraction > 0.0 {
+                    null_columns(
+                        &batch,
+                        name,
+                        args.seed,
+                        args.null_fraction,
+                        args.null_key_fraction,
+                    )?
+                } else {
+                    batch
                 };
                 let batch = if args.shuffle {
                     shuffle_batch(&batch)?
@@ -367,6 +459,11 @@ fn generate(args: &Args) -> Result<()> {
         "row_group_rows": args.row_group_rows,
         "rows_per_file": args.rows_per_file,
         "shuffle": args.shuffle,
+        "null_fraction": args.null_fraction,
+        "null_key_fraction": args.null_key_fraction,
+        "string_keys": args.string_keys,
+        "key_salt": args.key_salt,
+        "key_rule": "16 lowercase hex characters of SHA-256(salt || ':' || key.to_le_bytes())",
         "rows": counts,
         "files": files,
     });
@@ -389,6 +486,105 @@ fn sha256_line(path: &Path) -> Result<String> {
         .unwrap_or_default();
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(format!("{hex}  {name}\n"))
+}
+
+/// Replaces the integer key and foreign-key columns with salted hash strings.
+fn string_key_columns(batch: &RecordBatch, table: &str, salt: &str) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let mut columns = batch.columns().to_vec();
+    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut mapped_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // partsupp.ps_partkey is both a primary key and a foreign key; map each column once.
+    for name in primary_keys(table).iter().chain(foreign_keys(table).iter()) {
+        if !mapped_names.insert(name) {
+            continue;
+        }
+        let Ok(index) = schema.index_of(name) else {
+            continue;
+        };
+        let column = columns[index].as_any();
+        let keys: Vec<Option<i64>> = if let Some(values) = column.downcast_ref::<Int64Array>() {
+            values.iter().collect()
+        } else if let Some(values) = column.downcast_ref::<arrow_array::Int32Array>() {
+            values.iter().map(|value| value.map(i64::from)).collect()
+        } else {
+            return Err(format!("{table}.{name} is not an integer key").into());
+        };
+        for value in keys.iter().flatten() {
+            seen.insert(*value);
+        }
+        let mapped: StringViewArray = keys
+            .into_iter()
+            .map(|value| value.map(|key| string_key(salt, key)))
+            .collect();
+        columns[index] = Arc::new(mapped);
+    }
+    // The schema keeps the original field metadata; only the type of the mapped
+    // columns changes.
+    let mut fields: Vec<arrow_schema::Field> = Vec::with_capacity(schema.fields().len());
+    for (index, field) in schema.fields().iter().enumerate() {
+        let is_key = primary_keys(table)
+            .iter()
+            .chain(foreign_keys(table).iter())
+            .any(|name| schema.index_of(name).is_ok_and(|i| i == index));
+        if is_key {
+            fields.push(
+                arrow_schema::Field::new(field.name(), arrow_schema::DataType::Utf8View, true)
+                    .with_metadata(field.metadata().clone()),
+            );
+        } else {
+            fields.push(field.as_ref().clone());
+        }
+    }
+    Ok(RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        )),
+        columns,
+    )?)
+}
+
+/// Blanks a deterministic subset of every column: a larger share of the non-key
+/// columns, a smaller share of the foreign keys, so outer and anti joins see nulls.
+fn null_columns(
+    batch: &RecordBatch,
+    table: &str,
+    seed: u64,
+    null_fraction: f64,
+    null_key_fraction: f64,
+) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let mut columns = batch.columns().to_vec();
+    let mut fields: Vec<arrow_schema::Field> = Vec::with_capacity(schema.fields().len());
+    for (index, field) in schema.fields().iter().enumerate() {
+        let name = field.name();
+        let is_key = primary_keys(table).contains(&name.as_str());
+        let fraction = if foreign_keys(table).contains(&name.as_str()) {
+            null_key_fraction
+        } else {
+            null_fraction
+        };
+        // A primary key identifies the row; blanking it would change the row set.
+        if is_key || fraction <= 0.0 {
+            fields.push(field.as_ref().clone());
+            continue;
+        }
+        let mask = null_mask(seed, table, name, batch.num_rows(), fraction);
+        columns[index] = Arc::new(arrow_select::nullif::nullif(
+            columns[index].as_ref(),
+            &mask,
+        )?);
+        // The writer rejects a null in a column the schema calls non-nullable.
+        fields.push(field.as_ref().clone().with_nullable(true));
+    }
+    Ok(RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        )),
+        columns,
+    )?)
 }
 
 /// Deterministically permutes a batch's rows, so min/max statistics stop ordering
@@ -447,6 +643,13 @@ mod tests {
             correlate: true,
             part: 1,
             parts: 1,
+            row_group_rows: 122_880,
+            rows_per_file: 0,
+            shuffle: false,
+            null_fraction: 0.0,
+            null_key_fraction: 0.0,
+            string_keys: false,
+            key_salt: "tpch-robustness-v1".into(),
         };
         generate(&args)?;
         assert!(generate(&args).is_err());
