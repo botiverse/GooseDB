@@ -891,3 +891,14 @@ query T
 SELECT 1=ANY(FROM (VALUES (1)) d(i) SELECT i)
 ----
 true
+
+query I
+SELECT (SELECT y FROM (VALUES (1)) l(x) CROSS JOIN LATERAL (SELECT (SELECT l.x) y) r)
+----
+1
+
+query T nosort
+SELECT (SELECT o.k > ANY (SELECT 0)) FROM (VALUES (1),(0)) o(k) ORDER BY k DESC
+----
+true
+false
