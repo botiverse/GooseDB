@@ -29,7 +29,13 @@ pub(super) struct CpuState {
     capacity: u64,
     active: BTreeMap<u64, (ThreadCpuClock, u64)>,
     next: u64,
-    workers: Option<BTreeMap<String, Option<(u64, u64)>>>,
+    workers: Option<BTreeMap<String, WorkerCpu>>,
+}
+
+#[derive(Debug, Default)]
+struct WorkerCpu {
+    last: Option<(u64, u64)>,
+    available: bool,
 }
 
 type Ledger = Arc<Mutex<CpuState>>;
@@ -103,8 +109,12 @@ impl ScanByteBudget {
 
     pub fn set_cpu_workers(&self, workers: &[String]) {
         if let Some(s) = &self.1 {
-            s.cpu.lock().expect("CPU ledger").workers =
-                Some(workers.iter().map(|k| (k.clone(), None)).collect());
+            s.cpu.lock().expect("CPU ledger").workers = Some(
+                workers
+                    .iter()
+                    .map(|k| (k.clone(), WorkerCpu::default()))
+                    .collect(),
+            );
         }
     }
 
@@ -113,7 +123,10 @@ impl ScanByteBudget {
         let mut state = s.cpu.lock().expect("CPU ledger");
         if let Some(workers) = &mut state.workers {
             let sample = workers.entry(addr.to_owned()).or_default();
-            *sample = usage.map(|(ns, cores)| (sample.map_or(ns, |(last, _)| last.max(ns)), cores));
+            sample.available = usage.is_some();
+            if let Some((ns, cores)) = usage {
+                sample.last = Some((sample.last.map_or(ns, |(last, _)| last.max(ns)), cores));
+            }
         }
     }
 
@@ -126,7 +139,10 @@ impl ScanByteBudget {
             return workers
                 .values()
                 .try_fold((0u64, 0u64), |(cpu, cap), sample| {
-                    let (ns, cores) = (*sample)?;
+                    if !sample.available {
+                        return None;
+                    }
+                    let (ns, cores) = sample.last?;
                     Some((cpu.saturating_add(ns), cap.saturating_add(cores)))
                 });
         }
@@ -158,6 +174,9 @@ mod tests {
         assert_eq!(query.query_cpu(), Some((27, 6)));
         query.observe_worker_cpu("worker-a", None);
         assert_eq!(query.query_cpu(), None);
+        query.observe_worker_cpu("worker-a", Some((15, 4)));
+        query.observe_worker_cpu("worker-b", Some((30, 2)));
+        assert_eq!(query.query_cpu(), Some((50, 6)));
     }
 
     #[cfg(any(

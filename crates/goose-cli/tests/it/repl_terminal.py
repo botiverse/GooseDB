@@ -19,6 +19,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import select
 import signal
 import struct
@@ -113,9 +114,20 @@ def repl(binary, endpoint):
         start = enter(
             (f"SELECT SUM((a.v + b.v) % 7) AS unfinished "
              f"FROM read_json('{fixture}') a JOIN read_json('{fixture}') b ON a.k = b.k;").encode(),
-            b"% \xc2\xb7 stage ",
+            b"/4 cores",
         )
-        assert b"\r\x1b[2K\x1b[36m[" in data[start:]
+        # Read until a live worker has accumulated CPU during the unfinished join.
+        end = re.compile(rb"CPU \[.{8,24}\] ([0-9]+\.[0-9])/4 cores")
+        offset = start
+        for _ in range(80):
+            wait_for(fd, b"/4 cores", data, offset, dsr_state)
+            readings = end.findall(data[start:])
+            if any(float(value) > 0 for value in readings):
+                break
+            offset = len(data)
+        else:
+            raise AssertionError(f"Missing active worker CPU in {data[start:][-1000:]!r}")
+        assert re.search(rb"\r\x1b\[2K\x1b\[36m[0-9]+%", data[start:])
         offset = len(data)
         os.write(fd, b"\x03")
         wait_prompt(remote, offset)
@@ -124,7 +136,7 @@ def repl(binary, endpoint):
         start = enter(
             (f"SELECT SUM((a.v + b.v) % 7) FROM read_json('{fixture}') a "
              f"JOIN read_json('{fixture}') b ON a.k = b.k;").encode(),
-            b"% \xc2\xb7 stage ",
+            b"/4 cores",
         )
         frame = data[data.rindex(b"\r\x1b[2K", start):]
         assert b"\x1b[36m" not in frame and "•".encode() not in frame
