@@ -13,9 +13,6 @@
 // limitations under the License.
 
 use std::collections::BTreeSet;
-use std::collections::HashSet;
-use std::mem::discriminant;
-use std::mem::Discriminant;
 
 use goose_dataframe::SessionContext;
 use goose_ir::GlobalContext;
@@ -154,11 +151,37 @@ impl Query {
     }
 }
 
+fn operator_name(plan: &LogicalPlan) -> &'static str {
+    match plan {
+        LogicalPlan::TableScan(_) => "TableScan",
+        LogicalPlan::WithCtes { .. } => "WithCtes",
+        LogicalPlan::Join { .. } => "Join",
+        LogicalPlan::AsofJoin { .. } => "AsofJoin",
+        LogicalPlan::SetOperation { .. } => "SetOperation",
+        LogicalPlan::Union { .. } => "Union",
+        LogicalPlan::Filter { .. } => "Filter",
+        LogicalPlan::Expand { .. } => "Expand",
+        LogicalPlan::Unnest { .. } => "Unnest",
+        LogicalPlan::Window { .. } => "Window",
+        LogicalPlan::Project { .. } => "Project",
+        LogicalPlan::Aggregate { .. } => "Aggregate",
+        LogicalPlan::Sort { .. } => "Sort",
+        LogicalPlan::Limit { .. } => "Limit",
+        LogicalPlan::TopN { .. } => "TopN",
+        LogicalPlan::Distinct { .. } => "Distinct",
+        LogicalPlan::SubqueryAlias { .. } => "SubqueryAlias",
+        LogicalPlan::Sink { .. } => "Sink",
+        LogicalPlan::CteRef { .. } => "CteRef",
+        LogicalPlan::Values { .. } => "Values",
+        LogicalPlan::EmptyRelation { .. } => "EmptyRelation",
+    }
+}
+
 #[derive(Default)]
 struct Feedback {
     rules: BTreeSet<&'static str>,
     combinations: BTreeSet<BTreeSet<&'static str>>,
-    edges: HashSet<(Discriminant<LogicalPlan>, Discriminant<LogicalPlan>)>,
+    edges: BTreeSet<(&'static str, &'static str)>,
 }
 
 impl Feedback {
@@ -184,7 +207,7 @@ impl Feedback {
 
     fn edges(&mut self, p: &LogicalPlan) {
         for child in p.children() {
-            self.edges.insert((discriminant(p), discriminant(child)));
+            self.edges.insert((operator_name(p), operator_name(child)));
             self.edges(child);
         }
     }
@@ -271,6 +294,12 @@ fn compare_random_and_coverage_guided_planning() {
             count += 1;
         }
         eprintln!("guided={guided} cpu_ns={} candidates={count} retained={} rules={} combinations={} edges={}",cpu()-start,corpus.len(),feedback.rules.len(),feedback.combinations.len(),feedback.edges.len());
+        for (parent, child) in coverage.edges.difference(&feedback.edges) {
+            eprintln!("guided={guided} only_v1_edge={parent}->{child}");
+        }
+        for (parent, child) in feedback.edges.difference(&coverage.edges) {
+            eprintln!("guided={guided} only_v2_edge={parent}->{child}");
+        }
         for rule in [
             "InlineCte",
             "MergeSameTableAggregates",
