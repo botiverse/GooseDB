@@ -42,6 +42,7 @@ use goose_ir::WindowExpr;
 use super::bind_outer;
 use super::conditional;
 use super::has_outer;
+use super::has_parent_reference;
 use super::is_subquery;
 use super::project;
 use super::restore;
@@ -437,6 +438,15 @@ impl Rewrite {
             } => {
                 if *comparison == goose_ir::BinaryOp::Eq {
                     (subquery.take(), Kind::In, *negated, Some(expr.take()))
+                } else if !has_parent_reference(subquery) {
+                    return self.summarize_quantified(
+                        input,
+                        expr.take(),
+                        subquery.take(),
+                        *comparison,
+                        *negated,
+                        guard,
+                    );
                 } else {
                     let mut probe = expr.take();
                     if let Some(mask) = guard {

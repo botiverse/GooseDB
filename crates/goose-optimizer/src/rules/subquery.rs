@@ -19,6 +19,7 @@ mod dependent;
 mod domain;
 mod join_on;
 mod lift;
+mod quantified;
 mod window;
 
 use std::collections::HashMap;

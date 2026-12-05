@@ -5,6 +5,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## Unreleased
 
 - Add offline Goosefile check, plan and formatting commands, plus SQL session setting inspection and temporary overrides.
+- Count backing-store GETs and bytes across remote readers sharing a process cache.
 - Keep known multi-scan progress totals through joins, shuffle stages and scan replays.
 
 - Long-running CLI queries show scan progress and rows/s and MB/s on terminal stderr.
