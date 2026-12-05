@@ -450,12 +450,12 @@ impl Rewrite {
                     };
                     let right = subquery.take();
                     let value = col_ref(right.schema().field(0));
-                    let ty = DataType::coerce(&outer.get_type(), &value.get_type()).ok_or_else(
-                        || IrError::invalid_sql("Incompatible quantified comparison types"),
-                    )?;
-                    let cmp =
-                        goose_ir::binary(cast(outer, ty.clone()), *comparison, cast(value, ty))
-                            .alias(self.fresh());
+                    let cmp = goose_function::check::type_check_expr(
+                        goose_ir::binary(outer, *comparison, value),
+                        &right.schema(),
+                    )
+                    .map_err(|error| IrError::invalid_sql(error.to_string()))?
+                    .alias(self.fresh());
                     (
                         project(right, vec![cmp])?,
                         Kind::In,
