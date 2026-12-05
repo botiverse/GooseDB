@@ -47,7 +47,7 @@ impl Rewrite {
         negated: bool,
         guard: Option<&Expr>,
     ) -> Result<Expr, IrError> {
-        let mut right = self.lift_subquery_ctes(right)?;
+        let mut right = self.lift_subquery_ctes(right, input, guard)?;
         right = self.plan(right)?;
         if let Some(mask) = guard {
             let null = lit(ScalarValue::Null(probe.get_type()));

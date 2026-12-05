@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Lift predicates across query boundaries before ordinary join and scan optimization.
+mod cte;
 mod decorrelate;
 mod dependent;
 mod domain;

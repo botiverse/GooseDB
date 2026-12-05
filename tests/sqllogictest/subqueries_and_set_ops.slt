@@ -950,3 +950,42 @@ SELECT CAST(9007199254740993 AS BIGINT) > ANY (SELECT CAST(9007199254740992 AS D
        1.0 < ANY (SELECT x FROM (VALUES (0e0),(CAST('NaN' AS DOUBLE))) t(x))
 ----
 true false true
+
+# Repeated consumers share a definition evaluated for the current outer binding.
+query II nosort
+WITH o(id,k) AS (VALUES (1,3),(2,3),(3,0),(4,CAST(NULL AS BIGINT)))
+SELECT id,(WITH c AS MATERIALIZED (SELECT v FROM (VALUES (1),(2)) i(v) WHERE v<o.k),
+                d AS (SELECT v FROM c UNION ALL SELECT v FROM c)
+           SELECT COUNT(*) FROM d) FROM o ORDER BY id
+----
+1 4
+2 4
+3 0
+4 0
+
+query II nosort
+WITH o(k) AS (VALUES (1),(2),(NULL))
+SELECT k,(WITH c AS (SELECT o.k AS v) SELECT (SELECT v FROM c)) FROM o ORDER BY k NULLS LAST
+----
+1 1
+2 2
+NULL NULL
+
+# Inner WITH names shadow outer definitions without capturing their values.
+query II nosort
+WITH o(k) AS (VALUES (1),(2)), c AS (SELECT 90 AS v)
+SELECT k,(WITH c AS MATERIALIZED (SELECT o.k+3 AS v)
+          SELECT c.v+(WITH c AS (SELECT 7 AS v) SELECT v FROM c) FROM c)
+FROM o ORDER BY k
+----
+1 11
+2 12
+
+# Only selected outer bindings may evaluate the definition's fallible expression.
+query II nosort
+WITH o(k) AS (VALUES (0),(2))
+SELECT k,CASE WHEN k<>0 THEN (WITH c AS MATERIALIZED (SELECT 12/o.k AS v)
+                              SELECT v FROM c) ELSE 0 END FROM o ORDER BY k
+----
+0 0
+2 6
