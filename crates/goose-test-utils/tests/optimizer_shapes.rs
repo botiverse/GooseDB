@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "optimizer_shapes/corpus.rs"]
+mod corpus;
 #[path = "optimizer_shapes/generator.rs"]
 mod generator;
 
@@ -89,6 +91,60 @@ fn shape_hash(plan: &LogicalPlan) -> u64 {
     h.finish()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RowDifference {
+    Missing(Vec<ScalarValue>),
+    Extra(Vec<ScalarValue>),
+    Order {
+        expected: Vec<ScalarValue>,
+        actual: Vec<ScalarValue>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Mismatch {
+    stage: &'static str,
+    difference: RowDifference,
+}
+
+impl Mismatch {
+    fn check(
+        stage: &'static str,
+        expected: &[Vec<ScalarValue>],
+        actual: &[Vec<ScalarValue>],
+    ) -> Result<(), Self> {
+        if expected == actual {
+            return Ok(());
+        }
+        let mut counts = BTreeMap::new();
+        for row in expected {
+            *counts.entry(row).or_insert(0i64) += 1;
+        }
+        for row in actual {
+            *counts.entry(row).or_insert(0i64) -= 1;
+        }
+        let difference =
+            if let Some((row, count)) = counts.into_iter().find(|(_, count)| *count != 0) {
+                if count > 0 {
+                    RowDifference::Missing(row.clone())
+                } else {
+                    RowDifference::Extra(row.clone())
+                }
+            } else {
+                let (a, b) = expected
+                    .iter()
+                    .zip(actual)
+                    .find(|(a, b)| a != b)
+                    .expect("different permutation");
+                RowDifference::Order {
+                    expected: a.clone(),
+                    actual: b.clone(),
+                }
+            };
+        Err(Self { stage, difference })
+    }
+}
+
 struct Input {
     direction: &'static str,
     seed: u64,
@@ -134,7 +190,7 @@ impl Input {
         workers: usize,
         threshold: u64,
         coverage: &mut Coverage,
-    ) {
+    ) -> Result<(), Mismatch> {
         let query = self.checked(ctx.fixture_query(sql), sql, "bind");
         let bound = query.logical_plan();
         let mut expected = self.checked(eval_oracle(bound, ctx), sql, "bound oracle");
@@ -166,11 +222,7 @@ impl Input {
         if !ordered {
             actual.sort();
         }
-        assert_eq!(
-            actual, expected,
-            "{} seed {} workers {workers} threshold {threshold}\n{}\n{sql}",
-            self.direction, self.seed, self.setup
-        );
+        Mismatch::check("default rules", &expected, &actual)?;
         coverage.shapes.insert(shape_hash(&optimized.plan));
         for step in optimized.trace.iter().filter(|step| step.changed) {
             *coverage.rewrites.entry(step.rule_name).or_default() += 1;
@@ -195,12 +247,9 @@ impl Input {
             if !ordered {
                 rows.sort();
             }
-            assert_eq!(
-                rows, expected,
-                "{} seed {} without {rule}, workers {workers}, threshold {threshold}\n{}\n{sql}",
-                self.direction, self.seed, self.setup
-            );
+            Mismatch::check(rule, &expected, &rows)?;
         }
+        Ok(())
     }
 
     fn check_filter(&self, ctx: &SessionContext, source: &str, limit: u64) -> usize {
@@ -383,7 +432,8 @@ fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshol
         }
         let mut coverage = Coverage::default();
         for sql in generator::queries(direction, &mut rng) {
-            input.compare(&ctx, &sql, workers, threshold, &mut coverage);
+            input.compare(&ctx, &sql, workers, threshold, &mut coverage)
+                .unwrap_or_else(|diff| panic!("{direction} seed {seed} workers {workers} broadcast {threshold} {diff:?}\n{}\n{sql}",input.setup));
         }
         let probe = match direction {
             "joins" => "SELECT a.v AS probe FROM t0 a LEFT JOIN t1 b ON a.k=b.k",
@@ -457,5 +507,60 @@ fn optimizer_rule_coverage_and_differential_results() {
         } else {
             run(direction, start, count, 1, default);
         }
+    }
+}
+
+#[test]
+fn physical_join_changes_distribution_at_the_build_size_boundary() {
+    use goose_exec::ExecutionMode;
+    use goose_exec::PhysicalPlan;
+    use goose_ir::Partitioning;
+
+    // The four-row build side fits the higher broadcast budget. The probe
+    // side is deliberately larger and has duplicate keys to expose lost rows.
+    let probe = (0..128)
+        .map(|id| format!("({id},{})", id % 7))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT p.id,b.v FROM (VALUES {probe}) p(id,k) JOIN (VALUES (0,11),(1,12),(2,13),(2,14)) b(k,v) ON p.k=b.k"
+    );
+    for (budget, broadcast) in [(0, false), (256, true)] {
+        let mut config = ExecutionConfig::default()
+            .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+        config.broadcast_threshold_bytes = budget;
+        let ctx = SessionContext::with_config(config);
+        let q = ctx.fixture_query(&sql).unwrap();
+        let mut expected = eval_oracle(q.logical_plan(), &ctx).unwrap();
+        expected.sort();
+        let plan = q.physical_plan().unwrap();
+        let mut broadcast_exchanges = 0;
+        let mut hash_exchanges = 0;
+        plan.visit(&mut |node| {
+            if let PhysicalPlan::Exchange { partitioning, .. } = node {
+                match partitioning {
+                    Partitioning::Broadcast => broadcast_exchanges += 1,
+                    Partitioning::Hash(..) => hash_exchanges += 1,
+                    _ => {}
+                }
+            }
+        });
+        assert_eq!(
+            broadcast_exchanges > 0,
+            broadcast,
+            "budget={budget}\n{}",
+            plan.display_tree()
+        );
+        if !broadcast {
+            assert!(
+                hash_exchanges >= 2,
+                "budget={budget}\n{}",
+                plan.display_tree()
+            );
+        }
+        let (batches, _) = ctx.execute_physical(&plan).unwrap();
+        let mut actual = concat_batches_to_rows(Arc::new(q.schema()), &batches).unwrap();
+        actual.sort();
+        assert_eq!(expected, actual, "budget={budget}");
     }
 }

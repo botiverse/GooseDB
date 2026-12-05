@@ -79,3 +79,9 @@ jobs:
           if [[ "$GOOSE_SQL_DIRECTION" == seeded_sql ]]; then binary=seeded_sql; fi
           echo "$binary direction=$GOOSE_SQL_DIRECTION start=$GOOSE_SQL_TEST_SEED cases=$GOOSE_SQL_TEST_CASES"
           "./$binary" --nocapture
+      - name: Compare optimizer search strategies once per sweep
+        if: matrix.direction == 'joins' && matrix.shard == 0
+        env:
+          GOOSE_SQL_SEARCH_CPU_MS: "5000"
+          GOOSE_SQL_TEST_SEED: ${{ needs.build.outputs.start }}
+        run: ./optimizer_shapes compare_random_and_coverage --ignored --nocapture
