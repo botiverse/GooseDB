@@ -14,7 +14,7 @@
 
 """Counts the round trips an installed wheel makes to an object store.
 
-The store is goose-test-s3, which reports per-key request counts. A single Parquet
+The store is s1, which reports per-key request counts. A single Parquet
 file must take no more than two round trips before the first result, and an Iceberg
 table no more than three for its metadata plus one for a data-file footer; the
 limits are the ones the project promised, and they are asserted here rather than

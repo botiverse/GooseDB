@@ -21,14 +21,15 @@
 
 use std::sync::Arc;
 
-use goose_test_s3::serve;
-use goose_test_s3::Config;
-use goose_test_s3::ReadFaults;
-use goose_test_s3::Stats;
+use s1::serve;
+use s1::Config;
+use s1::ReadFaults;
+use s1::Stats;
 
 struct Running {
     endpoint: String,
     root: tempfile::TempDir,
+    stats: Arc<Stats>,
 }
 
 async fn start() -> Running {
@@ -42,10 +43,11 @@ async fn start() -> Running {
         min_part_size: 0,
     };
     let stats = Arc::new(Stats::new());
-    tokio::spawn(async move { serve(config, listener, stats).await });
+    tokio::spawn(serve(config, listener, Arc::clone(&stats)));
     Running {
         endpoint: format!("http://{address}"),
         root,
+        stats,
     }
 }
 
@@ -115,11 +117,15 @@ async fn a_real_client_lists_reads_and_clears_a_run() {
     assert_eq!(bytes, b"payload");
 
     // Cleaning up one run leaves the other alone.
-    for path in &listed {
-        if path.starts_with("runs/1/") {
-            op.delete(path).await.unwrap();
-        }
-    }
+    let run_paths = listed
+        .iter()
+        .map(String::as_str)
+        .filter(|path| path.starts_with("runs/1/"));
+    op.delete_iter(run_paths).await.unwrap();
+    let stats = running.stats.snapshot(None);
+    let batch_delete = &stats["by_request_type"]["delete_batch"];
+    assert_eq!(batch_delete["requests"].as_u64(), Some(1));
+    assert_eq!(batch_delete["deleted_objects"].as_u64(), Some(3));
     let mut remaining = Vec::new();
     for entry in op.list_with("runs/").recursive(true).await.unwrap() {
         remaining.push(entry.path().to_owned());

@@ -73,5 +73,6 @@ skip = [
 ]
 
 [sources]
+allow-git = ["https://github.com/leiysky/s1.git"]
 unknown-git = "deny"
 unknown-registry = "deny"

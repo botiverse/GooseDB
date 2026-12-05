@@ -1484,15 +1484,10 @@ dependencies = [
 name = "goose-test-s3"
 version = "0.1.0"
 dependencies = [
- "bytes",
- "fastant",
- "http-body-util",
- "hyper",
- "hyper-util",
  "opendal",
  "opendal-http-transport-reqwest",
  "reqwest",
- "serde_json",
+ "s1",
  "tempfile",
  "tokio",
 ]
@@ -3474,6 +3469,20 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "s1"
+version = "0.1.0"
+source = "git+https://github.com/leiysky/s1.git?tag=v0.1.2#1aa26cdff82dfcdb522f3bb66cc506ee36d35a89"
+dependencies = [
+ "bytes",
+ "fastant",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "salsa20"

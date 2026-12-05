@@ -66,33 +66,35 @@ GOOSE_TEST_INSTALLED=1 venv/bin/python -m unittest discover -s "$repo/python/tes
 # The object-store round trip: count what the installed wheel really asks for over
 # S3, so a release cannot quietly start taking more round trips than promised.
 store="${GOOSE_TEST_S3_BIN:-}"
-if [ -z "$store" ] && command -v cargo >/dev/null 2>&1; then
-    cargo build --quiet --release --manifest-path "$repo/Cargo.toml" -p goose-test-s3
-    store="$repo/target/release/goose-test-s3"
+if [ -z "$store" ]; then
+    # Keep this tag in sync with crates/goose-test-s3/Cargo.toml.
+    cargo install --quiet --locked --git https://github.com/leiysky/s1.git \
+        --tag v0.1.2 --root "$scratch/s1" s1
+    store="$scratch/s1/bin/s1"
 fi
-if [ -n "$store" ] && [ -x "$store" ]; then
-    bucket="$scratch/bucket"
-    mkdir -p "$bucket"
-    port=$(venv/bin/python -c 'import socket
+if [ ! -x "$store" ]; then
+    echo "S3 round trip: service binary is not executable: $store" >&2
+    exit 1
+fi
+bucket="$scratch/bucket"
+mkdir -p "$bucket"
+port=$(venv/bin/python -c 'import socket
 s = socket.socket()
 s.bind(("127.0.0.1", 0))
 print(s.getsockname()[1])
 s.close()')
-    "$store" --root "$bucket" --bucket goose --address "127.0.0.1:$port" &
-    store_pid=$!
-    # shellcheck disable=SC2064
-    trap "kill $store_pid 2>/dev/null || true; rm -rf '$scratch'" EXIT
-    for _ in $(seq 100); do
-        if venv/bin/python -c "import urllib.request,sys
+"$store" --root "$bucket" --bucket goose --address "127.0.0.1:$port" &
+store_pid=$!
+# shellcheck disable=SC2064
+trap "kill $store_pid 2>/dev/null || true; rm -rf '$scratch'" EXIT
+for _ in $(seq 100); do
+    if venv/bin/python -c "import urllib.request,sys
 sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:$port/__stats', timeout=1) else 1)" 2>/dev/null; then
-            break
-        fi
-        sleep 0.1
-    done
-    venv/bin/python "$repo/scripts/verify-s3-roundtrip.py" \
-        --store "http://127.0.0.1:$port" --root "$bucket"
-    kill "$store_pid" 2>/dev/null || true
-    wait "$store_pid" 2>/dev/null || true
-else
-    echo "S3 round trip: skipped, no store binary (build goose-test-s3 or set GOOSE_TEST_S3_BIN)"
-fi
+        break
+    fi
+    sleep 0.1
+done
+venv/bin/python "$repo/scripts/verify-s3-roundtrip.py" \
+    --store "http://127.0.0.1:$port" --root "$bucket"
+kill "$store_pid" 2>/dev/null || true
+wait "$store_pid" 2>/dev/null || true

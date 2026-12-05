@@ -13,7 +13,7 @@
 # limitations under the License.
 
 [package]
-description = "Minimal S3-compatible object store for GooseDB tests and benchmarks"
+description = "GooseDB interoperability tests for the pinned S3 test service"
 edition.workspace = true
 homepage.workspace = true
 license.workspace = true
@@ -23,28 +23,11 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[dependencies]
-bytes = { workspace = true }
-fastant = { workspace = true }
-http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-serde_json = { workspace = true }
-tokio = { workspace = true, features = [
-  "rt-multi-thread",
-  "macros",
-  "net",
-  "signal",
-  "time",
-  "io-util",
-  "fs",
-] }
-
 [dev-dependencies]
-# A real client is what the store has to satisfy; the tests drive opendal itself
-# rather than only the wire format it is expected to send.
 opendal = { workspace = true, features = ["services-s3"] }
 opendal-http-transport-reqwest = { workspace = true }
 reqwest = { workspace = true }
+# Keep this tag in sync with scripts/verify-wheel.sh.
+s1 = { git = "https://github.com/leiysky/s1.git", tag = "v0.1.2" }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
