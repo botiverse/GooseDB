@@ -93,12 +93,12 @@ impl ThroughputProfile {
         let width = u128::from(total);
         let first = (start / width) as usize;
         let last = end.div_ceil(width) as usize;
-        for index in first..last {
+        for (index, bucket) in self.buckets.iter_mut().enumerate().take(last).skip(first) {
             let left = start.max(index as u128 * width);
             let right = end.min((index + 1) as u128 * width);
             let fraction = (right - left) as f64 / (end - start) as f64;
-            self.buckets[index].bytes += (now.decoded - previous.decoded) as f64 * fraction;
-            self.buckets[index].seconds += seconds * fraction;
+            bucket.bytes += (now.decoded - previous.decoded) as f64 * fraction;
+            bucket.seconds += seconds * fraction;
         }
     }
 
@@ -121,7 +121,9 @@ impl ThroughputProfile {
             }
         };
         rates
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let mask = LEFT[level(pair[0])] | RIGHT[level(pair[1])];
                 if mask == 0 {
