@@ -240,7 +240,26 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             subquery,
             negated,
         } => {
+            let site = InputSite::of(expr);
             let typed_expr = type_check(expr.take(), schema)?;
+            let right = subquery.schema();
+            if right.len() != 1 {
+                exn::bail!(FunctionError::invalid_sql(
+                    "Subquery requires exactly one output column"
+                ));
+            }
+            check_binary(
+                typed_expr.clone(),
+                *comparison,
+                goose_ir::col_ref(right.field(0)),
+                [
+                    site,
+                    InputSite {
+                        span: None,
+                        literal: false,
+                    },
+                ],
+            )?;
             Ok(Expr::InSubquery {
                 comparison: *comparison,
                 expr: Box::new(typed_expr),

@@ -140,7 +140,11 @@ impl Grammar<'_> {
                     .is_some_and(|t| t.word("ANY") || t.word("SOME") || t.word("ALL"))
                     && self.tokens.get(self.pos + 1).is_some_and(|t| t.text == "(")
                     && self.tokens.get(self.pos + 2).is_some_and(|t| {
-                        t.word("SELECT") || t.word("WITH") || t.word("VALUES") || t.text == "("
+                        t.word("SELECT")
+                            || t.word("WITH")
+                            || t.word("VALUES")
+                            || t.word("FROM")
+                            || t.text == "("
                     }) =>
             {
                 let all = self.peek().is_some_and(|t| t.word("ALL"));
