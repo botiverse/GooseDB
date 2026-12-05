@@ -15,23 +15,30 @@
 //! Standalone local query capture. Sampling happens outside the SQL process.
 mod clocks;
 mod counters;
+pub(crate) mod export;
 mod recorder;
 mod samples;
 mod scheduler;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::io::Write;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
 
+pub(super) use recorder::capture_id;
 pub(super) use recorder::finish;
 pub(super) use recorder::start;
 
 const CAPTURE_DIR: &str = "GOOSE_PROFILE_CAPTURE_DIR";
 
 #[derive(clap::Args, Debug)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub(crate) struct Args {
+    #[command(subcommand)]
+    command: Option<ProfileCommand>,
     /// One SQL statement
     #[arg(required_unless_present = "file", conflicts_with = "file")]
     sql: Option<String>,
@@ -39,8 +46,14 @@ pub(crate) struct Args {
     #[arg(long, short)]
     file: Option<PathBuf>,
     /// New directory for this capture
+    #[arg(long, required = true)]
+    out: Option<PathBuf>,
+    /// Also write a static vector image of the query timeline and sampled CPU stacks.
     #[arg(long)]
-    out: PathBuf,
+    svg: bool,
+    /// Omit SQL text and SQL details in operator labels from the report.
+    #[arg(long)]
+    no_sql: bool,
     #[arg(long)]
     workspace: Option<PathBuf>,
     #[arg(long)]
@@ -51,6 +64,21 @@ pub(crate) struct Args {
     scratch_dir: Option<PathBuf>,
 }
 
+#[derive(clap::Subcommand, Debug)]
+enum ProfileCommand {
+    /// Open an existing capture and export an offline HTML report or static SVG.
+    Export {
+        /// Directory containing profile.json and trace.json.
+        capture: PathBuf,
+        /// Destination file (.html or .svg).
+        #[arg(long)]
+        out: PathBuf,
+        /// Omit SQL text and SQL details in operator labels.
+        #[arg(long)]
+        no_sql: bool,
+    },
+}
+
 pub(super) fn capture_path() -> Option<PathBuf> {
     goose_ir::GlobalContext::current()
         .env_var_os(CAPTURE_DIR)
@@ -58,8 +86,20 @@ pub(super) fn capture_path() -> Option<PathBuf> {
 }
 
 pub(crate) fn run(args: &Args) -> io::Result<()> {
-    fs::create_dir(&args.out)?;
-    let out = args.out.canonicalize()?;
+    if let Some(ProfileCommand::Export {
+        capture,
+        out,
+        no_sql,
+    }) = &args.command
+    {
+        return export::from_capture(capture, out, *no_sql);
+    }
+    let out = args
+        .out
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing capture directory"))?;
+    fs::create_dir(out)?;
+    let out = out.canonicalize()?;
     let exe = std::env::current_exe()?;
     let mut sql_args: Vec<OsString> = ["sql", "--no-config", "--format", "json", "--profile"]
         .map(Into::into)
@@ -123,6 +163,10 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         .arg(exe)
         .args(&sql_args)
         .env(CAPTURE_DIR, &out)
+        .env(
+            "GOOSE_PROFILE_SAVE_SQL",
+            if args.no_sql { "0" } else { "1" },
+        )
         .env_remove("GOOSE_ENDPOINT")
         .env_remove("GOOSE_CONNECTION")
         .env_remove("GOOSE_CONFIG")
@@ -146,10 +190,57 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
         }
     }
     samples::clip(&out)?;
-    eprintln!(
+    finish_reports(&out, args.no_sql, args.svg, io::stderr().lock())
+}
+
+fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) -> io::Result<()> {
+    writeln!(
+        log,
         "Timeline: {}\nCPU flame graph: samply load {}",
         out.join("trace.json").display(),
-        cpu.display()
-    );
+        out.join("cpu.json").display()
+    )?;
+    for name in ["profile.html", "profile.svg"] {
+        if name == "profile.svg" && !svg {
+            continue;
+        }
+        let path = out.join(name);
+        match export::from_capture(out, &path, no_sql) {
+            Ok(()) => writeln!(log, "Offline report: {}", path.display())?,
+            Err(error) => writeln!(log, "warning: could not export {}: {error}", path.display())?,
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn successful_capture_keeps_raw_paths_and_attempts_svg_when_html_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+        fs::write(
+            out.join("profile.json"),
+            r#"{"pid":1,"query_id":"1-test","query_wall_ns":0,"groups":[]}"#,
+        )
+        .unwrap();
+        fs::write(out.join("trace.json"), r#"{"traceEvents":[],"dropped":0}"#).unwrap();
+        fs::create_dir(out.join("profile.html")).unwrap();
+        let mut log = Vec::new();
+        finish_reports(out, true, true, &mut log).unwrap();
+        let log = String::from_utf8(log).unwrap();
+        for part in [
+            "trace.json",
+            "samply load",
+            "cpu.json",
+            "warning: could not export",
+            "profile.html",
+            "profile.svg",
+        ] {
+            assert!(log.contains(part), "{log}");
+        }
+        assert!(out.join("profile.svg").is_file());
+    }
 }

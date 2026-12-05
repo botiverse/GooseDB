@@ -73,6 +73,11 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
     let mut mode =
         repl::ReplSettings::new(settings.format, args.explain, args.profile, interactive);
+    if let Some(path) = &args.export {
+        crate::profile::export::validate_html_path(path).map_err(CliError::invalid_arg)?;
+    }
+    mode.render.profile_export = args.export;
+    mode.render.no_sql = args.no_sql;
     mode.timer = settings.timing;
     mode.editor = settings.editor.clone();
     mode.render.color = mode.editor.color;
@@ -213,6 +218,12 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 }
                 let result =
                     result.map_err(|e| CliError::at_source(e, &script, range, &cfg.source_name))?;
+                if let Some(path) = capture
+                    .as_ref()
+                    .filter(|_| global.env_var("GOOSE_PROFILE_SAVE_SQL").as_deref() == Some("1"))
+                {
+                    std::fs::write(path.join("query.sql"), sql).map_err(repl::output_error)?;
+                }
                 render_sql_output(
                     &result,
                     &options,
@@ -222,6 +233,9 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                     &mut io::stderr().lock(),
                 )
                 .map_err(repl::output_error)?;
+                options
+                    .export_profile(&result, sql, cfg.mode.profile)
+                    .map_err(repl::output_error)?;
                 out.flush().map_err(repl::output_error)?;
                 cfg.mode.report_time(Some(result.wall_ms))?;
             }
@@ -539,6 +553,9 @@ impl Connection {
                     &mut io::stderr().lock(),
                 )
                 .map_err(repl::output_error)?;
+                mode.render
+                    .export_profile(&result, text, mode.profile)
+                    .map_err(repl::output_error)?;
                 Ok(Some(result.wall_ms))
             }
             Self::Remote(catalog) => {
