@@ -86,9 +86,12 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
                 "--detach requires SQL, a file or piped input"
             )),
         };
-        if split_sql_statement_ranges(&sql).is_empty() {
-            exn::bail!(CliError::invalid_arg("--detach requires SQL"));
-        }
+        let statements = split_sql_statement_ranges(&sql);
+        let [range] = statements.as_slice() else {
+            exn::bail!(CliError::invalid_arg(
+                "--detach requires exactly one SQL statement"
+            ));
+        };
         let workspace = workspace::load(
             settings.workspace.as_deref(),
             WorkspacePosture::RemoteUntrusted,
@@ -96,9 +99,9 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         .await?;
         let remote = client::Remote::from_target(&target)?.with_workspace(workspace)?;
         let id = remote
-            .submit(&sql)
+            .submit(&sql[range.clone()])
             .await
-            .map_err(|e| CliError::at_source(e, &sql, 0..sql.len(), &source_name))?;
+            .map_err(|e| CliError::at_source(e, &sql, range.clone(), &source_name))?;
         return crate::output::stdout_line(format_args!("{id}"));
     }
     let mut mode =

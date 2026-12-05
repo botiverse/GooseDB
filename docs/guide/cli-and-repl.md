@@ -117,7 +117,7 @@ counters over the same execution window.
 
 ## Background jobs
 
-With a coordinator selected, `goose sql --detach` writes the numeric job ID to stdout as soon as the coordinator accepts the SQL. The coordinator keeps running the job after the client exits. Select the same endpoint and credentials when checking it from another shell.
+With a coordinator selected, `goose sql --detach` accepts one SQL statement from an argument, a file or standard input. It writes the numeric job ID to stdout as soon as the coordinator accepts the statement. The coordinator keeps running the job after the client exits. Select the same endpoint and credentials when checking it from another shell.
 
 ```bash
 export GOOSE_ENDPOINT=http://127.0.0.1:8080
@@ -129,6 +129,8 @@ goose job result "$id" --format jsonl
 ```
 
 `ls`, `show`, `wait` and `cancel` print coordinator metadata as JSON. `wait` exits with an error if the job fails or is cancelled. Use `goose job cancel "$id"` to request cancellation. For a local query, use shell job control or start a local coordinator with `goose serve`.
+
+The coordinator keeps inline results in a byte-limited cache. A job can still show `SUCCEEDED` after its rows have been evicted. In that case, `goose job result` reports `Job results expired`. To keep a copy, redirect the result to a file while it is available.
 
 ## Configuration Precedence & Sizes
 

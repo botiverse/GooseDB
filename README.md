@@ -75,7 +75,7 @@ goose sql --endpoint http://127.0.0.1:8080 "SHOW CATALOGS"
 docker compose -f deploy/compose.yaml up --build
 ```
 
-To submit a query and close the client while the coordinator runs it, use `goose sql --detach`. The command prints the job ID. Run these commands in a client terminal with the coordinator running.
+Use `goose sql --detach` to submit one statement and close the client while the coordinator runs it. The command prints the job ID. Run these commands in a client terminal with the coordinator running.
 
 ```sh
 export GOOSE_ENDPOINT=http://127.0.0.1:8080

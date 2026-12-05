@@ -491,8 +491,8 @@ pub struct SqlOptions {
 
 #[derive(Args)]
 pub struct SqlArgs {
-    /// Submit a remote job, print its numeric ID, and exit.
-    #[arg(long, conflicts_with_all=["init_workspace", "explain", "profile", "timing"])]
+    /// Submit one SQL statement to the coordinator, print its job ID, and exit.
+    #[arg(long, conflicts_with_all=["init_workspace", "explain", "profile", "export", "timing"])]
     pub detach: bool,
     #[arg(skip)]
     pub shorthand_directory: bool,

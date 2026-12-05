@@ -360,6 +360,10 @@ fn rejects_removed_subcommands_and_legacy_flags() {
 #[test]
 fn rejects_conflicting_flags() {
     assert!(
+        Cli::try_parse_from(["goose", "sql", "--detach", "--export", "job.html", "SELECT 1"])
+            .is_err()
+    );
+    assert!(
         Cli::try_parse_from(["goose", "serve", "--token", "a", "--token-file", "/tmp/tok",])
             .is_err()
     );

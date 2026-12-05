@@ -127,7 +127,7 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
                 .unwrap(),
         )
     };
-    let job_id = run(&["sql", "--detach", "SELECT 42 AS n"]);
+    let job_id = run(&["sql", "--detach", "SELECT 42 AS n /* ; */; -- done"]);
     let id = job_id.trim();
     let numeric: u64 = id.parse().unwrap();
     let wait: Value = serde_json::from_str(&run(&["job", "--no-config", "wait", id])).unwrap();
@@ -160,12 +160,24 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
     ]);
     let cancelled: Value = serde_json::from_str(&run(&["job", "cancel", pending.trim()])).unwrap();
     assert_eq!(cancelled["job_id"], pending.trim().parse::<u64>().unwrap());
-    let output = command(&home.0)
-        .env("GOOSE_ENDPOINT", &endpoint)
-        .args(["job", "wait", pending.trim()])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
+    let mut waiter = ServerGuard(
+        command(&home.0)
+            .env("GOOSE_ENDPOINT", &endpoint)
+            .args(["job", "wait", pending.trim()])
+            .spawn()
+            .unwrap(),
+    );
+    let status = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(status) = waiter.0.try_wait().unwrap() {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("job wait did not exit within 60 seconds of cancellation");
+    assert!(!status.success());
     let terminal: Value = serde_json::from_str(&run(&["job", "show", pending.trim()])).unwrap();
     assert_eq!(terminal["state"], "CANCELLED");
     // A local invocation cannot submit or inspect a remote job.
@@ -180,6 +192,73 @@ async fn detached_job_can_be_observed_and_read_from_another_client() {
             .unwrap()
             .contains("coordinator"));
     }
+}
+
+#[test]
+fn detach_rejects_empty_and_multi_statement_scripts_before_submission() {
+    let home = CliFixture::new();
+    let path = home.0.join("queries.sql");
+    for script in ["-- comment only", "SELECT ';'; SELECT 2"] {
+        std::fs::write(&path, script).unwrap();
+        for via_stdin in [false, true] {
+            let mut cmd = command(&home.0);
+            cmd.args([
+                "sql",
+                "--no-config",
+                "--endpoint",
+                "http://127.0.0.1:1",
+                "--detach",
+            ]);
+            if via_stdin {
+                cmd.stdin(std::fs::File::open(&path).unwrap());
+            } else {
+                cmd.arg("-f").arg(&path);
+            }
+            let output = cmd.output().unwrap();
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            let err = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                err.contains("--detach requires exactly one SQL statement"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn job_result_reports_expiry_after_result_file_is_removed() {
+    let home = CliFixture::new();
+    let (_server, endpoint) = start_server(
+        command(&home.0),
+        &["--scratch-dir", home.0.to_str().unwrap()],
+    );
+    let submitted = http_post_json(
+        &format!("{endpoint}/api/v1/jobs"),
+        &json!({"sql":"SELECT 42", "result_mode":"spill_parquet"}),
+    )
+    .await
+    .unwrap();
+    let job: Value = serde_json::from_slice(&submitted.body).unwrap();
+    let id = job["job_id"].as_u64().unwrap().to_string();
+    let run = |op| {
+        command(&home.0)
+            .env("GOOSE_ENDPOINT", &endpoint)
+            .args(["job", op, &id])
+            .output()
+            .unwrap()
+    };
+    let record: Value = serde_json::from_str(&checked_output(run("wait"))).unwrap();
+    let file = Path::new(record["result_uri"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert!(file.starts_with(home.0.canonicalize().unwrap()));
+    std::fs::remove_file(file).unwrap();
+    let output = run("result");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("Job results expired"), "{err}");
 }
 
 #[tokio::test]

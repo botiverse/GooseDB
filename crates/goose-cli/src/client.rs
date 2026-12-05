@@ -402,11 +402,12 @@ impl Remote {
             .await
             .map_err(|e| CliError::transport(e.without_url().to_string()))?;
         if !response.status().is_success() {
-            return Err(CliError::from_http_status(
-                response.status().as_u16(),
-                "Cannot fetch job results",
-            )
-            .into());
+            let message = if response.status() == reqwest::StatusCode::GONE {
+                "Job results expired"
+            } else {
+                "Cannot fetch job results"
+            };
+            return Err(CliError::from_http_status(response.status().as_u16(), message).into());
         }
         // Bridge the asynchronous HTTP body to the blocking Arrow reader with bounded backpressure.
         let (tx, rx) = asyncband::mpsc::bounded(2);
