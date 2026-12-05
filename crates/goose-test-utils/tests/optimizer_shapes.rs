@@ -18,6 +18,9 @@ mod generator;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt::Debug;
+use std::hash::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use goose_dataframe::SessionContext;
@@ -54,6 +57,37 @@ const RULES: [&str; 18] = [
     "FinalProjectionPruning",
     "JoinReorder",
 ];
+
+#[derive(Default)]
+struct Coverage {
+    rewrites: BTreeMap<&'static str, u64>,
+    shapes: BTreeSet<u64>,
+}
+
+// Encode the ordered operator tree, join and set kinds, and window bounds.
+// Literals, column IDs, estimates, aliases and generated table names are omitted.
+fn shape_hash(plan: &LogicalPlan) -> u64 {
+    fn visit(plan: &LogicalPlan, h: &mut DefaultHasher) {
+        std::mem::discriminant(plan).hash(h);
+        match plan {
+            LogicalPlan::Join { join_type, .. } => join_type.hash(h),
+            LogicalPlan::SetOperation { op, all, .. } => (op, all).hash(h),
+            LogicalPlan::Union { all, .. } => all.hash(h),
+            LogicalPlan::Window {
+                partition_limit, ..
+            } => partition_limit.is_some().hash(h),
+            _ => {}
+        }
+        let children = plan.children();
+        children.len().hash(h);
+        for child in children {
+            visit(child, h);
+        }
+    }
+    let mut h = DefaultHasher::new();
+    visit(plan, &mut h);
+    h.finish()
+}
 
 struct Input {
     direction: &'static str,
@@ -99,7 +133,7 @@ impl Input {
         sql: &str,
         workers: usize,
         threshold: u64,
-        hits: &mut BTreeSet<&'static str>,
+        coverage: &mut Coverage,
     ) {
         let query = self.checked(ctx.fixture_query(sql), sql, "bind");
         let bound = query.logical_plan();
@@ -137,13 +171,10 @@ impl Input {
             "{} seed {} workers {workers} threshold {threshold}\n{}\n{sql}",
             self.direction, self.seed, self.setup
         );
-        hits.extend(
-            optimized
-                .trace
-                .iter()
-                .filter(|step| step.changed)
-                .map(|step| step.rule_name),
-        );
+        coverage.shapes.insert(shape_hash(&optimized.plan));
+        for step in optimized.trace.iter().filter(|step| step.changed) {
+            *coverage.rewrites.entry(step.rule_name).or_default() += 1;
+        }
         for rule in RULES {
             let alternate = self.checked(
                 optimizer()
@@ -327,6 +358,7 @@ fn collect_scans<'a>(plan: &'a LogicalPlan, scans: &mut BTreeMap<&'a str, Vec<&'
 
 fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshold: u64) {
     let mut totals = BTreeMap::new();
+    let mut combined = Coverage::default();
     let mut estimate_violations = 0;
     for offset in 0..count {
         let seed = start.wrapping_add(offset);
@@ -349,9 +381,9 @@ fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshol
             let batches = input.checked(q.collect(), &select, "setup");
             ctx.register_memory(name, schema, batches);
         }
-        let mut hits = BTreeSet::new();
+        let mut coverage = Coverage::default();
         for sql in generator::queries(direction, &mut rng) {
-            input.compare(&ctx, &sql, workers, threshold, &mut hits);
+            input.compare(&ctx, &sql, workers, threshold, &mut coverage);
         }
         let probe = match direction {
             "joins" => "SELECT a.v AS probe FROM t0 a LEFT JOIN t1 b ON a.k=b.k",
@@ -363,14 +395,24 @@ fn run(direction: &'static str, start: u64, count: u64, workers: usize, threshol
             _ => "SELECT v AS probe FROM t0 WHERE k IS NOT NULL",
         };
         estimate_violations += input.check_filter(&ctx, probe, rng.gen_range(2, 6));
-        for rule in hits {
+        combined.shapes.extend(coverage.shapes);
+        for (rule, changes) in coverage.rewrites {
+            *combined.rewrites.entry(rule).or_default() += changes;
             *totals.entry(rule).or_insert(0u64) += 1;
         }
     }
+    eprintln!(
+        "{direction} workers={workers} broadcast={threshold} shapes={} rewrites_per_seed={:.3}",
+        combined.shapes.len(),
+        combined.rewrites.values().sum::<u64>() as f64 / count as f64
+    );
     for name in RULES {
+        let hit_percent =
+            100.0 * totals.get(name).copied().unwrap_or_default() as f64 / count as f64;
+        let changes = combined.rewrites.get(name).copied().unwrap_or_default();
         eprintln!(
-            "{direction} workers={workers} broadcast={threshold} {name} {}/{count}",
-            totals.get(name).unwrap_or(&0)
+            "{direction} workers={workers} broadcast={threshold} {name} {}/{count} hits={hit_percent:.2}% rewrites_per_seed={:.3}",
+            totals.get(name).unwrap_or(&0), changes as f64 / count as f64
         );
     }
     assert_eq!(
