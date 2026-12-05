@@ -16,6 +16,7 @@
 
 import errno
 import fcntl
+import json
 import os
 import pty
 import select
@@ -25,6 +26,8 @@ import subprocess
 import sys
 import termios
 import time
+from pathlib import Path
+from urllib.request import urlopen
 
 
 def wait_for(fd, marker, transcript, start, dsr_state=None):
@@ -54,6 +57,18 @@ def wait_for(fd, marker, transcript, start, dsr_state=None):
 
 
 def repl(binary, endpoint):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        with urlopen(endpoint + "/api/v1/cluster", timeout=5) as response:
+            if json.load(response)["autoscaler"]["healthy_workers"] == 2:
+                break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("two progress workers must be registered")
+    fixture = Path("progress-events.jsonl").resolve()
+    with fixture.open("w") as out:
+        for i in range(32000):
+            print(json.dumps({"v": i, "k": i % 2}), file=out)
     child, fd = pty.fork()
     if child == 0:
         try:
@@ -96,9 +111,9 @@ def repl(binary, endpoint):
         wait_prompt(local, start)
         enter(f".connect {endpoint}".encode(), remote)
         start = enter(
-            b"SELECT SUM((a.l_orderkey + b.n_nationkey) % 7) AS unfinished "
-            b"FROM tpch('lineitem', sf=3) a CROSS JOIN sample.tpch.nation b;",
-            b"rows/s",
+            (f"SELECT SUM((a.v + b.v) % 7) AS unfinished "
+             f"FROM read_json('{fixture}') a JOIN read_json('{fixture}') b ON a.k = b.k;").encode(),
+            b"% \xc2\xb7 stage ",
         )
         assert b"\r\x1b[2K" in data[start:]
         offset = len(data)

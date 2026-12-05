@@ -682,6 +682,9 @@ async fn bounded_cluster_job_uses_one_scan_ledger_for_both_statements() {
         Some(goose_control::RoutingMode::DistributedCluster)
     );
     assert_eq!(unlimited.progress.charged_scan_bytes, None);
+    let total = 4 * data.len() as u64;
+    assert_eq!(unlimited.progress.planned_scan_bytes, Some(total));
+    assert_eq!(unlimited.progress.completed_scan_bytes, total);
 
     let cap = (data.len() * 6) as u64;
     let one = run(query.clone(), Some(cap)).await;
@@ -700,6 +703,7 @@ async fn bounded_cluster_job_uses_one_scan_ledger_for_both_statements() {
     let twice = run(format!("{query}; {query}"), Some(cap)).await;
     assert_eq!(twice.state, goose_control::JobState::Failed);
     assert!(twice.error.unwrap().contains("max_scan_bytes"));
+    assert_eq!(twice.progress.planned_scan_bytes, None);
     assert!((accepted..=cap).contains(&twice.progress.charged_scan_bytes.unwrap()));
 }
 

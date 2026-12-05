@@ -1065,8 +1065,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3M3 adds per-logical-fragment scan progress to worker snapshots.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M3");
+/// X3M4 includes per-shard scan inventories and completed range bytes.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3M4");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(

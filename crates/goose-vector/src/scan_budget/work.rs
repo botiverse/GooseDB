@@ -153,7 +153,7 @@ impl ScanWork {
                 {
                     complete = false;
                 }
-                stage_scans = Some(sample.plan.scans);
+                stage_scans = Some(stage_scans.unwrap_or(0).max(sample.plan.scans));
                 total = total
                     .zip(sample.plan.bytes)
                     .and_then(|(a, b)| a.checked_add(b));
@@ -171,6 +171,10 @@ impl ScanWork {
 }
 
 impl ScanByteBudget {
+    pub fn tracks_progress(&self) -> bool {
+        self.1.is_some()
+    }
+
     pub fn with_scan_shard(
         mut self,
         execution: u64,

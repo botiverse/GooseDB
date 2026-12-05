@@ -36,7 +36,6 @@ struct Sample {
 #[derive(Default)]
 struct DisplayState {
     samples: VecDeque<Sample>,
-    percent: u64,
 }
 
 impl DisplayState {
@@ -102,13 +101,13 @@ impl DisplayState {
             } else {
                 ((u128::from(p.completed_scan_bytes) * 100 / u128::from(total)).min(99)) as u64
             };
-            self.percent = self.percent.max(percent);
-            let fill = self.percent as usize / 10;
+            // A fallback execution can restart at a lower byte count or with a new plan.
+            let fill = percent as usize / 10;
             Some(format!(
                 "[{}{}] {}% · {stage} · {rates}",
                 "=".repeat(fill),
                 " ".repeat(10 - fill),
-                self.percent
+                percent
             ))
         } else {
             let status = if finished { "done · " } else { "" };
@@ -218,7 +217,7 @@ mod tests {
         );
         assert!(line(&mut state, 4000, 4_000_000, false)
             .unwrap()
-            .contains("50%"));
+            .contains("40%"));
         assert!(line(&mut state, 5000, 10_000_000, false)
             .unwrap()
             .contains("99%"));

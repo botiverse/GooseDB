@@ -2325,6 +2325,27 @@ fn run_table_source<'a>(
             |s| s.nominal_row_bytes(),
         )
         .max(1);
+    // A LIMIT or completed UNION branch may retire every driver while fixed ranges
+    // are still unclaimed. Settle those ranges only after the scan succeeds.
+    let early_stop_bytes = match &morsels {
+        ScanMorsels::Fixed(fixed)
+            if budget.tracks_progress()
+                && (has_limit || matches!(sink_kind, PipelineSinkKind::Branch { .. })) =>
+        {
+            fixed.iter().try_fold(0_u64, |total, split| {
+                total.checked_add(split.planned_scan_bytes()?)
+            })
+        }
+        _ => None,
+    };
+    let retired = std::sync::atomic::AtomicU64::new(0);
+    let finish_scan = |sinks| {
+        if let Some(total) = early_stop_bytes {
+            let done = retired.load(std::sync::atomic::Ordering::Relaxed);
+            budget.complete_scan_range(total.saturating_sub(done));
+        }
+        sinks
+    };
     let read_split = |morsel: &IoMorsel,
                       prepaid: Option<MemoryReservation>,
                       scratches: &mut [JoinProbeScratch],
@@ -2400,8 +2421,13 @@ fn run_table_source<'a>(
             return Err(err);
         }
         io.map_err(ExecError::from_io)?;
-        if let Some(bytes) = morsel.planned_scan_bytes() {
-            budget.complete_scan_range(bytes);
+        if budget.tracks_progress() {
+            if let Some(bytes) = morsel.planned_scan_bytes() {
+                if early_stop_bytes.is_some() {
+                    retired.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+                budget.complete_scan_range(bytes);
+            }
         }
         budget.finish_split();
         Ok(())
@@ -2483,7 +2509,8 @@ fn run_table_source<'a>(
                 read_split(&morsels[i], None, &mut state.scratches, &mut state.sink)?;
                 Ok(true)
             },
-        );
+        )
+        .map(finish_scan);
     }
     // A driver that has removed a split may still publish its unread suffix.
     // Count through publication so a peer cannot retire in that interval.
@@ -2601,6 +2628,7 @@ fn run_table_source<'a>(
             Ok(true)
         },
     )
+    .map(finish_scan)
 }
 
 fn emit_unmatched_right_rows<'a>(
@@ -3467,6 +3495,31 @@ mod affinity_tests {
                 assert_eq!(rows, expected.collect::<Vec<_>>());
             }
         }
+        let scan = PhysicalPlan::Scan { spec };
+        let progress = |plan: &PhysicalPlan, filters| {
+            let mut config = cfg.clone().with_num_drivers(1);
+            config.scan_byte_budget = goose_vector::ScanByteBudget::tracked(None);
+            config
+                .scan_byte_budget
+                .register_scan_plan(|| Some(plan.scan_count()));
+            let ctx = ExecutionContext::local(&config, &catalog);
+            run_pipeline_with_filters(plan, PipelineSinkKind::Collect, &ctx, filters).unwrap();
+            let (done, total) = config.scan_byte_budget.scan_bytes();
+            assert_eq!(Some(done), total);
+            done
+        };
+        let full = progress(&scan, vec![]);
+        let pruned = progress(
+            &scan,
+            vec![RuntimeFilter::from_i64_range("v", 96, 127, 0.125)],
+        );
+        assert!(0 < pruned && pruned < full);
+        let early_limit = PhysicalPlan::Limit {
+            input: Box::new(scan),
+            skip: 0,
+            fetch: Some(1),
+        };
+        assert_eq!(progress(&early_limit, vec![]), full);
         std::fs::remove_file(path).unwrap();
     }
 }

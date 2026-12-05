@@ -929,7 +929,11 @@ fn hive_pruned_text_and_worker_plan_identical_driver_stripes() {
             .sum::<u64>()
     };
     assert_eq!(planned(&plan.0), planned(&remote.0));
-    assert_eq!(planned(&plan.0), plan.1.bytes_scanned);
+    // The file total includes the header consumed while finding CSV boundaries.
+    assert_eq!(
+        planned(&plan.0),
+        plan.1.bytes_scanned - b"value\n".len() as u64
+    );
     assert_eq!(plan.0.len(), remote.0.len());
     std::fs::remove_dir_all(root).unwrap();
 }
