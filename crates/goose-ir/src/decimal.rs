@@ -168,6 +168,13 @@ pub fn coefficient(v: &ScalarValue) -> Option<(i128, i8)> {
 }
 
 pub fn arithmetic_type(a: &DataType, op: BinaryOp, b: &DataType) -> Option<DataType> {
+    let integers = |ty: &DataType| ty.is_integer() || *ty == DataType::Null;
+    if op == BinaryOp::IntDiv {
+        return DataType::coerce(a, b).filter(|_| integers(a) && integers(b));
+    }
+    if op == BinaryOp::Div && integers(a) && integers(b) && (a.is_integer() || b.is_integer()) {
+        return Some(DataType::Float64);
+    }
     if op.is_bitwise() {
         return DataType::coerce(a, b).filter(|dt| dt.is_integer() || *dt == DataType::Null);
     }
@@ -211,6 +218,9 @@ pub fn arithmetic(a: &ScalarValue, op: BinaryOp, b: &ScalarValue) -> Result<Scal
         else {
             unreachable!()
         };
+        if op == BinaryOp::Div && a.data_type().is_integer() && b.as_integer() == Some(0) {
+            return Err(IrError::division_by_zero("Division by zero"));
+        }
         return Ok(ScalarValue::Float64(match op {
             BinaryOp::Add => x + y,
             BinaryOp::Sub => x - y,
@@ -281,6 +291,13 @@ pub fn fixed_arithmetic(
     s: i8,
 ) -> Result<i128, IrError> {
     let value = match op {
+        // Signed and unsigned 64-bit integers have DECIMAL(20,0) as their common type.
+        BinaryOp::IntDiv if sx == 0 && sy == 0 && s == 0 => {
+            if y == 0 {
+                return Err(IrError::division_by_zero("Division by zero"));
+            }
+            x.checked_div(y)
+        }
         BinaryOp::Div => Some(divide_coefficients(
             x,
             y,

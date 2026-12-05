@@ -51,7 +51,7 @@ c C
 
 # TRY isolates row errors and preserves typed successful results.
 
-query II nosort
+query IR nosort
 SELECT v, TRY(8 / v)
 FROM (VALUES (0), (1), (2), (4)) AS t(v)
 ORDER BY v

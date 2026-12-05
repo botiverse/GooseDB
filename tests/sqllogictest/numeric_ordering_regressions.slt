@@ -153,7 +153,7 @@ FROM (VALUES (CAST(9223372036854775807 AS BIGINT)), (CAST(2 AS BIGINT))) t(v)
 
 # Invariant: filtered rows cannot overflow division, negation or ABS, or fail a projected cast.
 query IIII
-SELECT a / -1, -a, ABS(a), CAST(s AS BIGINT)
+SELECT a DIV -1, -a, ABS(a), CAST(s AS BIGINT)
 FROM (VALUES (CAST(-9223372036854775808 AS BIGINT),0,'bad'),(20,4,'42')) t(a,b,s)
 WHERE b <> 0 AND a / b > 1
 ----

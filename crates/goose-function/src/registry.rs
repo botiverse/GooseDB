@@ -247,7 +247,8 @@ impl FuncRegistry {
             (BinaryOp::Add, "ADD", true),
             (BinaryOp::Sub, "SUB", true),
             (BinaryOp::Mul, "MUL", true),
-            (BinaryOp::Div, "DIV", true),
+            (BinaryOp::Div, "DIVIDE", true),
+            (BinaryOp::IntDiv, "DIV", true),
             (BinaryOp::Mod, "MOD", true),
         ] {
             insert_bin(

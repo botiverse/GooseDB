@@ -117,7 +117,7 @@ mod tests {
         );
         check(
             reg.eval_binary(
-                BinaryOp::Div,
+                BinaryOp::IntDiv,
                 &first,
                 &second,
                 Some(&selected),
@@ -197,7 +197,13 @@ mod tests {
             SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, false, true]));
 
         let out = reg
-            .eval_binary(BinaryOp::Div, &lhs, &rhs, Some(&active), &DataType::Int64)
+            .eval_binary(
+                BinaryOp::IntDiv,
+                &lhs,
+                &rhs,
+                Some(&active),
+                &DataType::Int64,
+            )
             .unwrap();
         assert_eq!(out.get_scalar(0), ScalarValue::Int64(5));
         assert!(out.get_scalar(1).is_null());

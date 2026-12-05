@@ -24,6 +24,7 @@ pub enum BinaryOp {
     Sub,
     Mul,
     Div,
+    IntDiv,
     Mod,
     Eq,
     NotEq,
@@ -62,7 +63,12 @@ impl BinaryOp {
     pub fn is_arithmetic(self) -> bool {
         matches!(
             self,
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+            BinaryOp::Add
+                | BinaryOp::Sub
+                | BinaryOp::Mul
+                | BinaryOp::Div
+                | BinaryOp::IntDiv
+                | BinaryOp::Mod
         )
     }
 

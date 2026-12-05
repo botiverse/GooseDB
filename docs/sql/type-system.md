@@ -17,3 +17,18 @@ For example, `Int32`, `UInt32`, and `DECIMAL(11,1)` require 10 whole digits and 
 A literal can adopt a numeric input type when the value fits exactly. A string literal can supply a date or timestamp in a temporal context. A stored string column requires an explicit conversion.
 
 A missing common type raises `T0101`. Decimal precision above 38 raises `T0203` at the input that makes the required width exceed 38. Both errors arise during binding. The date-to-timestamp conversion can fail during execution because `Date32` supports a wider range of days. Optimizer rewrites must preserve that overflow check.
+
+## 3.3 Division and remainder
+
+| Expression | Result type | Example |
+| --- | --- | --- |
+| Integer `a / b` | DOUBLE | `-7 / 2` gives `-3.5` |
+| Integer `a DIV b` | Common integer type, or DECIMAL(20,0) for a signed integer with UBIGINT | `-7 DIV 2` gives `-3` |
+| Integer `a % b` | Common type | `-7 % 2` and `-7 % -2` both give `-1` |
+| Decimal divided by decimal or integer | DECIMAL(38, max(left scale, right scale, 6)) | `1.00 / 128` gives `0.007813` |
+
+Integer `/` converts both inputs to DOUBLE. Above 2^53, some integers round to the same floating-point value. Use `DIV` for an exact integer quotient or cast to DECIMAL for a fixed-point quotient. `DIV` truncates toward zero and follows the common type rule for integer arithmetic, including mixed signed and unsigned operands. The quotient of the smallest BIGINT and −1 overflows BIGINT with `DIV`. The corresponding remainder is zero.
+
+Fixed-point division treats integers as having scale zero and rounds to the nearest representable value with ties away from zero. A result with scale `s` has room for `38 - s` integer digits. The scale stays fixed. If the rounded coefficient exceeds 38 digits, the operation raises an overflow error. The reference comparison uses exact rational quotients and the same tie rule.
+
+Integer and fixed-point division by zero raise a division-by-zero error. `TRY(1 / 0)` returns NULL. Floating-point division follows IEEE 754 for signed infinity and NaN.

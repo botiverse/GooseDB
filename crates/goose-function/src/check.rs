@@ -734,7 +734,14 @@ fn check_binary(l: Expr, op: BinaryOp, r: Expr) -> exn::Result<Expr, FunctionErr
                 "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
             ))
         })?;
-        if lt == DataType::Null || rt == DataType::Null {
+        // Keep the integer input types for division. The kernel distinguishes
+        // integer zero from IEEE floating-point zero even when the output is DOUBLE.
+        if lt == DataType::Null
+            || rt == DataType::Null
+            || (lt.is_integer()
+                && rt.is_integer()
+                && matches!(op, BinaryOp::Div | BinaryOp::IntDiv))
+        {
             return Ok(Expr::BinaryExpr {
                 left: Box::new(l),
                 op,

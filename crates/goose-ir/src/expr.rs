@@ -487,7 +487,7 @@ impl Expr {
                                     Ok(ScalarValue::Float64(n)) if n.is_finite() && n != 0.0
                                 ))
                             }
-                            BinaryOp::Div | BinaryOp::Mod
+                            BinaryOp::IntDiv | BinaryOp::Mod
                                 if native.as_ref().is_some_and(DataType::is_integer) =>
                             {
                                 matches!(right.as_ref(), Self::Literal(v) if v.as_integer().is_some_and(|x| x != 0 && x != -1))
@@ -780,7 +780,7 @@ impl Expr {
             Expr::BinaryExpr {
                 left, op, right, ..
             } => match op {
-                BinaryOp::Div | BinaryOp::Mod => true,
+                BinaryOp::Div | BinaryOp::IntDiv | BinaryOp::Mod => true,
                 BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => false,
                 _ => left.nullable(schema) || right.nullable(schema),
             },

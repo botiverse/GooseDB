@@ -75,6 +75,7 @@ impl fmt::Display for BinaryOp {
             BinaryOp::Sub => "-",
             BinaryOp::Mul => "*",
             BinaryOp::Div => "/",
+            BinaryOp::IntDiv => "DIV",
             BinaryOp::Mod => "%",
             BinaryOp::Eq => "=",
             BinaryOp::NotEq => "!=",

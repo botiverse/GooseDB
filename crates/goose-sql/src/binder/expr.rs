@@ -437,6 +437,7 @@ impl SqlBinder<'_> {
                     BinaryOperator::Minus => BinaryOp::Sub,
                     BinaryOperator::Multiply => BinaryOp::Mul,
                     BinaryOperator::Divide => BinaryOp::Div,
+                    BinaryOperator::IntegerDivide => BinaryOp::IntDiv,
                     BinaryOperator::Modulo => BinaryOp::Mod,
                     BinaryOperator::BitwiseAnd => BinaryOp::BitAnd,
                     BinaryOperator::BitwiseOr => BinaryOp::BitOr,

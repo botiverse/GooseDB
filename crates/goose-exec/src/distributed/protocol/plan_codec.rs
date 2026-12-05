@@ -93,6 +93,7 @@ tagged_codec!(encode_binary_op, decode_binary_op, BinaryOp, "BinaryOp", {
     17 => BinaryOp::ShiftRight,
     18 => BinaryOp::IsDistinctFrom,
     19 => BinaryOp::IsNotDistinctFrom,
+    20 => BinaryOp::IntDiv,
 });
 
 tagged_codec!(encode_unary_op, decode_unary_op, UnaryOp, "UnaryOp", {

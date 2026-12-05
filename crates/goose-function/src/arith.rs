@@ -90,6 +90,13 @@ pub fn eval_binary_arith(
         return vec_eval_binary(lhs, op, rhs).map_err(FunctionError::from_vector);
     }
 
+    if matches!(op, BinaryOp::Div | BinaryOp::IntDiv)
+        && lhs.data_type().is_integer()
+        && rhs.data_type().is_integer()
+    {
+        return vec_eval_binary(&mask_vector(lhs, active)?, op, rhs)
+            .map_err(FunctionError::from_vector);
+    }
     if let DataType::Decimal(p, s) = target_dt {
         // In a mostly selected batch the contiguous coefficient loop is cheaper
         // than a scalar builder. Mark inactive rows NULL on one operand so the
