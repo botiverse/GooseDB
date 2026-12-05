@@ -129,6 +129,13 @@ mod tests {
             ),
             ("SELECT TIME '12:00'", "TIME", None, Some("T0103")),
             (
+                "SELECT '雪' NOT IN (
+  SELECT x FROM (VALUES ('值'), (NULL)) AS t(x))",
+                "x",
+                Some("'雪'"),
+                Some("T0106"),
+            ),
+            (
                 "SELECT TIME(3) WITHOUT TIME ZONE '12:00:01.123'",
                 "TIME(3) WITHOUT TIME ZONE",
                 None,
@@ -182,6 +189,46 @@ mod tests {
                 "{sql}"
             );
             assert_eq!(err.diagnostic.map(|d| d.id()), id, "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn not_in_subquery_requires_a_non_nullable_output() {
+        let catalog = test_catalog();
+        for rhs in [
+            "SELECT o_orderkey FROM orders",
+            "SELECT x FROM (VALUES (1), (NULL)) v(x) WHERE x IS NOT NULL",
+            "SELECT x FROM (VALUES (1), (NULL)) v(x) WHERE x < 0 OR x >= 0",
+            "WITH v(x) AS (VALUES (1), (NULL)), w(y) AS (SELECT x FROM v WHERE x IS NOT NULL) SELECT y FROM w",
+            "SELECT count(*) FROM orders",
+            "SELECT CAST(NULL AS BIGINT) INTERSECT SELECT 42",
+            "SELECT 42 INTERSECT ALL SELECT CAST(NULL AS BIGINT)",
+            "SELECT 42 EXCEPT SELECT CAST(NULL AS BIGINT)",
+            "SELECT l_orderkey FROM lineitem LEFT JOIN orders ON l_orderkey = o_orderkey",
+        ] {
+            let sql = format!("SELECT 1 NOT IN ({rhs})");
+            sql_to_plan(&sql, &catalog).unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        for rhs in [
+            "SELECT x FROM (VALUES (1), (NULL)) v(x) WHERE x IS NOT NULL OR 1 = 1",
+            "SELECT x FROM (VALUES (1), (NULL)) v(x) WHERE x IS NOT DISTINCT FROM NULL",
+            "SELECT o_orderkey FROM lineitem LEFT JOIN orders ON l_orderkey = o_orderkey",
+            "SELECT max(o_orderkey) FROM orders",
+            "SELECT 1 UNION ALL SELECT CAST(NULL AS BIGINT)",
+            "SELECT CAST(NULL AS BIGINT) INTERSECT SELECT CAST(NULL AS BIGINT)",
+            "SELECT CAST(NULL AS BIGINT) EXCEPT ALL SELECT 42",
+            "SELECT x FROM (VALUES (1), (2)) v(x) GROUP BY GROUPING SETS ((x), ())",
+        ] {
+            let sql = format!("SELECT 1 NOT IN ({rhs})");
+            let err = sql_to_plan(&sql, &catalog).unwrap_err();
+            assert_eq!(
+                err.diagnostic.map(|d| d.id()),
+                Some("T0106"),
+                "{sql}: {err}"
+            );
+        }
+        for sql in ["SELECT 1 NOT IN (2, NULL)", "SELECT 1 IN (SELECT NULL)"] {
+            sql_to_plan(sql, &catalog).unwrap_or_else(|err| panic!("{sql}: {err}"));
         }
     }
 

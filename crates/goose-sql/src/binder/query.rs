@@ -15,6 +15,8 @@
 mod cte;
 mod order;
 mod set_operation;
+mod subquery;
+pub(super) use subquery::SubqueryOutput;
 mod transform;
 
 pub(super) use cte::CteScope;

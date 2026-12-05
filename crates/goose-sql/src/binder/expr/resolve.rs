@@ -15,7 +15,6 @@
 use std::time::UNIX_EPOCH;
 
 use goose_ir::DataType;
-use goose_ir::LogicalPlan;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::UntypedExpr;
@@ -28,7 +27,6 @@ use crate::binder::scope::ScopeCol;
 use crate::binder::SqlBinder;
 use crate::error::SqlError;
 use crate::syntax::ast;
-use crate::syntax::ast::Query;
 
 impl SqlBinder<'_> {
     fn find_column(
@@ -154,23 +152,6 @@ impl SqlBinder<'_> {
             .map_err(|_| SqlError::overflow("Current UTC timestamp is out of range"))?;
         self.statement_time.set(Some(value));
         Ok(value)
-    }
-
-    pub(super) fn bind_expression_query(
-        &self,
-        query: &Query,
-        scope: &BindScope,
-        one_column: bool,
-    ) -> exn::Result<Box<LogicalPlan>, SqlError> {
-        let mut child = self.child_binder();
-        child.outer_scopes.push(scope.clone());
-        let plan = child.bind_query(query)?;
-        if one_column && plan.schema().len() != 1 {
-            exn::bail!(SqlError::invalid_sql(
-                "Subquery requires exactly one output column"
-            ));
-        }
-        Ok(Box::new(plan))
     }
 }
 

@@ -34,3 +34,9 @@ Integer and decimal division by zero raise a division-by-zero error. `TRY(1 / 0)
 For `+`, `-`, `*`, and `/`, an integer or decimal operand combined with a floating-point operand produces DOUBLE. This includes literals, columns, and computed values such as a decimal SUM and a floating-point AVG. REAL also promotes to DOUBLE in these combinations. The exact-literal rules in §3.2 continue to apply to common types used by CASE, IN, COALESCE, and set operations.
 
 The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Use `->>` to extract text from a VARIANT.
+
+## Nullable subqueries in NOT IN
+
+The binder checks the single column returned by a `NOT IN` subquery. A non-nullable input column, non-NULL values, or a filter such as `WHERE k IS NOT NULL` can prove that every returned key is non-NULL. Ordinary comparisons with the key also exclude NULL rows. Both alternatives of an OR must exclude NULL. The proof follows projections, aliases and CTE definitions. For UNION it requires a non-NULL key in every input. For INTERSECT one such input suffices, and for EXCEPT the left input determines which keys can survive. An outer join can introduce NULL even when the underlying table column is required.
+
+If the subquery can return NULL, binding raises `T0106` at the projected expression and identifies the value on the left. Filter out NULL in the subquery to keep `NOT IN`, or express the desired match condition with `NOT EXISTS`. Positive `IN` and literal `NOT IN` lists retain three-valued SQL semantics.

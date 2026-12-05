@@ -26,6 +26,7 @@ use goose_ir::UnaryOp;
 use goose_ir::UntypedExpr;
 use stacksafe::stacksafe;
 
+use super::query::SubqueryOutput;
 use super::scope::BindScope;
 use super::SqlBinder;
 use crate::error::SqlError;
@@ -122,10 +123,10 @@ impl SqlBinder<'_> {
                 self.lower_compound_identifier(parts, scope, aliases)
             }
             ExprKind::Subquery(query) => Ok(UntypedExpr::ScalarSubquery(
-                self.bind_expression_query(query, scope, true)?,
+                self.bind_expression_query(query, scope, SubqueryOutput::Single)?,
             )),
             ExprKind::Exists { subquery, negated } => Ok(UntypedExpr::Exists {
-                subquery: self.bind_expression_query(subquery, scope, false)?,
+                subquery: self.bind_expression_query(subquery, scope, SubqueryOutput::Any)?,
                 negated: *negated,
             }),
             ExprKind::Interval(_) => exn::bail!(SqlError::invalid_sql(
@@ -561,7 +562,15 @@ impl SqlBinder<'_> {
         if let InTarget::Subquery(q) = target {
             return Ok(UntypedExpr::InSubquery {
                 expr: Box::new(self.lower_expr(inner, scope, aliases)?),
-                subquery: self.bind_expression_query(q, scope, true)?,
+                subquery: self.bind_expression_query(
+                    q,
+                    scope,
+                    if negated {
+                        SubqueryOutput::NonNull(inner.span)
+                    } else {
+                        SubqueryOutput::Single
+                    },
+                )?,
                 negated,
             });
         }
