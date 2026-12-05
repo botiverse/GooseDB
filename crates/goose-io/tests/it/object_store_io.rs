@@ -960,7 +960,7 @@ fn indexed_parquet_scan_fetches_only_pages_containing_surviving_rows() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn write_two_key_dictionary(path: &std::path::Path) {
+fn write_two_key_dictionary(path: &std::path::Path, rows: usize, page_rows: usize, run: usize) {
     use parquet::column::writer::ColumnWriter;
     use parquet::data_type::ByteArray;
     use parquet::file::properties::EnabledStatistics;
@@ -974,8 +974,8 @@ fn write_two_key_dictionary(path: &std::path::Path) {
         WriterProperties::builder()
             .set_dictionary_enabled(true)
             .set_statistics_enabled(EnabledStatistics::Chunk)
-            .set_data_page_row_count_limit(512)
-            .set_write_batch_size(512)
+            .set_data_page_row_count_limit(page_rows)
+            .set_write_batch_size(page_rows)
             .build(),
     );
     let mut file =
@@ -986,8 +986,14 @@ fn write_two_key_dictionary(path: &std::path::Path) {
     let ColumnWriter::ByteArrayColumnWriter(writer) = column.untyped() else {
         unreachable!()
     };
-    let values = (0..8192)
-        .map(|i| ByteArray::from(if i % 2 == 0 { "alpha" } else { "zulu" }))
+    let values = (0..rows)
+        .map(|i| {
+            ByteArray::from(if (i / run).is_multiple_of(2) {
+                "alpha"
+            } else {
+                "zulu"
+            })
+        })
         .collect::<Vec<_>>();
     writer.write_batch(&values, None, None).unwrap();
     column.close().unwrap();
@@ -999,7 +1005,7 @@ fn write_two_key_dictionary(path: &std::path::Path) {
 fn windowed_parquet_scan_retains_dictionary_across_callbacks() {
     let dir = temp_dir("window_dictionary");
     let path = dir.join("dict.parquet");
-    write_two_key_dictionary(&path);
+    write_two_key_dictionary(&path, 8192, 512, 1);
     let source = ParquetTableSource::open("dict", vec![path]).unwrap();
     let (splits, _) = source.plan_morsels(Some(&[0]), &[], 8192).unwrap();
     assert_eq!(splits.len(), 1);
@@ -1010,7 +1016,7 @@ fn windowed_parquet_scan_retains_dictionary_across_callbacks() {
                 assert!(batch.num_rows <= 128);
                 assert!(matches!(batch.columns[0].as_ref(), Vector::Dictionary(_)));
                 for i in 0..batch.num_rows {
-                    let expected = if (count + i) % 2 == 0 {
+                    let expected = if (count + i).is_multiple_of(2) {
                         "alpha"
                     } else {
                         "zulu"
@@ -1030,6 +1036,47 @@ fn windowed_parquet_scan_retains_dictionary_across_callbacks() {
 }
 
 #[test]
+fn long_rle_page_uses_forward_reader_for_a_bounded_subrange() {
+    let dir = temp_dir("long_rle_subrange");
+    let path = dir.join("long.parquet");
+    write_two_key_dictionary(&path, 131072, 131072, 4096);
+    let source = ParquetTableSource::open("dict", vec![path]).unwrap();
+    let (splits, _) = source.plan_morsels(Some(&[0]), &[], 131072).unwrap();
+    let mut segment = splits[0]
+        .downcast_custom::<goose_io::ParquetMorsel>()
+        .unwrap()
+        .clone();
+    segment.start_row_in_rg = 4013;
+    segment.num_rows = 8192;
+    let mut row = segment.start_row_in_rg;
+    source
+        .read_morsel_streaming(
+            &goose_io::IoMorsel::custom(segment),
+            128,
+            160 * 1024,
+            &mut |batch| {
+                assert!(matches!(batch.columns[0].as_ref(), Vector::Flat(_)));
+                for i in 0..batch.num_rows {
+                    let expected = if (row / 4096).is_multiple_of(2) {
+                        "alpha"
+                    } else {
+                        "zulu"
+                    };
+                    assert_eq!(
+                        batch.columns[0].get_scalar(i),
+                        ScalarValue::Utf8(expected.into())
+                    );
+                    row += 1;
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+    assert_eq!(row, 4013 + 8192);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn dictionary_first_probe_skips_all_data_pages_when_no_value_matches() {
     use parquet::file::reader::FileReader;
     use parquet::file::reader::SerializedFileReader;
@@ -1037,7 +1084,7 @@ fn dictionary_first_probe_skips_all_data_pages_when_no_value_matches() {
     let dir = temp_dir("dictionary_probe");
     let path = dir.join("dict.parquet");
     let key = path.to_string_lossy().into_owned();
-    write_two_key_dictionary(&path);
+    write_two_key_dictionary(&path, 8192, 512, 1);
     let reader = SerializedFileReader::new(std::fs::File::open(&path).unwrap()).unwrap();
     let col_meta = reader.metadata().row_group(0).column(0);
     let dict_start = col_meta.dictionary_page_offset().unwrap() as u64;
