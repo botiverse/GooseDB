@@ -1047,7 +1047,25 @@ fn committed_producer_loss_after_partial_read_restarts_unpublished_consumers() {
             let state = worker.state.clone();
             let first_run = first_run.clone();
             let failed = failed.clone();
-            let listener = start_listener(socket, stop.clone(), false, move |msg| {
+            let listener = start_listener(socket, stop.clone(), false, move |mut msg| {
+                // Model a volatile producer with a controlled change after loss. Each
+                // evaluation keeps the same row count and duplicates, with visibly
+                // different keys so a mixed read cannot satisfy the result oracle.
+                if failed.load(Ordering::Acquire) {
+                    if let WireMessage::RunStage {
+                        plan: PhysicalPlan::Limit { input, .. },
+                        ..
+                    } = &mut msg
+                    {
+                        if let PhysicalPlan::Values { rows, .. } = input.as_mut() {
+                            for row in rows {
+                                if let ScalarValue::Int64(k) = &mut row[0] {
+                                    *k += 10_000;
+                                }
+                            }
+                        }
+                    }
+                }
                 if let WireMessage::ReadCommittedChunk { job, attempt, .. } = &msg {
                     let identity = (id, *job, *attempt);
                     if first_run.get() == Some(&identity) {
@@ -1101,7 +1119,10 @@ fn committed_producer_loss_after_partial_read_restarts_unpublished_consumers() {
             .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
             .collect();
         actual.sort();
-        assert_eq!(actual, rows);
+        let expected = (0..4096)
+            .map(|i| vec![ScalarValue::Int64(10_000 + i / 2)])
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
         assert_ne!(
             budget.distributed_execution_id(),
             Some(first_run.get().unwrap().1)
