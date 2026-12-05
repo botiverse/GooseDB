@@ -92,7 +92,15 @@ fn expand(
         }
         translated.push(r.data);
     }
-    let (base, states) = match join(input, &keys, &translated, catalog, stats, schema, true)? {
+    let (base, states) = match join(
+        input,
+        &keys,
+        &translated,
+        catalog,
+        stats,
+        schema,
+        AggregatePlacement::UnderExpand,
+    )? {
         Some(p) => {
             let states = p.schema().fields[keys.len()..].to_vec();
             (p, states)
@@ -206,6 +214,23 @@ fn unfiltered_dimension(p: &PhysicalPlan) -> bool {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AggregatePlacement {
+    Local,
+    Distributed,
+    UnderExpand,
+}
+
+impl AggregatePlacement {
+    fn for_workers(workers: usize) -> Self {
+        if workers == 1 {
+            Self::Local
+        } else {
+            Self::Distributed
+        }
+    }
+}
+
 fn join(
     input: &PhysicalPlan,
     groups: &[Expr],
@@ -213,8 +238,9 @@ fn join(
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
     reserved: &Schema,
-    under_expand: bool,
+    placement: AggregatePlacement,
 ) -> exn::Result<Option<PhysicalPlan>, ExecError> {
+    let under_expand = placement == AggregatePlacement::UnderExpand;
     // Most aggregations have no dimension join to push through.
     if !matches!(
         input,
@@ -491,7 +517,7 @@ fn join(
         return Ok(None);
     }
     let reserved = reserved.merge(&p.schema());
-    let (base, states) = match join(fact, &keys, &args, catalog, stats, &reserved, under_expand)? {
+    let (base, states) = match join(fact, &keys, &args, catalog, stats, &reserved, placement)? {
         Some(base) => {
             let states = base.schema().fields[keys.len()..].to_vec();
             (base, states)
@@ -523,7 +549,35 @@ fn join(
         None => return Ok(None),
     };
     let base_schema = base.schema();
-    let (left, right) = if swapped {
+    // Eager aggregation changes the cardinality used to orient the original join.
+    // In a local plan, a narrow grouped fact can now build the smaller hash table
+    // and publish its key domain before reading a wider dimension.
+    let build_grouped = placement == AggregatePlacement::Local
+        && matches!(
+            base,
+            PhysicalPlan::HashAgg {
+                mode: HashAggMode::Partial,
+                ..
+            }
+        )
+        && super::cardinality::estimated_filter_rows(dim, catalog).is_some_and(|dimension_rows| {
+            let groups = estimate.min(fact_rows);
+            let grouped_width: usize = base_schema
+                .fields
+                .iter()
+                .map(|field| field.data_type.nominal_byte_width())
+                .sum();
+            groups < dimension_rows
+                && groups * (grouped_width as f64) < dimension_rows * join_width as f64
+        });
+    let fact_on_right = swapped || build_grouped;
+    let mut on = on.clone();
+    if fact_on_right != swapped {
+        for (left, right) in &mut on {
+            std::mem::swap(left, right);
+        }
+    }
+    let (left, right) = if fact_on_right {
         (dim.clone(), Box::new(base))
     } else {
         (Box::new(base), dim.clone())
@@ -535,7 +589,7 @@ fn join(
         right,
         schema: schema.clone(),
         join_type: JoinType::Inner,
-        on: on.clone(),
+        on,
         filter: None,
         null_equals_null: Vec::new(),
         output_projection: None,
@@ -607,7 +661,15 @@ pub(super) fn plan(
     }
     let stream = match expand(input, groups, args, catalog, stats)? {
         Some(p) => Some(p),
-        None => join(input, groups, args, catalog, stats, schema, false)?,
+        None => join(
+            input,
+            groups,
+            args,
+            catalog,
+            stats,
+            schema,
+            AggregatePlacement::for_workers(workers),
+        )?,
     };
     let Some(mut stream) = stream else {
         return Ok(None);
@@ -648,6 +710,7 @@ pub(super) fn plan(
 /// byte-width savings beat joining the raw fact stream first.
 pub(super) fn plan_distinct(
     input: &PhysicalPlan,
+    workers: usize,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> exn::Result<Option<PhysicalPlan>, ExecError> {
@@ -662,7 +725,15 @@ pub(super) fn plan_distinct(
         return Ok(None);
     }
     let groups: Vec<Expr> = schema.fields.iter().map(col_ref).collect();
-    let candidate = join(input, &groups, &[], catalog, stats, &schema, false)?;
+    let candidate = join(
+        input,
+        &groups,
+        &[],
+        catalog,
+        stats,
+        &schema,
+        AggregatePlacement::for_workers(workers),
+    )?;
     Ok(candidate.filter(|plan| plan.schema() == schema))
 }
 

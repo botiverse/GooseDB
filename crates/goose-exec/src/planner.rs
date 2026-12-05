@@ -469,7 +469,9 @@ impl<'a> PhysicalPlanner<'a> {
             }
             LogicalPlan::Distinct { input } => {
                 let mut input = self.plan_node(input, num_workers, sizes)?;
-                if let Some(pushed) = eager::plan_distinct(&input, self.catalog, self.stats)? {
+                if let Some(pushed) =
+                    eager::plan_distinct(&input, num_workers, self.catalog, self.stats)?
+                {
                     input = pushed;
                 }
                 Ok(plan_distinct(input, num_workers))
