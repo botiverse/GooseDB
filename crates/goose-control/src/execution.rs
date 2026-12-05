@@ -1104,7 +1104,7 @@ impl ControlPlane {
         let spilled_bytes = profile.aggregate_spilled_bytes();
         self.spilled_bytes
             .fetch_add(spilled_bytes, std::sync::atomic::Ordering::Relaxed);
-        let profile_dto = profile.root.as_ref().map(profile_node_to_dto);
+        let profile_dto = crate::execution_profile_to_dto(&profile);
         let sink_summary = profile
             .sink_summary
             .as_ref()

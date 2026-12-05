@@ -923,7 +923,19 @@ pub trait ShuffleSegmentWriter: Send {
     fn finish(&mut self) -> exn::Result<(), IoError>;
 }
 
+/// Observes each GET or PUT sent by the HTTP transport, including retries.
+/// GET bytes are consumed response bytes. PUT bytes are submitted request-body bytes.
+pub type ShuffleRequestObserver = Arc<dyn Fn(bool, u64, std::time::Duration, bool) + Send + Sync>;
+
 pub trait ShuffleStore: Send + Sync {
+    /// Bind an observer to a view of this store while sharing the original cache,
+    /// credentials, admission budgets, and cancellation state.
+    fn with_request_observer(
+        &self,
+        _observer: ShuffleRequestObserver,
+    ) -> Option<Arc<dyn ShuffleStore>> {
+        None
+    }
     /// Maximum size of each upload block. At most two blocks coexist during a write.
     fn segment_block_bytes(&self) -> usize;
     fn segment_writer(
