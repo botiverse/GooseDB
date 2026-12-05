@@ -54,7 +54,7 @@ fn write_object_cache_metrics(
         &'static str,
         fn(&CacheStats) -> u64,
     );
-    let families: [Family; 13] = [
+    let families: [Family; 15] = [
         (
             "goose_object_cache_l1_hits",
             "counter",
@@ -78,6 +78,18 @@ fn write_object_cache_metrics(
             "counter",
             "Disk cache read overloads.",
             |s| s.l2_read_overloads,
+        ),
+        (
+            "goose_object_cache_metadata_read_admission_fallbacks",
+            "counter",
+            "Backing-store reads started after metadata cache read admission was rejected.",
+            |s| s.metadata_read_admission_fallbacks,
+        ),
+        (
+            "goose_object_cache_scan_read_admission_fallbacks",
+            "counter",
+            "Backing-store reads started after scan cache read admission was rejected.",
+            |s| s.scan_read_admission_fallbacks,
         ),
         (
             "goose_object_cache_l2_read_busy_misses",
