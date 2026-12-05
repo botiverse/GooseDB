@@ -698,7 +698,7 @@ fn float_dictionary_and_plain_predicates_agree_at_special_values() {
                         literal(-0.0),
                         literal(f64::INFINITY),
                     ]),
-                    vec![0, 1, 3, 6, 8, 10],
+                    vec![0, 1, 3, 4, 6, 8, 9, 10],
                 ),
             ];
             for (predicate, expected) in predicates {
