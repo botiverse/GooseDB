@@ -146,6 +146,8 @@ struct Handled {
     stats_key: String,
     /// Set when the handler knows a more precise request type than the method implies.
     kind_override: Option<&'static str>,
+    /// How many objects a batch request removed, which is not the number of requests.
+    deleted_objects: u64,
 }
 
 impl Handled {
@@ -158,6 +160,7 @@ impl Handled {
             accounted: None,
             stats_key: String::new(),
             kind_override: None,
+            deleted_objects: 0,
         }
     }
 }
@@ -434,6 +437,11 @@ impl Server {
         } else if method == Method::PUT {
             let (parts, body) = request.into_parts();
             self.put_object(&path, &parts.headers, body).await
+        } else if method == Method::POST && query == "delete" {
+            // A batch delete names its keys in the body, so the path carries only the
+            // bucket: it has to be answered before an object key is looked for.
+            let (_, body) = request.into_parts();
+            self.delete_objects(&path, body).await
         } else if method == Method::POST && query == "uploads" {
             self.initiate_multipart(&path).await
         } else if method == Method::POST && query.contains("uploadId=") {
@@ -455,6 +463,7 @@ impl Server {
         if handled.accounted.is_none() {
             let elapsed = started.elapsed();
             let processing = elapsed.saturating_sub(handled.injected);
+            self.stats.record_deleted(handled.deleted_objects);
             self.stats.record(
                 handled.kind_override.unwrap_or(request_kind),
                 &handled.stats_key,
@@ -945,6 +954,77 @@ impl Server {
         staging_root(path, upload_id)
     }
 
+    /// Removes several objects in one request, which is how a client tidies up a run:
+    /// every key named is deleted, and a key that is already gone is not an error.
+    async fn delete_objects(&self, request_path: &str, body: Incoming) -> Handled {
+        let bucket = request_path.trim_matches('/');
+        if bucket != self.config.bucket {
+            return error_handled(StatusCode::NOT_FOUND, "NoSuchBucket", "unknown bucket");
+        }
+        let injected = self.inject_latency().await;
+        let request_body = match collect_body(body).await {
+            Ok(body) => body,
+            Err(handled) => return *handled,
+        };
+        let keys = keys_in_delete(&request_body);
+        if keys.is_empty() {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "MalformedXML",
+                "the request named no keys",
+            );
+        }
+        let quiet = String::from_utf8_lossy(&request_body).contains("<Quiet>true</Quiet>");
+
+        let mut removed = 0_u64;
+        let mut deleted = String::new();
+        for key in &keys {
+            // The same key lock a write uses, so a delete cannot interleave with a
+            // conditional write to that key.
+            let lock = self.key_lock(key);
+            {
+                let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let path =
+                    self.config
+                        .root
+                        .join(key.split('/').fold(PathBuf::new(), |mut acc, part| {
+                            acc.push(part);
+                            acc
+                        }));
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        removed += 1;
+                        self.set_etag(key, "");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        self.set_etag(key, "");
+                    }
+                    Err(error) => return io_error_handled(&error),
+                }
+            }
+            if !quiet {
+                deleted.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", escape(key)));
+            }
+        }
+
+        let body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{deleted}</DeleteResult>"#
+        );
+        let length = body.len() as u64;
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(hyper::header::CONTENT_TYPE, "application/xml")
+            .header(hyper::header::CONTENT_LENGTH, length)
+            .body(full(Bytes::from(body)))
+            .expect("valid response");
+        let mut handled = Handled::plain(response, length, length);
+        handled.stats_key = String::new();
+        handled.injected = injected;
+        handled.kind_override = Some("delete_batch");
+        handled.deleted_objects = removed;
+        handled
+    }
+
     /// Removes an object. Deleting something that is not there succeeds, as in S3, so a
     /// caller retrying a delete does not fail on its own success.
     async fn delete_object(&self, request_path: &str) -> Handled {
@@ -1093,6 +1173,7 @@ impl Server {
                     accounted: None,
                     stats_key: key,
                     kind_override: None,
+                    deleted_objects: 0,
                 }
             }
             _ => {
@@ -1148,7 +1229,7 @@ impl Server {
             // deserialises the response insists on them, so they are always sent.
             body.push_str(&format!(
                 "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified>\
-                 <ETag>&quot;{}-{}\"</ETag><StorageClass>STANDARD</StorageClass></Contents>",
+                 <ETag>&quot;{}-{}&quot;</ETag><StorageClass>STANDARD</StorageClass></Contents>",
                 escape(&entry.key),
                 entry.size,
                 iso8601(entry.modified),
@@ -1172,6 +1253,7 @@ impl Server {
             accounted: None,
             stats_key: prefix.clone(),
             kind_override: None,
+            deleted_objects: 0,
         }
     }
 
@@ -1288,6 +1370,7 @@ impl Server {
             accounted: Some(accounting),
             stats_key: key,
             kind_override: None,
+            deleted_objects: 0,
         }
     }
 }
@@ -1490,6 +1573,25 @@ async fn collect_body(mut body: Incoming) -> Result<Vec<u8>, Box<Handled>> {
         }
     }
     Ok(collected)
+}
+
+/// The keys a batch delete names, in the order it names them.
+fn keys_in_delete(body: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(body);
+    let mut keys = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find("<Key>") {
+        rest = &rest[start + "<Key>".len()..];
+        let Some(end) = rest.find("</Key>") else {
+            break;
+        };
+        let key = percent_decode(rest[..end].trim());
+        if !key.is_empty() {
+            keys.push(key);
+        }
+        rest = &rest[end..];
+    }
+    keys
 }
 
 /// The parts a completion lists, in order, with the tag the caller believes each has.
@@ -2316,6 +2418,68 @@ mod serve_tests {
         }
         body.push_str("</CompleteMultipartUpload>");
         body.into_bytes()
+    }
+
+    #[tokio::test]
+    async fn a_batch_delete_removes_every_named_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
+        for name in ["runs/a/seg-1", "runs/a/seg-2", "runs/a/keep"] {
+            write_file(dir.path(), name, b"data").await;
+        }
+
+        // A key that is already gone is not an error, and Quiet omits the acknowledgements.
+        let body = b"<Delete><Object><Key>runs/a/seg-1</Key></Object>\
+                     <Object><Key>runs/a/seg-2</Key></Object>\
+                     <Object><Key>runs/a/never-there</Key></Object></Delete>";
+        let reply = request_with_body(&endpoint, "POST", "/goose/?delete", &[], body).await;
+        assert_eq!(reply.status, 200);
+        let response = String::from_utf8_lossy(&reply.body).into_owned();
+        assert!(response.contains("<Key>runs/a/seg-1</Key>"), "{response}");
+        assert!(
+            response.contains("<Key>runs/a/never-there</Key>"),
+            "{response}"
+        );
+
+        assert!(std::fs::metadata(dir.path().join("runs/a/seg-1")).is_err());
+        assert!(std::fs::metadata(dir.path().join("runs/a/seg-2")).is_err());
+        assert!(
+            std::fs::metadata(dir.path().join("runs/a/keep")).is_ok(),
+            "a key that was not named stays"
+        );
+        let totals = &stats.snapshot(None)["by_request_type"];
+        assert_eq!(totals["delete_batch"]["requests"], 1);
+        assert_eq!(totals["delete_batch"]["deleted_objects"], 2);
+
+        // Quiet keeps the response short, which a caller tidying thousands of objects wants.
+        write_file(dir.path(), "runs/a/seg-3", b"data").await;
+        let quiet = b"<Delete><Quiet>true</Quiet><Object><Key>runs/a/seg-3</Key></Object></Delete>";
+        let reply = request_with_body(&endpoint, "POST", "/goose/?delete", &[], quiet).await;
+        assert_eq!(reply.status, 200);
+        assert!(!String::from_utf8_lossy(&reply.body).contains("<Deleted>"));
+        assert!(std::fs::metadata(dir.path().join("runs/a/seg-3")).is_err());
+
+        // A body that names nothing is refused rather than answered as success.
+        let empty = request_with_body(&endpoint, "POST", "/goose/?delete", &[], b"<Delete/>").await;
+        assert_eq!(empty.status, 400);
+    }
+
+    #[tokio::test]
+    async fn a_listing_reports_modification_times_and_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "runs/b/one.parquet", b"payload").await;
+        let (endpoint, _stats) = start(dir.path(), ReadFaults::default()).await;
+
+        // A client that deserialises a listing insists on these fields.
+        let listing = request(&endpoint, "GET", "/goose?list-type=2&prefix=runs/", &[]).await;
+        let body = String::from_utf8_lossy(&listing.body).into_owned();
+        assert!(body.contains("<LastModified>"), "{body}");
+        assert!(body.contains("<ETag>"), "{body}");
+        assert!(
+            body.contains("<StorageClass>STANDARD</StorageClass>"),
+            "{body}"
+        );
+        assert!(body.contains("<Size>7</Size>"), "{body}");
     }
 
     #[tokio::test]

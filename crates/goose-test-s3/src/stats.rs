@@ -26,7 +26,7 @@ use serde_json::json;
 /// Every request type a caller can select in the statistics. `put_conditional` is a
 /// write that carried a precondition and succeeded; `put_rejected` is one that lost and
 /// answered 412.
-pub const KINDS: [&str; 15] = [
+pub const KINDS: [&str; 16] = [
     "head",
     "get",
     "range",
@@ -35,6 +35,7 @@ pub const KINDS: [&str; 15] = [
     "put_conditional",
     "put_rejected",
     "delete",
+    "delete_batch",
     "multipart_init",
     "upload_part",
     "multipart_complete",
@@ -52,6 +53,7 @@ pub fn is_write(kind: &str) -> bool {
             | "put_conditional"
             | "put_rejected"
             | "delete"
+            | "delete_batch"
             | "upload_part"
             | "multipart_init"
             | "multipart_complete"
@@ -80,6 +82,9 @@ pub struct Totals {
     pub injected_write_us: u64,
     /// Fixed-bucket histogram of processing time, in microseconds.
     pub histogram_us: BTreeMap<u64, u64>,
+    /// Objects removed by batch requests, which is not the number of requests: one
+    /// request can delete many, and a caller tidying a run cares about the objects.
+    pub deleted_objects: u64,
 }
 
 impl Totals {
@@ -104,6 +109,10 @@ impl Totals {
         *self.histogram_us.entry(bucket_us(processing)).or_default() += 1;
     }
 
+    fn record_deleted(&mut self, deleted: u64) {
+        self.deleted_objects += deleted;
+    }
+
     fn merge(&mut self, other: &Totals) {
         self.requests += other.requests;
         self.body_bytes += other.body_bytes;
@@ -112,6 +121,7 @@ impl Totals {
         self.injected_us += other.injected_us;
         self.injected_read_us += other.injected_read_us;
         self.injected_write_us += other.injected_write_us;
+        self.deleted_objects += other.deleted_objects;
         for (bucket, count) in &other.histogram_us {
             *self.histogram_us.entry(*bucket).or_default() += count;
         }
@@ -142,6 +152,7 @@ impl Totals {
             "injected_us_total": self.injected_us,
             "injected_read_us_total": self.injected_read_us,
             "injected_write_us_total": self.injected_write_us,
+            "deleted_objects": self.deleted_objects,
             "server_elapsed_us_mean": if self.requests == 0 {
                 0.0
             } else {
@@ -221,6 +232,20 @@ impl Stats {
                 .entry(kind)
                 .or_default()
                 .record(kind, body_bytes, content_length, processing, injected);
+        }
+    }
+
+    /// Records how many objects a batch request removed.
+    pub fn record_deleted(&self, deleted: u64) {
+        if deleted == 0 {
+            return;
+        }
+        if let Ok(mut map) = self.by_key.lock() {
+            map.entry(String::new())
+                .or_default()
+                .entry("delete_batch")
+                .or_default()
+                .record_deleted(deleted);
         }
     }
 
