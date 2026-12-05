@@ -191,6 +191,7 @@ enum DriverSourcePlan<'plan> {
         source: Arc<dyn TableSource>,
         morsels: ScanMorsels,
         scan_schema_override: Option<Arc<Schema>>,
+        scan_pass: Option<goose_vector::ScanPass>,
     },
     ExchangeStream {
         stream: Arc<dyn ExchangeBatchStream>,
@@ -1420,14 +1421,18 @@ fn build_scan_source(
         ts.arm_morsels(fixed);
     }
     // Weight exactly the ranges retained by file, Bloom, page, runtime and shard pruning.
-    ctx.config
-        .scan_byte_budget
-        .register_scan_ranges(|| match &morsels {
-            ScanMorsels::Fixed(fixed) => fixed.iter().try_fold(0_u64, |sum, range| {
-                sum.checked_add(range.planned_scan_bytes()?)
-            }),
-            ScanMorsels::Deferred(_) => None,
-        });
+    let scan_pass = ctx.scan_occurrences.as_ref().map(|scans| {
+        scans.open(
+            std::ptr::from_ref(spec) as usize,
+            &ctx.config.scan_byte_budget,
+            || match &morsels {
+                ScanMorsels::Fixed(fixed) => fixed.iter().try_fold(0_u64, |sum, range| {
+                    sum.checked_add(range.planned_scan_bytes()?)
+                }),
+                ScanMorsels::Deferred(_) => None,
+            },
+        )
+    });
     let report_scan_stats = ctx.worker_shard.is_none_or(|(wid, _)| wid == 0);
     if report_scan_stats {
         metrics.add_bytes_scanned(scan_stats.bytes_scanned);
@@ -1440,6 +1445,7 @@ fn build_scan_source(
     };
     Ok(PipelineSource::Table {
         scan_table: spec.table_name.clone(),
+        scan_pass,
         rf_meta,
         source: Arc::clone(ts),
         morsels,
@@ -1977,6 +1983,7 @@ fn prepare_driver_source<'plan>(
         }
         PipelineSource::Table {
             scan_table,
+            scan_pass,
             rf_meta,
             source,
             morsels,
@@ -1998,6 +2005,7 @@ fn prepare_driver_source<'plan>(
                     source,
                     morsels,
                     scan_schema_override: Some(output_schema),
+                    scan_pass,
                 },
                 metrics,
                 None,
@@ -2258,6 +2266,7 @@ fn run_table_source<'a>(
     tbl_src: Arc<dyn TableSource>,
     morsels: ScanMorsels,
     scan_schema_override: Option<Arc<Schema>>,
+    scan_pass: Option<goose_vector::ScanPass>,
     source_metrics: &Arc<OperatorMetrics>,
     steps: &[StreamStep],
     ordered: bool,
@@ -2342,7 +2351,9 @@ fn run_table_source<'a>(
     let finish_scan = |sinks| {
         if let Some(total) = early_stop_bytes {
             let done = retired.load(std::sync::atomic::Ordering::Relaxed);
-            budget.complete_scan_range(total.saturating_sub(done));
+            if let Some(pass) = &scan_pass {
+                pass.complete(budget, total.saturating_sub(done));
+            }
         }
         sinks
     };
@@ -2421,12 +2432,12 @@ fn run_table_source<'a>(
             return Err(err);
         }
         io.map_err(ExecError::from_io)?;
-        if budget.tracks_progress() {
+        if let Some(pass) = &scan_pass {
             if let Some(bytes) = morsel.planned_scan_bytes() {
                 if early_stop_bytes.is_some() {
                     retired.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                 }
-                budget.complete_scan_range(bytes);
+                pass.complete(budget, bytes);
             }
         }
         budget.finish_split();
@@ -3237,12 +3248,14 @@ pub(super) fn run_decomposed_pipeline_in_stage(
         }
         DriverSourcePlan::Table {
             source: tbl_src,
+            scan_pass,
             morsels,
             scan_schema_override,
         } => run_table_source(
             tbl_src,
             morsels,
             scan_schema_override,
+            scan_pass,
             &source_metrics,
             &steps,
             ordered,
@@ -3499,9 +3512,7 @@ mod affinity_tests {
         let progress = |plan: &PhysicalPlan, filters, drivers| {
             let mut config = cfg.clone().with_num_drivers(drivers);
             config.scan_byte_budget = goose_vector::ScanByteBudget::tracked(None);
-            config
-                .scan_byte_budget
-                .register_scan_plan(|| Some(plan.scan_count()));
+            plan.register_scan_progress(&config.scan_byte_budget, &catalog);
             let ctx = ExecutionContext::local(&config, &catalog);
             run_pipeline_with_filters(plan, PipelineSinkKind::Collect, &ctx, filters).unwrap();
             let (done, total) = config.scan_byte_budget.scan_bytes();

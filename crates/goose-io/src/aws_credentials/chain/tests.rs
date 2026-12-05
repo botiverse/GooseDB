@@ -42,7 +42,7 @@ impl HttpSend for Mock {
         &self,
         req: http::Request<Bytes>,
     ) -> reqsign_core::Result<http::Response<Bytes>> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        let call = self.0.fetch_add(1, Ordering::SeqCst) + 1;
         let payload = match (req.uri().host(), req.uri().path()) {
             (Some("169.254.169.254"), "/latest/api/token") => {
                 assert_eq!(req.method(), http::Method::PUT);
@@ -63,6 +63,23 @@ impl HttpSend for Mock {
                 format!(
                     r#"{{"Code":"Success","AccessKeyId":"node-id","SecretAccessKey":"fixture","Token":"session","Expiration":"{EXPIRY}"}}"#
                 )
+            }
+            (Some("100.100.100.200"), "/latest/api/token") => {
+                assert_eq!(req.method(), http::Method::PUT);
+                "fixture-token".into()
+            }
+            (Some("100.100.100.200"), path) => {
+                assert_eq!(
+                    req.headers()["x-aliyun-ecs-metadata-token"],
+                    "fixture-token"
+                );
+                match path {
+                    "/latest/meta-data/ram/security-credentials/" => "reader".into(),
+                    "/latest/meta-data/ram/security-credentials/reader" => format!(
+                        r#"{{"Code":"Success","AccessKeyId":"ram-id","AccessKeySecret":"fixture","SecurityToken":"session-{call}","Expiration":"{EXPIRY}"}}"#
+                    ),
+                    _ => panic!("unexpected metadata path"),
+                }
             }
             (Some("sts.us-east-1.amazonaws.com"), "/") => {
                 let action = if req.method() == http::Method::POST {
@@ -123,6 +140,7 @@ fn fixture(sources: &[Source]) -> (Resolver, Arc<AtomicUsize>) {
         Contexts {
             sts: ctx.clone(),
             container: ctx.clone(),
+            aliyun_ecs: ctx.clone(),
             imds: ctx,
         },
         goose_ir::GlobalContext::isolated().build(),
@@ -152,6 +170,7 @@ async fn explicit_order_uses_only_selected_source() {
     for (sources, key, count) in [
         (vec![Source::Env, Source::Imds], "env-id", 0),
         (vec![Source::Imds, Source::Env], "node-id", 3),
+        (vec![Source::AliyunEcs], "ram-id", 3),
         (vec![Source::Container], "node-id", 1),
         (vec![Source::WebIdentity], "FIXTURESTSACCESS0001", 1),
         (vec![Source::Profile], "FIXTURESTSACCESS0001", 1),
@@ -180,6 +199,21 @@ async fn concurrent_readers_share_refresh_and_late_rejection_cannot_bust_new_lea
     resolver.invalidate(1).await;
     assert_eq!(resolver.get().await.unwrap().generation, 2);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn aliyun_ecs_refreshes_the_session_before_expiry() {
+    let (resolver, calls) = fixture(&[Source::AliyunEcs]);
+    let hard = EXPIRY
+        .parse::<reqsign_core::time::Timestamp>()
+        .unwrap()
+        .as_second()
+        * 1000;
+    let first = resolver.get_with_clock(|| hard - 900_000).await.unwrap();
+    assert_eq!(first.value.session_token.as_deref(), Some("session-3"));
+    let next = resolver.get_with_clock(|| hard - 300_000).await.unwrap();
+    assert_eq!(next.value.session_token.as_deref(), Some("session-6"));
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
 }
 
 #[test]

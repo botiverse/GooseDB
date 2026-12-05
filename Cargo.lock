@@ -1437,6 +1437,7 @@ dependencies = [
  "quick-xml",
  "rand 0.10.4",
  "rand_pcg",
+ "reqsign-aliyun-oss",
  "reqsign-aws-v4",
  "reqsign-core",
  "reqwest",
@@ -3124,6 +3125,23 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "reqsign-aliyun-oss"
+version = "3.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10909dbc9fcb78f913014d78a5c9d1d51c477f491b1006fd1baba4fd286181df"
+dependencies = [
+ "anyhow",
+ "form_urlencoded",
+ "http",
+ "log",
+ "percent-encoding",
+ "reqsign-core",
+ "rust-ini",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "reqsign-aws-core"

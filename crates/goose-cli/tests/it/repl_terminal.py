@@ -69,7 +69,7 @@ def repl(binary, endpoint):
     fixture = Path("progress-events.jsonl").resolve()
     with fixture.open("w") as out:
         for i in range(32000):
-            print(json.dumps({"v": i, "k": i % 2}), file=out)
+            print(json.dumps({"v": i, "k": i % 2}) + " " * 384, file=out)
     child, fd = pty.fork()
     if child == 0:
         try:
@@ -114,13 +114,19 @@ def repl(binary, endpoint):
         start = enter(
             (f"SELECT SUM((a.v + b.v) % 7) AS unfinished "
              f"FROM read_json('{fixture}') a JOIN read_json('{fixture}') b ON a.k = b.k;").encode(),
-            b"/4 cores",
+            b" cores",
         )
         # Read until a live worker has accumulated CPU during the unfinished join.
-        end = re.compile(rb"CPU \[.{8,24}\] ([0-9]+\.[0-9])/4 cores")
+        with urlopen(endpoint + "/api/v1/jobs?state=running", timeout=5) as response:
+            job = next(j for j in json.load(response)["jobs"] if "AS unfinished" in j["sql"])
+        assert job["routing_mode"] == "DistributedCluster", job
+        workers = job["progress"]["active_workers"]
+        assert 1 <= workers <= 2, job
+        assert job["progress"]["cpu_capacity"] == 2 * workers, job
+        end = re.compile(rb"CPU \[.{8,24}\] ([0-9]+\.[0-9])/" + str(2 * workers).encode() + rb" cores")
         offset = start
         for _ in range(80):
-            wait_for(fd, b"/4 cores", data, offset, dsr_state)
+            wait_for(fd, b" cores", data, offset, dsr_state)
             readings = end.findall(data[start:])
             if any(float(value) > 0 for value in readings):
                 break
@@ -129,7 +135,7 @@ def repl(binary, endpoint):
             raise AssertionError(f"Missing active worker CPU in {data[start:][-1000:]!r}")
         capture = re.findall(rb"\r\x1b\[2K([^\r\n]+)", data[start:])
         Path(os.environ["RUNNER_TEMP"], "cpu-distributed.json").write_text(
-            json.dumps([f.decode(errors="replace") for f in capture if b"/4 cores" in f]))
+            json.dumps({"route": job["routing_mode"], "workers": workers, "frames": [f.decode(errors="replace") for f in capture if b" cores" in f]}))
         assert re.search(rb"\r\x1b\[2K\x1b\[36m[0-9]+%", data[start:])
         offset = len(data)
         os.write(fd, b"\x03")
@@ -139,7 +145,7 @@ def repl(binary, endpoint):
         start = enter(
             (f"SELECT SUM((a.v + b.v) % 7) FROM read_json('{fixture}') a "
              f"JOIN read_json('{fixture}') b ON a.k = b.k;").encode(),
-            b"/4 cores",
+            b" cores",
         )
         frame = data[data.rindex(b"\r\x1b[2K", start):]
         assert b"\x1b[36m" not in frame and "•".encode() not in frame

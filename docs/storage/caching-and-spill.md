@@ -30,6 +30,8 @@ Splits cached files under `<cache_dir>/<scope>/` (or `<scratch_dir>/cache/` per 
 | `--cache-memory` | `GOOSE_CACHE_MEMORY` | `256MiB` (`min(256MiB, cgroup / 4)`) | Managed cache RAM (`L1 = cache_memory / 8`) |
 
 - **Versioned keys & singleflight**: Keys hash `(namespace, object_key, block_size, version)` (unversioned objects bypass cache); concurrent misses coalesce into one fetch and abort on mid-read mutation.
+- When disk read slots are busy, metadata reads wait up to 200 ms and scan reads up to 1 s. Each tier permits up to 1,024 waiting readers.
+- The `goose_object_cache_metadata_read_admission_fallbacks` and `goose_object_cache_scan_read_admission_fallbacks` counters count backing-store read batches started after at least one disk-cache lookup in the batch was rejected under pressure. Cold misses add zero. Multiple rejected blocks in one batch count once. Use `goose_object_cache_inner_bytes_transferred` for actual transferred bytes.
 - **Metadata leases & recovery**: Remote object stores memoize up to `4,096` object metadata leases for `2 seconds` (invalidated on writes/CAS conflicts); `.goose`, HTTP(S), and local paths always probe fresh. Corrupted cache files rebuild automatically (`<cache_dir>/workers/<blake3>` per worker).
 
 ## Memory Budgets & External Spill

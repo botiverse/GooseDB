@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Keep known multi-scan progress totals through joins, shuffle stages and scan replays.
+
 - Long-running CLI queries show scan progress, rows/s and MB/s on terminal stderr. Color terminals show an eight-second history of query CPU utilization alongside the numeric scan percentage.
 
 - Estimate Parquet equality and IN filters from row-group statistics. EXPLAIN distinguishes the estimated distinct count from its upper bound when groups overlap.
@@ -22,9 +24,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Treat all NaN values as equal and greater than positive infinity in SQL comparisons, membership tests and joins. Floating-point range filters can retain more row groups and files when their NaN counts are unknown.
 
+- Wait up to 200 ms for a busy metadata cache reader. Object-cache metrics report how many metadata and scan reads fall back to the backing store under read pressure.
 - Read an Iceberg manifest with the length the manifest list records, so a scan no longer probes each manifest before reading it; the manifest list itself has no size source in the table metadata and keeps its probe.
 - Apply backpressure when another live shuffle stream holds worker memory needed by an incoming frame. After 15 seconds without additional capacity, an unfunded input reports the memory error and the exchanges holding bytes.
 
+- Read S3-compatible OSS using an ECS instance RAM role with automatic credential refresh and virtual-hosted bucket addressing.
 - Select AWS environment credentials with `auth = aws_chain()` and `sources = ["env"]` in a trusted Goosefile secret.
 - Read an Iceberg data file's Parquet footer with the length the manifest already records (`file_size_in_bytes`) instead of probing the object first, which removes one `HEAD` per data file from a scan; a manifest that records `0` still probes.
 - Resolve an Iceberg table's current metadata in two object-store requests instead of five: the directory listing already names the newest metadata file, so `version-hint.text` is only read when the listing is ambiguous (no versioned name, or several entries share the highest version, where the hint is the tie-break), and discovery hands the metadata it parsed to the reader instead of letting it re-read the same object.

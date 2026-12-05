@@ -29,6 +29,8 @@ jobs:
           python3 - <<'PYTHON'
           import json, os
           from pathlib import Path
-          for line in json.loads((Path(os.environ['RUNNER_TEMP'])/'cpu-distributed.json').read_text()):
+          record = json.loads((Path(os.environ['RUNNER_TEMP'])/'cpu-distributed.json').read_text())
+          print('ROUTE', record['route'], 'WORKERS', record['workers'])
+          for line in record['frames']:
               print("DISTRIBUTED_FRAME",json.dumps(line, ensure_ascii=False))
           PYTHON

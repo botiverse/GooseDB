@@ -559,6 +559,25 @@ mod tests {
     }
 
     #[test]
+    fn oss_workload_requires_a_trusted_host_and_an_oss_endpoint() {
+        let endpoint = "https://s3.oss-cn-hangzhou-internal.aliyuncs.com";
+        let dsl = format!(
+            r#"secret test s3 {{ sources = ["aliyun_ecs"] auth = aws_chain() endpoint = "{endpoint}" }}"#
+        );
+        assert!(WorkspaceSpec::parse(&dsl, File, TrustedHost).is_ok());
+        assert!(WorkspaceSpec::parse(&dsl, File, RemoteUntrusted).is_err());
+        for invalid in [
+            "http://s3.oss-cn-hangzhou.aliyuncs.com",
+            "https://oss-cn-hangzhou-internal.aliyuncs.com",
+            "https://s3.oss-cn-hangzhou.aliyuncs.com.example.org",
+        ] {
+            assert!(
+                WorkspaceSpec::parse(&dsl.replace(endpoint, invalid), File, TrustedHost).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn workload_sources_are_trusted_configuration_only() {
         let dsl =
             r#"secret test s3 { sources = ["imds"] auth = aws_chain() region = "us-east-1" }"#;
