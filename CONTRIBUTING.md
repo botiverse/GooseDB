@@ -34,6 +34,17 @@ cargo build --bin goose && cargo build -p goose-dataframe && ./scripts/verify-re
 
 Use `cargo x lint --fix` to apply safe Clippy fixes, format Rust and TOML, and update Apache-2.0 headers, then re-run `cargo x lint`. When editing the embedded Web Console under `console/`, run `npm --prefix console run build` to regenerate the committed offline bundle at `crates/goose-control/assets/console.html` (Rust builds and Docker images do not require Node.js).
 
+### Object storage interoperability
+
+Run `cargo test --locked -p goose-test-s3` to check the OpenDAL client against
+the pinned s1 service. `scripts/verify-wheel.sh` installs the same s1 tag and
+runs the Parquet and Iceberg request budgets against the installed wheel. Set
+`GOOSE_TEST_S3_BIN` to use an existing s1 binary when reproducing the gate locally.
+
+To upgrade s1, update the tag in `crates/goose-test-s3/Cargo.toml` and
+`scripts/verify-wheel.sh` in the same PR, refresh the workspace lockfile, and
+run both checks.
+
 ## Regression Benchmarks
 
 ```sh
