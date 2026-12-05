@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod task_tails;
+
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -95,6 +97,10 @@ pub struct ShuffleEdgeDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShuffleProfileDto {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<Value>,
+    #[serde(default)]
+    pub truncated: bool,
     pub edges: Vec<ShuffleEdgeDto>,
     #[serde(default)]
     pub omitted_edge_count: u64,
@@ -246,6 +252,8 @@ pub fn execution_profile_to_dto(profile: &ExecutionProfile) -> Option<ProfileNod
     let mut stages: std::collections::HashMap<_, _> = profile.exchange_profiles.iter().collect();
     let mut root = build_profile_tree(profile.root.as_ref()?, &mut stages);
     root.shuffle = profile.shuffle.as_ref().map(|edges| ShuffleProfileDto {
+        stages: Vec::new(),
+        truncated: false,
         prior_attempt_missing: edges.prior_attempt_missing,
         omitted_edge_count: edges.omitted_edges.count(),
         omitted_edge_count_estimated: edges.omitted_edges.is_estimate(),
@@ -269,6 +277,12 @@ pub fn execution_profile_to_dto(profile: &ExecutionProfile) -> Option<ProfileNod
             .collect(),
         missing_workers: profile.missing_shuffle_workers.clone(),
     });
+    if let Some(shuffle) = &mut root.shuffle {
+        if let Some(tails) = &profile.task_tails {
+            task_tails::collect(shuffle, tails);
+        }
+        task_tails::limit_tree(&mut root);
+    }
     Some(root)
 }
 

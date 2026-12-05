@@ -135,6 +135,25 @@ pub(super) fn render(
         };
         tree.node(root, "", "", "");
     }
+    if let Some(tails) = &profile.task_tails {
+        for (id, stage) in &tails.stages {
+            let ratio = stage
+                .max_p50()
+                .map_or_else(|| "–".into(), |r| format!("{r:.2}"));
+            writeln!(out,"Stage {id}: {} fragment attempts, p50 {:.3} ms, p90 {:.3} ms, max {:.3} ms, max/p50 {ratio}. {}",
+                stage.elapsed.n,stage.elapsed.quantile(50).unwrap_or(0) as f64 / 1e6,
+                stage.elapsed.quantile(90).unwrap_or(0) as f64 / 1e6,stage.elapsed.max as f64 / 1e6,stage.evidence()).unwrap();
+            if let Some(slow) = stage.slowest.first() {
+                writeln!(out,"    slowest shard {} on {}, input rows {:?}, execution/input/credit/spill/unobserved ns {:?}",slow.shard,slow.worker,slow.input_rows,slow.parts).unwrap();
+            }
+            if stage.unobserved_fraction().is_some_and(|f| f > 0.1) {
+                out.push_str("    Unobserved includes dispatch, ready-queue time and waits outside the sampled driver path.\n");
+            }
+        }
+        if tails.truncated {
+            out.push_str("Task stage detail truncated.\n");
+        }
+    }
     profile.format_sink(&mut out);
     out
 }

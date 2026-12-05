@@ -825,6 +825,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
             output: None,
         }];
         let msg = WireMessage::StageResult {
+            task_path: Some([7, 3, 2, 1]),
             progress: [0; 5],
             batches_bytes: vec![],
             profile: ExecutionProfileNode {
@@ -842,11 +843,14 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
             assert!(encoded.len() < 1024);
         }
         let WireMessage::StageResult {
-            mut bucket_stats, ..
+            mut bucket_stats,
+            task_path,
+            ..
         } = WireMessage::decode(&encoded).unwrap()
         else {
             unreachable!()
         };
+        assert_eq!(task_path, Some([7, 3, 2, 1]));
         let range = bucket_stats[0].key_range.take().unwrap();
         assert_eq!(range, key);
         let Some(last) = last else { continue };

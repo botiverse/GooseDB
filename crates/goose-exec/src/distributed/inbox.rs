@@ -1651,6 +1651,7 @@ impl ExchangeBatchStream for ConsumingInboxStream {
             if let std::task::Poll::Ready(next) = self.poll_batch()? {
                 return Ok(next);
             }
+            let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
             self.inbox.cv.wait_for(
                 &mut self.inbox.inner.lock(),
                 std::time::Duration::from_millis(2),

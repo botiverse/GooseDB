@@ -185,8 +185,10 @@ impl ChunkSource {
                 let _read = reads.begin();
                 let clock = peer.and_then(|_| shuffle::cpu_now());
                 let since = peer.map(|_| fastant::Instant::now());
-                let response =
-                    transport::send_rpc_typed(addr, &msg).map_err(ExecError::from_distributed)?;
+                let response = {
+                    let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                    transport::send_rpc_typed(addr, &msg).map_err(ExecError::from_distributed)?
+                };
                 match response {
                     WireMessage::CommittedChunk { bytes } => {
                         if let (Some(peer), Some(since)) = (peer, since) {
@@ -366,8 +368,10 @@ impl ExchangeBatchStream for CommittedStream {
                         unreachable!()
                     };
                     let start = peer.map(|_| fastant::Instant::now());
-                    let chunks =
-                        segments[&(run.attempt, run.fragment)].read_charged(&ranges, charge);
+                    let chunks = {
+                        let _upstream = goose_ir::task_path::wait(goose_ir::task_path::Wait::Input);
+                        segments[&(run.attempt, run.fragment)].read_charged(&ranges, charge)
+                    };
                     if let (Some(peer), Some(start)) = (peer, start) {
                         shuffle::record(
                             peer,
@@ -657,6 +661,9 @@ pub(super) struct StageExchanges<'a> {
     pub(super) catalog: &'a HashMap<String, Arc<dyn TableSource>>,
     pub(super) next_exchange: AtomicU64,
     pub(super) next_stage: AtomicU64,
+    pub(super) task_origin: fastant::Instant,
+    pub(super) task_tails: Option<Mutex<crate::metrics::tails::TaskTails>>,
+    pub(super) task_details: bool,
     pub(super) single: Mutex<HashSet<u64>>,
     pub(super) failure: Mutex<Option<DistributedError>>,
     pub(super) cancelled: Arc<AtomicBool>,
@@ -687,6 +694,12 @@ impl<'a> StageExchanges<'a> {
             static_progress: Mutex::default(),
             next_exchange: 1.into(),
             next_stage: 1.into(),
+            task_origin: fastant::Instant::now(),
+            task_tails: shuffle::enabled().then(Mutex::default),
+            task_details: goose_ir::GlobalContext::current()
+                .env_var("GOOSE_PROFILE_TASK_DETAILS")
+                .as_deref()
+                == Some("1"),
             single: Mutex::default(),
             failure: Mutex::default(),
             cancelled: Arc::new(AtomicBool::new(false)),

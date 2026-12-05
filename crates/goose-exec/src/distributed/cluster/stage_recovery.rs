@@ -406,7 +406,13 @@ impl<'a> StageRoster<'a> {
                 };
             }
             let (shard, width) = (*worker_id, *num_workers);
-            let response = send_tracked_stage(env, &addr, &message);
+            let response = send_tracked_stage(
+                env,
+                &addr,
+                &message,
+                Some(attempt),
+                replay || last.is_some(),
+            );
             let (committed, scanned_splits, output_chunks) = match &response {
                 Ok(WireMessage::StageResult {
                     profile,

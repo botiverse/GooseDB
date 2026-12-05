@@ -479,6 +479,7 @@ pub enum WireMessage {
         tenant: goose_ir::TenantTag,
     },
     StageResult {
+        task_path: Option<[u64; 4]>,
         progress: [u64; 5],
         batches_bytes: Vec<u8>,
         profile: ExecutionProfileNode,
@@ -552,6 +553,7 @@ pub enum WireMessage {
         tenant: goose_ir::TenantTag,
     },
     SinkStageResult {
+        task_path: Option<[u64; 4]>,
         progress: [u64; 5],
         outcomes_json: Vec<u8>,
         profile: ExecutionProfileNode,
@@ -1035,8 +1037,8 @@ fn read_shuffle_counters(
 }
 
 /// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3S2 adds per-job shuffle profiling to the worker handshake.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3S2");
+/// X3T1 includes optional exclusive task-path durations in both stage replies.
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3T1");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1407,6 +1409,7 @@ impl WireMessage {
                 );
             }
             WireMessage::StageResult {
+                task_path,
                 progress,
                 batches_bytes,
                 profile,
@@ -1421,6 +1424,11 @@ impl WireMessage {
                 for value in progress {
                     w.u64(*value);
                 }
+                w.write_opt(task_path.as_ref(), |w, parts| {
+                    for &duration in parts {
+                        w.u64(duration);
+                    }
+                });
             }
             WireMessage::ReadStaticProgress { job_id } => {
                 w.u8(Self::READ_STATIC_PROGRESS_TAG);
@@ -1559,6 +1567,7 @@ impl WireMessage {
                 );
             }
             WireMessage::SinkStageResult {
+                task_path,
                 progress,
                 outcomes_json,
                 profile,
@@ -1571,6 +1580,11 @@ impl WireMessage {
                 for value in progress {
                     w.u64(*value);
                 }
+                w.write_opt(task_path.as_ref(), |w, parts| {
+                    for &duration in parts {
+                        w.u64(duration);
+                    }
+                });
             }
             WireMessage::RunCompactionTask { job_id, task_json } => {
                 w.u8(Self::RUN_COMPACTION_TASK_TAG);
@@ -1786,6 +1800,7 @@ impl WireMessage {
                 peak_memory_bytes: r.u64()?,
                 bucket_stats: read_bucket_stats(&mut r)?,
                 progress: read_stage_snapshot(&mut r)?,
+                task_path: r.read_opt(|r| Ok([r.u64()?, r.u64()?, r.u64()?, r.u64()?]))?,
             }),
             Self::READ_STATIC_PROGRESS_TAG => {
                 Ok(WireMessage::ReadStaticProgress { job_id: r.u64()? })
@@ -1967,6 +1982,7 @@ impl WireMessage {
                 profile: decode_profile_node(&mut r)?,
                 peak_memory_bytes: r.u64()?,
                 progress: read_stage_snapshot(&mut r)?,
+                task_path: r.read_opt(|r| Ok([r.u64()?, r.u64()?, r.u64()?, r.u64()?]))?,
             }),
             Self::RUN_COMPACTION_TASK_TAG => Ok(WireMessage::RunCompactionTask {
                 job_id: r.u64()?,

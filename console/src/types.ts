@@ -165,8 +165,20 @@ export interface ShuffleEdge {
   counters: Record<string, number>;
 }
 
+export interface TaskDistribution { n: number; p50: number | null; p90: number | null; max: number; approximate: boolean }
+export interface TaskAttempt {
+  shard: number; worker: string; attempt: string | null; start_ns: number; end_ns: number;
+  wall_ns: number; input_rows: number | null; phase_ns: number[]; replay: boolean; success: boolean;
+}
+export interface TaskStage {
+  stage: string; truncated: boolean; wall_ns?: TaskDistribution; max_p50?: number | null;
+  long_tail?: boolean; evidence?: string; unobserved_fraction?: number; replays?: number; failures?: number;
+  slowest?: TaskAttempt[]; details?: TaskAttempt[]; phase_ns?: TaskDistribution[];
+  buckets?: {row_max_mean: number | null; byte_max_mean: number | null; rows: TaskDistribution; bytes: TaskDistribution; largest_by_bytes: [number,number,number][]} | null;
+}
+
 export interface ProfileNodeDto {
-  shuffle?: { edges: ShuffleEdge[]; missing_workers: string[]; omitted_edge_count?: number; omitted_edge_count_estimated?: boolean; prior_attempt_missing?: boolean };
+  shuffle?: { stages?: TaskStage[]; truncated?: boolean; edges: ShuffleEdge[]; missing_workers: string[]; omitted_edge_count?: number; omitted_edge_count_estimated?: boolean; prior_attempt_missing?: boolean };
   local_operator_ids?: string[];
   operator: string;
   metrics: MetricsDto;
