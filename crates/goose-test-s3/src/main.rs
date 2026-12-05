@@ -29,6 +29,7 @@ struct Args {
     address: String,
     delay_ms: u64,
     bytes_per_second: u64,
+    write_bytes_per_second: u64,
     short_read_bytes: u64,
     put_fail_after_bytes: u64,
 }
@@ -40,6 +41,9 @@ fn parse_args() -> Result<Args, String> {
         address: "127.0.0.1:9000".to_owned(),
         delay_ms: 0,
         bytes_per_second: 0,
+        // Unset means "the same as reads", so a limit can never quietly apply to one
+        // direction only.
+        write_bytes_per_second: u64::MAX,
         short_read_bytes: 0,
         put_fail_after_bytes: 0,
     };
@@ -58,6 +62,11 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "rate must be bytes per second")?
             }
+            "--write-bytes-per-second" => {
+                args.write_bytes_per_second = value()?
+                    .parse()
+                    .map_err(|_| "write rate must be bytes per second")?
+            }
             "--short-read-bytes" => {
                 args.short_read_bytes = value()?.parse().map_err(|_| "short read must be bytes")?
             }
@@ -69,7 +78,8 @@ fn parse_args() -> Result<Args, String> {
             "-h" | "--help" => {
                 println!(
                     "goose-test-s3 --root <dir> [--bucket goose] [--address 127.0.0.1:9000]\n\
-                     \x20               [--delay-ms N] [--bytes-per-second N] [--short-read-bytes N]\n\
+                     \x20               [--delay-ms N] [--bytes-per-second N]\n\
+                     \x20               [--write-bytes-per-second N] [--short-read-bytes N]\n\
                      \x20               [--put-fail-after-bytes N]\n\
                      Serves /<bucket>/<key> from <dir> and reports /__stats."
                 );
@@ -96,6 +106,11 @@ async fn main() -> ExitCode {
         faults: ReadFaults {
             delay_ms: args.delay_ms,
             bytes_per_second: args.bytes_per_second,
+            write_bytes_per_second: if args.write_bytes_per_second == u64::MAX {
+                args.bytes_per_second
+            } else {
+                args.write_bytes_per_second
+            },
             short_read_bytes: args.short_read_bytes,
             put_fail_after_bytes: args.put_fail_after_bytes,
         },

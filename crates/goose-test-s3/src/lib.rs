@@ -158,8 +158,12 @@ pub use stats::Stats;
 pub struct ReadFaults {
     /// Milliseconds to sleep before answering a read.
     pub delay_ms: u64,
-    /// Bytes per second cap; 0 means unlimited.
+    /// Bytes per second cap for reads; 0 means unlimited.
     pub bytes_per_second: u64,
+    /// Bytes per second cap for writes; 0 means unlimited. A store that limits one side
+    /// and not the other flatters whichever design moves more bytes that way, so the
+    /// binary defaults this to the read rate.
+    pub write_bytes_per_second: u64,
     /// Serve at most this many bytes of an object body, then stop, so a client's length
     /// check can be exercised. 0 serves the whole object.
     pub short_read_bytes: u64,
@@ -472,11 +476,26 @@ impl Server {
             return io_error_handled(&error);
         }
         let temporary = parent.join(format!(".tmp-{}", next_temporary_name()));
-        let (written, tag) =
-            match write_body_to(body, &temporary, self.config.faults.put_fail_after_bytes).await {
-                Ok(written) => written,
-                Err(handled) => return *handled,
-            };
+        let (written, tag, write_injected) = match write_body_to(
+            body,
+            &temporary,
+            self.config.faults.put_fail_after_bytes,
+            self.config.faults.write_bytes_per_second,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err((handled, received, waited)) => {
+                // A write that is refused or fails still moved bytes into the store, and
+                // whoever measures a race needs those bytes counted.
+                let mut handled = *handled;
+                handled.stats_key = key;
+                handled.injected = injected + waited;
+                handled.body_bytes = received;
+                handled.content_length = received;
+                return handled;
+            }
+        };
 
         // Publish, or answer 412 without touching the object that is already there.
         let lock = self.key_lock(&key);
@@ -519,11 +538,13 @@ impl Server {
                 .header(hyper::header::CONTENT_LENGTH, 0)
                 .body(full(Bytes::new()))
                 .expect("valid response");
-            let mut handled = Handled::plain(response, 0, 0);
+            // The loser uploaded its whole body before it could be refused, so those
+            // bytes are reported: they are traffic the store really served.
+            let mut handled = Handled::plain(response, written, written);
             // A lost race is its own request type, so the number of conflicts is visible
             // without reading through the successes.
             handled.stats_key = key;
-            handled.injected = injected;
+            handled.injected = injected + write_injected;
             handled.kind_override = Some("put_rejected");
             return handled;
         };
@@ -534,9 +555,9 @@ impl Server {
             .header(hyper::header::CONTENT_LENGTH, 0)
             .body(full(Bytes::new()))
             .expect("valid response");
-        let mut handled = Handled::plain(response, written, 0);
+        let mut handled = Handled::plain(response, written, written);
         handled.stats_key = key;
-        handled.injected = injected;
+        handled.injected = injected + write_injected;
         if conditional {
             handled.kind_override = Some("put_conditional");
         }
@@ -888,12 +909,14 @@ async fn write_body_to(
     mut body: Incoming,
     temporary: &std::path::Path,
     fail_after_bytes: u64,
-) -> Result<(u64, String), Box<Handled>> {
+    bytes_per_second: u64,
+) -> Result<(u64, String, std::time::Duration), (Box<Handled>, u64, std::time::Duration)> {
     use http_body_util::BodyExt as _;
 
+    let mut injected = std::time::Duration::ZERO;
     let mut file = match tokio::fs::File::create(temporary).await {
         Ok(file) => file,
-        Err(error) => return Err(Box::new(io_error_handled(&error))),
+        Err(error) => return Err((Box::new(io_error_handled(&error)), 0, injected)),
     };
     let mut written = 0_u64;
     // The tag is a hash of the bytes as they arrive, so two writes of the same length
@@ -905,11 +928,15 @@ async fn write_body_to(
             Err(_) => {
                 // The client went away mid-upload: keep nothing of a partial object.
                 let _ = tokio::fs::remove_file(temporary).await;
-                return Err(Box::new(error_handled(
-                    StatusCode::BAD_REQUEST,
-                    "IncompleteBody",
-                    "the request body ended early",
-                )));
+                return Err((
+                    Box::new(error_handled(
+                        StatusCode::BAD_REQUEST,
+                        "IncompleteBody",
+                        "the request body ended early",
+                    )),
+                    written,
+                    injected,
+                ));
             }
         };
         let Some(chunk) = frame.data_ref() else {
@@ -917,26 +944,38 @@ async fn write_body_to(
         };
         if let Err(error) = tokio::io::AsyncWriteExt::write_all(&mut file, chunk).await {
             let _ = tokio::fs::remove_file(temporary).await;
-            return Err(Box::new(io_error_handled(&error)));
+            return Err((Box::new(io_error_handled(&error)), written, injected));
         }
         written += chunk.len() as u64;
         tag.update(chunk);
+        // A rate limit on the write side, paced per chunk so the wait is spread over the
+        // upload rather than applied once at the end.
+        if bytes_per_second > 0 {
+            let wait =
+                std::time::Duration::from_secs_f64(chunk.len() as f64 / bytes_per_second as f64);
+            tokio::time::sleep(wait).await;
+            injected += wait;
+        }
         if fail_after_bytes > 0 && written >= fail_after_bytes {
             // A storage failure part-way through: nothing of the object may remain, so
             // the client's retry starts from a known state.
             let _ = tokio::fs::remove_file(temporary).await;
-            return Err(Box::new(error_handled(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "InjectedWriteFailure",
-                "the upload was failed on purpose",
-            )));
+            return Err((
+                Box::new(error_handled(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "InjectedWriteFailure",
+                    "the upload was failed on purpose",
+                )),
+                written,
+                injected,
+            ));
         }
     }
     if let Err(error) = file.sync_all().await {
         let _ = tokio::fs::remove_file(temporary).await;
-        return Err(Box::new(io_error_handled(&error)));
+        return Err((Box::new(io_error_handled(&error)), written, injected));
     }
-    Ok((written, tag.finish()))
+    Ok((written, tag.finish(), injected))
 }
 
 /// A 128-bit content tag, accumulated as bytes stream past. FNV-1a is enough here: the
@@ -1658,6 +1697,74 @@ mod serve_tests {
             (800_000..1_400_000).contains(&injected),
             "pacing should be about one second, saw {injected} us"
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_write_still_counts_the_bytes_it_received() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
+
+        // One winner and then a loser, both 32 bytes: the loser's upload really happened,
+        // so its bytes belong in the totals.
+        let first = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/race/meta.json",
+            &[("If-None-Match", "*")],
+            &[b'a'; 32],
+        )
+        .await;
+        assert_eq!(first.status, 200);
+        let loser = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/race/meta.json",
+            &[("If-None-Match", "*")],
+            &[b'b'; 32],
+        )
+        .await;
+        assert_eq!(loser.status, 412);
+
+        let totals = &stats.snapshot(Some("race/meta.json"))["by_request_type"];
+        assert_eq!(totals["put_conditional"]["body_bytes"], 32);
+        assert_eq!(totals["put_rejected"]["body_bytes"], 32);
+    }
+
+    #[tokio::test]
+    async fn a_write_rate_limit_is_reported_as_injected_write_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let faults = ReadFaults {
+            write_bytes_per_second: 64 * 1024,
+            ..Default::default()
+        };
+        let (endpoint, stats) = start(dir.path(), faults).await;
+
+        // 128 KiB at 64 KiB/s: about two seconds of pacing, none of it server work.
+        let started = fastant::Instant::now();
+        let reply = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/slow/data.bin",
+            &[],
+            &[7_u8; 128 * 1024],
+        )
+        .await;
+        let wall = started.elapsed();
+        assert_eq!(reply.status, 200);
+        assert!(
+            wall.as_secs_f64() > 1.5,
+            "the upload should have been paced, took {wall:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let totals = &stats.snapshot(Some("slow/data.bin"))["by_request_type"];
+        let write_wait = totals["put"]["injected_write_us_total"].as_u64().unwrap();
+        let read_wait = totals["put"]["injected_read_us_total"].as_u64().unwrap();
+        assert!(
+            write_wait > 1_500_000,
+            "the pacing should be reported as injected write time, saw {write_wait} us"
+        );
+        assert_eq!(read_wait, 0, "and not as read time");
     }
 
     #[tokio::test]
