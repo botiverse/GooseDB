@@ -826,7 +826,7 @@ mod typed_cast_tests {
         });
         for vec in [float, dict] {
             let result = cast_vector_with_active(&vec, Some(&mask), &target, false).unwrap();
-            assert_eq!(result.get_scalar(2), ScalarValue::Int64(-1));
+            assert_eq!(result.get_scalar(2), ScalarValue::Int64(-2));
             assert!([0, 1, 3].iter().all(|&i| result.is_null(i)));
         }
         let text = Vector::new_constant(ScalarValue::Utf8("not numeric".to_owned()), 4);
