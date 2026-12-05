@@ -83,10 +83,18 @@ impl DependentJoin {
     #[stacksafe::stacksafe]
     pub(super) fn required(plan: &LogicalPlan, above_aggregate: bool) -> bool {
         let aggregate = matches!(plan, LogicalPlan::Aggregate { .. });
-        if matches!(plan, LogicalPlan::Aggregate {default_groups,..} if !default_groups.is_empty())
-            && has_parent_reference(plan)
+        if let LogicalPlan::Aggregate {
+            group_exprs,
+            aggr_exprs,
+            default_groups,
+            ..
+        } = plan
         {
-            return true;
+            if group_exprs.iter().chain(aggr_exprs).any(super::has_outer)
+                || (!default_groups.is_empty() && has_parent_reference(plan))
+            {
+                return true;
+            }
         }
         if matches!(plan, LogicalPlan::Project {exprs,..} if exprs.iter().any(super::has_outer)) {
             return true;
@@ -190,14 +198,14 @@ impl DependentJoin {
                 if level == 1 {
                     return Ok(Transformed::yes(col_ref(field)));
                 }
-                return Ok(Transformed::yes(Expr::OuterColumn {
+                Ok(Transformed::yes(Expr::OuterColumn {
                     id: field.id.unwrap_or_default(),
                     qualifier: field.qualifier.clone(),
                     name: field.name.clone(),
                     data_type: field.data_type.clone(),
                     nullable: field.nullable,
                     depth: level - 1,
-                }));
+                }))
             }
             Expr::ScalarSubquery(q)
             | Expr::Exists { subquery: q, .. }

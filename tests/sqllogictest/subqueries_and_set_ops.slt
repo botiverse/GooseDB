@@ -843,3 +843,12 @@ SELECT o.k,(SELECT COUNT(*) FROM (
 1 4
 2 2
 NULL 2
+
+# An outer key in an aggregate argument also binds when the inner input is empty.
+query III nosort
+WITH a(k) AS (VALUES (1),(2)), b(v) AS (VALUES (1),(2))
+SELECT k,(SELECT MAX(v+a.k) FROM b WHERE FALSE),(SELECT MAX(v+a.k) FROM b)
+FROM a ORDER BY k
+----
+1 NULL 3
+2 NULL 4
