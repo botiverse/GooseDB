@@ -48,6 +48,90 @@ fn tcp_with_catalog(
 }
 
 #[test]
+fn nullable_not_in_observes_empty_and_null_members_across_workers() {
+    let dir = TestDir::new("nullable_membership");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k", DataType::Int64, true),
+    ]));
+    let keys = [
+        ScalarValue::Int64(7),
+        ScalarValue::Int64(7),
+        ScalarValue::Int64(11),
+        ScalarValue::Null(DataType::Int64),
+    ];
+    let ids = [0, 1, 2, 3].map(ScalarValue::Int64);
+    let columns = [ids, keys]
+        .map(|values| Arc::new(Vector::from_scalars(&DataType::Int64, &values).unwrap()));
+    let batch = RowVector::new(schema.clone(), columns.into()).unwrap();
+    // Place the only NULL in a separate file for both formats.
+    let paths = (0..batch.num_rows)
+        .map(|id| {
+            let path = dir.join(format!("{id}.parquet"));
+            write_parquet_file(&path, &schema, &[batch.slice(id, 1)], 1).unwrap();
+            path
+        })
+        .collect::<Vec<_>>();
+    let iceberg = dir.join("iceberg");
+    goose_io::IcebergTableWriter::write_table(
+        &iceberg,
+        &schema,
+        &[batch],
+        Some(goose_io::PartitionConfig {
+            source_col: "id".into(),
+            partition_field_name: "split_id".into(),
+            transform: goose_io::PartitionTransform::Identity,
+        }),
+        1,
+        &[],
+    )
+    .unwrap();
+
+    let config = ExecutionConfig {
+        // Membership must see the entire build side even when cost-based
+        // distribution would repartition the two sides by key.
+        broadcast_threshold_bytes: 0,
+        ..ExecutionConfig::default().with_num_drivers(1)
+    };
+    let workers = TestWorkerCluster::with_storage(4, &config, &goose_io::io_storage_provider());
+    let mut local = SessionContext::with_config(config);
+    local.register_parquet("pq", paths).unwrap();
+    local.register_iceberg("ice", &iceberg, None).unwrap();
+    let two = tcp_with_catalog(&local, &workers, 2);
+    let four = tcp_with_catalog(&local, &workers, 4);
+    for (worker_count, ctx) in [(1, &local), (2, &two), (4, &four)] {
+        for table in ["pq", "ice"] {
+            for (condition, expected) in [
+                ("id < 0", ["true", "true", "true", "true"]),
+                ("id < 2", ["false", "false", "true", "NULL"]),
+                ("id <> 2", ["false", "false", "NULL", "NULL"]),
+                ("id = 3", ["NULL", "NULL", "NULL", "NULL"]),
+            ] {
+                let membership = format!("k NOT IN (SELECT k FROM {table} WHERE {condition})");
+                let projected = format!("SELECT {membership} FROM {table} ORDER BY id");
+                let filtered = format!("SELECT id FROM {table} WHERE {membership} ORDER BY id");
+                let survivors = expected
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, mark)| **mark == "true")
+                    .map(|(id, _)| vec![id.to_string()])
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    collect_formatted(ctx, &projected),
+                    expected.map(|mark| [mark]),
+                    "{worker_count} workers: {projected}"
+                );
+                assert_eq!(
+                    collect_formatted(ctx, &filtered),
+                    survivors,
+                    "{worker_count} workers: {filtered}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn having_reads_both_contributions_after_spill_replay() {
     let dir = TestDir::new("having_spill");
     let config = ExecutionConfig::default()

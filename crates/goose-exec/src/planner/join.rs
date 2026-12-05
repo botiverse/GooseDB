@@ -245,7 +245,8 @@ impl PhysicalPlanner<'_> {
                     )
                 });
             let strategy = if join_type == JoinType::LeftMarkIn {
-                // Global NULL membership requires a complete build side.
+                // Every probe partition needs the same empty-set and NULL state,
+                // including NULLs with a different hash from the probe key.
                 Some(size::Strategy::BroadcastRight)
             } else {
                 sizes.choose_cost(
@@ -277,11 +278,7 @@ impl PhysicalPlanner<'_> {
                     Required::partition(Partitioning::Single, num_workers, false).enforce(p_left);
                 p_right =
                     Required::partition(Partitioning::Single, num_workers, false).enforce(p_right);
-            } else if has_int64_float_key
-                || can_broadcast
-                || join_type == JoinType::LeftMarkIn
-                || on.is_empty()
-            {
+            } else if has_int64_float_key || can_broadcast || on.is_empty() {
                 p_right = Required::partition(Partitioning::Broadcast, num_workers, false)
                     .enforce(p_right);
             } else if let Some(alignment) = alignment {
