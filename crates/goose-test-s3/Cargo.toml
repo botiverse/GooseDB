@@ -41,5 +41,10 @@ tokio = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+# A real client is what the store has to satisfy; the tests drive opendal itself
+# rather than only the wire format it is expected to send.
+opendal = { workspace = true, features = ["services-s3"] }
+opendal-http-transport-reqwest = { workspace = true }
+reqwest = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
