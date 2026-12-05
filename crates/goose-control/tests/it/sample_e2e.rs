@@ -364,8 +364,8 @@ fn original_subquery_shapes_match_sample_tpch_answers() {
         rows.sort_unstable();
         Ok::<_, String>(rows)
     };
-    // DuckDB 1.4.3 evaluated the five SQL files on the Parquet output of
-    // CALL dbgen(0.01, format = 'parquet', location = './reference_input').
+    // DuckDB evaluated these queries against GooseDB’s deterministic sample data.
+    // See subqueries/README.md for the input identity and reproduction steps.
     let reference: std::collections::BTreeMap<String, Vec<Vec<serde_json::Value>>> =
         serde_json::from_str(include_str!("subqueries/sf001-reference.json")).unwrap();
     let mut errors = Vec::new();
