@@ -93,17 +93,28 @@ impl DirectoryCatalog {
         Ok((object, names))
     }
 
-    /// Creates a directory entry for an already-written immutable metadata file.
+    /// Registers an existing table root or pins an explicitly named metadata revision.
     /// The supplied metadata identifies the physical table, including for imports.
     pub fn register(
         &self,
         identifier: TableIdentifier,
-        metadata_location: &str,
+        source: &str,
     ) -> exn::Result<NamedTable, IoError> {
         check_name(&identifier)?;
-        let metadata_location = canonical(metadata_location)?;
-        self.check_warehouse_location(&metadata_location)?;
-        let metadata = self.store.metadata(&metadata_location)?;
+        let source = canonical(source)?;
+        self.check_warehouse_location(&source)?;
+        let (metadata_location, metadata) = if source.ends_with(".metadata.json") {
+            (source.clone(), self.store.metadata(&source)?)
+        } else {
+            let (path, metadata) = self.store.discover_metadata(&source)?;
+            self.check_warehouse_location(&path)?;
+            if canonical(&metadata.location)? != source {
+                exn::bail!(IoError::invalid_sql(
+                    "Iceberg metadata belongs to another table root"
+                ));
+            }
+            (path, metadata)
+        };
         let location = canonical(&metadata.location)?;
         self.check_warehouse_location(&location)?;
         check_metadata_location(&location, &metadata_location)?;

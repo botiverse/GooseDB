@@ -281,7 +281,7 @@ async fn object_store_publishes_one_winner_per_generation() {
     let directory = storage.path().join("lake/events/metadata");
     std::fs::create_dir_all(&directory).unwrap();
     let bytes = serde_json::to_vec(&metadata).unwrap();
-    for file in ["base", "one", "two"] {
+    for file in ["v1", "one", "two"] {
         std::fs::write(directory.join(format!("{file}.metadata.json")), &bytes).unwrap();
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -308,7 +308,9 @@ async fn object_store_publishes_one_winner_per_generation() {
         let meta = |id: &str| format!("{root}/events/metadata/{id}.metadata.json");
         let cat = open();
         let id = name("events");
-        let table = cat.register(id.clone(), &meta("base")).unwrap();
+        let table = cat.register(id.clone(), &format!("{root}/events")).unwrap();
+        let again = cat.register(id.clone(), &meta("v1")).unwrap();
+        assert_eq!(again.table_uuid, table.table_uuid);
         let original = cat.lookup(&id).unwrap().unwrap().1;
         let barrier = Barrier::new(2);
         let race = |commit| {

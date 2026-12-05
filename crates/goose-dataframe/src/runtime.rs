@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use goose_io::child_uri;
 use goose_io::credentials::StorageCredentials;
+use goose_io::iceberg::rest_client::TableIdentifier;
 use goose_io::mounts::MountKind;
 use goose_io::mounts::MountRegistry;
 use goose_io::mounts::MountSpec;
@@ -100,7 +101,13 @@ impl RuntimeContext {
         if name.contains(['/', '\\', ':']) {
             return None;
         }
-        let mut parts = name.split('.');
+        self.qualified_name_parts(name.split('.'))
+    }
+
+    fn qualified_name_parts<'a>(
+        &'a self,
+        mut parts: impl Iterator<Item = &'a str>,
+    ) -> Option<(&'a MountSpec, Option<&'a str>, &'a str)> {
         let first = parts.next()?;
         match (parts.next(), parts.next(), parts.next()) {
             (None, None, None) => Some((
@@ -118,6 +125,17 @@ impl RuntimeContext {
             (Some(ns), Some(table), None) => Some((self.mounts.resolve(first)?, Some(ns), table)),
             _ => None,
         }
+    }
+}
+
+fn directory_table_id(namespace: Option<&str>, name: &str) -> TableIdentifier {
+    TableIdentifier {
+        namespace: namespace
+            .unwrap_or("default")
+            .split('\x1f')
+            .map(str::to_owned)
+            .collect(),
+        name: name.to_owned(),
     }
 }
 
@@ -314,14 +332,7 @@ impl SessionContext {
                     &mount.source,
                     credentials.clone(),
                 )?;
-                let identifier = goose_io::iceberg::rest_client::TableIdentifier {
-                    namespace: namespace
-                        .unwrap_or("default")
-                        .split('\x1f')
-                        .map(str::to_owned)
-                        .collect(),
-                    name: table.to_owned(),
-                };
+                let identifier = directory_table_id(namespace, table);
                 let Some((_, revision)) = catalog.lookup(&identifier)? else {
                     return Ok(None);
                 };
@@ -666,6 +677,46 @@ impl SessionContext {
         }
         let schema = statement.result_schema();
         match statement {
+            ContextStatement::RegisterTable { name, location } => {
+                let (mount, namespace, table) = self
+                    .runtime
+                    .qualified_name_parts(name.iter().map(String::as_str))
+                    .ok_or_else(|| {
+                        DataFrameError::invalid_sql(
+                            "REGISTER TABLE requires a mounted Iceberg catalog",
+                        )
+                    })?;
+                if mount.kind != MountKind::IcebergDirectory {
+                    exn::bail!(DataFrameError::invalid_sql(
+                        "REGISTER TABLE requires a directory Iceberg catalog"
+                    ));
+                }
+                if mount.read_only {
+                    exn::bail!(DataFrameError::invalid_sql(
+                        "Cannot register a table on a read-only mount"
+                    ));
+                }
+                let credentials = self
+                    .mount_credentials(mount, &mount.source)
+                    .map_err(DataFrameError::from_io)?;
+                self.validate_write_location(&mount.source)?;
+                let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
+                    &mount.source,
+                    credentials,
+                )
+                .map_err(DataFrameError::from_io)?;
+                let id = directory_table_id(namespace, table);
+                let entry = catalog
+                    .register(id, &location)
+                    .map_err(DataFrameError::from_io)?;
+                context_rows(
+                    schema,
+                    vec![vec![
+                        ScalarValue::Utf8(entry.identifier.name),
+                        ScalarValue::Utf8(entry.table_uuid),
+                    ]],
+                )
+            }
             ContextStatement::Optimize {
                 kind,
                 target,
@@ -941,7 +992,6 @@ mod tests {
     fn directory_catalog_scans_the_registered_iceberg_revision() {
         use goose_io::iceberg::directory_catalog::DirectoryCatalog;
         use goose_io::iceberg::metadata::find_latest_metadata_file_with_version;
-        use goose_io::iceberg::rest_client::TableIdentifier;
 
         let root = std::env::temp_dir().join(format!("goose-directory-{}", goose_io::new_run_id()));
         let table_dir = root.join("physical-table");
@@ -959,17 +1009,6 @@ mod tests {
             namespace: vec!["sales".into()],
             name: "events".into(),
         };
-        let entry = catalog
-            .register(id.clone(), first.to_str().unwrap())
-            .unwrap();
-        let (_, base) = catalog.lookup(&id).unwrap().unwrap();
-
-        // A file written after registration cannot move the name's current pointer.
-        writer
-            .execute_etl_sql("INSERT INTO staging VALUES (7)")
-            .unwrap();
-        let (_, later) = find_latest_metadata_file_with_version(&meta_dir).unwrap();
-        assert_ne!(first, later);
         let mut reader = SessionContext::new();
         reader
             .edit_workspace(&format!(
@@ -977,6 +1016,44 @@ mod tests {
                 root.display()
             ))
             .unwrap();
+        let register = |path: &std::path::Path| {
+            format!(
+                "REGISTER TABLE events USING ICEBERG LOCATION '{}'",
+                path.display()
+            )
+        };
+        assert!(reader
+            .fork()
+            .with_read_only(true)
+            .execute_etl_sql(&register(&table_dir))
+            .is_err());
+        assert!(catalog.lookup(&id).unwrap().is_none());
+        let result = reader.execute_etl_sql(&register(&table_dir)).unwrap();
+        let (entry, base) = catalog.lookup(&id).unwrap().unwrap();
+        let SqlOutput::Rows { batches, .. } = result else {
+            panic!("expected registration receipt")
+        };
+        assert_eq!(
+            batches[0].column(0).get_scalar(0),
+            ScalarValue::Utf8("events".into())
+        );
+        assert_eq!(
+            batches[0].column(1).get_scalar(0),
+            ScalarValue::Utf8(entry.table_uuid.clone())
+        );
+        assert_eq!(
+            std::path::Path::new(&base.metadata_location),
+            first.canonicalize().unwrap()
+        );
+        reader.execute_etl_sql(&register(&first)).unwrap();
+        assert_eq!(catalog.lookup(&id).unwrap().unwrap().1, base);
+
+        // An independent writer cannot advance the revision pinned by registration.
+        writer
+            .execute_etl_sql("INSERT INTO staging VALUES (7)")
+            .unwrap();
+        let (_, later) = find_latest_metadata_file_with_version(&meta_dir).unwrap();
+        assert_ne!(first, later);
         assert_eq!(
             reader.list_mounted_tables("lake", Some("sales")).unwrap(),
             vec![("events".into(), "sales".into())]

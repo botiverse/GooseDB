@@ -87,6 +87,35 @@ impl CatalogStorage {
         }
     }
 
+    pub fn discover_metadata(
+        &self,
+        root: &str,
+    ) -> exn::Result<(String, super::super::metadata::IcebergTableMetadata), IoError> {
+        use super::super::metadata::discover_local_metadata_checked;
+        use super::super::metadata::find_latest_metadata_location_in_store;
+        self.credentials.location_policy().check_read_path(root)?;
+        if crate::is_remote_uri(root) {
+            let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
+            return find_latest_metadata_location_in_store(&store, root)?
+                .map(|(_, path, metadata)| (path, metadata))
+                .ok_or_else(|| {
+                    IoError::table_not_found("No Iceberg metadata in table directory").into()
+                });
+        }
+        let dir = Path::new(root).join("metadata");
+        let policy = LocalPathPolicy::Confined {
+            roots: vec![dir.clone()],
+        };
+        let (_, file) = discover_local_metadata_checked(&dir, &policy)?
+            .ok_or_else(|| IoError::table_not_found("No Iceberg metadata in table directory"))?;
+        let file = canonical(
+            file.to_str()
+                .ok_or_else(|| IoError::invalid_sql("Invalid Iceberg metadata path"))?,
+        )?;
+        let metadata = self.metadata(&file)?;
+        Ok((file, metadata))
+    }
+
     fn object(&self, relative: &str) -> exn::Result<String, IoError> {
         // All callers use internal relative keys. Checking the final location
         // also protects local warehouses containing pre-existing symbolic links.
