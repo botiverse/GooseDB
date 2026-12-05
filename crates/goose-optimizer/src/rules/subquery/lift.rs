@@ -27,7 +27,6 @@ use goose_ir::split_conjunction;
 use goose_ir::transform_plan_up;
 use goose_ir::unary;
 use goose_ir::ColumnKey;
-use goose_ir::CteDef;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -448,7 +447,7 @@ impl Rewrite {
                         nullable: field.nullable,
                         depth: 1,
                     };
-                    let mut right = self.lift_subquery_ctes(subquery.take())?;
+                    let mut right = self.lift_subquery_ctes(subquery.take(), input, guard)?;
                     if let Some(mask) = guard {
                         right = self.guard_evaluation(right, input, mask)?;
                     }
@@ -480,36 +479,6 @@ impl Rewrite {
         Ok(value)
     }
 
-    fn lift_subquery_ctes(&mut self, mut plan: LogicalPlan) -> Result<LogicalPlan, IrError> {
-        match &mut plan {
-            LogicalPlan::Project { input, .. } => {
-                **input = self.lift_subquery_ctes(input.take())?;
-                Ok(plan)
-            }
-            LogicalPlan::WithCtes { ctes, body } => {
-                for cte in std::mem::take(ctes) {
-                    if cte
-                        .plan
-                        .any_expr(&mut |e| matches!(e, Expr::OuterColumn { .. }))
-                    {
-                        return Err(IrError::invalid_sql(
-                            "Correlated CTE inside subquery is not supported",
-                        ));
-                    }
-                    let cte_plan = self.plan(cte.plan)?;
-                    self.lifted_ctes.push(CteDef {
-                        materialized: cte.materialized,
-                        id: cte.id,
-                        plan: cte_plan,
-                    });
-                }
-                self.changed = true;
-                self.lift_subquery_ctes(body.take())
-            }
-            _ => Ok(plan),
-        }
-    }
-
     pub(super) fn attach(
         &mut self,
         left: LogicalPlan,
@@ -532,7 +501,7 @@ impl Rewrite {
         usage: (bool, Option<&Expr>),
     ) -> Result<(LogicalPlan, Expr), IrError> {
         let (top, guard) = usage;
-        let mut inner = self.lift_subquery_ctes(inner)?;
+        let mut inner = self.lift_subquery_ctes(inner, &mut left, guard)?;
         // EXISTS observes only row existence. Do not evaluate an unused select-list subquery.
         let inner = match (kind, &mut inner) {
             (Kind::Exists, LogicalPlan::Project { input, .. }) => input.take(),
@@ -549,7 +518,7 @@ impl Rewrite {
             (inner, None)
         };
         let inner = self.plan(inner)?;
-        let inner = self.lift_subquery_ctes(inner)?;
+        let inner = self.lift_subquery_ctes(inner, &mut left, guard)?;
         if kind != Kind::Exists && original.len() != 1 {
             return Err(IrError::invalid_sql(
                 "Subquery requires exactly one output column",
