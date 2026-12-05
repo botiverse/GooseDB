@@ -536,19 +536,58 @@ impl SqlBinder<'_> {
         scope: &BindScope,
         aliases: &SelectAliases,
     ) -> exn::Result<UntypedExpr, SqlError> {
-        let bound = self.lower_expr(inner, scope, aliases)?;
         match op {
-            UnaryOperator::Not => Ok(UntypedExpr::UnaryExpr {
-                op: UnaryOp::Not,
-                expr: Box::new(bound),
-            }),
+            UnaryOperator::Not => self.lower_not(inner, scope, aliases),
             UnaryOperator::BitwiseNot => Ok(UntypedExpr::UnaryExpr {
                 op: UnaryOp::BitNot,
-                expr: Box::new(bound),
+                expr: Box::new(self.lower_expr(inner, scope, aliases)?),
             }),
-            UnaryOperator::Plus => Ok(bound),
-            UnaryOperator::Minus => fold_unary_minus(inner, bound),
+            UnaryOperator::Plus => self.lower_expr(inner, scope, aliases),
+            UnaryOperator::Minus => {
+                fold_unary_minus(inner, self.lower_expr(inner, scope, aliases)?)
+            }
         }
+    }
+
+    fn lower_not(
+        &self,
+        mut operand: &SqlExpr,
+        scope: &BindScope,
+        aliases: &SelectAliases,
+    ) -> exn::Result<UntypedExpr, SqlError> {
+        // Resolve membership polarity before binding its subquery. Retain the
+        // original NOT nodes and their error locations on other expressions.
+        let mut inner_nots = Vec::new();
+        loop {
+            match &operand.kind {
+                ExprKind::Nested(inner) => operand = inner,
+                ExprKind::UnaryOp {
+                    op: UnaryOperator::Not,
+                    expr,
+                } => {
+                    inner_nots.push(operand);
+                    operand = expr;
+                }
+                ExprKind::In {
+                    expr,
+                    target: target @ InTarget::Subquery(_),
+                    negated,
+                } => {
+                    let negate = inner_nots.len().is_multiple_of(2);
+                    return self.lower_in(expr, target, negate ^ negated, scope, aliases);
+                }
+                _ => break,
+            }
+        }
+        let negate = |expr| UntypedExpr::UnaryExpr {
+            op: UnaryOp::Not,
+            expr: Box::new(expr),
+        };
+        let mut bound = self.lower_expr(operand, scope, aliases)?;
+        for source in inner_nots.into_iter().rev() {
+            bound = Self::locate_operand(negate(bound), source);
+        }
+        Ok(negate(bound))
     }
 
     fn lower_in(

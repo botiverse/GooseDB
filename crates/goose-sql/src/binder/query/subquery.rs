@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use goose_ir::properties::column_slot;
 use goose_ir::BinaryOp;
 use goose_ir::Expr;
+use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SetOp;
@@ -88,18 +89,41 @@ impl<'a> NonNullColumns<'a> {
             LogicalPlan::Filter { input, predicate } => {
                 excludes_null(predicate, &input.schema_ref(), slot) || self.contains(input, slot)
             }
-            LogicalPlan::Project { input, exprs, .. } => {
-                let mut schema = input.schema();
-                let expr = &exprs[slot];
-                expr.any_expr(&mut |e| {
-                    if let Some(i) = column_slot(e, &schema)
-                        .filter(|&i| schema.field(i).nullable && self.contains(input, i))
-                    {
-                        schema.fields[i].nullable = false;
-                    }
-                    false
-                });
-                !expr.nullable(&schema)
+            LogicalPlan::Project { input, exprs, .. } => self.expression(input, &exprs[slot]),
+            LogicalPlan::Aggregate {
+                input,
+                group_exprs,
+                default_groups,
+                ..
+            } => group_exprs.get(slot).is_some_and(|key| {
+                default_groups.iter().all(|row| !row[slot].is_null()) && self.expression(input, key)
+            }),
+            LogicalPlan::Join {
+                left,
+                right,
+                join_type: JoinType::Inner,
+                on,
+                filter,
+                schema,
+            } => {
+                if filter
+                    .as_ref()
+                    .is_some_and(|predicate| excludes_null(predicate, schema, slot))
+                {
+                    return true;
+                }
+                let left_schema = left.schema_ref();
+                if slot < left_schema.len() {
+                    on.iter()
+                        .any(|(key, _)| column_slot(key, &left_schema) == Some(slot))
+                        || self.contains(left, slot)
+                } else {
+                    let index = slot - left_schema.len();
+                    let right_schema = right.schema_ref();
+                    on.iter()
+                        .any(|(_, key)| column_slot(key, &right_schema) == Some(index))
+                        || self.contains(right, index)
+                }
             }
             LogicalPlan::WithCtes { ctes, body } => {
                 // Each binding has a distinct ID, including shadowed names.
@@ -131,6 +155,19 @@ impl<'a> NonNullColumns<'a> {
             },
             _ => false,
         }
+    }
+
+    fn expression(&mut self, input: &'a LogicalPlan, expr: &Expr) -> bool {
+        let mut schema = input.schema();
+        expr.any_expr(&mut |e| {
+            if let Some(i) = column_slot(e, &schema)
+                .filter(|&i| schema.field(i).nullable && self.contains(input, i))
+            {
+                schema.fields[i].nullable = false;
+            }
+            false
+        });
+        !expr.nullable(&schema)
     }
 }
 
