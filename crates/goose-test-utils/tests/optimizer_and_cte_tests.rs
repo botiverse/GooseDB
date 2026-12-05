@@ -2461,3 +2461,65 @@ fn offset_equality_uses_only_certified_domains_for_early_evaluation() {
     }
     assert!(query.collect().is_err());
 }
+
+#[test]
+fn fact_partial_preserves_conditional_sum_and_count_states() {
+    let dir = TestDir::new("dimension_case");
+    let mut ctx = SessionContext::new();
+    let fact = Schema::new(vec![
+        Field::new("fk", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+    ]);
+    let dim = Schema::new(vec![
+        Field::new("dk", DataType::Int64, false),
+        Field::new("week", DataType::Int64, false),
+        Field::new("day", DataType::Int64, false),
+    ]);
+    let vals = |values: &[i64]| values.iter().copied().map(ScalarValue::Int64).collect();
+    let fb = row_batch(
+        &fact,
+        &[
+            (0..1024).map(|i| ScalarValue::Int64(i % 2)).collect(),
+            (0..1024)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        ScalarValue::Null(DataType::Int64)
+                    } else {
+                        ScalarValue::Int64(7)
+                    }
+                })
+                .collect(),
+        ],
+    );
+    // Duplicate a dimension match in week two; week three has no day two.
+    let db = row_batch(
+        &dim,
+        &[
+            vals(&[0, 1, 1, 0]),
+            vals(&[1, 2, 2, 3]),
+            vals(&[2, 2, 2, 1]),
+        ],
+    );
+    for (name, schema, batch) in [("f", fact, fb), ("d", dim, db)] {
+        let path = dir.join(format!("{name}.parquet"));
+        write_parquet_file(&path, &schema, &[batch], 128).unwrap();
+        ctx.register_parquet(name, vec![path]).unwrap();
+    }
+    let sql="SELECT week, SUM(CASE WHEN day=2 THEN v END), SUM(CASE WHEN day=2 THEN v ELSE CAST(0 AS BIGINT) END), COUNT(CASE WHEN day=2 THEN v END), COUNT(CASE WHEN day=2 THEN v ELSE CAST(0 AS BIGINT) END) FROM f JOIN d ON fk=dk GROUP BY week ORDER BY week";
+    let profile = ctx
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap()
+        .1
+        .format_tree();
+    assert!(profile.contains("(Partial)"), "{profile}");
+    assert_eq!(
+        collect_formatted(&ctx, sql),
+        [
+            ["1", "NULL", "NULL", "0", "0"],
+            ["2", "7168", "7168", "1024", "1024"],
+            ["3", "NULL", "0", "0", "512"]
+        ]
+    );
+}
