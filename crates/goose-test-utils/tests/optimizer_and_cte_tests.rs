@@ -2277,3 +2277,30 @@ fn outer_count_reduces_fact_rows_before_the_distributed_join_exchange() {
     }
     assert!(exchange, "{tree}");
 }
+
+#[test]
+fn independent_quantified_comparison_avoids_all_probe_value_pairs() {
+    let ctx = SessionContext::new();
+    let frame = ctx
+        .fixture_query("SELECT p > ANY (SELECT v FROM range(256) r(v)) FROM range(128) probes(p)")
+        .unwrap();
+    let (batches, profile) = frame.collect_with_profile().unwrap();
+    let rows = concat_batches_to_rows(Arc::new(frame.schema()), &batches).unwrap();
+    assert_eq!(rows.len(), 128);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row[0] == ScalarValue::Boolean(true))
+            .count(),
+        127
+    );
+    let mut pending = vec![profile.root.as_ref().unwrap()];
+    while let Some(node) = pending.pop() {
+        assert!(
+            node.metrics.rows_out <= 256,
+            "{} produced {} rows",
+            node.operator,
+            node.metrics.rows_out
+        );
+        pending.extend(&node.children);
+    }
+}
