@@ -7,6 +7,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Fit selective integer join filters within the existing memory budget. On single-process TPC-H SF100 Q3 this reduced rows passed from the lineitem scan to the join by 96% and query time by 11%.
 - Retain small Parquet decimal dictionaries through row-group scanning and expand their values in execution batches.
 
+- In a finite memory pool without scratch storage, use the smaller candidate input for eligible semi and anti joins when it fits. On single-node SF100 TPC-H Q21 with a 96 GiB pool, median wall time fell from 13.186 to 6.572 seconds.
+
 - Add offline Goosefile check, plan and formatting commands, plus SQL session setting inspection and temporary overrides.
 - Count backing-store GETs and bytes across remote readers sharing a process cache.
 - Keep known multi-scan progress totals through joins, shuffle stages and scan replays.
