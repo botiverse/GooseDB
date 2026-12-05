@@ -867,3 +867,27 @@ SELECT k,(SELECT v FROM i ORDER BY CASE WHEN o.k=1 THEN -v ELSE v END LIMIT 1) F
 ----
 1 3
 2 1
+
+query T
+SELECT CASE WHEN k>100 THEN 1 < ANY (SELECT 1/(x-x) FROM (VALUES (1)) s(x)) ELSE FALSE END
+FROM (VALUES (1)) t(k)
+----
+false
+
+query II
+SELECT a.k,b.k FROM (VALUES (1)) a(k) LEFT JOIN (SELECT 1 k WHERE FALSE) b
+ON b.k=(SELECT x FROM (VALUES (1),(2)) c(x))
+----
+1 NULL
+
+query T nosort
+SELECT k > ANY (WITH c AS (SELECT 1 v) SELECT v FROM c WHERE o.k>0)
+FROM (VALUES (1),(2)) o(k) ORDER BY k
+----
+false
+true
+
+query T
+SELECT 1=ANY(FROM (VALUES (1)) d(i) SELECT i)
+----
+true

@@ -1611,19 +1611,9 @@ fn eval_expr(
                     TestUtilError::invalid_sql("Subquery requires an oracle session")
                 })?,
             )? {
-                unknown |= probe.is_null() || item[0].is_null();
-                if probe
-                    .sql_partial_cmp(&item[0])
-                    .is_some_and(|o| match comparison {
-                        BinaryOp::Eq => o.is_eq(),
-                        BinaryOp::NotEq => o.is_ne(),
-                        BinaryOp::Lt => o.is_lt(),
-                        BinaryOp::LtEq => o.is_le(),
-                        BinaryOp::Gt => o.is_gt(),
-                        BinaryOp::GtEq => o.is_ge(),
-                        _ => unreachable!("non-comparison in quantified subquery"),
-                    })
-                {
+                let result = scalar_binary(*comparison, &probe, &item[0], &DataType::Boolean)?;
+                unknown |= result.is_null();
+                if result == ScalarValue::Boolean(true) {
                     return Ok(ScalarValue::Boolean(!negated));
                 }
             }

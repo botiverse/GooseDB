@@ -100,7 +100,7 @@ impl Rewrite {
             filter: combine_conjunction(plain),
         };
         for predicate in nested {
-            let predicate = self.expr(predicate, &mut pairs)?;
+            let predicate = self.guarded_expr(predicate, &mut pairs, Some(&lit(true)))?;
             pairs = wrap_filter(pairs, vec![predicate]);
         }
         if left_id.is_none() && right_id.is_none() {

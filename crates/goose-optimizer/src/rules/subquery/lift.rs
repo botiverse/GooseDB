@@ -357,7 +357,7 @@ impl Rewrite {
     }
 
     #[stacksafe::stacksafe]
-    fn guarded_expr(
+    pub(super) fn guarded_expr(
         &mut self,
         e: Expr,
         input: &mut LogicalPlan,
@@ -448,7 +448,10 @@ impl Rewrite {
                         nullable: field.nullable,
                         depth: 1,
                     };
-                    let right = subquery.take();
+                    let mut right = self.lift_subquery_ctes(subquery.take())?;
+                    if let Some(mask) = guard {
+                        right = self.guard_evaluation(right, input, mask)?;
+                    }
                     let value = col_ref(right.schema().field(0));
                     let cmp = goose_function::check::type_check_expr(
                         goose_ir::binary(outer, *comparison, value),
@@ -586,7 +589,23 @@ impl Rewrite {
             self.pull_for_outer(&mut left, inner, guard)?
         } else {
             Pulled::plain(match guard {
-                Some(mask) => self.guard_evaluation(inner, &mut left, mask)?,
+                Some(mask) => {
+                    let evaluated = self.guard_evaluation(inner, &mut left, mask)?;
+                    if kind == Kind::Scalar {
+                        self.share_outer(&mut left);
+                        let schema = evaluated.schema();
+                        LogicalPlan::Join {
+                            left: Box::new(evaluated),
+                            right: Box::new(wrap_filter(left.clone(), vec![mask.clone()])),
+                            join_type: JoinType::LeftSemi,
+                            on: vec![],
+                            filter: None,
+                            schema,
+                        }
+                    } else {
+                        evaluated
+                    }
+                }
                 None => inner,
             })
         };
