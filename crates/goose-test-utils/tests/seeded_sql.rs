@@ -226,3 +226,6 @@ fn seeded_joins_feed_filters_and_multi_row_groups() {
     assert!(count > 0, "GOOSE_SQL_TEST_CASES must be positive");
     run_seeds(setting("GOOSE_SQL_TEST_SEED", 0), count);
 }
+
+#[path = "seeded_sql/correlated.rs"]
+mod correlated;
