@@ -33,9 +33,52 @@ struct Sample {
     bytes: u64,
 }
 
+// Sample decoded throughput once per second. Missing seconds stay blank.
+const TREND_SECONDS: usize = 8;
+
+#[derive(Default)]
+struct ThroughputTrend {
+    points: VecDeque<(u64, f64)>,
+}
+
+impl ThroughputTrend {
+    fn sample(&mut self, second: u64, bytes_per_second: Option<f64>) {
+        let first = second.saturating_sub(TREND_SECONDS as u64 - 1);
+        while self.points.front().is_some_and(|&(t, _)| t < first) {
+            self.points.pop_front();
+        }
+        if self.points.back().is_none_or(|&(t, _)| t != second) {
+            if let Some(rate) = bytes_per_second {
+                self.points.push_back((second, rate));
+            }
+        }
+    }
+
+    fn bars(&self, second: u64) -> String {
+        const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        let mut bars = [' '; TREND_SECONDS];
+        let peak = self
+            .points
+            .iter()
+            .map(|&(_, rate)| rate)
+            .fold(0.0, f64::max);
+        for &(t, rate) in &self.points {
+            let index = TREND_SECONDS - 1 - (second - t) as usize;
+            bars[index] = if rate > 0.0 {
+                LEVELS[((rate / peak) * 7.0).round() as usize]
+            } else {
+                '·'
+            };
+        }
+        bars.iter().collect()
+    }
+}
+
 #[derive(Default)]
 struct DisplayState {
     samples: VecDeque<Sample>,
+    trend: ThroughputTrend,
+    continuous_since: Duration,
 }
 
 impl DisplayState {
@@ -44,6 +87,7 @@ impl DisplayState {
         elapsed: Duration,
         p: &ExecutionProgressSnapshot,
         finished: bool,
+        styled: bool,
     ) -> Option<String> {
         if !finished
             && self
@@ -58,6 +102,14 @@ impl DisplayState {
             rows: p.rows_scanned,
             bytes: p.bytes_scanned,
         };
+        let previous = self.samples.back().copied().unwrap_or_default();
+        if elapsed.saturating_sub(previous.elapsed) > WINDOW {
+            self.continuous_since = elapsed;
+        }
+        if now.bytes < previous.bytes || now.rows < previous.rows {
+            self.trend.points.clear();
+            self.continuous_since = elapsed;
+        }
         if self.samples.is_empty() {
             self.samples.push_back(Sample::default());
         }
@@ -66,9 +118,6 @@ impl DisplayState {
             self.samples.pop_front();
         }
         self.samples.push_back(now);
-        if elapsed <= FIRST {
-            return None;
-        }
         let first = self.samples[0];
         let second = self.samples[1];
         // Interpolate only the interval straddling the edge of the one-second window.
@@ -88,12 +137,36 @@ impl DisplayState {
                     / (elapsed - cutoff).as_secs_f64()
             }
         };
+        let bytes_per_second = rate(|s| s.bytes);
+        if styled && !finished {
+            // A lost poll or restarted execution leaves a gap until a full second is observed.
+            let valid = elapsed.saturating_sub(self.continuous_since) >= WINDOW;
+            self.trend
+                .sample(elapsed.as_secs(), valid.then_some(bytes_per_second));
+        }
+        if elapsed <= FIRST {
+            return None;
+        }
         let rate_label = if finished { "avg " } else { "" };
-        let rates = format!(
+        let mut rates = format!(
             "{rate_label}{} rows/s · {:.1} MB/s",
             crate::output::rows_count(rate(|s| s.rows).round() as u64),
-            rate(|s| s.bytes) / 1e6
+            bytes_per_second / 1e6
         );
+        let pulse = if styled && !finished {
+            // A quiet heartbeat remains visible while no scan bytes are arriving.
+            let mark = if elapsed.subsec_millis() < 500 {
+                " ·"
+            } else {
+                " •"
+            };
+            let sec = elapsed.as_secs();
+            rates.push(' ');
+            rates.push_str(&self.trend.bars(sec));
+            mark
+        } else {
+            ""
+        };
         let stage = format!("stage {}/{}", p.current_stage, p.total_stages);
         if let Some(total) = p.planned_scan_bytes.filter(|v| *v > 0) {
             let percent = if finished {
@@ -103,8 +176,13 @@ impl DisplayState {
             };
             // A fallback execution can restart at a lower byte count or with a new plan.
             let fill = percent as usize / 10;
+            let activity = if !finished && p.completed_scan_bytes >= total {
+                format!(" · finishing{pulse}")
+            } else {
+                String::new()
+            };
             Some(format!(
-                "[{}{}] {}% · {stage} · {rates}",
+                "[{}{}] {}% · {stage}{activity} · {rates}",
                 "=".repeat(fill),
                 " ".repeat(10 - fill),
                 percent
@@ -112,7 +190,7 @@ impl DisplayState {
         } else {
             let status = if finished { "done · " } else { "" };
             Some(format!(
-                "{status}{} read · {stage} · {rates}",
+                "{status}{} read · {stage}{pulse} · {rates}",
                 crate::output::bytes(p.bytes_scanned)
             ))
         }
@@ -121,15 +199,22 @@ impl DisplayState {
 
 pub(crate) struct ProgressLine {
     enabled: bool,
+    styled: bool,
     started: Instant,
     visible: bool,
     display: DisplayState,
 }
 
 impl ProgressLine {
-    pub fn new() -> Self {
+    pub fn new(color: bool) -> Self {
         Self {
             enabled: io::stderr().is_terminal(),
+            styled: color
+                && super::color_enabled()
+                && goose_ir::GlobalContext::current()
+                    .env_var("TERM")
+                    .as_deref()
+                    != Some("dumb"),
             started: Instant::now(),
             visible: false,
             display: DisplayState::default(),
@@ -154,7 +239,7 @@ impl ProgressLine {
         }
         let Some(line) = self
             .display
-            .line(self.started.elapsed(), progress, finished)
+            .line(self.started.elapsed(), progress, finished, self.styled)
         else {
             return;
         };
@@ -164,7 +249,25 @@ impl ProgressLine {
             .nth(width)
             .map_or(line.len(), |(i, _)| i);
         let mut stderr = io::stderr().lock();
-        let _ = write!(stderr, "{CLEAR}{}", &line[..end]);
+        let visible = &line[..end];
+        let _ = write!(stderr, "{CLEAR}");
+        if self.styled {
+            let accent = if finished { "\x1b[32m" } else { "\x1b[36m" };
+            // Clip the plain text first. Always reset color before printing anything else.
+            let split = visible
+                .find(']')
+                .map(|i| i + 1)
+                .or_else(|| visible.find(" · "))
+                .unwrap_or(visible.len());
+            let _ = write!(
+                stderr,
+                "{accent}{}\x1b[0m{}",
+                &visible[..split],
+                &visible[split..]
+            );
+        } else {
+            let _ = write!(stderr, "{visible}");
+        }
         if finished {
             let _ = writeln!(stderr);
         }
@@ -207,7 +310,12 @@ mod tests {
         let mut state = DisplayState::default();
         let total = Some(100_000);
         let line = |state: &mut DisplayState, ms, bytes, finished| {
-            state.line(Duration::from_millis(ms), &snapshot(bytes, total), finished)
+            state.line(
+                Duration::from_millis(ms),
+                &snapshot(bytes, total),
+                finished,
+                false,
+            )
         };
         assert!(line(&mut state, 2000, 2_000_000, false).is_none());
         let first = line(&mut state, 3000, 5_000_000, false).unwrap();
@@ -227,11 +335,39 @@ mod tests {
     }
 
     #[test]
+    fn trend_preserves_direction_zero_missing_seconds_and_window_size() {
+        let mut trend = ThroughputTrend::default();
+        for (sec, value) in [0.0, 1.0, 4.0, 8.0, 4.0, 1.0, 0.0].into_iter().enumerate() {
+            trend.sample(sec as u64, Some(value));
+        }
+        trend.sample(6, Some(500.0));
+        assert_eq!(trend.bars(6), " ·▂▅█▅▂·");
+        trend.sample(9, None);
+        assert_eq!(trend.bars(9), "▅█▅▂·   ");
+        trend.sample(20, Some(0.0));
+        assert_eq!(trend.bars(20), "       ·");
+    }
+
+    #[test]
+    fn finishing_starts_with_the_last_range_and_success_stops_the_pulse() {
+        let mut state = DisplayState::default();
+        let mut p = snapshot(9_990_000, Some(100_000));
+        let first = state.line(Duration::from_secs(3), &p, false, true).unwrap();
+        assert!(first.contains("99%") && !first.contains("finishing"));
+        p.completed_scan_bytes = 100_000;
+        let tail = state.line(Duration::from_secs(4), &p, false, true).unwrap();
+        assert!(tail.contains("99% · stage 2/3 · finishing"));
+        let done = state.line(Duration::from_secs(5), &p, true, true).unwrap();
+        assert!(done.contains("100%") && done.ends_with("MB/s"));
+        assert!(!done.contains("finishing"));
+    }
+
+    #[test]
     fn unknown_and_empty_inputs_show_counts_and_successful_average() {
         for total in [None, Some(0)] {
             let mut state = DisplayState::default();
             let final_line = state
-                .line(Duration::from_secs(3), &snapshot(0, total), true)
+                .line(Duration::from_secs(3), &snapshot(0, total), true, false)
                 .unwrap();
             assert_eq!(
                 final_line,

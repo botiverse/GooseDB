@@ -115,11 +115,22 @@ def repl(binary, endpoint):
              f"FROM read_json('{fixture}') a JOIN read_json('{fixture}') b ON a.k = b.k;").encode(),
             b"% \xc2\xb7 stage ",
         )
-        assert b"\r\x1b[2K" in data[start:]
+        assert b"\r\x1b[2K\x1b[36m[" in data[start:]
         offset = len(data)
         os.write(fd, b"\x03")
         wait_prompt(remote, offset)
         assert b"\r\x1b[2K" in data[offset:]
+        enter(b".set color off", remote)
+        start = enter(
+            (f"SELECT SUM((a.v + b.v) % 7) FROM read_json('{fixture}') a "
+             f"JOIN read_json('{fixture}') b ON a.k = b.k;").encode(),
+            b"% \xc2\xb7 stage ",
+        )
+        frame = data[data.rindex(b"\r\x1b[2K", start):]
+        assert b"\x1b[36m" not in frame and "•".encode() not in frame
+        offset = len(data)
+        os.write(fd, b"\x03")
+        wait_prompt(remote, offset)
         enter(b".connect :memory:", local)
         start = enter(b"SELECT 7 AS restored;", b'{"restored":7}')
         wait_prompt(local, data.index(b'{"restored":7}', start))
@@ -173,12 +184,16 @@ def repl(binary, endpoint):
                 time.sleep(0.02)
 
 
-def slow_stdin(binary, terminal):
+def slow_stdin(binary, terminal, no_color=False):
     # Block the reader on stdin until the observer has had time to draw.
     read_fd, write_fd = pty.openpty() if terminal else os.pipe()
     command = [binary, "sql", "--no-workspace", "--format", "jsonl", "-c",
                "SELECT COUNT(*) AS n FROM read_csv('-')"]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=write_fd) as proc:
+    environment = os.environ.copy()
+    if no_color:
+        environment["NO_COLOR"] = "1"
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=write_fd, env=environment) as proc:
         data = bytearray()
         try:
             if terminal:
@@ -197,6 +212,8 @@ def slow_stdin(binary, terminal):
                 data.extend(chunk)
             if terminal:
                 assert b"avg " in data and b"MB/s" in data and data.endswith(b"\n"), data
+                assert (b"\x1b[36m" in data) == (not no_color)
+                assert (b"\x1b[32m" in data) == (not no_color)
             else:
                 assert data == b"", data
         finally:
@@ -209,6 +226,8 @@ def slow_stdin(binary, terminal):
 if __name__ == "__main__":
     binary, endpoint = sys.argv[1:]
     os.environ.update(TERM="xterm", GOOSE_HISTORY="off")
+    os.environ.pop("NO_COLOR", None)
     repl(binary, endpoint)
     slow_stdin(binary, True)
+    slow_stdin(binary, True, no_color=True)
     slow_stdin(binary, False)
