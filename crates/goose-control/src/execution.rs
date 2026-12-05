@@ -1005,6 +1005,9 @@ impl ControlPlane {
             }
         }
 
+        exec_cfg
+            .scan_byte_budget
+            .register_scan_plan(|| Some(phys_plan.scan_count()));
         let _local_admission = crate::local_admission::acquire(
             &opt_plan,
             estimated_scan_bytes,

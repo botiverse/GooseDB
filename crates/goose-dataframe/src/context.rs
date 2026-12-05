@@ -1150,6 +1150,9 @@ impl SessionContext {
     ) -> exn::Result<RecordBatchStream, DataFrameError> {
         let _context = self.enter_context();
         let PhysicalResources { catalog, runtime } = self.execution_resources(&plan, catalog)?;
+        self.config
+            .scan_byte_budget
+            .register_scan_plan(|| Some(plan.scan_count()));
         if !matches!(self.config.execution_mode, goose_exec::ExecutionMode::Local) {
             let coordinator = Coordinator::with_sink_runtime(runtime);
             let config = self.config.clone();

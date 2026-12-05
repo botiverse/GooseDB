@@ -322,6 +322,10 @@ pub struct ExecutionProgressSnapshot<P = String> {
     pub splits_total: u64,
     pub rows_scanned: u64,
     pub bytes_scanned: u64,
+    /// Storage bytes attributed to completed scan ranges, in the same units as the plan.
+    pub completed_scan_bytes: u64,
+    pub planned_scan_bytes: Option<u64>,
+
     pub spilled_bytes: u64,
 }
 
@@ -386,7 +390,10 @@ impl Session {
         let (total, done, rows, bytes) = state.scans.progress().unwrap_or_default();
         let terminal_stages = state.stages.load(Ordering::Acquire);
         let (current, total_stages, spilled) = state.scans.stage_progress();
+        let (completed_scan_bytes, planned_scan_bytes) = state.scans.scan_bytes();
         ExecutionProgressSnapshot {
+            completed_scan_bytes,
+            planned_scan_bytes,
             phase: phase_value(phase),
             total_stages: total_stages.max(terminal_stages),
             current_stage: current.max(terminal_stages),
@@ -530,6 +537,9 @@ impl Session {
         // Progress, cancellation and the producer belong to one query generation.
         // Releasing an older handle therefore cannot cancel its successor.
         let state = Arc::new(QueryState::default());
+        if prior.len() > 0 {
+            state.scans.register_scan_plan(|| None);
+        }
         let limits = ctx
             .workspace()
             .read_limits()

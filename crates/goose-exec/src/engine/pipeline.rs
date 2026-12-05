@@ -1419,6 +1419,15 @@ fn build_scan_source(
     if let ScanMorsels::Fixed(fixed) = &morsels {
         ts.arm_morsels(fixed);
     }
+    // Weight exactly the ranges retained by file, Bloom, page, runtime and shard pruning.
+    ctx.config
+        .scan_byte_budget
+        .register_scan_ranges(|| match &morsels {
+            ScanMorsels::Fixed(fixed) => fixed.iter().try_fold(0_u64, |sum, range| {
+                sum.checked_add(range.planned_scan_bytes()?)
+            }),
+            ScanMorsels::Deferred(_) => None,
+        });
     let report_scan_stats = ctx.worker_shard.is_none_or(|(wid, _)| wid == 0);
     if report_scan_stats {
         metrics.add_bytes_scanned(scan_stats.bytes_scanned);
@@ -2316,6 +2325,27 @@ fn run_table_source<'a>(
             |s| s.nominal_row_bytes(),
         )
         .max(1);
+    // A LIMIT or completed UNION branch may retire every driver while fixed ranges
+    // are still unclaimed. Settle those ranges only after the scan succeeds.
+    let early_stop_bytes = match &morsels {
+        ScanMorsels::Fixed(fixed)
+            if budget.tracks_progress()
+                && (has_limit || matches!(sink_kind, PipelineSinkKind::Branch { .. })) =>
+        {
+            fixed.iter().try_fold(0_u64, |total, split| {
+                total.checked_add(split.planned_scan_bytes()?)
+            })
+        }
+        _ => None,
+    };
+    let retired = std::sync::atomic::AtomicU64::new(0);
+    let finish_scan = |sinks| {
+        if let Some(total) = early_stop_bytes {
+            let done = retired.load(std::sync::atomic::Ordering::Relaxed);
+            budget.complete_scan_range(total.saturating_sub(done));
+        }
+        sinks
+    };
     let read_split = |morsel: &IoMorsel,
                       prepaid: Option<MemoryReservation>,
                       scratches: &mut [JoinProbeScratch],
@@ -2391,6 +2421,14 @@ fn run_table_source<'a>(
             return Err(err);
         }
         io.map_err(ExecError::from_io)?;
+        if budget.tracks_progress() {
+            if let Some(bytes) = morsel.planned_scan_bytes() {
+                if early_stop_bytes.is_some() {
+                    retired.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+                budget.complete_scan_range(bytes);
+            }
+        }
         budget.finish_split();
         Ok(())
     };
@@ -2471,7 +2509,8 @@ fn run_table_source<'a>(
                 read_split(&morsels[i], None, &mut state.scratches, &mut state.sink)?;
                 Ok(true)
             },
-        );
+        )
+        .map(finish_scan);
     }
     // A driver that has removed a split may still publish its unread suffix.
     // Count through publication so a peer cannot retire in that interval.
@@ -2589,6 +2628,7 @@ fn run_table_source<'a>(
             Ok(true)
         },
     )
+    .map(finish_scan)
 }
 
 fn emit_unmatched_right_rows<'a>(
@@ -3454,6 +3494,37 @@ mod affinity_tests {
                 let expected = if has_shared { 96..128 } else { 0..256 };
                 assert_eq!(rows, expected.collect::<Vec<_>>());
             }
+        }
+        let scan = PhysicalPlan::Scan { spec };
+        let progress = |plan: &PhysicalPlan, filters, drivers| {
+            let mut config = cfg.clone().with_num_drivers(drivers);
+            config.scan_byte_budget = goose_vector::ScanByteBudget::tracked(None);
+            config
+                .scan_byte_budget
+                .register_scan_plan(|| Some(plan.scan_count()));
+            let ctx = ExecutionContext::local(&config, &catalog);
+            run_pipeline_with_filters(plan, PipelineSinkKind::Collect, &ctx, filters).unwrap();
+            let (done, total) = config.scan_byte_budget.scan_bytes();
+            assert_eq!(Some(done), total);
+            (done, config.scan_byte_budget.progress().unwrap())
+        };
+        let (full, _) = progress(&scan, vec![], 1);
+        let (pruned, _) = progress(
+            &scan,
+            vec![RuntimeFilter::from_i64_range("v", 96, 127, 0.125)],
+            1,
+        );
+        assert!(0 < pruned && pruned < full);
+        let early_limit = PhysicalPlan::Limit {
+            input: Box::new(scan),
+            skip: 0,
+            fetch: Some(1),
+        };
+        assert!(!early_limit.produces_ordered_rows());
+        for drivers in [1, 4] {
+            let (bytes, (splits, finished, _, _)) = progress(&early_limit, vec![], drivers);
+            assert!(splits >= drivers as u64 && finished < splits);
+            assert_eq!(bytes, full);
         }
         std::fs::remove_file(path).unwrap();
     }

@@ -214,6 +214,16 @@ impl PhysicalPlan {
         self.for_each_child(|child| child.visit(visit));
     }
 
+    pub fn scan_count(&self) -> usize {
+        let mut n = 0;
+        self.visit(&mut |node| {
+            if matches!(node, Self::Scan { .. }) {
+                n += 1
+            }
+        });
+        n
+    }
+
     pub fn base_tables(&self) -> Vec<String> {
         let mut names = Vec::new();
         self.visit(&mut |node| {

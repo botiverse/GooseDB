@@ -233,6 +233,22 @@ impl Remote {
         })
     }
 
+    fn scan_progress(p: &Value) -> goose_dataframe::ExecutionProgressSnapshot {
+        let n = |key: &str| p[key].as_u64().unwrap_or(0);
+        goose_dataframe::ExecutionProgressSnapshot {
+            phase: p["phase"].as_str().unwrap_or("running").to_owned(),
+            current_stage: n("current_stage"),
+            total_stages: n("total_stages"),
+            splits_done: n("splits_done"),
+            splits_total: n("splits_total"),
+            rows_scanned: n("rows_scanned"),
+            bytes_scanned: n("bytes_scanned"),
+            spilled_bytes: n("spilled_bytes"),
+            completed_scan_bytes: n("completed_scan_bytes"),
+            planned_scan_bytes: p["planned_scan_bytes"].as_u64(),
+        }
+    }
+
     pub(crate) async fn wait(&self, id: u64) -> exn::Result<Value, CliError> {
         let mut progress = repl::ProgressLine::new();
         let wait_ms = if progress.enabled() { 150 } else { 1000 };
@@ -245,7 +261,12 @@ impl Remote {
                 )
                 .await?;
             match j["state"].as_str() {
-                Some("SUCCEEDED") => return Ok(j),
+                Some("SUCCEEDED") => {
+                    if progress.enabled() {
+                        progress.finish(&Self::scan_progress(&j["progress"]));
+                    }
+                    return Ok(j);
+                }
                 Some(state @ ("FAILED" | "CANCELLED")) => {
                     let fallback = if state == "CANCELLED" {
                         goose_ir::ErrorCode::Cancelled
@@ -264,18 +285,7 @@ impl Remote {
                 }
                 Some("QUEUED" | "RUNNING" | "PROVISIONING") => {
                     if progress.enabled() {
-                        let p = &j["progress"];
-                        let n = |key: &str| p[key].as_u64().unwrap_or(0);
-                        progress.update(&goose_dataframe::ExecutionProgressSnapshot {
-                            phase: p["phase"].as_str().unwrap_or("running").to_owned(),
-                            current_stage: n("current_stage"),
-                            total_stages: n("total_stages"),
-                            splits_done: n("splits_done"),
-                            splits_total: n("splits_total"),
-                            rows_scanned: n("rows_scanned"),
-                            bytes_scanned: n("bytes_scanned"),
-                            spilled_bytes: n("spilled_bytes"),
-                        });
+                        progress.update(&Self::scan_progress(&j["progress"]));
                     }
                 }
                 _ => return Err(CliError::internal("Unknown job state").into()),

@@ -423,7 +423,11 @@ impl LocalSql {
                     received?;
                     exn::bail!(CliError::interrupted());
                 }
-                result = &mut query => return result.map_err(|err| CliError::internal(format!("Query task failed: {err}")))?,
+                result = &mut query => {
+                    let output = result.map_err(|err| CliError::internal(format!("Query task failed: {err}")))??;
+                    if progress.enabled() { progress.finish(&self.session.progress()); }
+                    return Ok(output);
+                }
                     _ = tick.tick(), if progress.enabled() => progress.update(&self.session.progress()),
                 }
             }

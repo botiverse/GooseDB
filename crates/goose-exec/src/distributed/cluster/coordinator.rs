@@ -107,6 +107,7 @@ pub struct Coordinator {
 /// Local and TCP stages consume the same graph, with local inboxes preserving
 /// each shared producer's worker ownership.
 struct LocalStages<'a> {
+    execution: u64,
     workers: usize,
     state: &'a StageExchanges<'a>,
     config: &'a ExecutionConfig,
@@ -164,6 +165,10 @@ impl LocalStages<'_> {
             .with_execution_mode(ExecutionMode::Local);
         let run = |wid: usize| -> exn::Result<_, ExecError> {
             let started = Instant::now();
+            let mut cfg = cfg.clone();
+            cfg.scan_byte_budget =
+                cfg.scan_byte_budget
+                    .with_scan_shard(self.execution, stage, wid, n);
             let mut ctx = ExecutionContext::local(&cfg, self.state.catalog);
             ctx.cancelled = Some(&self.state.cancelled);
             ctx.parent_cancelled = self.state.parent_cancelled;
@@ -667,8 +672,11 @@ fn send_stage_rpc(
     if let WireMessage::StageResult { progress, .. }
     | WireMessage::SinkStageResult { progress, .. } = &resp
     {
-        if let Some(prior) = env.stages.static_progress.lock().get_mut(addr) {
-            goose_vector::ScanByteBudget::current().merge_static_snapshot(prior, *progress);
+        {
+            let mut workers = env.stages.static_progress.lock();
+            let prior = workers.entry(addr.to_owned()).or_default();
+            goose_vector::ScanByteBudget::current()
+                .merge_static_snapshot(prior, env.job_id, progress);
         }
     }
     Ok(resp)
@@ -886,6 +894,7 @@ impl Coordinator {
                 let mut stages = StageExchanges::new(catalog, config.memory_limit_bytes);
                 stages.parent_cancelled = cancel.as_deref();
                 let local = LocalStages {
+                    execution: job_id,
                     workers: nw,
                     state: &stages,
                     config,
@@ -1042,7 +1051,8 @@ impl Coordinator {
                                         let mut seen = stages.static_progress.lock();
                                         budget.merge_static_snapshot(
                                             seen.entry(addr).or_default(),
-                                            sample,
+                                            job_id,
+                                            &sample,
                                         );
                                     }
                                 }

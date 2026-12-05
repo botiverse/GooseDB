@@ -256,6 +256,11 @@ pub trait CustomMorsel: Any + fmt::Debug + Send + Sync {
     fn estimated_rows(&self) -> usize {
         0
     }
+    /// Projected storage bytes attributed to completing this row range.
+    fn planned_scan_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// Estimated storage bytes for this split, from resident range metadata.
     fn estimated_storage_bytes(&self) -> Option<u64> {
         None
@@ -306,6 +311,14 @@ impl IoMorsel {
 
     pub fn waiting_for_io(&self) -> bool {
         matches!(self, Self::Custom(morsel) if morsel.waiting_for_io())
+    }
+
+    /// Physical storage work for this range, if the source exposes it.
+    pub fn planned_scan_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Custom(split) => split.planned_scan_bytes(),
+            Self::Memory(_) => None,
+        }
     }
 
     pub fn estimated_rows(&self) -> usize {

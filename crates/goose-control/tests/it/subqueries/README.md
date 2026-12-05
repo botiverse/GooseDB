@@ -17,7 +17,7 @@ for table in ('region', 'nation', 'part', 'partsupp', 'supplier', 'customer', 'o
     paths = sorted(data.glob(f'{table}.parquet')) or sorted((data / table).rglob('*.parquet'))
     db.read_parquet(list(map(str, paths))).create_view(table)
 cases = Path('crates/goose-control/tests/it/subqueries')
-results = {q.stem: db.execute(q.read_text()).fetchall() for q in sorted(cases.glob('q*.sql'))}
+results = {q.stem: db.execute(q.read_text()).fetchall() for q in sorted(Path('crates/goose-io/src/sample/tpch_sql').glob('q*.sql'))}
 assert json.loads(json.dumps(results, default=str)) == json.loads((cases / 'sf001-reference.json').read_text())
 PY
 ```

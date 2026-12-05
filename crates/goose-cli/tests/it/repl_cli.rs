@@ -308,7 +308,34 @@ fn connect_switches_local_and_remote_sessions_with_fresh_workspaces() {
 #[test]
 fn real_terminal_switches_backend_continues_blocks_and_erases_progress() {
     let home = CliFixture::new();
-    let (_server, endpoint) = start_server(command(&home.0), &[]);
+    let (_server, endpoint) = start_server(
+        command(&home.0),
+        &[
+            "--allow-local-paths",
+            "--scale-out-threshold",
+            "1B",
+            "--threads",
+            "2",
+        ],
+    );
+    let _workers = ["progress-1", "progress-2"].map(|id| {
+        crate::common::ServerGuard(
+            command(&home.0)
+                .args([
+                    "worker",
+                    "--join",
+                    &endpoint,
+                    "--id",
+                    id,
+                    "--threads",
+                    "2",
+                    "--direct-bind",
+                    "127.0.0.1:0",
+                ])
+                .spawn()
+                .unwrap(),
+        )
+    });
     let result = Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),

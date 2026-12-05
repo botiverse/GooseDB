@@ -859,7 +859,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
                     last_driver: 3,
                 }),
             }),
-            progress: [0; 5],
+            progress: Default::default(),
             batches_bytes: vec![],
             profile: ExecutionProfileNode {
                 kind: ProfileOperatorKind::Other,
