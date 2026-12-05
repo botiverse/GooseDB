@@ -202,6 +202,7 @@ impl ScanByteBudget {
         if let Some(p) = &self.1 {
             let mut work = p.work.lock().expect("query scan work");
             // Additional statement or independently planned root: no single whole-query total.
+            eprintln!("INVENTORY root prior={:?}", work.expected);
             work.expected = Some(if work.expected.is_none() {
                 scans()
             } else {

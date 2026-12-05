@@ -1419,6 +1419,7 @@ fn build_scan_source(
     if let ScanMorsels::Fixed(fixed) = &morsels {
         ts.arm_morsels(fixed);
     }
+    eprintln!("INVENTORY scan={} identity={:p} shard={:?}", spec.table_name, spec, ctx.worker_shard);
     // Weight exactly the ranges retained by file, Bloom, page, runtime and shard pruning.
     ctx.config
         .scan_byte_budget
