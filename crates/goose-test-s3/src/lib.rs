@@ -393,14 +393,28 @@ impl Server {
             unreachable!()
         } else if method == Method::GET && query.contains("list-type=2") {
             self.list_objects(&path, &query).await
+        } else if method == Method::GET && query.contains("uploadId=") {
+            // Listing the parts of an upload, which is a read of the upload rather than
+            // of the object: it has to be decided before a plain read is looked at.
+            self.list_parts(&path, &query).await
         } else if method == Method::HEAD {
             self.head_object(&path).await
         } else if method == Method::GET {
             self.get_object(&path, range.as_deref(), started, request_kind)
                 .await
+        } else if method == Method::PUT && query.contains("uploadId=") {
+            let (_, body) = request.into_parts();
+            self.upload_part(&path, &query, body).await
         } else if method == Method::PUT {
             let (parts, body) = request.into_parts();
             self.put_object(&path, &parts.headers, body).await
+        } else if method == Method::POST && query == "uploads" {
+            self.initiate_multipart(&path).await
+        } else if method == Method::POST && query.contains("uploadId=") {
+            let (_, body) = request.into_parts();
+            self.complete_multipart(&path, &query, body).await
+        } else if method == Method::DELETE && query.contains("uploadId=") {
+            self.abort_multipart(&path, &query).await
         } else if method == Method::DELETE {
             self.delete_object(&path).await
         } else {
@@ -562,6 +576,283 @@ impl Server {
             handled.kind_override = Some("put_conditional");
         }
         handled
+    }
+
+    /// Starts a multipart upload and returns the identifier its parts are sent under.
+    async fn initiate_multipart(&self, request_path: &str) -> Handled {
+        let (path, key) = match self.object_path(request_path) {
+            Ok(found) => found,
+            Err(handled) => return *handled,
+        };
+        let injected = self.inject_latency().await;
+        // The identifier in the reply is the bare id; the directory is derived from it.
+        let upload_id = next_upload_id();
+        let staging = staging_root(&path, &upload_id);
+        if let Err(error) = tokio::fs::create_dir_all(staging.join("parts")).await {
+            return io_error_handled(&error);
+        }
+        let body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId></InitiateMultipartUploadResult>"#,
+            escape(&self.config.bucket),
+            escape(&key),
+            escape(&upload_id)
+        );
+        let length = body.len() as u64;
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(hyper::header::CONTENT_TYPE, "application/xml")
+            .header(hyper::header::CONTENT_LENGTH, length)
+            .body(full(Bytes::from(body)))
+            .expect("valid response");
+        let mut handled = Handled::plain(response, length, length);
+        handled.stats_key = key;
+        handled.injected = injected;
+        handled.kind_override = Some("multipart_init");
+        handled
+    }
+
+    /// Receives one part. Each part is its own request type in the statistics, so the
+    /// cost of a part can be told from the cost of the completion.
+    async fn upload_part(&self, request_path: &str, query: &str, body: Incoming) -> Handled {
+        let (path, key) = match self.object_path(request_path) {
+            Ok(found) => found,
+            Err(handled) => return *handled,
+        };
+        let injected = self.inject_latency().await;
+        let params = parse_query(query);
+        let Some(upload_id) = params.get("uploadId") else {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "missing uploadId",
+            );
+        };
+        let Some(number) = params
+            .get("partNumber")
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "missing partNumber",
+            );
+        };
+        let staging = self.staging_for(&path, upload_id);
+        if tokio::fs::metadata(&staging).await.is_err() {
+            return error_handled(StatusCode::NOT_FOUND, "NoSuchUpload", "no such upload");
+        }
+        let part = staging.join("parts").join(format!("{number:05}"));
+        let (written, tag, waited) = match write_body_to(
+            body,
+            &part,
+            self.config.faults.put_fail_after_bytes,
+            self.config.faults.write_bytes_per_second,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err((handled, received, waited)) => {
+                let mut handled = *handled;
+                handled.stats_key = key;
+                handled.injected = injected + waited;
+                handled.body_bytes = received;
+                handled.content_length = received;
+                handled.kind_override = Some("upload_part");
+                return handled;
+            }
+        };
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(hyper::header::ETAG, &tag)
+            .header(hyper::header::CONTENT_LENGTH, 0)
+            .body(full(Bytes::new()))
+            .expect("valid response");
+        let mut handled = Handled::plain(response, written, written);
+        handled.stats_key = key;
+        handled.injected = injected + waited;
+        handled.kind_override = Some("upload_part");
+        handled
+    }
+
+    /// Finishes a multipart upload. The parts are copied into one file and published with
+    /// a rename; the staging directory is claimed inside the key's lock, so of two
+    /// completions racing for the same upload only one can succeed.
+    async fn complete_multipart(&self, request_path: &str, query: &str, body: Incoming) -> Handled {
+        let (path, key) = match self.object_path(request_path) {
+            Ok(found) => found,
+            Err(handled) => return *handled,
+        };
+        let injected = self.inject_latency().await;
+        let params = parse_query(query);
+        let Some(upload_id) = params.get("uploadId") else {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "missing uploadId",
+            );
+        };
+        let staging = self.staging_for(&path, upload_id);
+        if tokio::fs::metadata(&staging).await.is_err() {
+            // The upload is unknown, finished or aborted; a completion for it cannot
+            // create an object from nothing.
+            return error_handled(StatusCode::NOT_FOUND, "NoSuchUpload", "no such upload");
+        }
+        let request_body = match collect_body(body).await {
+            Ok(body) => body,
+            Err(handled) => return *handled,
+        };
+        let numbers = part_numbers_in_order(&request_body);
+        if numbers.is_empty() {
+            return error_handled(StatusCode::BAD_REQUEST, "InvalidRequest", "no parts listed");
+        }
+
+        let Some(parent) = path.parent() else {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "key has no parent",
+            );
+        };
+        let temporary = parent.join(format!(".tmp-{}", next_temporary_name()));
+        let assembled = match assemble_parts(&staging, &numbers, &temporary).await {
+            Ok(assembled) => assembled,
+            Err(handled) => return *handled,
+        };
+
+        let lock = self.key_lock(&key);
+        let mut tag = None;
+        {
+            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Claim the upload: the first completion to rename the staging directory wins,
+            // and a second one finds nothing to claim and is refused.
+            let claimed = staging.with_extension("claimed");
+            match std::fs::rename(&staging, &claimed) {
+                Ok(()) => {
+                    if let Err(error) = std::fs::rename(&temporary, &path) {
+                        let _ = std::fs::remove_file(&temporary);
+                        return io_error_handled(&error);
+                    }
+                    self.set_etag(&key, &assembled.1);
+                    tag = Some(assembled.1.clone());
+                    let _ = std::fs::remove_dir_all(&claimed);
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&temporary);
+                }
+            }
+        }
+        let Some(tag) = tag else {
+            return error_handled(
+                StatusCode::NOT_FOUND,
+                "NoSuchUpload",
+                "the upload is finished",
+            );
+        };
+
+        let body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Key>{}</Key><ETag>{}</ETag></CompleteMultipartUploadResult>"#,
+            escape(&key),
+            escape(&tag)
+        );
+        let length = body.len() as u64;
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(hyper::header::CONTENT_TYPE, "application/xml")
+            .header(hyper::header::CONTENT_LENGTH, length)
+            .body(full(Bytes::from(body)))
+            .expect("valid response");
+        let mut handled = Handled::plain(response, length, length);
+        handled.stats_key = key;
+        handled.injected = injected;
+        handled.kind_override = Some("multipart_complete");
+        handled
+    }
+
+    /// Drops an upload and everything already received for it.
+    async fn abort_multipart(&self, request_path: &str, query: &str) -> Handled {
+        let (path, key) = match self.object_path(request_path) {
+            Ok(found) => found,
+            Err(handled) => return *handled,
+        };
+        let injected = self.inject_latency().await;
+        let params = parse_query(query);
+        let Some(upload_id) = params.get("uploadId") else {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "missing uploadId",
+            );
+        };
+        let staging = self.staging_for(&path, upload_id);
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        let response = Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(hyper::header::CONTENT_LENGTH, 0)
+            .body(full(Bytes::new()))
+            .expect("valid response");
+        let mut handled = Handled::plain(response, 0, 0);
+        handled.stats_key = key;
+        handled.injected = injected;
+        handled.kind_override = Some("multipart_abort");
+        handled
+    }
+
+    /// Reports the parts received so far for an upload.
+    async fn list_parts(&self, request_path: &str, query: &str) -> Handled {
+        let (path, key) = match self.object_path(request_path) {
+            Ok(found) => found,
+            Err(handled) => return *handled,
+        };
+        let injected = self.inject_latency().await;
+        let params = parse_query(query);
+        let Some(upload_id) = params.get("uploadId") else {
+            return error_handled(
+                StatusCode::BAD_REQUEST,
+                "InvalidRequest",
+                "missing uploadId",
+            );
+        };
+        let staging = self.staging_for(&path, upload_id);
+        let mut parts = Vec::new();
+        if let Ok(mut entries) = tokio::fs::read_dir(staging.join("parts")).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Ok(number) = name.parse::<u32>() else {
+                    continue;
+                };
+                let size = entry.metadata().await.map(|meta| meta.len()).unwrap_or(0);
+                parts.push((number, size));
+            }
+        }
+        parts.sort();
+        let mut body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><ListPartsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>{}</Bucket><Key>{}</Key><UploadId>{}</UploadId>"#,
+            escape(&self.config.bucket),
+            escape(&key),
+            escape(upload_id)
+        );
+        for (number, size) in &parts {
+            body.push_str(&format!(
+                "<Part><PartNumber>{number}</PartNumber><Size>{size}</Size></Part>"
+            ));
+        }
+        body.push_str("</ListPartsResult>");
+        let length = body.len() as u64;
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(hyper::header::CONTENT_TYPE, "application/xml")
+            .header(hyper::header::CONTENT_LENGTH, length)
+            .body(full(Bytes::from(body)))
+            .expect("valid response");
+        let mut handled = Handled::plain(response, length, length);
+        handled.stats_key = key;
+        handled.injected = injected;
+        handled.kind_override = Some("multipart_list");
+        handled
+    }
+
+    fn staging_for(&self, path: &std::path::Path, upload_id: &str) -> PathBuf {
+        staging_root(path, upload_id)
     }
 
     /// Removes an object. Deleting something that is not there succeeds, as in S3, so a
@@ -1005,6 +1296,122 @@ impl ContentTag {
     }
 }
 
+/// Where the parts of an upload live: beside the object, hidden from listings.
+fn staging_root(path: &std::path::Path, upload_id: &str) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new(""));
+    parent.join(format!(".multipart-{upload_id}"))
+}
+
+/// An identifier no other upload will pick.
+fn next_upload_id() -> String {
+    use std::sync::atomic::AtomicU64;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let ticket = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = fastant::Instant::now().elapsed().as_nanos();
+    format!("{}-{nanos:x}-{ticket}", std::process::id())
+}
+
+/// Reads a whole request body, which for a completion is a short list of parts.
+async fn collect_body(mut body: Incoming) -> Result<Vec<u8>, Box<Handled>> {
+    use http_body_util::BodyExt as _;
+
+    let mut collected = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(frame) = frame else {
+            return Err(Box::new(error_handled(
+                StatusCode::BAD_REQUEST,
+                "IncompleteBody",
+                "the request body ended early",
+            )));
+        };
+        if let Some(chunk) = frame.data_ref() {
+            collected.extend_from_slice(chunk);
+        }
+    }
+    Ok(collected)
+}
+
+/// The part numbers a completion lists, in the order it lists them.
+fn part_numbers_in_order(body: &[u8]) -> Vec<u32> {
+    let text = String::from_utf8_lossy(body);
+    let mut numbers = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(start) = rest.find("<PartNumber>") {
+        rest = &rest[start + "<PartNumber>".len()..];
+        let Some(end) = rest.find("</PartNumber>") else {
+            break;
+        };
+        if let Ok(number) = rest[..end].trim().parse::<u32>() {
+            numbers.push(number);
+        }
+        rest = &rest[end..];
+    }
+    numbers
+}
+
+/// Copies the listed parts, in order, into `temporary`, returning the length and the
+/// content tag of the assembled object.
+async fn assemble_parts(
+    staging: &std::path::Path,
+    numbers: &[u32],
+    temporary: &std::path::Path,
+) -> Result<(u64, String), Box<Handled>> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut output = match tokio::fs::File::create(temporary).await {
+        Ok(file) => file,
+        Err(error) => return Err(Box::new(io_error_handled(&error))),
+    };
+    let mut tag = ContentTag::new();
+    let mut total = 0_u64;
+    for number in numbers {
+        let part = staging.join("parts").join(format!("{number:05}"));
+        let mut input = match tokio::fs::File::open(&part).await {
+            Ok(file) => file,
+            Err(_) => {
+                let _ = tokio::fs::remove_file(temporary).await;
+                // A part that is gone because the upload was finished or aborted by
+                // another request is not a bad part: the upload itself is gone.
+                return Err(Box::new(if std::fs::metadata(staging).is_err() {
+                    error_handled(
+                        StatusCode::NOT_FOUND,
+                        "NoSuchUpload",
+                        "the upload is finished",
+                    )
+                } else {
+                    error_handled(
+                        StatusCode::BAD_REQUEST,
+                        "InvalidPart",
+                        "a listed part was never uploaded",
+                    )
+                }));
+            }
+        };
+        let mut buffer = vec![0_u8; 1024 * 1024];
+        loop {
+            let count = match tokio::io::AsyncReadExt::read(&mut input, &mut buffer).await {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) => {
+                    let _ = tokio::fs::remove_file(temporary).await;
+                    return Err(Box::new(io_error_handled(&error)));
+                }
+            };
+            if let Err(error) = output.write_all(&buffer[..count]).await {
+                let _ = tokio::fs::remove_file(temporary).await;
+                return Err(Box::new(io_error_handled(&error)));
+            }
+            tag.update(&buffer[..count]);
+            total += count as u64;
+        }
+    }
+    if let Err(error) = output.sync_all().await {
+        let _ = tokio::fs::remove_file(temporary).await;
+        return Err(Box::new(io_error_handled(&error)));
+    }
+    Ok((total, tag.finish()))
+}
+
 /// A name no other in-flight upload will pick.
 fn next_temporary_name() -> String {
     use std::sync::atomic::AtomicU64;
@@ -1166,7 +1573,10 @@ fn collect<'a>(
             let key = relative.to_string_lossy().replace('\\', "/");
             // An upload in progress is a `.tmp-` file beside its target; it is not an
             // object yet and must not appear in a listing.
-            if key.split('/').any(|part| part.starts_with(".tmp-")) {
+            if key
+                .split('/')
+                .any(|part| part.starts_with(".tmp-") || part.starts_with(".multipart-"))
+            {
                 continue;
             }
             if !key.starts_with(prefix) {
@@ -1697,6 +2107,213 @@ mod serve_tests {
             (800_000..1_400_000).contains(&injected),
             "pacing should be about one second, saw {injected} us"
         );
+    }
+
+    fn upload_id_in(body: &[u8]) -> String {
+        let text = String::from_utf8_lossy(body).into_owned();
+        let start = text.find("<UploadId>").expect("an upload id") + "<UploadId>".len();
+        let end = text.find("</UploadId>").expect("a closing tag");
+        text[start..end].to_owned()
+    }
+
+    async fn initiate(endpoint: &str, key: &str) -> String {
+        let reply =
+            request_with_body(endpoint, "POST", &format!("/goose/{key}?uploads"), &[], b"").await;
+        assert_eq!(reply.status, 200, "initiating an upload");
+        upload_id_in(&reply.body)
+    }
+
+    fn completion_body(numbers: &[u32]) -> Vec<u8> {
+        let mut body = String::from("<CompleteMultipartUpload>");
+        for number in numbers {
+            body.push_str(&format!("<Part><PartNumber>{number}</PartNumber></Part>"));
+        }
+        body.push_str("</CompleteMultipartUpload>");
+        body.into_bytes()
+    }
+
+    #[tokio::test]
+    async fn a_multipart_upload_assembles_in_order_and_publishes_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
+
+        let upload = initiate(&endpoint, "runs/multi/data.parquet").await;
+        for (number, bytes) in [
+            (1_u32, b"first-".to_vec()),
+            (2, b"second-".to_vec()),
+            (3, b"third".to_vec()),
+        ] {
+            let reply = request_with_body(
+                &endpoint,
+                "PUT",
+                &format!("/goose/runs/multi/data.parquet?partNumber={number}&uploadId={upload}"),
+                &[],
+                &bytes,
+            )
+            .await;
+            assert_eq!(reply.status, 200, "part {number}");
+            assert!(reply.headers.contains_key("etag"));
+        }
+
+        // Parts are visible while the upload is open, but the object is not.
+        let listed = request(
+            &endpoint,
+            "GET",
+            &format!("/goose/runs/multi/data.parquet?uploadId={upload}"),
+            &[],
+        )
+        .await;
+        let listing = String::from_utf8_lossy(&listed.body).into_owned();
+        assert!(listing.contains("<PartNumber>3</PartNumber>"), "{listing}");
+        assert_eq!(
+            request(&endpoint, "GET", "/goose/runs/multi/data.parquet", &[])
+                .await
+                .status,
+            404,
+            "nothing is visible before the upload is completed"
+        );
+
+        let completed = request_with_body(
+            &endpoint,
+            "POST",
+            &format!("/goose/runs/multi/data.parquet?uploadId={upload}"),
+            &[],
+            &completion_body(&[1, 2, 3]),
+        )
+        .await;
+        assert_eq!(completed.status, 200);
+        let read = request(&endpoint, "GET", "/goose/runs/multi/data.parquet", &[]).await;
+        assert_eq!(read.body, b"first-second-third");
+        let from_completion = String::from_utf8_lossy(&completed.body).into_owned();
+        assert!(
+            from_completion.contains(&read.headers["etag"]),
+            "the completion reports the tag the object now has"
+        );
+        // Nothing of the staging area is left, and the object is listed normally.
+        let staging: Vec<_> = std::fs::read_dir(dir.path().join("runs/multi"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(staging, vec!["data.parquet"], "only the object remains");
+
+        let totals = &stats.snapshot(Some("runs/multi"))["by_request_type"];
+        assert_eq!(totals["multipart_init"]["requests"], 1);
+        assert_eq!(totals["upload_part"]["requests"], 3);
+        assert_eq!(totals["upload_part"]["body_bytes"], 18);
+        assert_eq!(totals["multipart_complete"]["requests"], 1);
+    }
+
+    #[tokio::test]
+    async fn only_one_completion_of_an_upload_can_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
+
+        let upload = initiate(&endpoint, "race/multi/data.parquet").await;
+        request_with_body(
+            &endpoint,
+            "PUT",
+            &format!("/goose/race/multi/data.parquet?partNumber=1&uploadId={upload}"),
+            &[],
+            b"payload",
+        )
+        .await;
+
+        let body = completion_body(&[1]);
+        let target = format!("/goose/race/multi/data.parquet?uploadId={upload}");
+        let first = request_with_body(&endpoint, "POST", &target, &[], &body);
+        let second = request_with_body(&endpoint, "POST", &target, &[], &body);
+        let (first, second) = tokio::join!(first, second);
+        let statuses = [first.status, second.status];
+        assert_eq!(
+            statuses.iter().filter(|status| **status == 200).count(),
+            1,
+            "exactly one completion may succeed, saw {statuses:?}"
+        );
+        assert_eq!(
+            statuses.iter().filter(|status| **status == 404).count(),
+            1,
+            "the other must report that the upload is gone, saw {statuses:?}"
+        );
+        let read = request(&endpoint, "GET", "/goose/race/multi/data.parquet", &[]).await;
+        assert_eq!(read.body, b"payload");
+        let _ = stats;
+    }
+
+    #[tokio::test]
+    async fn an_aborted_upload_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, stats) = start(dir.path(), ReadFaults::default()).await;
+
+        let upload = initiate(&endpoint, "runs/abort/data.parquet").await;
+        request_with_body(
+            &endpoint,
+            "PUT",
+            &format!("/goose/runs/abort/data.parquet?partNumber=1&uploadId={upload}"),
+            &[],
+            b"discarded",
+        )
+        .await;
+        let aborted = request(
+            &endpoint,
+            "DELETE",
+            &format!("/goose/runs/abort/data.parquet?uploadId={upload}"),
+            &[],
+        )
+        .await;
+        assert_eq!(aborted.status, 204);
+        assert_eq!(
+            request(&endpoint, "GET", "/goose/runs/abort/data.parquet", &[])
+                .await
+                .status,
+            404
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("runs/abort"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "an abort leaves nothing: {leftovers:?}"
+        );
+        let totals = &stats.snapshot(Some("runs/abort"))["by_request_type"];
+        assert_eq!(totals["multipart_abort"]["requests"], 1);
+
+        // Completing an aborted upload is refused rather than creating an empty object.
+        let completed = request_with_body(
+            &endpoint,
+            "POST",
+            &format!("/goose/runs/abort/data.parquet?uploadId={upload}"),
+            &[],
+            &completion_body(&[1]),
+        )
+        .await;
+        assert_eq!(
+            completed.status, 404,
+            "an aborted upload cannot be completed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listing_hides_an_open_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let (endpoint, _stats) = start(dir.path(), ReadFaults::default()).await;
+
+        let upload = initiate(&endpoint, "runs/open/data.parquet").await;
+        request_with_body(
+            &endpoint,
+            "PUT",
+            &format!("/goose/runs/open/data.parquet?partNumber=1&uploadId={upload}"),
+            &[],
+            b"in-flight",
+        )
+        .await;
+        let listing = request(&endpoint, "GET", "/goose?list-type=2&prefix=runs/", &[]).await;
+        let body = String::from_utf8_lossy(&listing.body).into_owned();
+        assert!(
+            !body.contains(".multipart-"),
+            "an open upload must not be listed: {body}"
+        );
+        assert!(!body.contains("data.parquet"));
     }
 
     #[tokio::test]

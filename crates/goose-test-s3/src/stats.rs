@@ -26,7 +26,7 @@ use serde_json::json;
 /// Every request type a caller can select in the statistics. `put_conditional` is a
 /// write that carried a precondition and succeeded; `put_rejected` is one that lost and
 /// answered 412.
-pub const KINDS: [&str; 9] = [
+pub const KINDS: [&str; 15] = [
     "head",
     "get",
     "range",
@@ -35,6 +35,12 @@ pub const KINDS: [&str; 9] = [
     "put_conditional",
     "put_rejected",
     "delete",
+    "multipart_init",
+    "upload_part",
+    "multipart_complete",
+    "multipart_abort",
+    "multipart_list",
+    "multipart_rejected",
     "other",
 ];
 
@@ -42,7 +48,15 @@ pub const KINDS: [&str; 9] = [
 pub fn is_write(kind: &str) -> bool {
     matches!(
         kind,
-        "put" | "put_conditional" | "put_rejected" | "delete" | "upload_part" | "multipart"
+        "put"
+            | "put_conditional"
+            | "put_rejected"
+            | "delete"
+            | "upload_part"
+            | "multipart_init"
+            | "multipart_complete"
+            | "multipart_abort"
+            | "multipart_rejected"
     )
 }
 
