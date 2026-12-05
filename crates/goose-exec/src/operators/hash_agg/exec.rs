@@ -633,7 +633,14 @@ impl HashAggExec {
         }
         let final_stage = self.mode == HashAggMode::Final;
         if self.agg_specs.iter().any(|s| {
-            s.func.is_extended()
+            // Single-stage centered standard deviation consumes one integer argument.
+            // Its local and radix accumulators use the same typed moments state.
+            let centered_integer = self.mode == HashAggMode::Single
+                && s.func == AggFunc::StddevSampCentered
+                && s.input_type.is_integer()
+                && s.order_by.is_empty()
+                && s.extra_arg.is_none();
+            (s.func.is_extended() && !centered_integer)
                 || (!final_stage
                     && (s.distinct || s.filter_expr.is_some() || s.conditional().is_some()))
         }) {
@@ -1199,7 +1206,21 @@ impl HashAggExec {
                 .into_iter()
                 .map(|a| match a {
                     filtered::Argument::Ordinary(v) => v,
-                    _ => unreachable!("Radix stage only handles ordinary arguments"),
+                    filtered::Argument::Extended {
+                        selected: None,
+                        value,
+                        extra: None,
+                        order_keys,
+                    } if order_keys.is_empty() => match value {
+                        filtered::Value::Column(vector) => Some(vector),
+                        filtered::Value::Literal(v) => {
+                            Some(Arc::new(Vector::new_constant(v, num_rows)))
+                        }
+                        filtered::Value::Compact { .. } => {
+                            unreachable!("a compact argument requires a selection")
+                        }
+                    },
+                    _ => unreachable!("unsupported radix argument"),
                 })
                 .collect(),
         };
