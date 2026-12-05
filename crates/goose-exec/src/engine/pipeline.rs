@@ -3496,8 +3496,8 @@ mod affinity_tests {
             }
         }
         let scan = PhysicalPlan::Scan { spec };
-        let progress = |plan: &PhysicalPlan, filters| {
-            let mut config = cfg.clone().with_num_drivers(1);
+        let progress = |plan: &PhysicalPlan, filters, drivers| {
+            let mut config = cfg.clone().with_num_drivers(drivers);
             config.scan_byte_budget = goose_vector::ScanByteBudget::tracked(None);
             config
                 .scan_byte_budget
@@ -3506,12 +3506,13 @@ mod affinity_tests {
             run_pipeline_with_filters(plan, PipelineSinkKind::Collect, &ctx, filters).unwrap();
             let (done, total) = config.scan_byte_budget.scan_bytes();
             assert_eq!(Some(done), total);
-            done
+            (done, config.scan_byte_budget.progress().unwrap())
         };
-        let full = progress(&scan, vec![]);
-        let pruned = progress(
+        let (full, _) = progress(&scan, vec![], 1);
+        let (pruned, _) = progress(
             &scan,
             vec![RuntimeFilter::from_i64_range("v", 96, 127, 0.125)],
+            1,
         );
         assert!(0 < pruned && pruned < full);
         let early_limit = PhysicalPlan::Limit {
@@ -3519,7 +3520,12 @@ mod affinity_tests {
             skip: 0,
             fetch: Some(1),
         };
-        assert_eq!(progress(&early_limit, vec![]), full);
+        assert!(!early_limit.produces_ordered_rows());
+        for drivers in [1, 4] {
+            let (bytes, (splits, finished, _, _)) = progress(&early_limit, vec![], drivers);
+            assert!(splits >= drivers as u64 && finished < splits);
+            assert_eq!(bytes, full);
+        }
         std::fs::remove_file(path).unwrap();
     }
 }
