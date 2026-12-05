@@ -96,6 +96,10 @@ impl DependentJoin {
                 return true;
             }
         }
+        if matches!(plan, LogicalPlan::Sort {exprs,..} | LogicalPlan::TopN {exprs,..} if exprs.iter().any(|key| super::has_outer(&key.expr)))
+        {
+            return true;
+        }
         if matches!(plan, LogicalPlan::Project {exprs,..} if exprs.iter().any(super::has_outer)) {
             return true;
         }
@@ -105,7 +109,7 @@ impl DependentJoin {
                 | LogicalPlan::Union { .. }
                 | LogicalPlan::Window { .. }
                 | LogicalPlan::Join {
-                    join_type: JoinType::Full | JoinType::Right,
+                    join_type: JoinType::Left | JoinType::Full | JoinType::Right,
                     ..
                 }
         ) || (aggregate && above_aggregate))
@@ -253,6 +257,9 @@ impl DependentJoin {
                     }
                 }
                 let (source, order) = if let LogicalPlan::Sort { input, exprs } = input.as_mut() {
+                    for key in exprs.iter_mut() {
+                        key.expr = self.rebind(key.expr.take(), 1)?.data;
+                    }
                     (input.take(), std::mem::take(exprs))
                 } else {
                     (input.take(), vec![])
