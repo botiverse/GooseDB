@@ -339,7 +339,7 @@ impl Remote {
             let id = submitted.await?["job_id"]
                 .as_u64()
                 .ok_or_else(|| CliError::internal("Missing job ID"))?;
-            return self.render_waited_job(id, settings, out).await;
+            return self.render_waited_job(id, sql, settings, out).await;
         };
         let id = tokio::select! {
             biased;
@@ -367,7 +367,7 @@ impl Remote {
                 self.cancel_interrupted_job(id).await;
                 exn::bail!(CliError::interrupted());
             }
-            result = self.render_waited_job(id, settings, out) => result,
+            result = self.render_waited_job(id, sql, settings, out) => result,
         }
     }
 
@@ -383,6 +383,7 @@ impl Remote {
     async fn render_waited_job(
         &self,
         id: u64,
+        sql: &str,
         settings: &repl::ReplSettings,
         out: &mut dyn Write,
     ) -> exn::Result<Option<f64>, CliError> {
@@ -438,6 +439,10 @@ impl Remote {
             &mut io::stderr().lock(),
         )
         .map_err(repl::output_error)?;
+        settings
+            .render
+            .export_profile(&result, sql, settings.profile)
+            .map_err(repl::output_error)?;
         Ok(Some(result.wall_ms))
     }
 
