@@ -1005,18 +1005,15 @@ impl Coordinator {
                         sink(batch)
                     }) as crate::engine::RootOutput
                 });
-                let batch_checkpoint = (allow_restart
-                    && shuffle_spec.is_none()
-                    && !matches!(plan, PhysicalPlan::Sink { .. }))
-                .then(|| goose_vector::ScanByteBudget::current().checkpoint());
-                let pair_checkpoint = std::sync::OnceLock::new();
-                let checkpoint_live_query = || {
-                    pair_checkpoint
-                        .get_or_init(|| goose_vector::ScanByteBudget::current().checkpoint());
-                };
+                let mut read_only = true;
+                plan.visit(&mut |node| read_only &= !matches!(node, PhysicalPlan::Sink { .. }));
+                let checkpoint = (allow_restart && read_only)
+                    .then(|| goose_vector::ScanByteBudget::current().checkpoint());
+                let live_pair = AtomicBool::new(false);
+                let mark_live_query = || live_pair.store(true, Ordering::Release);
                 let tcp_env = TcpExecEnv {
                     direct_output: None,
-                    checkpoint_live_query: &checkpoint_live_query,
+                    mark_live_query: &mark_live_query,
                     output: guarded_output.as_ref(),
                     output_started: &output_started,
                     roster: &roster,
@@ -1155,20 +1152,16 @@ impl Coordinator {
                         },
                     );
                 }
-                // Both participants and the progress sampler have joined. Discard
-                // all exchange state before restarting this unpublished root pair.
+                // Workers have stopped and the first execution's exchange state was cleared.
                 let lost_fragment = roster.restart_required.load(Ordering::Acquire);
-                let checkpoint = if lost_fragment {
-                    batch_checkpoint.as_ref()
-                } else {
-                    pair_checkpoint.get()
-                };
-                if let (Some(checkpoint), Err(error)) = (checkpoint, &res) {
-                    if allow_restart
+                if let (Some(checkpoint), Err(error)) = (&checkpoint, &res) {
+                    let live_failure = live_pair.load(Ordering::Acquire)
                         && (error.code == ErrorCode::Transport
-                            || (lost_fragment && error.code == ErrorCode::CasConflict)
                             || (error.code == ErrorCode::MemoryLimitExceeded
-                                && roster.owns_inboxes()))
+                                && roster.owns_inboxes()));
+                    if (live_failure
+                        || (lost_fragment
+                            && matches!(error.code, ErrorCode::Transport | ErrorCode::CasConflict)))
                         && !output_started.load(Ordering::Acquire)
                         && !is_cancelled()
                         && config.query_deadline.remaining_ms() != Some(0)
