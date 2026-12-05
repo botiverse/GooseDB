@@ -73,6 +73,10 @@ pub trait StatisticsProvider: Send + Sync {
     fn column_stats(&self, _table: &str, _column: &str) -> Option<ColumnStatistics> {
         None
     }
+    /// Estimated matching rows in the unfiltered source, summed over physical splits.
+    fn equality_rows(&self, _table: &str, _column: &str, _value: &ScalarValue) -> Option<f64> {
+        None
+    }
     fn column_distinct_count(&self, _table: &str, _column: &str) -> Option<u64> {
         None
     }
