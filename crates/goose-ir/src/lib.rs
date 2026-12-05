@@ -203,6 +203,21 @@ mod tests {
     }
 
     #[test]
+    fn mixed_numeric_between_keeps_fallible_operands() {
+        let decimal = col_typed(None, "price", DataType::Decimal(9, 2));
+        let between = |low| Expr::Between {
+            expr: Box::new(decimal.clone()),
+            negated: false,
+            low: Box::new(low),
+            high: Box::new(lit(74_i64)),
+        };
+        assert!(between(lit(65_i64)).is_infallible());
+        let bad = lit(ScalarValue::Utf8("invalid".into()));
+        assert!(!between(bad.clone()).is_infallible());
+        assert!(!between(cast(bad, DataType::Int64)).is_infallible());
+    }
+
+    #[test]
     fn test_schema_projection_and_merge() {
         let s = sample_schema();
         assert_eq!(s.index_of("price"), Some(1));
