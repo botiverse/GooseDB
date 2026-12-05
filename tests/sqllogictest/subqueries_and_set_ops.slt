@@ -825,3 +825,30 @@ FROM o ORDER BY id
 2 2
 3 2
 4 2
+
+# Adjacent integers beyond the Float64 mantissa compare in their native representation.
+query TT nosort
+SELECT CAST(9007199254740993 AS BIGINT) > ANY (SELECT CAST(9007199254740992 AS DOUBLE)),
+       CAST(9007199254740993 AS BIGINT) <= ALL (SELECT CAST(9007199254740992 AS DOUBLE))
+----
+true false
+
+# Each empty grouping set survives once per binding even if its filtered input is empty.
+query II nosort
+WITH o(k) AS (VALUES (1),(2),(NULL)), i(k,v) AS (VALUES (1,3),(1,4))
+SELECT o.k,(SELECT COUNT(*) FROM (
+  SELECT COUNT(*) FROM i WHERE i.k=o.k GROUP BY GROUPING SETS ((v),(),())
+) g) FROM o ORDER BY o.k NULLS LAST
+----
+1 4
+2 2
+NULL 2
+
+# An outer key in an aggregate argument also binds when the inner input is empty.
+query III nosort
+WITH a(k) AS (VALUES (1),(2)), b(v) AS (VALUES (1),(2))
+SELECT k,(SELECT MAX(v+a.k) FROM b WHERE FALSE),(SELECT MAX(v+a.k) FROM b)
+FROM a ORDER BY k
+----
+1 NULL 3
+2 NULL 4
