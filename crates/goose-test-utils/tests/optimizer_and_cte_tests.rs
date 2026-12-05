@@ -2406,8 +2406,21 @@ fn offset_equality_uses_only_certified_domains_for_early_evaluation() {
         vec![vec!["3".to_owned()]]
     );
     let unsafe_query = ctx.fixture_query(&sql("extreme")).unwrap();
-    assert!(!has_pair(&unsafe_query.optimized_plan().unwrap()));
-    assert!(unsafe_query.collect().is_err());
+    let fallback = unsafe_query.optimized_plan().unwrap();
+    fn has_offset_filter(plan: &LogicalPlan) -> bool {
+        matches!(plan, LogicalPlan::Filter { predicate, .. } if predicate.to_string().contains(" + "))
+            || plan.children().into_iter().any(has_offset_filter)
+    }
+    assert!(
+        !has_pair(&fallback) && has_offset_filter(&fallback),
+        "{}",
+        fallback.display_tree()
+    );
+    let error = unsafe_query.collect().unwrap_err();
+    assert!(
+        format!("{error:?}").to_lowercase().contains("overflow"),
+        "{error:?}"
+    );
     assert!(collect_formatted(
         &ctx,
         "SELECT a.v FROM (VALUES (9, 1)) a(k,v), extreme b
