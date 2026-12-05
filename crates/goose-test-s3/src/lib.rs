@@ -557,7 +557,9 @@ impl hyper::body::Body for FileBody {
     ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
         use tokio::io::AsyncReadExt;
 
-        const CHUNK: usize = 64 * 1024;
+        // Each chunk costs one blocking-pool hop, so the chunk is large enough to keep the
+        // read overhead in the noise: see the throughput note in the README.
+        const CHUNK: usize = 4 * 1024 * 1024;
         loop {
             if let Some(pending) = self.pending.take() {
                 let mut pending = pending;
@@ -945,7 +947,7 @@ mod serve_tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let entry = &stats.snapshot(Some("data"))["by_prefix"];
         assert_eq!(entry["body_bytes"], payload.len() as u64);
-        let processing = entry["processing_us_total"].as_u64().unwrap();
+        let processing = entry["server_elapsed_us_total"].as_u64().unwrap();
         let injected = entry["injected_us_total"].as_u64().unwrap();
         // Real read and send time is measured, not just the header creation.
         assert!(

@@ -32,8 +32,10 @@ pub struct Totals {
     pub body_bytes: u64,
     /// Object sizes advertised in `Content-Length`, kept apart from transferred bytes.
     pub content_length_bytes: u64,
-    /// Cumulative server processing time, excluding any injected delay.
-    pub processing_us: u64,
+    /// Time the server spent on the request, excluding injected delay. This covers
+    /// reading the object and sending it, including time spent waiting for the client to
+    /// take the bytes (backpressure), so it is not pure computation.
+    pub server_elapsed_us: u64,
     /// Cumulative injected delay (latency and rate limiting), timed on its own so the
     /// two can be reported apart.
     pub injected_us: u64,
@@ -52,7 +54,7 @@ impl Totals {
         self.requests += 1;
         self.body_bytes += body_bytes;
         self.content_length_bytes += content_length;
-        self.processing_us += processing.as_micros() as u64;
+        self.server_elapsed_us += processing.as_micros() as u64;
         self.injected_us += injected.as_micros() as u64;
         *self.histogram_us.entry(bucket_us(processing)).or_default() += 1;
     }
@@ -61,7 +63,7 @@ impl Totals {
         self.requests += other.requests;
         self.body_bytes += other.body_bytes;
         self.content_length_bytes += other.content_length_bytes;
-        self.processing_us += other.processing_us;
+        self.server_elapsed_us += other.server_elapsed_us;
         self.injected_us += other.injected_us;
         for (bucket, count) in &other.histogram_us {
             *self.histogram_us.entry(*bucket).or_default() += count;
@@ -89,16 +91,16 @@ impl Totals {
             "requests": self.requests,
             "body_bytes": self.body_bytes,
             "content_length_bytes": self.content_length_bytes,
-            "processing_us_total": self.processing_us,
+            "server_elapsed_us_total": self.server_elapsed_us,
             "injected_us_total": self.injected_us,
-            "processing_us_mean": if self.requests == 0 {
+            "server_elapsed_us_mean": if self.requests == 0 {
                 0.0
             } else {
-                self.processing_us as f64 / self.requests as f64
+                self.server_elapsed_us as f64 / self.requests as f64
             },
-            "processing_us_p50": self.quantile(0.50),
-            "processing_us_p95": self.quantile(0.95),
-            "processing_us_p99": self.quantile(0.99),
+            "server_elapsed_us_p50": self.quantile(0.50),
+            "server_elapsed_us_p95": self.quantile(0.95),
+            "server_elapsed_us_p99": self.quantile(0.99),
             "histogram_us": self.histogram_us,
         })
     }
@@ -262,7 +264,7 @@ mod tests {
         assert_eq!(all["by_request_type"]["head"]["body_bytes"], 0);
         assert_eq!(all["by_request_type"]["head"]["content_length_bytes"], 4000);
         assert!(
-            all["by_request_type"]["get"]["processing_us_p50"]
+            all["by_request_type"]["get"]["server_elapsed_us_p50"]
                 .as_u64()
                 .unwrap()
                 >= 1000
