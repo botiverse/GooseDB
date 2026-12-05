@@ -254,6 +254,8 @@ pub struct ObjectStoreMetricsSnapshot {
 
 #[derive(Debug, Default)]
 pub struct ObjectStoreMetrics {
+    // Keep process cache totals monotonic when an individual reader resets its diagnostics.
+    retired_reads: std::sync::Mutex<(u64, u64)>,
     pub get_requests: AtomicU64,
     pub bytes_requested: AtomicU64,
     pub bytes_transferred: AtomicU64,
@@ -324,10 +326,21 @@ impl ObjectStoreMetrics {
         }
     }
 
+    pub(crate) fn lifetime_reads(&self) -> (u64, u64) {
+        let retired = self.retired_reads.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            retired.0 + self.get_requests.load(Ordering::Relaxed),
+            retired.1 + self.bytes_transferred.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn reset(&self) {
-        self.get_requests.store(0, Ordering::Relaxed);
+        {
+            let mut retired = self.retired_reads.lock().unwrap_or_else(|e| e.into_inner());
+            retired.0 += self.get_requests.swap(0, Ordering::Relaxed);
+            retired.1 += self.bytes_transferred.swap(0, Ordering::Relaxed);
+        }
         self.bytes_requested.store(0, Ordering::Relaxed);
-        self.bytes_transferred.store(0, Ordering::Relaxed);
         self.too_many_requests.store(0, Ordering::Relaxed);
         self.range_reads.store(0, Ordering::Relaxed);
         self.retries_after_429.store(0, Ordering::Relaxed);
