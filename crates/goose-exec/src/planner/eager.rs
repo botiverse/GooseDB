@@ -188,6 +188,78 @@ fn total_argument(expr: &Expr, fact_schema: &Schema) -> bool {
             func == goose_ir::ScalarFunc::Coalesce
         })
 }
+/// Check CASE inputs on the fact side before an inner join can discard rows.
+fn bounded_case_argument(
+    expr: &Expr,
+    fact: &PhysicalPlan,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+) -> bool {
+    if !matches!(expr, Expr::Case { .. }) {
+        return false;
+    }
+    let schema = fact.schema();
+    let bounds = |e: &Expr| {
+        let slot = goose_ir::properties::column_slot(e, &schema)?;
+        let (PhysicalPlan::Scan { spec }, field) = super::properties::filter_origin(
+            fact,
+            slot,
+            super::properties::LineageUse::ExchangeSource,
+        )?
+        else {
+            return None;
+        };
+        catalog.get(&spec.table_name)?.integer_bounds(&field.name)
+    };
+    // Only replace a direct comparison in the proof. Treating a bounded difference as
+    // a literal inside a cast or arithmetic expression could hide a second overflow.
+    let proof = transform_expr_up(expr.clone(), &mut |node| {
+        let Expr::BinaryExpr {
+            left, op, right, ..
+        } = &node
+        else {
+            return Ok(Transformed::no(node));
+        };
+        if op.is_comparison() {
+            for (diff, literal) in [(left, right), (right, left)] {
+                let (
+                    Expr::BinaryExpr {
+                        left: x,
+                        op: goose_ir::BinaryOp::Sub,
+                        right: y,
+                        data_type,
+                    },
+                    Expr::Literal(v),
+                ) = (diff.as_ref(), literal.as_ref())
+                else {
+                    continue;
+                };
+                if !data_type.is_integer()
+                    || v.as_integer().is_none()
+                    || x.data_type(&schema).ok().as_ref() != Some(data_type)
+                    || y.data_type(&schema).ok().as_ref() != Some(data_type)
+                {
+                    continue;
+                }
+                let Some(((xlo, xhi), (ylo, yhi))) = bounds(x).zip(bounds(y)) else {
+                    continue;
+                };
+                let fits = |v: Option<i128>| {
+                    v.is_some_and(|n| ScalarValue::from_integer(n, data_type).is_ok())
+                };
+                if xlo <= xhi
+                    && ylo <= yhi
+                    && fits(xlo.checked_sub(yhi))
+                    && fits(xhi.checked_sub(ylo))
+                {
+                    return Ok(Transformed::yes(Expr::Literal(ScalarValue::Boolean(true))));
+                }
+            }
+        }
+        Ok(Transformed::no(node))
+    });
+    proof.is_ok_and(|p| total_argument(&p.data, &schema))
+}
+
 // An unfiltered dimension may itself be a tree of inner equijoins after join
 // reordering. Its duplicate matches still duplicate each fact partial state.
 fn unfiltered_dimension(p: &PhysicalPlan) -> bool {
@@ -403,6 +475,7 @@ fn join(
         };
         for e in inputs {
             if !(total_argument(e, &fs)
+                || bounded_case_argument(e, fact, catalog)
                 || exact && goose_ir::decimal::expression_bound(e, &fs, &|_| None).is_some())
             {
                 return Ok(None);
