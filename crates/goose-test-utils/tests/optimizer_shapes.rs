@@ -86,13 +86,11 @@ impl Input {
         let planner = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(ctx));
         let physical = self.checked(planner.plan(plan), sql, mode);
         let (batches, _) = self.checked(ctx.execute_physical(&physical), sql, mode);
-        let mut rows = self.checked(
+        self.checked(
             concat_batches_to_rows(Arc::new(plan.schema()), &batches),
             sql,
             mode,
-        );
-        rows.sort();
-        rows
+        )
     }
 
     fn compare(
@@ -106,7 +104,10 @@ impl Input {
         let query = self.checked(ctx.fixture_query(sql), sql, "bind");
         let bound = query.logical_plan();
         let mut expected = self.checked(eval_oracle(bound, ctx), sql, "bound oracle");
-        expected.sort();
+        let ordered = has_outer_order(bound);
+        if !ordered {
+            expected.sort();
+        }
         let optimizer = || Optimizer::for_worker_pool(workers, threshold);
         let optimized = self.checked(
             optimizer().optimize_with_trace_and_stats(bound.clone(), Some(ctx)),
@@ -127,7 +128,10 @@ impl Input {
                 optimized.plan.display_tree()
             );
         }
-        let actual = self.physical_rows(ctx, &optimized.plan, sql, "default rules");
+        let mut actual = self.physical_rows(ctx, &optimized.plan, sql, "default rules");
+        if !ordered {
+            actual.sort();
+        }
         assert_eq!(
             actual, expected,
             "{} seed {} workers {workers} threshold {threshold}\n{}\n{sql}",
@@ -150,15 +154,16 @@ impl Input {
             );
             // Without mandatory subquery lowering a bound correlated expression can still
             // be present. The interpreter can execute this logical representation directly.
-            let rows = if rule == "SubqueryDecorrelation"
+            let mut rows = if rule == "SubqueryDecorrelation"
                 && alternate.any_expr(&mut Expr::contains_subquery)
             {
-                let mut rows = self.checked(eval_oracle(&alternate, ctx), sql, rule);
-                rows.sort();
-                rows
+                self.checked(eval_oracle(&alternate, ctx), sql, rule)
             } else {
                 self.physical_rows(ctx, &alternate, sql, rule)
             };
+            if !ordered {
+                rows.sort();
+            }
             assert_eq!(
                 rows, expected,
                 "{} seed {} without {rule}, workers {workers}, threshold {threshold}\n{}\n{sql}",
@@ -220,6 +225,18 @@ impl Input {
             }
         }
         violations
+    }
+}
+
+// An ORDER BY inside a window or a join input does not order the outer result.
+fn has_outer_order(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Sort { .. } | LogicalPlan::TopN { .. } => true,
+        LogicalPlan::Project { input, .. }
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::SubqueryAlias { input, .. } => has_outer_order(input),
+        LogicalPlan::WithCtes { body, .. } => has_outer_order(body),
+        _ => false,
     }
 }
 
