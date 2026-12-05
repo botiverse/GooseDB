@@ -198,8 +198,8 @@ query II rowsort
 WITH d(k,v) AS (VALUES (CAST('NaN' AS DOUBLE), 1), (CAST('NaN' AS DOUBLE), 2), (CAST(1 AS DOUBLE), 3))
 SELECT t.v, (SELECT COUNT(*) FROM d i WHERE i.k=t.k) FROM d t
 ----
-1 0
-2 0
+1 2
+2 2
 3 1
 
 query II rowsort

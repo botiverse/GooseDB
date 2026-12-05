@@ -15,14 +15,12 @@
 //! Concrete type, vector, builder, and range traits for the
 //! [`Vector`] / [`FlatVector`] representation, plus stable `macroweave` type-dispatch macros.
 
-use std::cmp::Ordering;
 use std::hash::Hash;
-use std::hash::Hasher;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use goose_ir::types::canonical_f32_bits;
-use goose_ir::types::canonical_f64_bits;
+pub use goose_ir::types::OrderedF32;
+pub use goose_ir::types::OrderedF64;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::VariantRef;
@@ -42,72 +40,6 @@ use crate::vector::StringViewBuilder;
 use crate::vector::VariantSlice;
 use crate::vector::VariantVectorBuilder;
 use crate::vector::Vector;
-
-macro_rules! impl_ordered_float {
-    ($Name:ident, $Float:ty, $canon:ident, $doc:literal) => {
-        #[doc = $doc]
-        #[derive(Debug, Clone, Copy)]
-        pub struct $Name(pub $Float);
-
-        impl $Name {
-            #[inline]
-            pub fn into_inner(self) -> $Float {
-                self.0
-            }
-        }
-
-        impl PartialEq for $Name {
-            #[inline]
-            fn eq(&self, other: &Self) -> bool {
-                $canon(self.0) == $canon(other.0)
-            }
-        }
-        impl Eq for $Name {}
-
-        impl Hash for $Name {
-            #[inline]
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                $canon(self.0).hash(state);
-            }
-        }
-
-        impl PartialOrd for $Name {
-            #[inline]
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        impl Ord for $Name {
-            #[inline]
-            fn cmp(&self, other: &Self) -> Ordering {
-                match (self.0.is_nan(), other.0.is_nan()) {
-                    (true, true) => Ordering::Equal,
-                    (true, false) => Ordering::Greater,
-                    (false, true) => Ordering::Less,
-                    (false, false) => {
-                        let a = if self.0 == 0.0 { 0.0 } else { self.0 };
-                        let b = if other.0 == 0.0 { 0.0 } else { other.0 };
-                        a.total_cmp(&b)
-                    }
-                }
-            }
-        }
-    };
-}
-
-impl_ordered_float!(
-    OrderedF32,
-    f32,
-    canonical_f32_bits,
-    "Canonical SQL-ordered `f32` wrapper (`-0.0 == +0.0`, `NaN == NaN` and sorts last)."
-);
-impl_ordered_float!(
-    OrderedF64,
-    f64,
-    canonical_f64_bits,
-    "Canonical SQL-ordered `f64` wrapper (`-0.0 == +0.0`, `NaN == NaN` and sorts last)."
-);
 
 /// Nullable value-range summary for zone-map / min-max range evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -122,15 +122,6 @@ pub fn eval_distinct_selection(
         let both_null = left.bitwise_or(right).bitwise_not();
         equal = equal.union(&SelectivityVector::from_bitmap(both_null));
     }
-    if lhs.data_type().is_float() && rhs.data_type().is_float() {
-        if let (Some(left), Some(right)) = (nan_bitmap(lhs), nan_bitmap(rhs)) {
-            let mut both_nan = left.bitwise_and(&right);
-            for valid in [left_valid, right_valid].into_iter().flatten() {
-                both_nan = both_nan.bitwise_and(&valid);
-            }
-            equal = equal.union(&SelectivityVector::from_bitmap(both_nan));
-        }
-    }
     let result = if negated {
         if equal.is_all_selected() {
             SelectivityVector::empty(len)
@@ -154,51 +145,10 @@ fn constant_not_distinct(
     if left.is_null() || right.is_null() {
         return Ok(left.is_null() && right.is_null());
     }
-    let left_nan = scalar_is_nan(left);
-    let right_nan = scalar_is_nan(right);
-    if left_nan || right_nan {
-        return Ok(left_nan && right_nan);
-    }
     Ok(left
         .sql_partial_cmp(right)
         .ok_or_else(|| FunctionError::type_mismatch("Incomparable DISTINCT operands"))?
         .is_eq())
-}
-
-fn scalar_is_nan(value: &goose_ir::ScalarValue) -> bool {
-    match value {
-        goose_ir::ScalarValue::Float32(value) => value.is_nan(),
-        goose_ir::ScalarValue::Float64(value) => value.is_nan(),
-        _ => false,
-    }
-}
-
-fn nan_bitmap(vector: &Vector) -> Option<goose_vector::Bitmap> {
-    use goose_vector::Bitmap;
-    use goose_vector::FlatVector;
-    use goose_vector::MutableBitmap;
-
-    if let Vector::Constant(c) = vector {
-        return scalar_is_nan(&c.value).then(|| Bitmap::new_all_set(vector.len()));
-    }
-    let flat = vector.to_flat();
-    let mut nan = MutableBitmap::with_capacity(vector.len());
-    let found = match &flat {
-        FlatVector::Float32 { values, .. } => {
-            for value in values.as_slice() {
-                nan.push(value.is_nan());
-            }
-            true
-        }
-        FlatVector::Float64 { values, .. } => {
-            for value in values.as_slice() {
-                nan.push(value.is_nan());
-            }
-            true
-        }
-        _ => false,
-    };
-    found.then(|| nan.freeze()).filter(Bitmap::any_set)
 }
 
 pub fn eval_distinct(

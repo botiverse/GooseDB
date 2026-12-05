@@ -1343,15 +1343,8 @@ fn scalar_binary(
         return Ok(result.map_or(ScalarValue::Null(DataType::Boolean), ScalarValue::Boolean));
     }
     if op.is_distinct_comparison() {
-        let nan = |value: &ScalarValue| match value {
-            ScalarValue::Float32(v) => v.is_nan(),
-            ScalarValue::Float64(v) => v.is_nan(),
-            _ => false,
-        };
         let equal = if left.is_null() || right.is_null() {
             left.is_null() && right.is_null()
-        } else if nan(left) || nan(right) {
-            nan(left) && nan(right)
         } else {
             left.sql_partial_cmp(right)
                 .ok_or_else(|| TestUtilError::type_mismatch("Incomparable DISTINCT operands"))?
@@ -1364,20 +1357,6 @@ fn scalar_binary(
             return Ok(ScalarValue::Null(DataType::Boolean));
         }
         let Some(ord) = left.sql_partial_cmp(right) else {
-            let left_type = left.data_type();
-            let right_type = right.data_type();
-            let nan = |value: &ScalarValue| match value {
-                ScalarValue::Float32(v) => v.is_nan(),
-                ScalarValue::Float64(v) => v.is_nan(),
-                _ => false,
-            };
-            if left_type.is_numeric() && right_type.is_numeric() && (nan(left) || nan(right)) {
-                let exact_mix = (matches!(left_type, DataType::Int64 | DataType::UInt64)
-                    && right_type.is_float())
-                    || (left_type.is_float()
-                        && matches!(right_type, DataType::Int64 | DataType::UInt64));
-                return Ok(ScalarValue::Boolean(op == NotEq && !exact_mix));
-            }
             exn::bail!(TestUtilError::type_mismatch(format!(
                 "Cannot compare {left} and {right}"
             )));

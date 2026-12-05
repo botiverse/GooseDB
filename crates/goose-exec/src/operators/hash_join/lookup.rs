@@ -59,8 +59,8 @@ struct ShortText {
     prefix: Option<u32>,
 }
 
-/// Injective encodings for a single non-null key. Ordinary equality never matches NaN.
-fn pack_scalar(key: &FlatVector, start: usize, out: &mut [u64], probing: bool) {
+/// Injective encodings for a single non-null key.
+fn pack_scalar(key: &FlatVector, start: usize, out: &mut [u64]) {
     macro_rules! encode {
         ($values:expr, $convert:expr) => {
             for (dst, &value) in out.iter_mut().zip(&$values.as_slice()[start..]) {
@@ -82,24 +82,10 @@ fn pack_scalar(key: &FlatVector, start: usize, out: &mut [u64], probing: bool) {
                 *dst = u64::from(values.is_set(start + i));
             }
         }
-        FlatVector::Float32 { values, .. } => encode!(values, |v: f32| {
-            if v.is_nan() {
-                u64::MAX - u64::from(probing)
-            } else if v == 0.0 {
-                0
-            } else {
-                u64::from(v.to_bits())
-            }
-        }),
-        FlatVector::Float64 { values, .. } => encode!(values, |v: f64| {
-            if v.is_nan() {
-                u64::MAX - u64::from(probing)
-            } else if v == 0.0 {
-                0
-            } else {
-                v.to_bits()
-            }
-        }),
+        FlatVector::Float32 { values, .. } => encode!(values, |v| u64::from(
+            goose_ir::types::canonical_f32_bits(v)
+        )),
+        FlatVector::Float64 { values, .. } => encode!(values, goose_ir::types::canonical_f64_bits),
         _ => unreachable!(),
     }
 }
@@ -843,7 +829,7 @@ impl Lookup {
                             *dst = v as u64;
                         }
                     }
-                    (NarrowDomain::Scalar, key) => pack_scalar(key, start, out, false),
+                    (NarrowDomain::Scalar, key) => pack_scalar(key, start, out),
                     _ => unreachable!(),
                 });
                 Storage::DomainU64 { values, layout }
@@ -1071,7 +1057,7 @@ impl Lookup {
                     ..
                 } => {
                     scratch.0.resize(rows, 0);
-                    pack_scalar(&keys[0], 0, scratch.0, true);
+                    pack_scalar(&keys[0], 0, scratch.0);
                 }
                 Storage::DomainU64 {
                     layout: NarrowDomain::Decimal(scale),
@@ -1263,10 +1249,10 @@ fn equal_value_with_nulls(
             }
         }
         (Float64 { values: a, .. }, Float64 { values: b, .. }) => {
-            a[i] == b[j] || (null_equals_null && a[i].is_nan() && b[j].is_nan())
+            goose_ir::types::OrderedF64(a[i]) == goose_ir::types::OrderedF64(b[j])
         }
         (Float32 { values: a, .. }, Float32 { values: b, .. }) => {
-            a[i] == b[j] || (null_equals_null && a[i].is_nan() && b[j].is_nan())
+            goose_ir::types::OrderedF32(a[i]) == goose_ir::types::OrderedF32(b[j])
         }
         (Boolean { values: a, .. }, Boolean { values: b, .. }) => a.is_set(i) == b.is_set(j),
         (
@@ -1339,8 +1325,8 @@ mod tests {
             ),
             (
                 float(&[0.0, f64::NAN, f64::NEG_INFINITY]),
-                float(&[-0.0, f64::from_bits(u64::MAX), f64::NEG_INFINITY]),
-                vec![true, false, true],
+                float(&[-0.0, f64::from_bits(u64::MAX), f64::NEG_INFINITY, 1.0]),
+                vec![true, true, true, false],
             ),
         ] {
             let index = Lookup::build(vec![build], 3, 1).unwrap();

@@ -34,3 +34,5 @@ Integer and decimal division by zero raise a division-by-zero error. `TRY(1 / 0)
 For `+`, `-`, `*`, and `/`, an integer or decimal operand combined with a floating-point operand produces DOUBLE. This includes literals, columns, and computed values such as a decimal SUM and a floating-point AVG. REAL also promotes to DOUBLE in these combinations. The exact-literal rules in §3.2 continue to apply to common types used by CASE, IN, COALESCE, and set operations.
 
 The `||` operator accepts VARCHAR operands. An untyped NULL takes the VARCHAR type and makes the result NULL. Use an explicit cast when formatting another scalar, for example `'row ' || CAST(id AS VARCHAR)`. Use `->>` to extract text from a VARIANT.
+
+Floating-point comparisons treat every NaN as equal to every other NaN and greater than positive infinity. Negative and positive zero compare equal. Joins, grouping, DISTINCT, sorting and set operations use this same ordering. NULL retains its usual SQL semantics.

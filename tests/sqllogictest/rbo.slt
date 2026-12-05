@@ -117,7 +117,7 @@ WHERE o.o_orderkey = (SELECT MIN(i.o_orderkey) FROM orders i WHERE i.o_custkey=c
 Window:
 ! Join (Left)
 
-# Floating equality and GROUP BY partition equality differ for NaN.
+# The window rewrite currently limits eligible partition-key types.
 plan_optimized
 SELECT o.o_orderkey FROM orders o WHERE o.o_orderkey=(SELECT MIN(i.o_orderkey) FROM orders i WHERE i.o_totalprice=o.o_totalprice)
 ----

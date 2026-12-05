@@ -245,14 +245,10 @@ pub(super) fn literal_in(input: &Vector, list: &[Expr], negated: bool) -> Option
         FlatVector::TimestampMicros { values, .. } => {
             typed!(ScalarValue::TimestampMicros(v) => *v, |r|values[r])
         }
-        // SQL predicate equality in this engine is unordered on NaN. A NaN list
-        // item never matches. Grouping uses a separate equivalence relation.
         FlatVector::Float32 { values, .. } => {
-            items.retain(|v| !matches!(v,ScalarValue::Float32(x) if x.is_nan()));
             typed!(ScalarValue::Float32(v) => goose_ir::types::canonical_f32_bits(*v), |r| goose_ir::types::canonical_f32_bits(values[r]))
         }
         FlatVector::Float64 { values, .. } => {
-            items.retain(|v| !matches!(v,ScalarValue::Float64(x) if x.is_nan()));
             typed!(ScalarValue::Float64(v) => goose_ir::types::canonical_f64_bits(*v), |r| goose_ir::types::canonical_f64_bits(values[r]))
         }
         FlatVector::Utf8 { views, buffers, .. } => {

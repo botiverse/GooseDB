@@ -154,11 +154,7 @@ impl Key {
         self.group
             .iter()
             .chain(std::iter::once(&self.time))
-            .all(|v| match v {
-                ScalarValue::Float32(f) => !f.is_nan(),
-                ScalarValue::Float64(f) => !f.is_nan(),
-                _ => !v.is_null(),
-            })
+            .all(|v| !v.is_null())
     }
 
     fn bytes(&self) -> usize {
