@@ -674,8 +674,8 @@ impl StageDag {
                 }
             }
             if read_only && auto && (!pipelines.is_empty() || !pushes.is_empty()) {
-                // Capture the boundary before dispatching even an independent sibling.
-                (env.checkpoint_live_query)();
+                // Mark the execution before dispatching even an independent sibling.
+                (env.mark_live_query)();
             }
         }
         let ids: Vec<_> = graph.stages.iter().map(|stage| stage.exchange).collect();
