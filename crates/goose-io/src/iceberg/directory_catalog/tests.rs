@@ -229,7 +229,7 @@ fn concurrent_registration_publishes_only_one_table_for_a_name() {
     });
     let winner = match (one, two) {
         (Ok(entry), Err(e)) | (Err(e), Ok(entry)) => {
-            assert_eq!(e.code, goose_ir::ErrorCode::CasConflict);
+            assert_eq!(e.code, goose_ir::ErrorCode::CasConflict, "{e}");
             entry
         }
         _ => panic!("only one UUID can occupy the name"),
