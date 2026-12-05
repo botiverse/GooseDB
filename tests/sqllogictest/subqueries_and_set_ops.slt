@@ -910,3 +910,6 @@ ON b.v=(SELECT MAX(x) FROM (VALUES (2)) seq(x)) ORDER BY a.k
 ----
 1 2
 2 NULL
+
+statement error TypeMismatch
+SELECT CASE WHEN FALSE THEN 'x' < ANY (SELECT 1) ELSE FALSE END
