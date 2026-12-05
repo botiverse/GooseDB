@@ -13,15 +13,17 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - run: cargo +stable build --locked -p goose-cli
       - run: python3 -m pip install pyarrow --quiet
-      - run: python3 .github/progress-demo/record.py
+      - run: python3 .github/progress-demo/record.py 80
+      - run: python3 .github/progress-demo/record.py 120
       - name: Print observed terminal frames
         run: |
           python3 - <<'PYTHON'
           import json, re
-          record = json.load(open('repl-record.json'))
-          for frame in record['frames']:
-              print("PTY_FRAME", json.dumps(frame, ensure_ascii=False))
-          print("Rows", record["rows"], "answer", record["answer"])
+          for width in (80, 120):
+              record = json.load(open(f'repl-record-{width}.json'))
+              for frame in record['frames']:
+                  print("PTY_FRAME",width,json.dumps(frame,ensure_ascii=False))
+              print("Rows",width,record["rows"],"answer",record["answer"])
           PYTHON
       - name: Capture distributed interactive CPU
         run: |

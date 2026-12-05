@@ -114,7 +114,7 @@ def repl(binary, endpoint):
         start = enter(
             (f"SELECT SUM((a.v + b.v) % 7) AS unfinished "
              f"FROM read_json('{fixture}') a JOIN read_json('{fixture}') b ON a.k = b.k;").encode(),
-            b" cores",
+            b"cpu",
         )
         # Read until a live worker has accumulated CPU during the unfinished join.
         with urlopen(endpoint + "/api/v1/jobs?state=running", timeout=5) as response:
@@ -123,11 +123,11 @@ def repl(binary, endpoint):
         workers = job["progress"]["active_workers"]
         assert 1 <= workers <= 2, job
         assert job["progress"]["cpu_capacity"] == 2 * workers, job
-        end = re.compile(rb"CPU \[.{8,24}\] ([0-9]+\.[0-9])/" + str(2 * workers).encode() + rb" cores")
+        end = re.compile(rb"cpu .{8,24} ([0-9]+\.[0-9])/" + str(2 * workers).encode() + rb"\b")
         offset = start
         for _ in range(80):
-            wait_for(fd, b" cores", data, offset, dsr_state)
-            readings = end.findall(data[start:])
+            wait_for(fd, b"cpu", data, offset, dsr_state)
+            readings = end.findall(re.sub(rb"\x1b\[[0-9;]*m", b"", data[start:]))
             if any(float(value) > 0 for value in readings):
                 break
             offset = len(data)
@@ -135,8 +135,8 @@ def repl(binary, endpoint):
             raise AssertionError(f"Missing active worker CPU in {data[start:][-1000:]!r}")
         capture = re.findall(rb"\r\x1b\[2K([^\r\n]+)", data[start:])
         Path(os.environ["RUNNER_TEMP"], "cpu-distributed.json").write_text(
-            json.dumps({"route": job["routing_mode"], "workers": workers, "frames": [f.decode(errors="replace") for f in capture if b" cores" in f]}))
-        assert re.search(rb"\r\x1b\[2K\x1b\[36mscan [0-9]+%", data[start:])
+            json.dumps({"route":job["routing_mode"], "workers":workers, "frames":[f.decode(errors="replace") for f in capture if b"cpu" in f]}))
+        assert re.search(rb"(scan +[0-9]+%|finishing)", re.sub(rb"\x1b\[[0-9;]*m", b"", data[start:]))
         offset = len(data)
         os.write(fd, b"\x03")
         wait_prompt(remote, offset)
@@ -145,7 +145,7 @@ def repl(binary, endpoint):
         start = enter(
             (f"SELECT SUM((a.v + b.v) % 7) FROM read_json('{fixture}') a "
              f"JOIN read_json('{fixture}') b ON a.k = b.k;").encode(),
-            b" cores",
+            b"cpu",
         )
         frame = data[data.rindex(b"\r\x1b[2K", start):]
         assert b"\x1b[36m" not in frame and "•".encode() not in frame
@@ -233,7 +233,7 @@ def slow_stdin(binary, terminal, no_color=False):
                 data.extend(chunk)
             if terminal:
                 assert b"avg " in data and b"MB/s" in data and data.endswith(b"\n"), data
-                assert (b"\x1b[36m" in data) == (not no_color)
+                assert (b"\x1b[2m" in data) == (not no_color)
                 assert (b"\x1b[32m" in data) == (not no_color)
             else:
                 assert data == b"", data

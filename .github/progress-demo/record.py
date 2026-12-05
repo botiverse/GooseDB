@@ -24,7 +24,7 @@ def run(groups):
     expected=prepare(groups)
     pid, fd=pty.fork()
     if pid==0:
-        fcntl.ioctl(0,termios.TIOCSWINSZ,struct.pack('HHHH',30,120,0,0))
+        fcntl.ioctl(0,termios.TIOCSWINSZ,struct.pack('HHHH',30,int(sys.argv[1]),0,0))
         os.execv(binary,[binary,'sql','--threads','1','--no-workspace','--format','jsonl'])
     raw=bytearray();frames=[];started=None;old_line=None;seen_dsr=0
     limit=time.monotonic()+200
@@ -46,7 +46,7 @@ def run(groups):
         if started is None:continue
         for match in re.finditer(rb'\r\x1b\[2K([^\r\n]*)',chunk):
             line=match[1]
-            if b'MB/s' not in line or line==old_line:continue
+            if (b'MB/s' not in line and b'finishing' not in line) or line==old_line:continue
             old_line=line
             frames.append([round(time.monotonic()-started,3),line.decode()])
         if (b'{"characters":'+str(expected).encode()+b'}') in raw:break
@@ -60,5 +60,5 @@ def run(groups):
 for groups in (160,512,1024):
     recording=run(groups)
     if len(recording['frames'])>=20 and recording['frames'][-1][0]>=8:break
-assert any('100%' in line for t,line in recording['frames']), recording['frames'][-3:]
-Path('repl-record.json').write_text(json.dumps(recording,ensure_ascii=False))
+assert any('scanned' in line for t,line in recording['frames']), recording['frames'][-3:]
+Path(f'repl-record-{sys.argv[1]}.json').write_text(json.dumps(recording,ensure_ascii=False))
