@@ -853,3 +853,17 @@ FROM a ORDER BY k
 ----
 1 NULL 3
 2 NULL 4
+
+query II nosort
+WITH o(k) AS (VALUES (1),(2)), i(v) AS (VALUES (1),(2),(3)), j(w) AS (VALUES (1),(2),(3))
+SELECT k,(SELECT COUNT(*) FROM i LEFT JOIN j ON i.v=o.k AND j.w=o.k) FROM o ORDER BY k
+----
+1 3
+2 3
+
+query II nosort
+WITH o(k) AS (VALUES (1),(2)), i(v) AS (VALUES (1),(2),(3))
+SELECT k,(SELECT v FROM i ORDER BY CASE WHEN o.k=1 THEN -v ELSE v END LIMIT 1) FROM o ORDER BY k
+----
+1 3
+2 1
