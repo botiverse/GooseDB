@@ -483,7 +483,7 @@ fn on_disk_bloom_skips_absent_equalities_with_overlapping_bounds() {
     // leaves of a self-join independently, including the filter-only column.
     let mut measured = 0;
     let mut estimated = 0;
-    for value in [0i32, 1i32] {
+    for value in [0i32, 100i32] {
         let predicates = [col("v").eq(lit(value))];
         let planned = table
             .estimated_scan_input_bytes(Some(&[0, 1]), &predicates)
@@ -495,6 +495,15 @@ fn on_disk_bloom_skips_absent_equalities_with_overlapping_bounds() {
         estimated += planned;
     }
     assert_eq!(measured, estimated);
+    // Both footers admit 1. Only the second group contains it. The opening
+    // Bloom probe saves the first group after the denominator has been frozen.
+    let predicates = [col("v").eq(lit(1i32))];
+    let before_bloom = table
+        .estimated_scan_input_bytes(Some(&[0, 1]), &predicates)
+        .unwrap();
+    let (ranges, _) = table.plan_morsels(Some(&[1]), &predicates, 1).unwrap();
+    let after_bloom: u64 = ranges.iter().map(|r| r.planned_scan_bytes().unwrap()).sum();
+    assert_eq!(after_bloom + measured / 2, before_bloom);
     assert!(input(0i32) > 0 && input(0i32) < full);
     assert_eq!(input(50i32), full);
     for (val, groups) in [(50i32, 2usize), (1i32, 1usize)] {
