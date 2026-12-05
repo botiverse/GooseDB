@@ -160,10 +160,12 @@ pub struct ReadFaults {
     pub delay_ms: u64,
     /// Bytes per second cap; 0 means unlimited.
     pub bytes_per_second: u64,
-    /// Reserved for the truncated-object fault. Not implemented yet: hyper rejects a
-    /// body shorter than its declared `Content-Length`, so this needs either a chunked
-    /// response that stops early or a raw socket wrapper in front of hyper.
+    /// Serve at most this many bytes of an object body, then stop, so a client's length
+    /// check can be exercised. 0 serves the whole object.
     pub short_read_bytes: u64,
+    /// Fail an upload after this many bytes, leaving no object behind, so a client's
+    /// cleanup and retry can be exercised. 0 accepts the whole body.
+    pub put_fail_after_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -194,17 +196,166 @@ pub async fn serve(
     });
     loop {
         let (stream, _peer) = listener.accept().await?;
-        let io = TokioIo::new(stream);
+        let budget = server.config.faults.short_read_bytes;
         let server = Arc::clone(&server);
         tokio::spawn(async move {
             let service = service_fn(move |request| {
                 let server = Arc::clone(&server);
                 async move { server.handle(request).await }
             });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
+            let builder = hyper::server::conn::http1::Builder::new();
+            if budget > 0 {
+                // Truncation has to happen at the socket: a body that stops short inside
+                // hyper is converted into a connection abort before any byte is sent.
+                let _ = builder
+                    .serve_connection(TruncatingIo::new(stream, budget), service)
+                    .await;
+            } else {
+                let _ = builder
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            }
         });
+    }
+}
+
+/// Passes traffic through, but stops writing a response body after a fixed number of
+/// bytes and reports an I/O error, so a client sees fewer bytes than the response
+/// advertised. Only installed when a truncated read is asked for.
+struct TruncatingIo {
+    inner: tokio::net::TcpStream,
+    budget: u64,
+    written_body: u64,
+    /// The last three bytes written, so a header boundary split across writes is found.
+    tail: Vec<u8>,
+    header_done: bool,
+    exhausted: bool,
+}
+
+impl TruncatingIo {
+    fn new(inner: tokio::net::TcpStream, budget: u64) -> Self {
+        Self {
+            inner,
+            budget,
+            written_body: 0,
+            tail: Vec::new(),
+            header_done: false,
+            exhausted: false,
+        }
+    }
+
+    /// How many bytes of `buf` belong to the body, and where the header ends.
+    fn split_body(&mut self, buf: &[u8]) -> usize {
+        if self.header_done {
+            return 0;
+        }
+        let mut window = self.tail.clone();
+        window.extend_from_slice(buf);
+        match find_header_end(&window) {
+            Some(end) => {
+                self.header_done = true;
+                // `end` counts from the start of the window, which began with the bytes
+                // already written before this buffer.
+                end.saturating_sub(self.tail.len())
+            }
+            None => {
+                // Keep only enough to recognise a boundary split across two writes.
+                let keep = window.len().saturating_sub(3);
+                self.tail = window[keep..].to_vec();
+                buf.len()
+            }
+        }
+    }
+}
+
+/// The index just past a `\r\n\r\n` sequence, if the buffer holds one.
+fn find_header_end(window: &[u8]) -> Option<usize> {
+    window
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .map(|index| index + 4)
+}
+
+impl hyper::rt::Read for TruncatingIo {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        mut cursor: hyper::rt::ReadBufCursor<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use tokio::io::AsyncRead as _;
+
+        let this = self.get_mut();
+        // The read side is untouched: build the buffer hyper offered and hand it over.
+        // SAFETY: the buffer is only exposed as uninitialised memory, and the number of
+        // bytes actually filled is reported back through `advance`.
+        let mut buffer = tokio::io::ReadBuf::uninit(unsafe { cursor.as_mut() });
+        let before = buffer.filled().len();
+        let result = std::pin::Pin::new(&mut this.inner).poll_read(context, &mut buffer);
+        if result.is_ready() {
+            let filled = buffer.filled().len() - before;
+            unsafe { cursor.advance(filled) };
+        }
+        result
+    }
+}
+
+impl hyper::rt::Write for TruncatingIo {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use tokio::io::AsyncWrite as _;
+
+        let this = self.get_mut();
+        if this.exhausted {
+            // The client has been served its allowed share; drop the connection.
+            return std::task::Poll::Ready(Err(std::io::Error::other("injected truncation")));
+        }
+        let body_start = this.split_body(buf);
+        let header_bytes = &buf[..body_start];
+        let body_bytes = &buf[body_start..];
+        let remaining = this.budget.saturating_sub(this.written_body) as usize;
+        if body_bytes.len() > remaining {
+            // Write the part that is still allowed, then stop on the next call.
+            let allowed = remaining;
+            let mut written = 0;
+            if !header_bytes.is_empty() {
+                match std::pin::Pin::new(&mut this.inner).poll_write(context, header_bytes) {
+                    std::task::Poll::Ready(Ok(count)) => written += count,
+                    other => return other,
+                }
+            }
+            if allowed > 0 {
+                match std::pin::Pin::new(&mut this.inner)
+                    .poll_write(context, &body_bytes[..allowed])
+                {
+                    std::task::Poll::Ready(Ok(count)) => written += count,
+                    other => return other,
+                }
+            }
+            this.written_body += allowed as u64;
+            this.exhausted = true;
+            return std::task::Poll::Ready(Ok(written));
+        }
+        this.written_body += body_bytes.len() as u64;
+        std::pin::Pin::new(&mut this.inner).poll_write(context, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use tokio::io::AsyncWrite as _;
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use tokio::io::AsyncWrite as _;
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(context)
     }
 }
 
@@ -305,10 +456,11 @@ impl Server {
             return io_error_handled(&error);
         }
         let temporary = parent.join(format!(".tmp-{}", next_temporary_name()));
-        let written = match write_body_to(body, &temporary).await {
-            Ok(written) => written,
-            Err(handled) => return *handled,
-        };
+        let written =
+            match write_body_to(body, &temporary, self.config.faults.put_fail_after_bytes).await {
+                Ok(written) => written,
+                Err(handled) => return *handled,
+            };
 
         // Publish, or answer 412 without touching the object that is already there.
         let lock = self.key_lock(&key);
@@ -646,6 +798,9 @@ impl Server {
             started_at,
             delay_injected,
         );
+        // A truncated read is produced at the socket (see `TruncatingIo`): the body
+        // streams whole here, because hyper converts a body that stops short into an
+        // aborted connection before a single byte of it is written.
         let body = stream_file(
             file,
             body_len,
@@ -669,6 +824,7 @@ impl Server {
 async fn write_body_to(
     mut body: Incoming,
     temporary: &std::path::Path,
+    fail_after_bytes: u64,
 ) -> Result<u64, Box<Handled>> {
     use http_body_util::BodyExt as _;
 
@@ -698,6 +854,16 @@ async fn write_body_to(
             return Err(Box::new(io_error_handled(&error)));
         }
         written += chunk.len() as u64;
+        if fail_after_bytes > 0 && written >= fail_after_bytes {
+            // A storage failure part-way through: nothing of the object may remain, so
+            // the client's retry starts from a known state.
+            let _ = tokio::fs::remove_file(temporary).await;
+            return Err(Box::new(error_handled(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InjectedWriteFailure",
+                "the upload was failed on purpose",
+            )));
+        }
     }
     if let Err(error) = file.sync_all().await {
         let _ = tokio::fs::remove_file(temporary).await;
@@ -1384,6 +1550,63 @@ mod serve_tests {
         assert!(
             (800_000..1_400_000).contains(&injected),
             "pacing should be about one second, saw {injected} us"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_leaves_no_object_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let faults = ReadFaults {
+            put_fail_after_bytes: 8,
+            ..Default::default()
+        };
+        let (endpoint, _stats) = start(dir.path(), faults).await;
+
+        let reply = request_with_body(
+            &endpoint,
+            "PUT",
+            "/goose/runs/failed/data.parquet",
+            &[],
+            b"0123456789abcdef",
+        )
+        .await;
+        assert_eq!(reply.status, 500);
+        assert!(
+            std::fs::metadata(dir.path().join("runs/failed/data.parquet")).is_err(),
+            "a failed upload must not publish an object"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("runs/failed"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "and must not leave its temporary file: {leftovers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_truncated_read_stops_short_of_the_advertised_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..4096_u32).map(|value| value as u8).collect();
+        write_file(dir.path(), "data/big.parquet", &payload).await;
+        let faults = ReadFaults {
+            short_read_bytes: 100,
+            ..Default::default()
+        };
+        let (endpoint, _stats) = start(dir.path(), faults).await;
+
+        let reply = request(&endpoint, "GET", "/goose/data/big.parquet", &[]).await;
+        let advertised = reply
+            .headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap();
+        assert_eq!(advertised, payload.len(), "the length is the whole object");
+        assert_eq!(
+            reply.body.len(),
+            100,
+            "but the body stops where it was told to"
         );
     }
 

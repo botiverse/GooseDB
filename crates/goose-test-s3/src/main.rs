@@ -30,6 +30,7 @@ struct Args {
     delay_ms: u64,
     bytes_per_second: u64,
     short_read_bytes: u64,
+    put_fail_after_bytes: u64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -40,6 +41,7 @@ fn parse_args() -> Result<Args, String> {
         delay_ms: 0,
         bytes_per_second: 0,
         short_read_bytes: 0,
+        put_fail_after_bytes: 0,
     };
     let mut items = std::env::args().skip(1);
     while let Some(item) = items.next() {
@@ -59,10 +61,16 @@ fn parse_args() -> Result<Args, String> {
             "--short-read-bytes" => {
                 args.short_read_bytes = value()?.parse().map_err(|_| "short read must be bytes")?
             }
+            "--put-fail-after-bytes" => {
+                args.put_fail_after_bytes = value()?
+                    .parse()
+                    .map_err(|_| "upload failure point must be bytes")?
+            }
             "-h" | "--help" => {
                 println!(
                     "goose-test-s3 --root <dir> [--bucket goose] [--address 127.0.0.1:9000]\n\
                      \x20               [--delay-ms N] [--bytes-per-second N] [--short-read-bytes N]\n\
+                     \x20               [--put-fail-after-bytes N]\n\
                      Serves /<bucket>/<key> from <dir> and reports /__stats."
                 );
                 std::process::exit(0);
@@ -89,6 +97,7 @@ async fn main() -> ExitCode {
             delay_ms: args.delay_ms,
             bytes_per_second: args.bytes_per_second,
             short_read_bytes: args.short_read_bytes,
+            put_fail_after_bytes: args.put_fail_after_bytes,
         },
     };
     let listener = match tokio::net::TcpListener::bind(&args.address).await {
