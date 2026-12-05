@@ -15,7 +15,7 @@
 name: Original SQL paired timings
 on:
   push:
-    branches: [griller/subquery-pairs]
+    branches: [griller/dependent-pairs]
 permissions:
   contents: read
 jobs:
