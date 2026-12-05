@@ -4,6 +4,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Fit selective integer join filters within the existing memory budget. On single-process TPC-H SF100 Q3 this reduced rows passed from the lineitem scan to the join by 96% and query time by 11%.
 - Retain small Parquet decimal dictionaries through row-group scanning and expand their values in execution batches.
 
 - Add offline Goosefile check, plan and formatting commands, plus SQL session setting inspection and temporary overrides.
