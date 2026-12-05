@@ -1,0 +1,156 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Evaluate subqueries in ON against candidate pairs before adding unmatched rows.
+use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
+use goose_ir::lit;
+use goose_ir::next_column_id;
+use goose_ir::split_conjunction;
+use goose_ir::DataType;
+use goose_ir::Field;
+use goose_ir::IrError;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_ir::WindowExpr;
+use goose_ir::WindowFunc;
+
+use super::is_subquery;
+use super::restore;
+use super::Rewrite;
+use crate::rules::bindings::wrap_filter;
+
+impl Rewrite {
+    fn identify_join_rows(&mut self, plan: &mut LogicalPlan) -> Result<Field, IrError> {
+        let field = Field::new(self.fresh(), DataType::Int64, false).with_id(next_column_id());
+        let mut schema = plan.schema();
+        schema.fields.push(field.clone());
+        *plan = LogicalPlan::Window {
+            input: Box::new(plan.take()),
+            window_exprs: vec![WindowExpr {
+                func: WindowFunc::RowNumber,
+                args: vec![],
+                partition_by: vec![],
+                order_by: vec![],
+                frame: None,
+                filter: None,
+                output_name: field.name.clone(),
+                data_type: DataType::Int64,
+            }],
+            partition_limit: None,
+            schema,
+        };
+        self.share_outer(plan);
+        Ok(field)
+    }
+
+    pub(super) fn lift_join_on(&mut self, mut node: LogicalPlan) -> Result<LogicalPlan, IrError> {
+        let LogicalPlan::Join {
+            left,
+            right,
+            on,
+            filter,
+            join_type,
+            schema,
+        } = &mut node
+        else {
+            unreachable!()
+        };
+        let left_id = matches!(join_type, JoinType::Left | JoinType::Full)
+            .then(|| self.identify_join_rows(left))
+            .transpose()?;
+        let right_id = matches!(join_type, JoinType::Right | JoinType::Full)
+            .then(|| self.identify_join_rows(right))
+            .transpose()?;
+        let mut predicates: Vec<_> = filter
+            .take()
+            .into_iter()
+            .flat_map(split_conjunction)
+            .collect();
+        let mut keys = Vec::new();
+        for (a, b) in std::mem::take(on) {
+            if a.any_expr(&mut is_subquery) || b.any_expr(&mut is_subquery) {
+                predicates.push(a.eq(b));
+            } else {
+                keys.push((a, b));
+            }
+        }
+        let (nested, plain): (Vec<_>, Vec<_>) = predicates
+            .into_iter()
+            .partition(|e| e.any_expr(&mut is_subquery));
+        let mut pairs = LogicalPlan::Join {
+            schema: left.schema().merge(&right.schema()),
+            left: left.clone(),
+            right: right.clone(),
+            join_type: JoinType::Inner,
+            on: keys,
+            filter: combine_conjunction(plain),
+        };
+        // The right input of LATERAL is evaluated for each left row before ON
+        // decides which candidate pairs satisfy the outer join.
+        if super::has_parent_reference(right) {
+            pairs = self.lateral(pairs)?;
+        }
+        for predicate in nested {
+            let predicate = self.guarded_expr(predicate, &mut pairs, Some(&lit(true)))?;
+            pairs = wrap_filter(pairs, vec![predicate]);
+        }
+        if left_id.is_none() && right_id.is_none() {
+            return Ok(restore(pairs, schema.clone()));
+        }
+        self.share_outer(&mut pairs);
+        let mut branches = vec![restore(pairs.clone(), schema.clone())];
+        for (side, id) in [(left, left_id), (right, right_id)] {
+            let Some(id) = id else { continue };
+            let alias = Field::new(self.fresh(), DataType::Int64, false).with_id(next_column_id());
+            let seen = LogicalPlan::Project {
+                input: Box::new(pairs.clone()),
+                exprs: vec![col_ref(&id).alias(&alias.name)],
+                schema: Schema::new(vec![alias.clone()]),
+            };
+            let retained = side.schema();
+            let unmatched = LogicalPlan::Join {
+                left: Box::new(side.take()),
+                right: Box::new(seen),
+                on: vec![(col_ref(&id), col_ref(&alias))],
+                filter: None,
+                join_type: JoinType::LeftAnti,
+                schema: retained.clone(),
+            };
+            let exprs = schema
+                .fields
+                .iter()
+                .map(|f| {
+                    if retained.index_of_key(&f.key()).is_some() {
+                        col_ref(f)
+                    } else {
+                        lit(ScalarValue::Null(f.data_type.clone()))
+                    }
+                })
+                .collect();
+            branches.push(LogicalPlan::Project {
+                input: Box::new(unmatched),
+                exprs,
+                schema: schema.clone(),
+            });
+        }
+        Ok(LogicalPlan::Union {
+            inputs: branches,
+            all: true,
+            schema: schema.clone(),
+        })
+    }
+}

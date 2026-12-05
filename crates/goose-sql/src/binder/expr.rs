@@ -558,8 +558,22 @@ impl SqlBinder<'_> {
         scope: &BindScope,
         aliases: &SelectAliases,
     ) -> exn::Result<UntypedExpr, SqlError> {
-        if let InTarget::Subquery(q) = target {
+        if let InTarget::Subquery(q) | InTarget::Quantified(_, q) = target {
+            // ALL is the negation of ANY with the complementary comparison.
+            let comparison = match target {
+                InTarget::Quantified(op, _) => match (op, negated) {
+                    (BinaryOperator::Eq, false) | (BinaryOperator::NotEq, true) => BinaryOp::Eq,
+                    (BinaryOperator::NotEq, false) | (BinaryOperator::Eq, true) => BinaryOp::NotEq,
+                    (BinaryOperator::Lt, false) | (BinaryOperator::GtEq, true) => BinaryOp::Lt,
+                    (BinaryOperator::LtEq, false) | (BinaryOperator::Gt, true) => BinaryOp::LtEq,
+                    (BinaryOperator::Gt, false) | (BinaryOperator::LtEq, true) => BinaryOp::Gt,
+                    (BinaryOperator::GtEq, false) | (BinaryOperator::Lt, true) => BinaryOp::GtEq,
+                    _ => exn::bail!(SqlError::invalid_sql("Invalid quantified comparison")),
+                },
+                _ => BinaryOp::Eq,
+            };
             return Ok(UntypedExpr::InSubquery {
+                comparison,
                 expr: Box::new(self.lower_expr(inner, scope, aliases)?),
                 subquery: self.bind_expression_query(q, scope, true)?,
                 negated,

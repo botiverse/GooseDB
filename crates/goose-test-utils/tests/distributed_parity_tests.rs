@@ -660,6 +660,9 @@ fn shared_cte_reads_once_per_query_locally_and_on_two_workers() {
     let config = ExecutionConfig::default().with_num_drivers(2);
     let mut local = SessionContext::with_config(config.clone());
     local.register_table("numbers", table.clone());
+    let correlated = "WITH outer_rows AS (SELECT k FROM numbers)
+        SELECT o.k,(SELECT COUNT(*) FROM (VALUES (1),(2)) inner_rows(v) WHERE v<o.k)
+        FROM outer_rows o ORDER BY o.k";
     let storage: Arc<dyn goose_vector::WorkerStorageProvider> =
         Arc::new(CountReadsStorage(Arc::clone(&table)));
     let workers = TestWorkerCluster::with_storage(2, &config, &storage);
@@ -668,6 +671,49 @@ fn shared_cte_reads_once_per_query_locally_and_on_two_workers() {
             worker_addrs: workers.addresses()[..2].to_vec(),
         }));
     tcp.register_table("numbers", table.clone());
+    let expected = [["1", "0"], ["1", "0"], ["2", "1"], ["3", "2"]];
+    for (ctx, distributed) in [(&local, false), (&tcp, true)] {
+        let previous = table.reads.load(Ordering::Relaxed);
+        let query = ctx.fixture_query(correlated).unwrap();
+        let (batches, profile) = query.collect_with_profile().unwrap();
+        let rows = concat_batches_to_rows(Arc::new(query.schema()), &batches).unwrap();
+        assert_eq!(format_rows(rows), expected);
+        assert_eq!(
+            table.reads.load(Ordering::Relaxed) - previous,
+            1,
+            "domain and original rows must observe the same scan"
+        );
+        if distributed {
+            for addr in workers.addresses() {
+                assert!(
+                    profile
+                        .stage_telemetry
+                        .iter()
+                        .flat_map(|s| &s.worker_samples)
+                        .any(|sample| sample.worker_addr == addr),
+                    "missing execution sample for {addr}"
+                );
+            }
+            let plan = query.physical_plan().unwrap();
+            let mut producers = std::collections::BTreeSet::new();
+            let mut readers = std::collections::BTreeMap::new();
+            plan.visit(&mut |node| match node {
+                goose_exec::PhysicalPlan::WithCtes { ctes, .. } => {
+                    producers.extend(ctes.iter().map(|cte| cte.id));
+                }
+                goose_exec::PhysicalPlan::CteRef { id, .. } => {
+                    *readers.entry(*id).or_insert(0usize) += 1;
+                }
+                _ => {}
+            });
+            assert!(
+                producers
+                    .iter()
+                    .any(|id| readers.get(id).copied().unwrap_or(0) >= 2),
+                "expected the outer rows and binding domain to read the same producer: {plan:?}"
+            );
+        }
+    }
     let single = tcp_with_catalog(&local, &workers, 1);
     let sql = "WITH c AS (SELECT k,COUNT(*) n FROM numbers GROUP BY k) SELECT k FROM c WHERE n=2 UNION ALL SELECT k FROM c WHERE n=1";
     let before = table.reads.load(Ordering::Relaxed);

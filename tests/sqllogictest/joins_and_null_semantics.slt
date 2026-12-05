@@ -281,10 +281,12 @@ WHERE COALESCE(a.v,b.v,0)=0
 45 45
 NULL 17
 
-# Unsupported ON subqueries fail before a join condition can execute.
-statement error InvalidSql Unsupported subquery or outer reference after decorrelation
+# The ON subquery accepts the candidate pair.
+query II nosort
 SELECT a.k,b.k FROM (VALUES (17)) a(k) JOIN (VALUES (31)) b(k)
 ON NOT EXISTS (SELECT 1 WHERE FALSE)
+----
+17 31
 
 # With ordinary equality every NULL key is unmatched. Null-safe equality gives 2 x 3 matches.
 query I nosort

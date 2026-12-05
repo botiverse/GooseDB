@@ -1597,6 +1597,7 @@ fn eval_expr(
             }
         }
         Expr::InSubquery {
+            comparison,
             expr,
             subquery,
             negated,
@@ -1610,8 +1611,9 @@ fn eval_expr(
                     TestUtilError::invalid_sql("Subquery requires an oracle session")
                 })?,
             )? {
-                unknown |= probe.is_null() || item[0].is_null();
-                if probe.sql_partial_cmp(&item[0]).is_some_and(|o| o.is_eq()) {
+                let result = scalar_binary(*comparison, &probe, &item[0], &DataType::Boolean)?;
+                unknown |= result.is_null();
+                if result == ScalarValue::Boolean(true) {
                     return Ok(ScalarValue::Boolean(!negated));
                 }
             }

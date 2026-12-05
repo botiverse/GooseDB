@@ -126,6 +126,37 @@ impl Grammar<'_> {
     ) -> Result<ExprKind> {
         let left = Box::new(left);
         Ok(match op {
+            Operator::Binary(op)
+                if matches!(
+                    op,
+                    BinaryOperator::Eq
+                        | BinaryOperator::NotEq
+                        | BinaryOperator::Lt
+                        | BinaryOperator::LtEq
+                        | BinaryOperator::Gt
+                        | BinaryOperator::GtEq
+                ) && self
+                    .peek()
+                    .is_some_and(|t| t.word("ANY") || t.word("SOME") || t.word("ALL"))
+                    && self.tokens.get(self.pos + 1).is_some_and(|t| t.text == "(")
+                    && self.tokens.get(self.pos + 2).is_some_and(|t| {
+                        t.word("SELECT")
+                            || t.word("WITH")
+                            || t.word("VALUES")
+                            || t.word("FROM")
+                            || t.text == "("
+                    }) =>
+            {
+                let all = self.peek().is_some_and(|t| t.word("ALL"));
+                self.pos += 1;
+                let query = query::query;
+                let (_, rhs, _) = self.accept(rule! {"(" ~ ^#query ~ ^")"})?;
+                ExprKind::In {
+                    expr: left,
+                    target: InTarget::Quantified(op, Box::new(rhs)),
+                    negated: all,
+                }
+            }
             Operator::Binary(op) => ExprKind::BinaryOp {
                 left,
                 op,

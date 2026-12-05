@@ -421,37 +421,51 @@ FROM a ORDER BY a.id
 22 true false
 53 true true
 
-# A nested correlated aggregate is rejected before an unbound reference can execute.
-statement error InvalidSql Unsupported nested correlated aggregation
+# Nested global aggregates produce one result for each binding, including empty inputs.
+query II nosort
 WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
 SELECT a.id,
        (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k=a.id) g)
 FROM a ORDER BY a.id
+----
+22 2
+53 0
 
-statement error InvalidSql Unsupported nested correlated aggregation
+query II nosort
 WITH a(id) AS (VALUES (22),(53)), b(k,v) AS (VALUES (22,49),(22,18))
 SELECT a.id, (
   SELECT COUNT(*) FROM (SELECT MAX(b.v) FROM b WHERE b.k=a.id) g
 )
 FROM a ORDER BY a.id
+----
+22 1
+53 1
 
-statement error InvalidSql Unsupported nested correlated aggregation
+query I nosort
 WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
 SELECT a.id FROM a
 WHERE EXISTS (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k=a.id) g)
 ORDER BY a.id
+----
+22
+53
 
-statement error InvalidSql Unsupported nested correlated aggregation
+query I nosort
 WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
 SELECT a.id FROM a
 WHERE 0 IN (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k=a.id) g)
+----
+53
 
-statement error InvalidSql Unsupported nested correlated aggregation
+query II nosort
 WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22))
 SELECT a.id, summary.m FROM a LEFT JOIN LATERAL (
   SELECT MAX(g.n) AS m FROM (SELECT COUNT(*)+1 AS n FROM b WHERE b.k=a.id) g
 ) summary ON TRUE
 ORDER BY a.id
+----
+22 3
+53 1
 
 # EXISTS observes row presence when an empty input produces a NULL aggregate.
 query IT nosort
@@ -516,11 +530,13 @@ SELECT probes.id FROM probes WHERE probes.k IN (SELECT k FROM keys) ORDER BY pro
 8
 16
 
-# Unsupported quantified comparisons and deeper correlations report SQL errors.
-statement error InvalidSql SQL parse error
+# The global aggregate emits a single NULL even though its input is empty.
+query T nosort
 SELECT CAST(NULL AS BIGINT) = ANY (SELECT SUM(x) FROM (VALUES (6)) t(x) WHERE FALSE)
+----
+NULL
 
-statement error InvalidSql Unsupported subquery or outer reference after decorrelation
+query II nosort
 WITH code(id,pair) AS (VALUES (6,43),(18,72)),
      item(id,pair) AS (VALUES (21,43),(28,43),(34,72),(97,72)),
      route(id,code_id) AS (VALUES (15,18),(50,6),(64,93))
@@ -528,6 +544,10 @@ SELECT route.id,
        (SELECT MIN(item.id) FROM item WHERE item.pair=
          (SELECT code.pair FROM code WHERE code.id=route.code_id))
 FROM route ORDER BY route.id
+----
+15 34
+50 21
+64 NULL
 
 query III nosort
 WITH q(x) AS (VALUES (4),(4),(NULL)), u AS (
@@ -682,21 +702,22 @@ SELECT i FROM o WHERE EXISTS (SELECT 1 FROM d WHERE d.k=o.k) ORDER BY i
 1
 2
 
-# Standard SQL ANY/ALL subqueries are not yet supported. Assert their results once implemented.
-statement error InvalidSql SQL parse error
-WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
-     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
-SELECT k = ANY (SELECT v FROM d WHERE d.k=o.k) FROM o
-
-statement error InvalidSql SQL parse error
-WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
-     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
-SELECT k > ANY (SELECT v FROM d WHERE d.k=o.k) FROM o
-
-statement error InvalidSql SQL parse error
-WITH o(i,k) AS (VALUES (1,5),(2,5),(3,NULL),(4,8)),
-     d(k,v) AS (VALUES (5,7),(5,9),(NULL,3))
-SELECT k <> ALL (SELECT v FROM d WHERE d.k=o.k) FROM o
+# Each quantified comparison consumes only rows in its own binding.
+query ITTTTT nosort
+WITH o(i,k,x) AS (VALUES (1,5,8),(2,5,4),(3,6,8),(4,7,NULL),(5,8,NULL)),
+     d(k,v) AS (VALUES (5,7),(5,NULL),(6,9),(7,3))
+SELECT i,x > ANY (SELECT v FROM d WHERE d.k=o.k),
+         x > ALL (SELECT v FROM d WHERE d.k=o.k),
+         x = ANY (SELECT v FROM d WHERE d.k=o.k),
+         x <> ALL (SELECT v FROM d WHERE d.k=o.k),
+         x <= SOME (SELECT v FROM d WHERE d.k=o.k)
+FROM o ORDER BY i
+----
+1 true NULL NULL NULL NULL
+2 NULL false NULL NULL true
+3 false false false true true
+4 NULL NULL NULL NULL NULL
+5 false true false true false
 
 query ITT nosort
 WITH o(i,k,x) AS (VALUES (1,7,3),(2,8,NULL),(3,9,4),(4,7,5)), d(k,v) AS (VALUES (7,3),(7,NULL),(8,NULL))
@@ -763,10 +784,146 @@ SELECT k,CASE WHEN k=5 THEN (SELECT v FROM d WHERE d.k=o.k) END FROM o ORDER BY 
 5 2
 8 NULL
 
-statement error InvalidSql Unsupported nested correlated aggregation
+# The outer grouping exposes k; resolving an outer-owned SUM over v needs binder support.
+statement error InvalidSql Unresolved dependent join binding
 WITH d(k,v) AS (VALUES (5,3),(5,7),(8,2))
 SELECT k,(SELECT SUM(d.v)) FROM d GROUP BY k ORDER BY k
 
-statement error InvalidSql Unsupported subquery or outer reference after decorrelation
+query II rowsort
 WITH a(k) AS (VALUES (5),(8)), b(k,n) AS (VALUES (5,3),(8,12)), c(k,v) AS (VALUES (5,3),(8,4))
 SELECT a.k,b.n FROM a LEFT JOIN b ON a.k=b.k AND b.n=(SELECT MAX(v) FROM c WHERE c.k=a.k)
+----
+5 3
+8 NULL
+
+# A constant UNION ALL branch exists independently for every binding.
+query II nosort
+WITH o(k) AS (VALUES (1),(2),(2)), i(k) AS (VALUES (1),(1))
+SELECT o.k,(SELECT COUNT(*) FROM (SELECT i.k FROM i WHERE i.k=o.k UNION ALL SELECT 7) u)
+FROM o ORDER BY o.k
+----
+1 3
+2 1
+2 1
+
+# Each binding ranks its own qualifying rows before applying the rank predicate.
+query II nosort
+WITH o(k) AS (VALUES (1),(3)), i(v) AS (VALUES (1),(2),(3))
+SELECT o.k,(SELECT v FROM (SELECT v, ROW_NUMBER() OVER (ORDER BY v DESC) AS r
+  FROM i WHERE i.v<=o.k) w WHERE r=1) FROM o ORDER BY o.k
+----
+1 1
+3 3
+
+# An independent right row has its own match status within every binding.
+query II nosort
+WITH o(id,k) AS (VALUES (1,1),(2,2),(3,2),(4,CAST(NULL AS BIGINT))),
+     l(v) AS (VALUES (1)), r(v) AS (VALUES (1))
+SELECT id,(SELECT COUNT(*) FROM l FULL JOIN r ON l.v=r.v AND l.v=o.k)
+FROM o ORDER BY id
+----
+1 1
+2 2
+3 2
+4 2
+
+# Adjacent integers beyond the Float64 mantissa compare in their native representation.
+query TT nosort
+SELECT CAST(9007199254740993 AS BIGINT) > ANY (SELECT CAST(9007199254740992 AS DOUBLE)),
+       CAST(9007199254740993 AS BIGINT) <= ALL (SELECT CAST(9007199254740992 AS DOUBLE))
+----
+true false
+
+# Each empty grouping set survives once per binding even if its filtered input is empty.
+query II nosort
+WITH o(k) AS (VALUES (1),(2),(NULL)), i(k,v) AS (VALUES (1,3),(1,4))
+SELECT o.k,(SELECT COUNT(*) FROM (
+  SELECT COUNT(*) FROM i WHERE i.k=o.k GROUP BY GROUPING SETS ((v),(),())
+) g) FROM o ORDER BY o.k NULLS LAST
+----
+1 4
+2 2
+NULL 2
+
+# An outer key in an aggregate argument also binds when the inner input is empty.
+query III nosort
+WITH a(k) AS (VALUES (1),(2)), b(v) AS (VALUES (1),(2))
+SELECT k,(SELECT MAX(v+a.k) FROM b WHERE FALSE),(SELECT MAX(v+a.k) FROM b)
+FROM a ORDER BY k
+----
+1 NULL 3
+2 NULL 4
+
+query II nosort
+WITH o(k) AS (VALUES (1),(2)), i(v) AS (VALUES (1),(2),(3)), j(w) AS (VALUES (1),(2),(3))
+SELECT k,(SELECT COUNT(*) FROM i LEFT JOIN j ON i.v=o.k AND j.w=o.k) FROM o ORDER BY k
+----
+1 3
+2 3
+
+query II nosort
+WITH o(k) AS (VALUES (1),(2)), i(v) AS (VALUES (1),(2),(3))
+SELECT k,(SELECT v FROM i ORDER BY CASE WHEN o.k=1 THEN -v ELSE v END LIMIT 1) FROM o ORDER BY k
+----
+1 3
+2 1
+
+query T
+SELECT CASE WHEN k>100 THEN 1 < ANY (SELECT 1/(x-x) FROM (VALUES (1)) s(x)) ELSE FALSE END
+FROM (VALUES (1)) t(k)
+----
+false
+
+query II
+SELECT a.k,b.k FROM (VALUES (1)) a(k) LEFT JOIN (SELECT 1 k WHERE FALSE) b
+ON b.k=(SELECT x FROM (VALUES (1),(2)) c(x))
+----
+1 NULL
+
+query T nosort
+SELECT k > ANY (WITH c AS (SELECT 1 v) SELECT v FROM c WHERE o.k>0)
+FROM (VALUES (1),(2)) o(k) ORDER BY k
+----
+false
+true
+
+query T
+SELECT 1=ANY(FROM (VALUES (1)) d(i) SELECT i)
+----
+true
+
+query I
+SELECT (SELECT y FROM (VALUES (1)) l(x) CROSS JOIN LATERAL (SELECT (SELECT l.x) y) r)
+----
+1
+
+query T nosort
+SELECT (SELECT o.k > ANY (SELECT 0)) FROM (VALUES (1),(0)) o(k) ORDER BY k DESC
+----
+true
+false
+
+query II nosort
+SELECT a.k,b.v FROM (VALUES (1),(2)) a(k)
+LEFT JOIN LATERAL (SELECT a.k + 1 AS v) b
+ON b.v=(SELECT MAX(x) FROM (VALUES (2)) seq(x)) ORDER BY a.k
+----
+1 2
+2 NULL
+
+statement error TypeMismatch
+SELECT CASE WHEN FALSE THEN 'x' < ANY (SELECT 1) ELSE FALSE END
+
+query II nosort
+SELECT k,(SELECT (SELECT o.k)+y FROM (VALUES (1)) l(x) CROSS JOIN LATERAL (SELECT l.x y) r)
+FROM (VALUES (1),(2)) o(k) ORDER BY k
+----
+1 2
+2 3
+
+query IT nosort
+SELECT o.k,CAST(o.k AS DOUBLE)>ANY(WITH c AS (SELECT CAST(1 AS SMALLINT) v)
+SELECT v FROM c WHERE o.k>0) FROM (VALUES (1),(2)) o(k) ORDER BY k
+----
+1 false
+2 true

@@ -251,6 +251,7 @@ pub struct CaseWhen {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum InTarget {
+    Quantified(BinaryOperator, Box<Query>),
     List(Vec<Expr>),
     Subquery(Box<Query>),
 }
