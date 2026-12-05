@@ -289,6 +289,7 @@ async fn object_store_publishes_one_winner_per_generation() {
     let config = goose_test_s3::Config {
         bucket: "fixture-bucket".into(),
         root: storage.path().to_owned(),
+        min_part_size: goose_test_s3::DEFAULT_MIN_PART_SIZE,
         faults: Default::default(),
     };
     let server = tokio::spawn(goose_test_s3::serve(
