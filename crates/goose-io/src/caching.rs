@@ -59,6 +59,7 @@ use crate::CoalesceOptions;
 use crate::ObjectStore;
 use crate::ObjectStoreMetrics;
 
+mod origins;
 mod refill;
 mod suffix;
 
@@ -659,6 +660,7 @@ tokio::task_local! { pub(crate) static REPLAY_SOURCE: (); }
 pub struct CachingObjectStore {
     allow_scan_fill: bool,
     inner: Arc<dyn ObjectStore>,
+    origins: Arc<origins::CacheOrigins>,
     hot: Arc<LazyTier>,
     scan: Arc<LazyTier>,
     block: usize,
@@ -667,6 +669,12 @@ pub struct CachingObjectStore {
     refill: Arc<ScanRefill>,
     bypasses: Arc<AtomicU64>,
 }
+impl Drop for CachingObjectStore {
+    fn drop(&mut self) {
+        self.origins.detach(&self.inner);
+    }
+}
+
 async fn open_cache(path: PathBuf, config: CacheConfig) -> exn::Result<Cache, IoError> {
     let handle = io_runtime().handle().clone();
     let result = match Cache::open_with_handle(&path, config.clone(), handle.clone()).await {
@@ -707,7 +715,10 @@ impl CachingObjectStore {
         let refill_bytes = (data_config.runtime().managed_memory_limit_bytes / 4)
             .min(16 << 20)
             .max(settings.cache_block_bytes);
+        let origins = Arc::new(origins::CacheOrigins::default());
+        origins.attach(&inner);
         Ok(Self {
+            origins,
             allow_scan_fill: true,
             inner,
             hot: Arc::new(LazyTier::new(dir.join("metadata.cache"), meta_config)),
@@ -726,7 +737,9 @@ impl CachingObjectStore {
     }
 
     fn view(&self, inner: Arc<dyn ObjectStore>, allow_scan_fill: bool) -> Arc<Self> {
+        self.origins.attach(&inner);
         Arc::new(Self {
+            origins: self.origins.clone(),
             allow_scan_fill,
             inner,
             hot: Arc::clone(&self.hot),
@@ -746,11 +759,7 @@ impl CachingObjectStore {
     }
 
     pub fn stats(&self) -> Option<CacheStats> {
-        let inner = self
-            .inner
-            .metrics()
-            .map(|m| m.snapshot())
-            .unwrap_or_default();
+        let (inner_get_requests, inner_bytes_transferred) = self.origins.totals();
         let mut stats = CacheStats {
             bypasses: self.bypasses.load(Ordering::Relaxed),
             metadata_read_admission_fallbacks: self
@@ -762,8 +771,8 @@ impl CachingObjectStore {
                 .read_admission_fallbacks
                 .load(Ordering::Relaxed),
             startup_mode: "Unopened".into(),
-            inner_get_requests: inner.get_requests,
-            inner_bytes_transferred: inner.bytes_transferred,
+            inner_get_requests,
+            inner_bytes_transferred,
             ..Default::default()
         };
         let mut mode = None;

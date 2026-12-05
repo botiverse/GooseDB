@@ -1348,8 +1348,10 @@ dependencies = [
  "goose-vector",
  "log",
  "parking_lot 0.13.0",
+ "s1",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

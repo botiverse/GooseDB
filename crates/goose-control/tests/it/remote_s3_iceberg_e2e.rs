@@ -709,3 +709,136 @@ async fn check_isolated_remote_cache() {
     close_process_cache().await.unwrap();
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coordinator_cache_counts_parquet_and_iceberg_source_reads_seen_by_s1() {
+    goose_ir::GlobalContext::builder_from_host()
+        .build()
+        .scope(check_remote_origin_counters())
+        .await;
+}
+
+async fn check_remote_origin_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
+    let batch = rows_from_columns(&schema, &[&[ScalarValue::Int64(2), ScalarValue::Int64(40)]]);
+    write_parquet_file(&dir.path().join("input.parquet"), &schema, &[batch], 1024).unwrap();
+    let table = dir.path().join("orders");
+    let metadata_path = goose_io::IcebergTableWriter::create_empty_table_location(
+        table.to_str().unwrap(),
+        &schema,
+        &[],
+        2,
+        false,
+        &Default::default(),
+    )
+    .unwrap();
+    let metadata_bytes = std::fs::metadata(&metadata_path).unwrap().len();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let stats = Arc::new(s1::Stats::new());
+    let service = tokio::spawn(s1::serve(
+        s1::Config {
+            root: dir.path().to_path_buf(),
+            bucket: "fixture".into(),
+            faults: s1::ReadFaults::default(),
+            min_part_size: 0,
+        },
+        listener,
+        stats.clone(),
+    ));
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache = CachingObjectStore::open(
+        cache_dir.path(),
+        &CacheSettings {
+            cache_disk_bytes: 32 << 20,
+            cache_l1_bytes: 4 << 20,
+            cache_memory_bytes: 96 << 20,
+            ..Default::default()
+        },
+        Arc::new(LocalFileStore::default()),
+    )
+    .await
+    .unwrap();
+    install_process_cache(Arc::new(cache)).unwrap();
+    let control = ControlPlane::new(ControlPlaneConfig::default());
+    let workspace = common::workspace(&format!(
+        r#"secret fixture s3 {{scope="s3://fixture/" access_key_id="test" secret_access_key="test" endpoint="http://{endpoint}" region="us-east-1" url_style="path"}}"#
+    ));
+    control.reload_workspace(None, Some(&workspace)).unwrap();
+    let counters = |prefix: &str| {
+        let cache = control.cache_stats();
+        let process = &cache["coordinator"];
+        let service = stats.snapshot(Some(prefix));
+        let totals = |key: &str| {
+            ["get", "range"]
+                .iter()
+                .map(|kind| {
+                    service["by_request_type"][*kind][key]
+                        .as_u64()
+                        .unwrap_or_default()
+                })
+                .sum::<u64>()
+        };
+        (
+            (
+                process["inner_get_requests"].as_u64().unwrap(),
+                process["inner_bytes_transferred"].as_u64().unwrap(),
+            ),
+            (totals("requests"), totals("body_bytes")),
+        )
+    };
+    let delta = |a: (u64, u64), b: (u64, u64)| (b.0 - a.0, b.1 - a.1);
+    for (first, sql) in [
+        (
+            true,
+            "SELECT SUM(k) FROM read_parquet('s3://fixture/input.parquet')",
+        ),
+        (
+            false,
+            "SELECT SUM(k) AS again FROM read_parquet('s3://fixture/input.parquet')",
+        ),
+    ] {
+        let before = counters("input.parquet");
+        let ctrl = control.session_overlay();
+        let result = spawn_with_test_context(move || ctrl.execute_sql(sql, Some(1)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.rows, vec![vec![json!(42)]]);
+        let after = counters("input.parquet");
+        let sent = delta(before.1, after.1);
+        assert_eq!(delta(before.0, after.0), sent);
+        if first {
+            assert!(sent.0 > 0 && sent.1 > 0);
+        }
+    }
+    let before = counters("orders/metadata/");
+    spawn_with_test_context(move || {
+        let creds = StorageCredentials::from_properties(
+            "s3://fixture/orders".to_owned(),
+            HashMap::from([
+                ("s3.endpoint".into(), format!("http://{endpoint}")),
+                ("s3.access-key-id".into(), "test".into()),
+                ("s3.secret-access-key".into(), "test".into()),
+                ("s3.region".into(), "us-east-1".into()),
+            ]),
+        )
+        .unwrap();
+        let table = goose_io::IcebergTableSource::open_location(
+            "orders",
+            "s3://fixture/orders",
+            None,
+            creds,
+        )
+        .unwrap();
+        assert_eq!(table.current_snapshot_id(), None);
+    })
+    .await
+    .unwrap();
+    let after = counters("orders/metadata/");
+    assert_eq!(delta(before.1, after.1), (1, metadata_bytes));
+    assert_eq!(delta(before.0, after.0), (1, metadata_bytes));
+    close_process_cache().await.unwrap();
+    service.abort();
+}
