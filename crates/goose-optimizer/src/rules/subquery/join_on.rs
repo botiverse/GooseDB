@@ -99,6 +99,11 @@ impl Rewrite {
             on: keys,
             filter: combine_conjunction(plain),
         };
+        // The right input of LATERAL is evaluated for each left row before ON
+        // decides which candidate pairs satisfy the outer join.
+        if super::has_parent_reference(right) {
+            pairs = self.lateral(pairs)?;
+        }
         for predicate in nested {
             let predicate = self.guarded_expr(predicate, &mut pairs, Some(&lit(true)))?;
             pairs = wrap_filter(pairs, vec![predicate]);
