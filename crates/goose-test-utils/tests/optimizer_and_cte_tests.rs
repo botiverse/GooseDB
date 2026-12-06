@@ -2617,3 +2617,157 @@ fn eager_case_subtraction_preserves_overflow_on_matched_and_unmatched_rows() {
         );
     }
 }
+
+#[test]
+fn group_dictionary_decodes_labels_and_keeps_text_used_by_an_aggregate() {
+    let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(2));
+    let fact = Schema::new(vec![
+        Field::new("fk", DataType::Int32, false),
+        Field::new("bucket", DataType::Int32, false),
+        Field::new("units", DataType::Int32, false),
+    ]);
+    let dim = Schema::new(vec![
+        Field::new("dk", DataType::Int32, false),
+        Field::new("label", DataType::Utf8, true),
+        Field::new("price", DataType::Int32, false),
+    ]);
+    let labels = [
+        None,
+        Some("long label zulu"),
+        Some("long label alpha"),
+        Some(""),
+    ];
+    let fact_rows = row_batch(
+        &fact,
+        &[
+            (0..4096).map(|r| ScalarValue::Int32(r % 32)).collect(),
+            (0..4096).map(|r| ScalarValue::Int32(r % 3)).collect(),
+            (0..4096).map(|r| ScalarValue::Int32(r % 7)).collect(),
+        ],
+    );
+    let dim_rows = row_batch(
+        &dim,
+        &[
+            (0..32).map(ScalarValue::Int32).collect(),
+            (0..32)
+                .map(|i| {
+                    labels[i % 4].map_or(ScalarValue::Null(DataType::Utf8), |s| {
+                        ScalarValue::Utf8(s.into())
+                    })
+                })
+                .collect(),
+            (0..32).map(|r| ScalarValue::Int32(r % 5 + 1)).collect(),
+        ],
+    );
+    let sql = "SELECT label, bucket, SUM(units*price) FROM f JOIN d ON fk=dk
+               GROUP BY label, bucket ORDER BY label ASC NULLS LAST, bucket LIMIT 4";
+    // Increasing the number of groups forces disk spill in the constrained session.
+    let dir = TestDir::new("dictionary-topn-spill");
+    let config = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_batch_size(128)
+        .with_memory_limit_bytes(Some(256 << 10));
+    let mut tight = SessionContext::with_config(config).with_spill_dir(dir.path());
+    let mut many_groups = fact_rows.clone();
+    let buckets: Vec<_> = (0..4096).map(ScalarValue::Int32).collect();
+    many_groups.columns[1] = Arc::new(Vector::from_scalars(&DataType::Int32, &buckets).unwrap());
+    tight.register_memory(
+        "f",
+        fact.clone(),
+        (0..4096)
+            .step_by(128)
+            .map(|i| many_groups.slice(i, 128))
+            .collect(),
+    );
+    tight.register_memory("d", dim.clone(), vec![dim_rows.clone()]);
+    let (ranked, profile) = tight
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    let tree = profile.format_tree();
+    assert!(
+        tree.contains("dictionary group key=label") && profile.aggregate_spilled_bytes() > 0,
+        "{tree}"
+    );
+    let rows: Vec<_> = ranked
+        .iter()
+        .flat_map(|batch| batch.active_indices().map(|i| batch.get_row(i)))
+        .collect();
+    let expected_rows = [3, 7, 11, 15].map(|i| {
+        vec![
+            ScalarValue::Utf8(String::new()),
+            ScalarValue::Int32(i),
+            ScalarValue::Int64(i64::from((i % 7) * (i % 5 + 1))),
+        ]
+    });
+    assert_eq!(rows, expected_rows);
+    ctx.register_memory("f", fact, vec![fact_rows]);
+    ctx.register_memory("d", dim, vec![dim_rows]);
+    let mut expected = std::collections::BTreeMap::new();
+    for i in 0..4096 {
+        *expected
+            .entry((labels[i % 4].map(str::to_owned), (i % 3) as i32))
+            .or_insert(0_i64) += ((i % 7) * ((i % 32) % 5 + 1)) as i64;
+    }
+    // The first non-null label gets code zero and sorts last. LIMIT crosses
+    // a label boundary so sorting the internal codes would select other groups.
+    let (ranked, profile) = ctx
+        .fixture_query(sql)
+        .unwrap()
+        .collect_with_profile()
+        .unwrap();
+    assert!(profile.format_tree().contains("dictionary group key=label"));
+    let actual: Vec<_> = ranked
+        .iter()
+        .flat_map(|batch| batch.active_indices().map(|i| batch.get_row(i)))
+        .collect();
+    let first_four: Vec<_> = expected
+        .iter()
+        .filter_map(|((label, bucket), sum)| {
+            Some(vec![
+                ScalarValue::Utf8(label.as_ref()?.clone()),
+                ScalarValue::Int32(*bucket),
+                ScalarValue::Int64(*sum),
+            ])
+        })
+        .take(4)
+        .collect();
+    assert_eq!(actual, first_four);
+    for (extra, should_encode) in [("", true), (", min(label)", false)] {
+        let sql = format!("SELECT label, bucket, SUM(units*price){extra} FROM f JOIN d ON fk=dk GROUP BY label, bucket");
+        let (batches, profile) = ctx
+            .fixture_query(&sql)
+            .unwrap()
+            .collect_with_profile()
+            .unwrap();
+        let profile = profile.format_tree();
+        assert_eq!(
+            profile.contains("dictionary group key=label"),
+            should_encode,
+            "{profile}"
+        );
+        let mut actual = std::collections::BTreeMap::new();
+        for batch in batches {
+            for i in batch.active_indices() {
+                let row = batch.get_row(i);
+                let label = match &row[0] {
+                    ScalarValue::Null(_) => None,
+                    ScalarValue::Utf8(s) => Some(s.to_string()),
+                    v => panic!("expected text label, got {v:?}"),
+                };
+                let ScalarValue::Int32(bucket) = row[1] else {
+                    panic!("expected group bucket")
+                };
+                let ScalarValue::Int64(sum) = row[2] else {
+                    panic!("expected SUM")
+                };
+                if !should_encode {
+                    assert_eq!(row[0], row[3]);
+                }
+                assert!(actual.insert((label, bucket), sum).is_none());
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+}
