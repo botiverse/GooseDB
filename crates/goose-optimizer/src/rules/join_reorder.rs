@@ -945,14 +945,16 @@ fn has_independent_cycle(set: usize, pf: &FanoutEdge, edges: &[EquiEdge]) -> boo
                 continue;
             }
             if let Some((ref ki, ref kj)) = pf.fanout_key_cols {
-                let touches_same_left = (e.left_leaf == pf.left_leaf
-                    && bare_column_key(&e.left_expr).as_ref() == Some(ki))
-                    || (e.right_leaf == pf.left_leaf
-                        && bare_column_key(&e.right_expr).as_ref() == Some(ki));
+                // Wrapping the fanout key in a predicate or cast still depends
+                // on that key. Such an edge cannot establish a second constraint.
+                let uses_key = |expr: &Expr, key: &ColumnKey| {
+                    expr.any_expr(&mut |node| column_key(node).as_ref() == Some(key))
+                };
+                let touches_same_left = (e.left_leaf == pf.left_leaf && uses_key(&e.left_expr, ki))
+                    || (e.right_leaf == pf.left_leaf && uses_key(&e.right_expr, ki));
                 let touches_same_right = (e.left_leaf == pf.right_leaf
-                    && bare_column_key(&e.left_expr).as_ref() == Some(kj))
-                    || (e.right_leaf == pf.right_leaf
-                        && bare_column_key(&e.right_expr).as_ref() == Some(kj));
+                    && uses_key(&e.left_expr, kj))
+                    || (e.right_leaf == pf.right_leaf && uses_key(&e.right_expr, kj));
                 if touches_same_left || touches_same_right {
                     continue;
                 }
@@ -1495,23 +1497,38 @@ mod tests {
             right_expr: col("stock_item"),
         };
         for (from_sales, from_stock, independent) in [
-            ("sold_day", "stock_day", true),
-            ("sold_item", "stock_item", false),
-            ("sold_item", "stock_day", false),
+            (col("sold_day"), col("stock_day"), true),
+            (
+                Expr::IsNotNull(Box::new(col("sold_day"))),
+                col("stock_day"),
+                true,
+            ),
+            (col("sold_item"), col("stock_item"), false),
+            (col("sold_item"), col("stock_day"), false),
+            (
+                Expr::IsNotNull(Box::new(col("sold_item"))),
+                col("stock_day"),
+                false,
+            ),
+            (
+                col("sold_day"),
+                Expr::IsNull(Box::new(col("stock_item"))),
+                false,
+            ),
         ] {
             let edges = [
                 pair.clone(),
                 EquiEdge {
                     left_leaf: 0,
                     right_leaf: 2,
-                    left_expr: col(from_sales),
+                    left_expr: from_sales,
                     right_expr: col("d1"),
                 },
                 EquiEdge {
                     left_leaf: 2,
                     right_leaf: 1,
                     left_expr: col("d2"),
-                    right_expr: col(from_stock),
+                    right_expr: from_stock,
                 },
             ];
             let pricing = PairPricing {
