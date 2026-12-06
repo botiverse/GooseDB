@@ -527,7 +527,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         // Only four survive, but the estimated union covers over half the input.
         (
             JoinType::Inner,
-            few.or(col("dk").lt(lit(2i64))),
+            few.clone().or(col("dk").lt(lit(2i64))),
             false,
             24,
             false,
@@ -558,6 +558,82 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
             scan.contains(&format!("rows_out={expected_scan_rows},")),
             "{tree}"
         );
+    }
+    // The later dimension accepts keys 0..4. A SUM overflow on discarded key
+    // 63 must still be reported. A narrower measure admits the same filter.
+    for precision in [9, 38] {
+        let ty = DataType::Decimal(precision, 0);
+        let schema = Schema::new(vec![
+            Field::new("product", DataType::Int64, false),
+            Field::new("amount", ty.clone(), false),
+        ]);
+        let products = (0..512)
+            .map(|i| ScalarValue::Int64(i % 64))
+            .collect::<Vec<_>>();
+        let amounts = (0..512)
+            .map(|i| {
+                let n = if precision == 38 && i == 63 {
+                    10_i128.pow(38) - 1
+                } else {
+                    1
+                };
+                ScalarValue::Decimal128(n, precision, 0)
+            })
+            .collect::<Vec<_>>();
+        let batch = RowVector::new(
+            Arc::new(schema.clone()),
+            vec![
+                Arc::new(Vector::from_scalars(&DataType::Int64, &products).unwrap()),
+                Arc::new(Vector::from_scalars(&ty, &amounts).unwrap()),
+            ],
+        )
+        .unwrap();
+        let path = dir.join(format!("measure_{precision}.parquet"));
+        write_parquet_file(&path, &schema, &[batch], 16).unwrap();
+        catalog.insert(
+            "measure".into(),
+            Arc::new(ParquetTableSource::open("measure", vec![path]).unwrap()),
+        );
+        let group = PhysicalPlan::HashAgg {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("measure", schema),
+            }),
+            mode: HashAggMode::Single,
+            group_exprs: vec![col("product")],
+            aggr_exprs: vec![goose_ir::sum(goose_ir::col_typed(None, "amount", ty))],
+            schema: Schema::new(vec![
+                Field::new("product", DataType::Int64, false),
+                Field::new("total", DataType::Decimal(38, 0), true),
+            ]),
+            default_key_positions: vec![],
+            default_groups: vec![],
+        };
+        assert_eq!(
+            crate::engine::published_group_key(&group, 0, &catalog),
+            (precision == 9).then_some(0),
+        );
+        let having = PhysicalPlan::Filter {
+            input: Box::new(group),
+            predicate: col("total").gt(lit(0i64)),
+        };
+        let probe = inner(scan_plan("fk"), having, "fk", "product");
+        let dimension = PhysicalPlan::Filter {
+            input: Box::new(scan_plan("dk")),
+            predicate: few.clone(),
+        };
+        let chain = inner(probe, dimension, "fk", "dk");
+        let result = Coordinator::execute(&chain, &local, &catalog);
+        if precision == 38 {
+            assert_eq!(result.unwrap_err().code, goose_ir::ErrorCode::Overflow);
+        } else {
+            let (out, prof) = result.unwrap();
+            assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), 4);
+            let tree = prof.format_tree();
+            assert!(
+                tree.contains("MorselScanExec (measure) [runtime filters: product exact"),
+                "{tree}"
+            );
+        }
     }
     for kind in [JoinType::Inner, JoinType::LeftSemi] {
         let mut nested = inner(scan_plan("sk"), scan_plan("dk"), "sk", "dk");
