@@ -621,3 +621,254 @@ fn ds57_dimension_sharing() {
         }
     }
 }
+
+/// Diagnostic only. This replay may skip comparisons only after verifying that
+/// every *distinct full tuple* has its own 64-bit hash on this exact input.
+#[test]
+#[ignore = "local DS57 brand-key attribution on real SF1 SUM inputs"]
+fn ds57_brand_phases() {
+    use std::collections::BTreeMap;
+    use std::collections::HashMap;
+    use std::collections::HashSet;
+
+    assert!(!cfg!(debug_assertions));
+    let clock = GlobalContext::current();
+    let path = clock.env_var_os("GOOSE_DS57_KEYS").unwrap();
+    let dir = Path::new(&path);
+    let (keys, sample) = read_keys(dir);
+    let prices: Vec<i32> = std::fs::read(dir.join("prices.bin"))
+        .unwrap()
+        .chunks_exact(4)
+        .map(|x| i32::from_le_bytes(x.try_into().unwrap()))
+        .collect();
+    let expected: Vec<i64> = std::fs::read(dir.join("sums.bin"))
+        .unwrap()
+        .chunks_exact(8)
+        .map(|x| i64::from_le_bytes(x.try_into().unwrap()))
+        .collect();
+    assert_eq!(expected.len(), keys.len());
+    assert_eq!(prices.len(), sample.len());
+    let labels: std::collections::BTreeSet<_> = keys
+        .iter()
+        .filter_map(|k| match &k[1] {
+            ScalarValue::Utf8(s) => Some(s.clone()),
+            ScalarValue::Null(_) => None,
+            _ => unreachable!(),
+        })
+        .collect();
+    let ids: BTreeMap<_, _> = labels
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| (s, i as i32))
+        .collect();
+    let tags: Vec<_> = keys
+        .iter()
+        .map(|k| match &k[1] {
+            ScalarValue::Utf8(s) => ScalarValue::Int32(ids[s]),
+            ScalarValue::Null(_) => ScalarValue::Null(DataType::Int32),
+            _ => unreachable!(),
+        })
+        .collect();
+    let brand_ids = clock.env_var_os("GOOSE_DS57_TOKENS").is_some();
+    let mut types = key_types();
+    if brand_ids {
+        types[1] = DataType::Int32;
+    }
+    let names = ["category", "brand", "center", "year", "month"];
+    let mut fields: Vec<_> = names
+        .iter()
+        .zip(&types)
+        .map(|(&n, t)| Field::new(n, t.clone(), true))
+        .collect();
+    let price = DataType::Decimal(7, 2);
+    fields.push(Field::new("price", price.clone(), true));
+    let schema = Arc::new(Schema::new(fields));
+    let sum = goose_ir::sum(goose_ir::col_typed(None, "price", price.clone()));
+    let out_type = sum.data_type(&schema).unwrap();
+    let mut out_fields = schema.fields[..5].to_vec();
+    out_fields.push(Field::new("total", out_type, true));
+    let agg = HashAggExec::new(
+        names.iter().map(|&n| goose_ir::col(n)).collect(),
+        &[sum],
+        &schema,
+        HashAggMode::Single,
+        Arc::new(Schema::new(out_fields)),
+        64,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    let mut visits = vec![0; keys.len()];
+    for &id in &sample {
+        visits[id] += 1;
+    }
+    let dims: Vec<_> = [0, 7947, 9759]
+        .into_iter()
+        .enumerate()
+        .map(|(i, bp)| DimensionColumn::new(&keys, i, &visits, bp))
+        .collect();
+    let mut seen = HashSet::new();
+    let mut batches = Vec::new();
+    let mut hashes_by_key = vec![None; keys.len()];
+    for (ki, value) in sample.chunks(BATCH).zip(prices.chunks(BATCH)) {
+        let mut b = Batch::prepare(&keys, ki, false);
+        let fresh: Vec<_> = ki.iter().map(|&k| seen.insert(k)).collect();
+        for (k, d) in dims.iter().enumerate() {
+            d.install(&mut b, k, false);
+            let Vector::Flat(FlatVector::Utf8 { views, .. }) = &mut b.cols[k] else {
+                unreachable!()
+            };
+            let descriptors: Vec<_> = ki
+                .iter()
+                .enumerate()
+                .map(|(i, &gid)| {
+                    if fresh[i] {
+                        d.stored[gid]
+                    } else {
+                        d.incoming[gid]
+                    }
+                })
+                .collect();
+            *views = goose_vector::AlignedBuffer::from_slice(&descriptors);
+        }
+        if brand_ids {
+            let vals: Vec<_> = ki.iter().map(|&k| tags[k].clone()).collect();
+            b.cols[1] = Vector::from_scalars(&DataType::Int32, &vals).unwrap();
+        }
+        let mut hashes = vec![0; ki.len()];
+        for (i, c) in b.cols.iter().enumerate() {
+            goose_vector::hash_key_column(c, &mut hashes, i, 5);
+        }
+        for (&k, h) in ki.iter().zip(hashes) {
+            if let Some(old) = hashes_by_key[k].replace(h) {
+                assert_eq!(old, h);
+            }
+        }
+        let vals: Vec<_> = value
+            .iter()
+            .map(|&v| {
+                if v == i32::MIN {
+                    ScalarValue::Null(price.clone())
+                } else {
+                    ScalarValue::Decimal128(v as i128, 7, 2)
+                }
+            })
+            .collect();
+        b.cols.push(Vector::from_scalars(&price, &vals).unwrap());
+        batches.push(
+            RowVector::new(schema.clone(), b.cols.into_iter().map(Arc::new).collect()).unwrap(),
+        );
+    }
+    assert_eq!(seen.len(), keys.len());
+    let distinct_hashes: HashSet<_> = hashes_by_key.iter().map(|h| h.unwrap()).collect();
+    assert_eq!(distinct_hashes.len(), keys.len());
+    let ref_sums: HashMap<_, _> = keys
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(id, mut k)| {
+            if brand_ids {
+                k[1] = tags[id].clone();
+            }
+            (k, expected[id])
+        })
+        .collect();
+    let arms = ["a", "b", "c", "d", "omit_brand", "omit_all"];
+    let stamp = || clock.thread_cpu_time_ns().unwrap();
+    for pass in 0..7 {
+        for ai in 0..arms.len() {
+            let arm = arms[(if pass % 2 == 0 {
+                ai
+            } else {
+                arms.len() - 1 - ai
+            } + pass / 2)
+                % arms.len()];
+            let specs = Arc::new(vec![AggSpec::from_expr(
+                &goose_ir::sum(goose_ir::col_typed(None, "price", price.clone())),
+                &schema,
+            )
+            .unwrap()]);
+            let tables: Vec<_> = (0..64)
+                .map(|_| {
+                    let mut t = GenericAggTable::new(types.to_vec(), specs.clone(), 64);
+                    match arm {
+                        "omit_brand" => t.keys.compare_order.retain(|&k| k != 1),
+                        "omit_all" => t.keys.compare_order.clear(),
+                        _ => {}
+                    }
+                    t
+                })
+                .collect();
+            let mut state = DriverAggState::Row(AdaptiveState::Partitioned {
+                partitions: tables,
+                hash_buf: Vec::new(),
+                part_rows: vec![Vec::new(); 64],
+                part_gids: vec![Vec::new(); 64],
+            });
+            let mut ns = 0;
+            let mut hash = Vec::new();
+            for b in &batches {
+                let ts = stamp();
+                match arm {
+                    "a" => {
+                        hash.resize(b.num_rows, 0_u64);
+                        for (i, c) in b.columns[..5].iter().enumerate() {
+                            goose_vector::hash_key_column(c, &mut hash, i, 5);
+                        }
+                        std::hint::black_box(&hash);
+                    }
+                    "c" => agg.ds57_ingest_prepared(&mut state, b, true),
+                    "d" => agg
+                        .ingest_batch_impl(&mut state, b, false, true, false)
+                        .unwrap(),
+                    _ => agg.ds57_ingest_prepared(&mut state, b, false),
+                }
+                ns += stamp() - ts;
+            }
+            let mut finish = 0;
+            if arm != "a" {
+                let DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) = &state
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    partitions.iter().map(|p| p.num_groups).sum::<usize>(),
+                    keys.len()
+                );
+                // Validate the full vector of inserted hashes in group-id order
+                // for all tables, hence the same insertion and growth trajectory.
+                let actual: Vec<_> = partitions
+                    .iter()
+                    .map(|t| (&t.hashes, t.slots.len()))
+                    .collect();
+                use std::hash::Hash;
+                use std::hash::Hasher;
+                let mut hasher = std::hash::DefaultHasher::new();
+                actual.hash(&mut hasher);
+                println!("DS57_GIDS {arm} {}", hasher.finish());
+                if arm == "d" || arm == "c" {
+                    let ts = stamp();
+                    let output = agg.finalize_parallel(vec![state], 1, 4096).unwrap();
+                    finish = stamp() - ts;
+                    let mut seen = HashSet::new();
+                    for b in &output {
+                        for r in 0..b.num_rows {
+                            let k: Key = std::array::from_fn(|i| b.columns[i].get_scalar(r));
+                            let expected = ref_sums[&k];
+                            match b.columns[5].get_scalar(r) {
+                                ScalarValue::Decimal128(v, _, 2) => assert_eq!(v, expected as i128),
+                                ScalarValue::Null(_) => assert_eq!(expected, i64::MIN),
+                                other => panic!("unexpected SUM {other:?}"),
+                            }
+                            assert!(seen.insert(k));
+                        }
+                    }
+                    assert_eq!(seen.len(), keys.len());
+                }
+            }
+            println!(
+                "DS57_PHASE {brand_ids} {pass} {arm} {ns} {finish} {}",
+                sample.len()
+            );
+        }
+    }
+}

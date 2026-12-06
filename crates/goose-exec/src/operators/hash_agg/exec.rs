@@ -1611,3 +1611,31 @@ impl HashAggExec {
         Ok(out_batches)
     }
 }
+
+#[cfg(test)]
+impl HashAggExec {
+    pub(super) fn ds57_ingest_prepared(
+        &self,
+        state: &mut DriverAggState,
+        batch: &RowVector,
+        update: bool,
+    ) {
+        let DriverAggState::Row(adaptive) = state else {
+            unreachable!()
+        };
+        let args = if update {
+            vec![filtered::Argument::Ordinary(Some(batch.columns[5].clone()))]
+        } else {
+            Vec::new()
+        };
+        self.ingest_row(
+            adaptive,
+            &batch.columns[..5],
+            batch.num_rows,
+            &[],
+            batch.num_rows,
+            &IngestValues::Raw(args),
+        )
+        .unwrap();
+    }
+}

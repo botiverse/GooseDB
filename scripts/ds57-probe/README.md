@@ -124,3 +124,27 @@ input vectors. The fixture reproduces the measured sharing proportions. Its
 insertion order, subgroup frequencies, buffer layout and single-driver schedule
 are controlled choices. An original-query profile provides the comparison for
 attributing time to a particular server workload.
+
+### Brand equality and cumulative aggregate phases (SF1)
+
+On the host holding the four Parquet files, pack the entire filtered DS57
+aggregate input with its original decimal prices. The reference sums come
+from DuckDB. The packer checks the alignment of each price and composite key.
+
+```sh
+python3 scripts/ds57-probe/prepare_brand.py --tables /path/to/sf1 --out /tmp/ds57-brand-input
+GOOSE_DS57_KEYS=/tmp/ds57-brand-input cargo test --release -p goose-exec --lib ds57_brand_phases -- --ignored --nocapture
+```
+
+Pin to one core for comparisons. The test covers the full five-key hash (a),
+then the hash and generic probe with online inserts and resizing (b), then
+the real price SUM (c), then complete aggregate ingest and output (d).
+Every arm starts with 64 empty partitions. The omit-brand and omit-all
+comparisons use the full original hash and only run after verifying that
+each distinct key has a unique 64-bit hash on this input. Cross-check the
+reported group-id/slot signatures within each representation. C and D also
+check every group's SUM. For the integer representation, repeat with
+`GOOSE_DS57_TOKENS=1`. Integer IDs are prepared before timed ingest. This
+diagnostic measures the aggregate on already-encoded input. The SQL
+prototype in `brand-coded.sql` builds the mapping from item, carries the
+ID through the fact join, and decodes after aggregation.
