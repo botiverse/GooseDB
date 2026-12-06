@@ -15,6 +15,7 @@
 //! Per-driver aggregation state and its spill lifetime.
 use std::sync::Arc;
 
+use fastant::Instant;
 use goose_ir::ErrorCode;
 use goose_vector::RowVector;
 use parking_lot::Mutex;
@@ -23,6 +24,7 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::operators::hash_agg::spill::AggSpillCoordinator;
+use crate::operators::hash_agg::window::ProbeWindow;
 use crate::operators::hash_agg::DriverAggState;
 use crate::operators::hash_agg::HashAggExec;
 use crate::spill_arbiter::SpillConsumer;
@@ -33,6 +35,7 @@ pub(in crate::engine) struct AggregateDriver {
     exec: Arc<HashAggExec>,
     state: Result<DriverAggState, ExecError>,
     reservation: MemoryReservation,
+    window: Option<ProbeWindow>,
     spill: Option<Arc<AggSpillCoordinator>>,
 }
 
@@ -44,7 +47,45 @@ impl AggregateDriver {
             rows: batch.active_rows(),
         });
         let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
+        if let Some(window) = &mut self.window {
+            let start = Instant::now();
+            if window.try_push(&self.exec, state, batch, self.reservation.pool())? {
+                self.exec.metrics.add_rows_in(batch.active_rows() as u64);
+                self.exec.metrics.add_batches_in(1);
+                self.exec
+                    .metrics
+                    .add_wall_ns(start.elapsed().as_nanos() as u64);
+                if window.full() {
+                    self.flush_window()?;
+                }
+                return Ok(());
+            }
+            if !window.is_empty() {
+                self.flush_window()?;
+            }
+        }
+        let state = self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?;
         self.exec.ingest_batch(state, batch)?;
+        self.account()
+    }
+
+    fn flush_window(&mut self) -> exn::Result<(), ExecError> {
+        let Some(window) = self.window.as_mut().filter(|w| !w.is_empty()) else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        window.drain(
+            self.state.as_mut().map_err(|e| exn::Exn::new(e.clone()))?,
+            self.reservation.pool().map(Arc::as_ref),
+        );
+        self.exec
+            .metrics
+            .add_wall_ns(start.elapsed().as_nanos() as u64);
+        self.account()
+    }
+
+    fn account(&mut self) -> exn::Result<(), ExecError> {
+        let state = self.state.as_ref().map_err(|e| exn::Exn::new(e.clone()))?;
         let (private, slabs) = state.memory_breakdown();
         match self.reservation.resize_state(private, slabs) {
             Err(err)
@@ -114,6 +155,7 @@ impl AggregateSink {
             .map(|pool| &pool.spill_arbiter);
         let driver = AggregateDriver {
             state: Ok(exec.new_driver_state()),
+            window: (spill.is_none() && ProbeWindow::eligible(&exec)).then(ProbeWindow::default),
             exec,
             spill,
             reservation: MemoryReservation::new(pool.clone(), "HashAggExec"),
@@ -149,6 +191,7 @@ impl AggregateSink {
                     .into_inner()
             }
         };
+        driver.flush_window()?;
         let mut state = driver.state?;
         state.finish_ingest(&mut driver.reservation)?;
         Ok((state, driver.reservation))
@@ -168,6 +211,106 @@ mod tests {
     use super::*;
     use crate::metrics::OperatorMetrics;
     use crate::operators::hash_agg::HashAggMode;
+
+    #[test]
+    fn tiled_decimal_sum_flushes_full_window_and_selected_tail_in_order() {
+        use std::collections::HashMap;
+
+        use goose_ir::col_typed;
+        use goose_ir::sum;
+        use goose_ir::ScalarValue;
+        use goose_vector::Bitmap;
+        use goose_vector::SelectivityVector;
+
+        let decimal = DataType::Decimal(12, 2);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new("amount", decimal.clone(), true),
+        ]));
+        let mut fields = schema.fields[..2].to_vec();
+        fields.push(Field::new("total", DataType::Decimal(38, 2), true));
+        let pool = MemoryPool::new(1 << 30);
+        let exec = Arc::new(
+            HashAggExec::new(
+                vec![col("name"), col("id")],
+                &[sum(col_typed(None, "amount", decimal))],
+                &schema,
+                HashAggMode::Single,
+                Arc::new(Schema::new(fields)),
+                8,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap()
+            .with_memory_pool(Some(&pool)),
+        );
+        let mut sink = AggregateSink::new(exec.clone(), None, Some(pool.clone()));
+        let size = 8192;
+        let names = (0..size)
+            .map(|i| ScalarValue::Utf8(format!("group-{i}")))
+            .collect::<Vec<_>>();
+        let ids = (0..size)
+            .map(|i| ScalarValue::Int64(i as i64))
+            .collect::<Vec<_>>();
+        let values = (0..size)
+            .map(|i| {
+                if i % 7 == 0 {
+                    ScalarValue::Null(DataType::Decimal(12, 2))
+                } else {
+                    ScalarValue::Decimal128(i as i128, 12, 2)
+                }
+            })
+            .collect::<Vec<_>>();
+        let columns = schema
+            .fields
+            .iter()
+            .zip([&names, &ids, &values])
+            .map(|(field, v)| Arc::new(Vector::from_scalars(&field.data_type, v).unwrap()))
+            .collect();
+        let seed = RowVector::new(schema, columns).unwrap();
+        sink.ingest(&seed).unwrap();
+        let selected = seed
+            .slice(0, 17)
+            .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(
+                &(0..17).map(|i| i % 2 == 0).collect::<Vec<_>>(),
+            )));
+        let buffered = |sink: &AggregateSink| match sink {
+            AggregateSink::Local(driver) => !driver.window.as_ref().unwrap().is_empty(),
+            _ => unreachable!(),
+        };
+        for i in 0..33 {
+            sink.ingest(&selected).unwrap();
+            assert_eq!(buffered(&sink), i != 31, "input batch {i}");
+        }
+        // An oversized input drains the prior tail before falling back.
+        sink.ingest(&seed).unwrap();
+        assert!(!buffered(&sink));
+        sink.ingest(&selected).unwrap();
+        assert!(buffered(&sink));
+        let (state, charge) = sink.finish().unwrap();
+        let batches = exec.finalize_parallel(vec![state], 1, 500).unwrap();
+        let mut totals = HashMap::new();
+        for batch in batches {
+            for r in 0..batch.num_rows {
+                let row = batch.get_row(r);
+                assert!(totals
+                    .insert((row[0].clone(), row[1].clone()), row[2].clone())
+                    .is_none());
+            }
+        }
+        for (i, (name, id)) in names.into_iter().zip(ids).enumerate() {
+            let expected = if i % 7 == 0 {
+                ScalarValue::Null(DataType::Decimal(38, 2))
+            } else {
+                let count = if i < 17 && i % 2 == 0 { 36 } else { 2 };
+                ScalarValue::Decimal128(i as i128 * count, 38, 2)
+            };
+            assert_eq!(totals.remove(&(name, id)), Some(expected));
+        }
+        assert!(totals.is_empty());
+        drop(charge);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 
     #[test]
     fn replay_pressure_flushes_real_aggregate_groups_and_preserves_counts() {

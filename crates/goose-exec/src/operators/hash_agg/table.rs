@@ -532,7 +532,7 @@ pub(super) enum KeyColReader<'a> {
 }
 
 impl<'a> KeyColReader<'a> {
-    fn from_flat(flat: &'a FlatVector) -> Self {
+    pub(super) fn from_flat(flat: &'a FlatVector) -> Self {
         match flat {
             FlatVector::Int8 { .. }
             | FlatVector::Int16 { .. }

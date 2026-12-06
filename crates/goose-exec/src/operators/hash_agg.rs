@@ -31,6 +31,7 @@ mod shifted_sum;
 mod slot;
 pub(crate) mod spill;
 mod table;
+pub(crate) mod window;
 
 use std::sync::Arc;
 
