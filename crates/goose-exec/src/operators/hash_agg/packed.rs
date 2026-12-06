@@ -438,7 +438,10 @@ impl GenericAggTable {
         gids: &mut Vec<u32>,
     ) {
         let Some(batch) = batch else {
+            let before = self.num_groups;
+            let output_start = gids.len();
             probe::batch(self, readers, hashes, rows, gids);
+            self.trace_ds57_origins(before, readers, hashes, rows, &gids[output_start..]);
             return;
         };
         let mut cache = self

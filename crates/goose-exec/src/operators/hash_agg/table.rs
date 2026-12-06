@@ -959,6 +959,7 @@ pub(crate) trait GroupKeyStore: Send + Sync + Sized {
 }
 
 pub(crate) struct AggHashTable<K: GroupKeyStore> {
+    ds57_identity: Box<Ds57Identity>,
     pub(super) slots: Vec<u32>,
     pub(super) hashes: Vec<u64>,
     pub(crate) num_groups: usize,
@@ -995,6 +996,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             slots: vec![u32::MAX; cap],
             hashes: Vec::new(),
             num_groups: 0,
+            ds57_identity: Box::default(),
             keys: K::new_store(cfg),
             accs: ColumnarAccs::grouped(specs),
         }
@@ -1139,12 +1141,18 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             .keys
             .prepare_merge(&mut other.keys, self.num_groups, other.num_groups);
         for o_gid in 0..other.num_groups {
+            let groups_before = self.num_groups;
             let t_gid = self.find_or_insert_stored(
                 &other.keys,
                 o_gid,
                 other.keys.hash_at(&other.hashes, o_gid),
                 &ctx,
             );
+            if t_gid as usize == groups_before {
+                if let Some(origin) = other.ds57_identity.origins.remove(&(o_gid as u32)) {
+                    self.ds57_identity.origins.insert(t_gid, origin);
+                }
+            }
             self.accs
                 .merge_group_from(t_gid as usize, &other.accs, o_gid);
         }
@@ -1169,6 +1177,13 @@ impl<K: GroupKeyStore> AggHashTable<K> {
                 ((h >> 48) as usize) & p_mask
             };
             let t_gid = parts[p].find_or_insert_stored(&self.keys, o_gid, h, &ctxs[p]);
+            if let Some(origin) = self.ds57_identity.origins.remove(&(o_gid as u32)) {
+                assert!(parts[p]
+                    .ds57_identity
+                    .origins
+                    .insert(t_gid, origin)
+                    .is_none());
+            }
             parts[p]
                 .accs
                 .merge_group_from(t_gid as usize, &self.accs, o_gid);
@@ -2167,5 +2182,126 @@ mod large_slab_tests {
         let unrelated = Arc::new(vec![StringBuffer::Owned(Arc::new(vec![0; size]))]);
         assert!(arena.prepare_shared_input(&unrelated, usize::MAX).is_none());
         assert!(arena.prepare_shared_input(&unrelated, usize::MAX).is_none());
+    }
+}
+
+#[derive(Default)]
+struct Ds57Identity {
+    // Pin the sampled source buffers so the allocator cannot recycle their addresses.
+    origins: std::collections::HashMap<u32, [Option<(StringBuffer, usize)>; 3]>,
+    all_rows: usize,
+    sampled_rows: usize,
+    new_groups: usize,
+    counters: [[usize; 10]; 3],
+}
+
+impl Drop for Ds57Identity {
+    fn drop(&mut self) {
+        if self.all_rows != 0 {
+            eprintln!(
+                "DS57_ID {} {} {} {:?}",
+                self.all_rows, self.sampled_rows, self.new_groups, self.counters
+            );
+        }
+    }
+}
+
+impl GenericAggTable {
+    pub(super) fn trace_ds57_origins(
+        &mut self,
+        before: usize,
+        readers: &[KeyColReader<'_>],
+        hashes: &[u64],
+        selected: &[usize],
+        gids: &[u32],
+    ) {
+        use std::collections::hash_map::Entry;
+        if self.keys.key_types
+            != [
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Int64,
+                DataType::Int64,
+            ]
+        {
+            return;
+        }
+        static SAMPLE_MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let mask = *SAMPLE_MASK.get_or_init(|| {
+            let bits = goose_ir::GlobalContext::current()
+                .env_var_os("GOOSE_DS57_ORIGIN_BITS")
+                .map(|s| s.to_str().unwrap().parse::<u32>().unwrap())
+                .unwrap_or(5);
+            assert!(bits <= 16);
+            (1_u64 << bits) - 1
+        });
+        let trace = &mut self.ds57_identity;
+        trace.all_rows += gids.len();
+        for (j, &gid) in gids.iter().enumerate() {
+            let row = if selected.is_empty() { j } else { selected[j] };
+            // Disjoint from the initial slot bits and the high-bit partition selector.
+            if (hashes[row] >> 24) & mask != 0 {
+                continue;
+            }
+            trace.sampled_rows += 1;
+            let (is_new, origins) = match trace.origins.entry(gid) {
+                Entry::Vacant(e) if gid as usize >= before => {
+                    trace.new_groups += 1;
+                    (true, Some(e.insert([None, None, None])))
+                }
+                Entry::Occupied(e) => (false, Some(e.into_mut())),
+                // A group redistributed from a pre-existing local table lacks its original view.
+                Entry::Vacant(_) => (false, None),
+            };
+            let mut origins = origins;
+            for k in 0..3 {
+                let cnt = &mut trace.counters[k];
+                let KeyColReader::Utf8 {
+                    views: input,
+                    buffers,
+                    nulls,
+                } = &readers[k]
+                else {
+                    cnt[0] += 1;
+                    continue;
+                };
+                if nulls.is_some_and(|b| !b.is_set(row)) {
+                    cnt[1] += 1;
+                    continue;
+                }
+                let v = &input[row];
+                if v.is_inline() {
+                    cnt[2] += 1;
+                    continue;
+                }
+                let StoredKeyCol::Bytes { views, arena, .. } = &self.keys.key_cols[k] else {
+                    unreachable!()
+                };
+                let stored = stored_view_bytes(&views[gid as usize], arena);
+                let src = v.as_bytes(buffers);
+                assert_eq!(stored, src);
+                let actual = std::ptr::eq(stored.as_ptr(), src.as_ptr());
+                if is_new {
+                    cnt[3] += 1;
+                    cnt[4] += actual as usize;
+                    let (idx, offset) = v.out_of_line_loc();
+                    origins.as_deref_mut().unwrap()[k] =
+                        Some((buffers[idx as usize].clone(), offset as usize));
+                } else {
+                    cnt[5] += 1;
+                    cnt[6] += actual as usize;
+                    if let Some((original, offset)) =
+                        origins.as_deref().and_then(|cols| cols[k].as_ref())
+                    {
+                        cnt[7] += 1;
+                        let would =
+                            std::ptr::eq(original.as_slice()[*offset..].as_ptr(), src.as_ptr());
+                        cnt[8] += would as usize;
+                        cnt[9] += (would && !actual) as usize;
+                    }
+                }
+            }
+        }
     }
 }
