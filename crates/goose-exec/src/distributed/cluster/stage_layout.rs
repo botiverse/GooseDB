@@ -201,6 +201,8 @@ impl Layouts {
                 default_groups.is_empty(),
                 "Final aggregate",
             )),
+            // The SQL binder groups windows with equal PARTITION BY and ORDER BY
+            // into one stage. The physical planner preserves that expression list.
             P::Window { window_exprs, .. } => window_exprs.first().map(|w| {
                 (
                     crate::planner::hash_or_single_partitioning(&w.partition_by, &[], workers),
