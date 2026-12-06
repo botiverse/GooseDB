@@ -222,23 +222,28 @@ fn independent_stages_overlap_and_preserve_branch_order() {
     let rx = Mutex::new(rx);
     let ids = Mutex::new([0; 2]);
     stages
-        .resolve(&mut plan, 4, &Default::default(), &|inner, id, _| {
-            let PhysicalPlan::EmptyRelation {
-                produce_one_row, ..
-            } = inner
-            else {
-                unreachable!()
-            };
-            ids.lock()[usize::from(*produce_one_row)] = id;
-            if *produce_one_row {
-                rx.lock()
-                    .recv_timeout(std::time::Duration::from_secs(3))
-                    .map_err(|e| DistributedError::internal(e.to_string()))?;
-            } else {
-                tx.send(()).unwrap();
-            }
-            Ok(())
-        })
+        .resolve(
+            &mut plan,
+            4,
+            &super::stage_layout::Layouts::new(None, 0),
+            &|inner, id, _| {
+                let PhysicalPlan::EmptyRelation {
+                    produce_one_row, ..
+                } = inner
+                else {
+                    unreachable!()
+                };
+                ids.lock()[usize::from(*produce_one_row)] = id;
+                if *produce_one_row {
+                    rx.lock()
+                        .recv_timeout(std::time::Duration::from_secs(3))
+                        .map_err(|e| DistributedError::internal(e.to_string()))?;
+                } else {
+                    tx.send(()).unwrap();
+                }
+                Ok(())
+            },
+        )
         .unwrap();
     let PhysicalPlan::Union { inputs, .. } = plan else {
         unreachable!()
@@ -277,14 +282,19 @@ fn concurrent_cte_consumers_observe_one_initialization_and_the_same_error() {
             }),
         };
         let count = AtomicUsize::new(0);
-        let result = stages.resolve(&mut plan, 4, &Default::default(), &|_, _, _| {
-            count.fetch_add(1, Ordering::Relaxed);
-            if fail {
-                Err(DistributedError::internal("CTE producer failed"))
-            } else {
-                Ok(())
-            }
-        });
+        let result = stages.resolve(
+            &mut plan,
+            4,
+            &super::stage_layout::Layouts::new(None, 0),
+            &|_, _, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                if fail {
+                    Err(DistributedError::internal("CTE producer failed"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
         assert_eq!(count.load(Ordering::Relaxed), 1);
         assert_eq!(stages.cancelled.load(Ordering::Acquire), fail);
         if fail {
