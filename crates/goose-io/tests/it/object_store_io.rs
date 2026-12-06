@@ -1515,4 +1515,102 @@ fn driver_planning_aligns_multi_page_splits_and_keeps_single_page_groups_whole()
         transferred2, single_chunk_bytes,
         "unindexed single-page row group must be read exactly once"
     );
+
+    // 3. Large unindexed row group (> 2 * m_size): still kept whole so it never reads k times.
+    let (morsels_small_target, _) = remote2
+        .plan_morsels_for_drivers(Some(&[0]), &[], &[], 32, 16)
+        .unwrap();
+    assert_eq!(
+        morsels_small_target.len(),
+        1,
+        "large unindexed row group (> 2 * m_size) must still stay whole"
+    );
+
+    // 4. Misaligned multi-page indexed columns: non-primary column still uses page-located reads
+    //    (only at most one straddling page per cut, never falling back to full-chunk reads).
+    let mis_path = dir.join("misaligned.parquet");
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_encoding(Encoding::PLAIN)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_data_page_size_limit(16_384)
+        .set_write_batch_size(5)
+        .build();
+    let mut writer = SerializedFileWriter::new(
+        std::fs::File::create(&mis_path).unwrap(),
+        Arc::new(
+            parse_message_type(
+                "message r { REQUIRED BYTE_ARRAY a (UTF8); REQUIRED BYTE_ARRAY b (UTF8); }",
+            )
+            .unwrap(),
+        ),
+        Arc::new(props),
+    )
+    .unwrap();
+    let vals_a: Vec<ByteArray> = (0..330)
+        .map(|i| ByteArray::from(format!("a-{i:04}-{}", "a".repeat(290)).as_str()))
+        .collect();
+    let vals_b: Vec<ByteArray> = (0..330)
+        .map(|i| ByteArray::from(format!("b-{i:04}-{}", "b".repeat(460)).as_str()))
+        .collect();
+    let mut rg = writer.next_row_group().unwrap();
+    for vals in [&vals_a, &vals_b] {
+        let mut col = rg.next_column().unwrap().unwrap();
+        let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() else {
+            unreachable!()
+        };
+        w.write_batch(vals, None, None).unwrap();
+        col.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let meta = SerializedFileReader::new(std::fs::File::open(&mis_path).unwrap())
+        .unwrap()
+        .metadata()
+        .clone();
+    let both_chunks = (meta.row_group(0).column(0).compressed_size()
+        + meta.row_group(0).column(1).compressed_size()) as usize;
+    let key3 = "misaligned.parquet".to_string();
+    let store3 = Arc::new(CountingStore {
+        objects: [(key3.clone(), std::fs::read(&mis_path).unwrap().into())].into(),
+        ..Default::default()
+    });
+    let remote3 = ParquetTableSource::open_keys_with_object_store(
+        "misaligned",
+        vec![key3],
+        store3.clone(),
+        ObjectStoreScanOptions::default(),
+    )
+    .unwrap();
+    store3.reads.lock().unwrap().clear();
+    let (morsels3, _) = remote3
+        .plan_morsels_for_drivers(Some(&[0, 1]), &[], &[], 80, 8)
+        .unwrap();
+    assert!(
+        morsels3.len() >= 3,
+        "expected >=3 page-aligned morsels, got {}",
+        morsels3.len()
+    );
+    let mut out_rows = 0usize;
+    for m in &morsels3 {
+        for b in remote3.read_morsel(m, 32).unwrap() {
+            out_rows += b.active_rows();
+        }
+    }
+    assert_eq!(out_rows, 330);
+    let transferred3: usize = store3
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, range)| range.len)
+        .sum();
+    // Full-chunk fallback across >=3 morsels would transfer >=3x both_chunks; page-located reads
+    // transfer ~1x primary plus at most 1 straddling page per cut on the secondary column.
+    assert!(
+        transferred3 * 2 < both_chunks * 3,
+        "misaligned multi-page split must use page-located reads: transferred={transferred3}, both_chunks={both_chunks}, morsels={}",
+        morsels3.len()
+    );
 }

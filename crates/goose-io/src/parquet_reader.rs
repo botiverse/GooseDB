@@ -1408,8 +1408,9 @@ pub(crate) type PlannedRowGroupRanges = (Vec<Range<usize>>, Option<Arc<PageScanP
 ///
 /// - Never splits a row group whose planned leaf columns are single-page (from
 ///   `page_encoding_stats` or `OffsetIndex`).
-/// - Never splits an unindexed row group within `2 * m_size` rows, preventing duplicate
-///   column-chunk reads, duplicate decompression, and mid-page breaks in zero-copy string decoding.
+/// - Never splits an unindexed row group (no multi-page `OffsetIndex` on planned columns),
+///   preventing k-fold full column-chunk reads, duplicate decompression, and mid-page breaks in
+///   zero-copy string decoding.
 /// - When splitting a multi-page indexed row group, cuts strictly at Parquet page boundaries and
 ///   retains the `PageScanPlan` so each morsel reads only its own pages.
 pub(crate) fn plan_row_group_ranges(
@@ -1429,21 +1430,17 @@ pub(crate) fn plan_row_group_ranges(
     if rg_rows <= stride {
         return Ok((whole_group(), pages));
     }
-    let step_ranges = |step: usize, plan: Option<&PageScanPlan>| {
+    if planned_leaves.is_empty() {
         let mut ranges = Vec::new();
         let mut start = 0usize;
         while start < rg_rows {
-            let count = (rg_rows - start).min(step);
+            let count = (rg_rows - start).min(stride);
             let range = start..start + count;
-            if plan.is_none_or(|p| p.intersects(range.clone())) {
+            if pages.as_deref().is_none_or(|p| p.intersects(range.clone())) {
                 ranges.push(range);
             }
             start += count;
         }
-        ranges
-    };
-    if planned_leaves.is_empty() {
-        let ranges = step_ranges(stride, pages.as_deref());
         return Ok((ranges, pages));
     }
     // Footer-only single-page check avoids touching offset indexes when every
@@ -1458,10 +1455,6 @@ pub(crate) fn plan_row_group_ranges(
     let any_indexed = planned_leaves
         .iter()
         .any(|&col| rg_meta.column(col).offset_index_range().is_some());
-    let all_indexed = planned_leaves
-        .iter()
-        .all(|&col| rg_meta.column(col).offset_index_range().is_some());
-
     let mut loaded_offsets_only = false;
     if any_indexed && pages.is_none() {
         pages = load_offsets()?;
@@ -1474,14 +1467,7 @@ pub(crate) fn plan_row_group_ranges(
             .copied()
             .filter(|col| plan.columns.contains_key(col))
             .collect();
-        if multi_cols.is_empty() {
-            if all_indexed {
-                if loaded_offsets_only {
-                    pages = None;
-                }
-                return Ok((whole_group(), pages));
-            }
-        } else {
+        if !multi_cols.is_empty() {
             let multi_bytes: u64 = multi_cols
                 .iter()
                 .map(|&col| rg_meta.column(col).compressed_size().max(0) as u64)
@@ -1490,7 +1476,7 @@ pub(crate) fn plan_row_group_ranges(
                 .iter()
                 .map(|&col| rg_meta.column(col).compressed_size().max(0) as u64)
                 .sum();
-            if rg_rows <= m_size.saturating_mul(2) && multi_bytes.saturating_mul(2) < total_bytes {
+            if multi_bytes.saturating_mul(2) < total_bytes {
                 if loaded_offsets_only {
                     pages = None;
                 }
@@ -1509,7 +1495,22 @@ pub(crate) fn plan_row_group_ranges(
                     })
                 })
                 .collect();
-            if boundaries.is_empty() {
+            let common_is_usable = !boundaries.is_empty() && {
+                let mut prev = 0usize;
+                let max_gap = boundaries
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(rg_rows))
+                    .map(|b| {
+                        let gap = b - prev;
+                        prev = b;
+                        gap
+                    })
+                    .max()
+                    .unwrap_or(rg_rows);
+                max_gap <= m_size.saturating_mul(2)
+            };
+            if !common_is_usable {
                 let primary = multi_cols
                     .iter()
                     .copied()
@@ -1539,14 +1540,10 @@ pub(crate) fn plan_row_group_ranges(
     if loaded_offsets_only {
         pages = None;
     }
-    // Unindexed row groups cannot seek past page 0 without re-reading the full
-    // column chunk; keep groups within 2 * m_size whole to avoid 2x I/O and
-    // duplicate decompression.
-    if rg_rows <= m_size.saturating_mul(2) {
-        return Ok((whole_group(), pages));
-    }
-    let ranges = step_ranges(m_size, pages.as_deref());
-    Ok((ranges, pages))
+    // Unindexed row groups (or groups whose indexed columns are all single-page)
+    // cannot seek past page 0 without re-reading the full column chunk; keep the
+    // row group whole to avoid k-fold I/O and decompression amplification.
+    Ok((whole_group(), pages))
 }
 
 impl TableSource for ParquetTableSource {
