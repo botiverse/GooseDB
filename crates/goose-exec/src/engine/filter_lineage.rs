@@ -18,9 +18,9 @@ pub(crate) use goose_ir::properties::direct_slot as column_index;
 
 use super::*;
 use crate::error::ExecError;
-use crate::planner::properties::LineageUse;
 use crate::planner::properties::filter_origin;
 use crate::planner::properties::join_exprs_are_infallible;
+use crate::planner::properties::LineageUse;
 
 // Equality membership survives an injective widening. Reverse/union propagation
 // still requires an identical physical type because those paths reuse a built filter.
@@ -785,9 +785,9 @@ pub(super) fn union(
 
 #[cfg(test)]
 mod tests {
+    use goose_ir::col;
     use goose_ir::Field;
     use goose_ir::TableScanSpec;
-    use goose_ir::col;
 
     use super::*;
     #[test]
@@ -1016,10 +1016,10 @@ mod tests {
                 panic!("missing preserved-side filters")
             };
             assert_eq!(keys.as_slice(), [(0, "text".into()), (1, "ts".into())]);
-            use crate::distributed::protocol::BufReader;
-            use crate::distributed::protocol::BufWriter;
             use crate::distributed::protocol::decode_physical_plan;
             use crate::distributed::protocol::encode_physical_plan;
+            use crate::distributed::protocol::BufReader;
+            use crate::distributed::protocol::BufWriter;
             let mut wire = BufWriter::new();
             encode_physical_plan(&mut wire, &plan);
             let mut restored = decode_physical_plan(&mut BufReader::new(&wire.buf)).unwrap();
