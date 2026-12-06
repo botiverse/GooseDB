@@ -119,6 +119,7 @@ impl LocalStages<'_> {
     fn execute(
         &self,
         plan: &PhysicalPlan,
+        layouts: &super::stage_layout::Layouts,
         runtime: Option<&Arc<dyn SinkRuntime>>,
     ) -> Result<QueryRows, DistributedError> {
         let sink = runtime_for_sink(plan, runtime)?;
@@ -126,16 +127,12 @@ impl LocalStages<'_> {
             Some(rt) => constrain_custom_sink_stage(plan, rt.as_ref(), self.workers).into_owned(),
             None => plan.clone(),
         };
-        self.state.resolve(
-            &mut plan,
-            self.workers,
-            &super::stage_layout::Layouts::new(self.config.dispatch_observer, self.execution),
-            &|child, eid, part| {
+        self.state
+            .resolve(&mut plan, self.workers, layouts, &|child, eid, part| {
                 let (_, profile, _) = self.dispatch(child, Some((eid, part)), None)?;
                 self.state.record_exchange_profile(eid, profile);
                 Ok(())
-            },
-        )?;
+            })?;
         crate::planner::build_side::prepare(&mut plan, self.state.catalog);
         let Some(runtime) = sink else {
             let (rows, profile, _) = self.dispatch(&plan, None, None)?;
@@ -962,7 +959,11 @@ impl Coordinator {
                     output,
                 };
                 let (batches, root, summary) = local
-                    .execute(plan, effective_sink_runtime.as_ref())
+                    .execute(
+                        plan,
+                        &super::stage_layout::Layouts::new(config.dispatch_observer, job_id),
+                        effective_sink_runtime.as_ref(),
+                    )
                     .map_err(Exn::new)?;
                 Ok((
                     batches,
@@ -2014,3 +2015,7 @@ fn run_tasks<I: Send, T: Send>(
         None => Ok(results.into_iter().flatten().collect()),
     }
 }
+
+#[cfg(test)]
+#[path = "stage_layout_tests.rs"]
+mod stage_layout_tests;

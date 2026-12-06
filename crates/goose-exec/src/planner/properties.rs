@@ -465,7 +465,12 @@ impl Distribution {
         *self == Distribution::Single || self.satisfies(schema, keys, subset)
     }
 
-    fn satisfies(&self, schema: &Schema, part: &Partitioning, allow_subset: bool) -> bool {
+    pub(crate) fn satisfies(
+        &self,
+        schema: &Schema,
+        part: &Partitioning,
+        allow_subset: bool,
+    ) -> bool {
         match (part, self) {
             (Partitioning::Single, Distribution::Single)
             | (Partitioning::Broadcast, Distribution::Broadcast)
@@ -715,6 +720,7 @@ impl JoinAlignment {
             on,
             n,
             lbytes >= rbytes,
+            |a, b| a == b,
         )
     }
 
@@ -724,13 +730,15 @@ impl JoinAlignment {
         on: &[(Expr, Expr)],
         n: usize,
         prefer_left: bool,
+        compatible_types: impl Fn(&DataType, &DataType) -> bool,
     ) -> Self {
         let (lk, rk): (Vec<_>, Vec<_>) = on.iter().cloned().unzip();
         if let (Some(ls), Some(rs)) = (
             typed_keys(&lk, &left.schema()),
             typed_keys(&rk, &right.schema()),
         ) {
-            let compatible = |idx: &Vec<usize>| idx.iter().all(|&i| ls[i].1 == rs[i].1);
+            let compatible =
+                |idx: &Vec<usize>| idx.iter().all(|&i| compatible_types(&ls[i].1, &rs[i].1));
             let l = left_layout.positions(&ls, n).filter(compatible);
             let r = right_layout.positions(&rs, n).filter(compatible);
             // When they use different valid subsets, retain the larger side.
@@ -773,7 +781,24 @@ impl JoinAlignment {
 }
 
 pub(super) fn align_set(inputs: Vec<P>, n: usize) -> Vec<P> {
-    let schemas: Vec<_> = inputs.iter().map(P::schema).collect();
+    let layouts = inputs
+        .iter()
+        .map(delivered_distribution)
+        .collect::<Vec<_>>();
+    let requirements = set_partitions(&inputs, &layouts, n);
+    inputs
+        .into_iter()
+        .zip(requirements)
+        .map(|(p, part)| Required::partition(part, n, false).enforce(p))
+        .collect()
+}
+
+pub(crate) fn set_partitions(
+    inputs: &[P],
+    layouts: &[Distribution],
+    n: usize,
+) -> Vec<Partitioning> {
+    let schemas: Vec<_> = inputs.iter().map(P::schema_ref).collect();
     // Duplicate output names can make a later position inaccessible by name.
     // Only use positions that resolve identically on every branch.
     let common: Vec<_> = schemas
@@ -789,14 +814,14 @@ pub(super) fn align_set(inputs: Vec<P>, n: usize) -> Vec<P> {
         })
         .map(|(i, _)| i)
         .collect();
-    let cols = inputs
+    let cols = layouts
         .iter()
         .zip(&schemas)
-        .find_map(|(p, s)| {
-            let Distribution::Hash(keys, w) = delivered_distribution(p) else {
+        .find_map(|(layout, s)| {
+            let Distribution::Hash(keys, w) = layout else {
                 return None;
             };
-            if w != n {
+            if *w != n {
                 return None;
             }
             keys.iter()
@@ -809,16 +834,14 @@ pub(super) fn align_set(inputs: Vec<P>, n: usize) -> Vec<P> {
                 .collect::<Option<Vec<_>>>()
         })
         .unwrap_or(common);
-    inputs
+    schemas
         .into_iter()
-        .zip(schemas)
-        .map(|(p, s)| {
-            let part = if cols.is_empty() {
+        .map(|s| {
+            if cols.is_empty() {
                 Partitioning::Single
             } else {
                 Partitioning::Hash(cols.iter().map(|&i| col(&s.field(i).name)).collect(), n)
-            };
-            Required::partition(part, n, false).enforce(p)
+            }
         })
         .collect()
 }
@@ -1088,7 +1111,7 @@ impl Delivered {
         }
     }
 }
-fn row_partitioning(schema: &Schema, num_workers: usize) -> Partitioning {
+pub(crate) fn row_partitioning(schema: &Schema, num_workers: usize) -> Partitioning {
     if schema.is_empty() {
         Partitioning::Single
     } else {
