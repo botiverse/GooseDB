@@ -788,12 +788,16 @@ fn read_native_columns(
     }
     let mut local_reads = match (&columns.input, active) {
         (ColumnInput::Local(file, _), Some(_)) => {
-            let chunks = projection.iter().enumerate().filter_map(|(pos, &idx)| {
-                (cached[pos].is_none()
-                    && !columns.pages.is_some_and(|p| p.columns.contains_key(&idx))
-                    && supports_native_col(group, idx, &schema.field(pos).data_type))
-                .then(|| (idx, group.column(idx).byte_range()))
-            });
+            let chunks = projection
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(pos, idx)| {
+                    cached[pos].is_none()
+                        && !columns.pages.is_some_and(|p| p.columns.contains_key(&idx))
+                        && supports_native_col(group, idx, &schema.field(pos).data_type)
+                })
+                .map(|(_, idx)| (idx, group.column(idx).byte_range()));
             super::local_payload::start(file, chunks, output.max_bytes)
         }
         _ => Default::default(),
