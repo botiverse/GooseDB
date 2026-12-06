@@ -343,3 +343,83 @@ fn ds57_sample_small_table() {
     replay_small_table(&mut table, &hits, &clock);
     assert_eq!(table.groups(), n);
 }
+
+/// Measure steady-state hits. Production rehash places groups in group-id order, so
+/// rebuilding only the slot index reproduces the final layout at a different cap.
+/// The groups, accumulators, hash values and insertion order are held constant.
+#[test]
+#[ignore = "manual DS57 load-factor comparison with local key files"]
+fn ds57_slot_load() {
+    assert!(!cfg!(debug_assertions), "use a release build");
+    let clock = GlobalContext::current();
+    let dir = clock
+        .env_var_os("GOOSE_DS57_KEYS")
+        .expect("set GOOSE_DS57_KEYS");
+    let (keys, sample) = read_keys(Path::new(&dir));
+    let n = keys.len();
+    let ids: Vec<_> = (0..n).collect();
+    for part in [false, true] {
+        let seed = stream(&keys, &ids, part);
+        let probes = stream(&keys, &sample, part);
+        let uniform = uniform_hits(&keys, sample.len(), n, part);
+        for (pass, order) in [
+            [0, 1, 2],
+            [2, 1, 0],
+            [1, 2, 0],
+            [0, 2, 1],
+            [2, 0, 1],
+            [1, 0, 2],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for arm in order {
+                let mut bench = Bench::new(n, part);
+                for table in &mut bench.tables {
+                    table.slots = vec![u32::MAX; 16];
+                }
+                bench.run(&seed, Mode::Seed, &clock);
+                assert_eq!(bench.groups(), n);
+                let mut changed = 0;
+                for table in &mut bench.tables {
+                    if arm == 2 || (arm == 1 && table.num_groups * 2 >= table.slots.len()) {
+                        table.rehash();
+                        changed += 1;
+                    }
+                }
+                for (name, hits) in [("sample", &probes), ("uniform", &uniform)] {
+                    bench.run(hits, Mode::Warm, &clock);
+                    let counts = bench.run(hits, Mode::Hit, &clock);
+                    let ns_per_row = counts.ns as f64 / counts.rows as f64;
+                    let slots: usize = bench.tables.iter().map(|table| table.slots.len()).sum();
+                    let mut hist = vec![0_usize; 1];
+                    for batch in hits {
+                        for (lane, rows) in batch.selections.iter().enumerate() {
+                            let table = &bench.tables[lane % bench.tables.len()];
+                            let mask = table.slots.len() - 1;
+                            for &row in rows {
+                                let hash = batch.hashes[row];
+                                let gid = bench.gids[batch.ids[row]];
+                                let start = hash as usize & mask;
+                                let mut index = start;
+                                while table.slots[index] != gid {
+                                    assert_ne!(table.slots[index], u32::MAX);
+                                    index = (index + 1) & mask;
+                                    assert_ne!(index, start);
+                                }
+                                let distance = (index.wrapping_sub(start) & mask) + 1;
+                                if distance >= hist.len() {
+                                    hist.resize(distance + 1, 0);
+                                }
+                                hist[distance] += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(hist.iter().sum::<usize>(), counts.rows);
+                    let steps: usize = hist.iter().enumerate().map(|(i, count)| i * count).sum();
+                    println!("DS57_LOAD,{pass},{arm},{name},{},{n},{changed},{slots},{},{},{steps},{ns_per_row:.3},{hist:?}",bench.tables.len(),counts.rows,hist[1]);
+                }
+            }
+        }
+    }
+}
