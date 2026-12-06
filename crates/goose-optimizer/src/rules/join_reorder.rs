@@ -30,6 +30,7 @@ use goose_ir::stats::cardinality::price_join_uncertainty;
 use goose_ir::stats::cardinality::uncertain_join;
 use goose_ir::stats::cardinality::JoinEstimate;
 use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
 use goose_ir::stats::RowEstimate;
 use goose_ir::ColumnKey;
 use goose_ir::Expr;
@@ -875,13 +876,14 @@ impl std::fmt::Display for FactorModel {
 #[derive(Default)]
 struct PairPricing {
     factors: Vec<PairFactor>,
-    risks: Vec<(usize, JoinEstimate)>,
+    risks: Vec<PairRisk>,
 }
 
 impl PairPricing {
     fn write_risks(&self, out: &mut String, basis: usize) {
         use std::fmt::Write;
-        for (mask, e) in &self.risks {
+        for risk in &self.risks {
+            let (mask, e) = (risk.pair, risk.estimate);
             write!(out, "join estimate basis={basis} mask={mask} assumed_domain={} capped_floor={} floor_source={} risk={} risk_source={}", e.assumed_domain, e.capped_floor.costing_value(), e.capped_floor.source(), e.risk, JoinEstimate::RISK_SOURCE).unwrap();
             if let Some(upper) = e.upper {
                 writeln!(
@@ -903,9 +905,20 @@ struct PairFactor {
     // Retain only inputs to an accepted pricing adjustment when verbose output is requested.
     inputs: Vec<(String, String, Estimate<u64>, Estimate<u64>)>,
     pair: usize,
+    factor: f64,
+    edge: FanoutEdge,
+}
+
+struct PairRisk {
+    pair: usize,
+    estimate: JoinEstimate,
+    // Present only for a single column pair with an independent path in the component.
+    cycle_edge: Option<FanoutEdge>,
+}
+
+struct FanoutEdge {
     left_leaf: usize,
     right_leaf: usize,
-    factor: f64,
     fanout_key_cols: Option<(ColumnKey, ColumnKey)>,
 }
 
@@ -916,7 +929,7 @@ fn bare_column_key(expr: &Expr) -> Option<ColumnKey> {
 /// Returns `true` when `set` contains an alternative path between `pf.left_leaf` and
 /// `pf.right_leaf` that constrains both endpoints on columns distinct from the single M:N key
 /// `(ki, kj)` — i.e., a true multi-key join cycle rather than a redundant equivalence triangle.
-fn has_independent_cycle(set: usize, pf: &PairFactor, edges: &[EquiEdge]) -> bool {
+fn has_independent_cycle(set: usize, pf: &FanoutEdge, edges: &[EquiEdge]) -> bool {
     let mut visited = 1usize << pf.left_leaf;
     let target = 1usize << pf.right_leaf;
     let mut changed = true;
@@ -932,14 +945,16 @@ fn has_independent_cycle(set: usize, pf: &PairFactor, edges: &[EquiEdge]) -> boo
                 continue;
             }
             if let Some((ref ki, ref kj)) = pf.fanout_key_cols {
-                let touches_same_left = (e.left_leaf == pf.left_leaf
-                    && bare_column_key(&e.left_expr).as_ref() == Some(ki))
-                    || (e.right_leaf == pf.left_leaf
-                        && bare_column_key(&e.right_expr).as_ref() == Some(ki));
+                // Wrapping the fanout key in a predicate or cast still depends
+                // on that key. Such an edge cannot establish a second constraint.
+                let uses_key = |expr: &Expr, key: &ColumnKey| {
+                    expr.any_expr(&mut |node| column_key(node).as_ref() == Some(key))
+                };
+                let touches_same_left = (e.left_leaf == pf.left_leaf && uses_key(&e.left_expr, ki))
+                    || (e.right_leaf == pf.left_leaf && uses_key(&e.right_expr, ki));
                 let touches_same_right = (e.left_leaf == pf.right_leaf
-                    && bare_column_key(&e.left_expr).as_ref() == Some(kj))
-                    || (e.right_leaf == pf.right_leaf
-                        && bare_column_key(&e.right_expr).as_ref() == Some(kj));
+                    && uses_key(&e.left_expr, kj))
+                    || (e.right_leaf == pf.right_leaf && uses_key(&e.right_expr, kj));
                 if touches_same_left || touches_same_right {
                     continue;
                 }
@@ -1066,7 +1081,26 @@ fn price_join_pairs(
                 _ => None,
             };
             if let Some(estimate) = uncertainty {
-                risks.push(((1 << i) | (1 << j), estimate));
+                // A cap below both base cardinalities indicates repeated keys
+                // on both sides. Keep ordinary dimension-key uncertainty intact.
+                let cycle_edge = match keys.as_slice() {
+                    [(l, r, _)] if estimate.capped_floor.source() == Provenance::KeyDomain => {
+                        bare_column_key(l)
+                            .zip(bare_column_key(r))
+                            .map(|columns| FanoutEdge {
+                                left_leaf: i,
+                                right_leaf: j,
+                                fanout_key_cols: Some(columns),
+                            })
+                    }
+                    _ => None,
+                };
+                risks.push(PairRisk {
+                    pair: (1 << i) | (1 << j),
+                    estimate,
+                    cycle_edge: cycle_edge
+                        .filter(|edge| has_independent_cycle(usize::MAX, edge, edges)),
+                });
                 return None;
             }
             let mut ndvs = |l: &Expr, r: &Expr, values: [Option<Estimate<u64>>; 2]| {
@@ -1118,15 +1152,17 @@ fn price_join_pairs(
             };
             Some(PairFactor {
                 pair: (1 << i) | (1 << j),
-                left_leaf: i,
-                right_leaf: j,
                 factor,
                 model,
                 inputs,
-                fanout_key_cols: if model == FactorModel::ManyToMany {
-                    fanout_key_cols
-                } else {
-                    None
+                edge: FanoutEdge {
+                    left_leaf: i,
+                    right_leaf: j,
+                    fanout_key_cols: if model == FactorModel::ManyToMany {
+                        fanout_key_cols
+                    } else {
+                        None
+                    },
                 },
             })
         })
@@ -1193,7 +1229,7 @@ fn price_subsets(
         let mut priced_keys = 0;
         for pf in &pricing.factors {
             if set & pf.pair == pf.pair {
-                if pf.factor > 1.0 && extra > 0 && has_independent_cycle(set, pf, edges) {
+                if pf.factor > 1.0 && extra > 0 && has_independent_cycle(set, &pf.edge, edges) {
                     continue;
                 }
                 sel *= pf.factor;
@@ -1221,8 +1257,17 @@ fn price_subsets(
             pricing
                 .risks
                 .iter()
-                .filter(|(mask, _)| set & mask == *mask)
-                .map(|(_, estimate)| *estimate),
+                .filter(|risk| set & risk.pair == risk.pair)
+                // A single-key fanout scenario no longer describes this join
+                // once another path constrains both endpoints on different keys.
+                .filter(|risk| {
+                    extra == 0
+                        || !risk
+                            .cycle_edge
+                            .as_ref()
+                            .is_some_and(|edge| has_independent_cycle(set, edge, edges))
+                })
+                .map(|risk| risk.estimate),
         );
         if sources.is_some() && rows[set] > point {
             origins[set] = SubsetSource::Uncertain;
@@ -1432,6 +1477,83 @@ mod tests {
                 right_expr: col(format!("k{i}")),
             })
             .collect()
+    }
+
+    #[test]
+    fn uncertain_pair_fanout_needs_a_second_key_at_both_ends_of_a_cycle() {
+        let leaf = CardinalityEstimate {
+            base_rows: 1000.,
+            est_rows: 1000.,
+        };
+        let domain = Some(Estimate::Upper {
+            limit: 10,
+            source: Provenance::NativeCatalog,
+        });
+        let estimate = uncertain_join(leaf, leaf, 10., [domain; 2], [None; 2]).unwrap();
+        let pair = EquiEdge {
+            left_leaf: 0,
+            right_leaf: 1,
+            left_expr: col("sold_item"),
+            right_expr: col("stock_item"),
+        };
+        for (from_sales, from_stock, independent) in [
+            (col("sold_day"), col("stock_day"), true),
+            (
+                Expr::IsNotNull(Box::new(col("sold_day"))),
+                col("stock_day"),
+                true,
+            ),
+            (col("sold_item"), col("stock_item"), false),
+            (col("sold_item"), col("stock_day"), false),
+            (
+                Expr::IsNotNull(Box::new(col("sold_item"))),
+                col("stock_day"),
+                false,
+            ),
+            (
+                col("sold_day"),
+                Expr::IsNull(Box::new(col("stock_item"))),
+                false,
+            ),
+        ] {
+            let edges = [
+                pair.clone(),
+                EquiEdge {
+                    left_leaf: 0,
+                    right_leaf: 2,
+                    left_expr: from_sales,
+                    right_expr: col("d1"),
+                },
+                EquiEdge {
+                    left_leaf: 2,
+                    right_leaf: 1,
+                    left_expr: col("d2"),
+                    right_expr: from_stock,
+                },
+            ];
+            let pricing = PairPricing {
+                factors: vec![],
+                risks: vec![PairRisk {
+                    pair: 3,
+                    estimate,
+                    cycle_edge: Some(FanoutEdge {
+                        left_leaf: 0,
+                        right_leaf: 1,
+                        fanout_key_cols: bare_column_key(&pair.left_expr)
+                            .zip(bare_column_key(&pair.right_expr)),
+                    }),
+                }],
+            };
+            let (_, rows, _) = price_subsets(&[leaf; 3], &edges, &pricing, None);
+            assert_eq!(rows[3], estimate.risk);
+            let point = 1000. * crate::cardinality::extra_key_selectivity(1);
+            let expected = if independent {
+                point
+            } else {
+                price_join_uncertainty(point, std::iter::once(estimate))
+            };
+            assert_eq!(rows[7], expected);
+        }
     }
 
     #[test]
