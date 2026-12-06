@@ -1634,6 +1634,18 @@ pub(super) fn decompose_pipeline<'plan>(
     decompose_for_sink(plan, ctx, runtime_filters, None)
 }
 
+fn left_build_admitted(build: &crate::planner::LeftBuild, ctx: &ExecutionContext<'_>) -> bool {
+    match build {
+        crate::planner::LeftBuild::Witness(spec) => super::witness::admitted(spec, ctx),
+        crate::planner::LeftBuild::Membership { replay_bytes, .. } => {
+            ctx.spill_runtime.is_some()
+                || ctx.memory_pool.as_ref().is_none_or(|p| {
+                    p.limit_bytes() == usize::MAX || *replay_bytes <= p.available_bytes() / 2
+                })
+        }
+    }
+}
+
 fn decompose_for_sink<'plan>(
     plan: &'plan PhysicalPlan,
     ctx: &ExecutionContext<'_>,
@@ -1654,17 +1666,7 @@ fn decompose_for_sink<'plan>(
                 ..
             } = plan
             {
-                use crate::planner::LeftBuild;
-                let admitted = match build {
-                    LeftBuild::Witness(spec) => super::witness::admitted(spec, ctx),
-                    LeftBuild::Membership { replay_bytes, .. } => {
-                        ctx.spill_runtime.is_none()
-                            || ctx
-                                .memory_pool
-                                .as_ref()
-                                .is_none_or(|p| *replay_bytes <= p.available_bytes() / 2)
-                    }
-                };
+                let admitted = left_build_admitted(build, ctx);
                 if !admitted {
                     let _event = goose_ir::timeline::phase(
                         "candidate build fallback: insufficient headroom",
@@ -3590,5 +3592,35 @@ mod affinity_tests {
             assert_eq!(bytes, full);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn membership_left_build_headroom_checks_finite_pool_only_without_spill() {
+        let config = ExecutionConfig::default();
+        let catalog = std::collections::HashMap::new();
+        let pool = crate::MemoryPool::new(1024);
+        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+        let large = crate::planner::LeftBuild::Membership {
+            keys: vec![],
+            base: 100,
+            replay_bytes: 768,
+        };
+        let small = crate::planner::LeftBuild::Membership {
+            keys: vec![],
+            base: 100,
+            replay_bytes: 256,
+        };
+        let bounded_no_spill =
+            ExecutionContext::local(&config, &catalog).with_memory_pool(pool.clone());
+        assert!(!left_build_admitted(&large, &bounded_no_spill));
+        assert!(left_build_admitted(&small, &bounded_no_spill));
+
+        let bounded_with_spill = ExecutionContext::local(&config, &catalog)
+            .with_memory_pool(pool)
+            .with_spill_runtime(runtime);
+        assert!(left_build_admitted(&large, &bounded_with_spill));
+
+        let unbounded = ExecutionContext::local(&config, &catalog);
+        assert!(left_build_admitted(&large, &unbounded));
     }
 }
