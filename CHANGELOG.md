@@ -28,7 +28,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Reuse preaggregated join keys to filter a local dimension scan. On TPC-H SF100 Q10, the customer scan returns 3.88 million of 15 million rows and the final grouping can reuse verified unique keys.
 - Keep known multi-scan progress totals through joins, shuffle stages and scan replays.
 
-- Long-running CLI queries show scan progress and rows/s and MB/s on terminal stderr.
+- Long-running CLI queries show scan progress, rows/s and MB/s on terminal stderr. Color terminals show an eight-second history of query CPU utilization alongside the numeric scan percentage.
 
 - Estimate Parquet equality and IN filters from row-group statistics. EXPLAIN distinguishes the estimated distinct count from its upper bound when groups overlap.
 
