@@ -22,6 +22,8 @@ mod numeric;
 mod ordered;
 mod packed;
 mod probe;
+#[cfg(test)]
+mod probe_bench;
 pub(crate) mod rollup;
 mod runs;
 #[cfg(test)]
