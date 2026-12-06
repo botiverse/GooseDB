@@ -596,15 +596,12 @@ fn join(
             (base, states)
         }
         None if cheaper => {
-            // Exact partial states can cross a broadcast unchanged. Group on its
-            // producers so each receiver consumes the reduced fact stream.
-            if let (
-                true,
-                PhysicalPlan::Exchange {
-                    input,
-                    partitioning: Partitioning::Broadcast,
-                },
-            ) = (exact, fact.as_ref())
+            // Each producer must aggregate its own rows before the exchange
+            // replicates them. The final aggregate merges the partial states.
+            if let PhysicalPlan::Exchange {
+                input,
+                partitioning: Partitioning::Broadcast,
+            } = fact.as_ref()
             {
                 let (p, states) =
                     super::aggregate::partial((**input).clone(), keys, &args, Some(&reserved))?;
@@ -978,6 +975,80 @@ mod tests {
     use goose_ir::ScalarFunc;
 
     use super::*;
+    #[test]
+    fn eager_average_and_integer_sum_broadcast_partial_states() {
+        let values = |names: [&str; 2], n| PhysicalPlan::Values {
+            schema: Schema::new(
+                names
+                    .map(|name| Field::new(name, DataType::Int64, false))
+                    .to_vec(),
+            ),
+            rows: vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(2)]; n],
+        };
+        let fact = values(["fk", "amount"], 1024);
+        let dim = values(["pk", "label"], 2);
+        let schema = dim.schema().merge(&fact.schema());
+        let amount = col_ref(fact.schema().field(1));
+        let input = PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(dim),
+            right: Box::new(PhysicalPlan::Exchange {
+                input: Box::new(fact),
+                partitioning: Partitioning::Broadcast,
+            }),
+            schema: schema.clone(),
+            join_type: JoinType::Inner,
+            on: vec![(col("pk"), col("fk"))],
+            filter: None,
+            null_equals_null: vec![],
+            output_projection: None,
+        };
+        assert!(plan(
+            &input,
+            &[col("label")],
+            &[goose_ir::count_distinct(amount.clone())],
+            &schema,
+            4,
+            &HashMap::new(),
+            None,
+        )
+        .unwrap()
+        .is_none());
+        for agg in [goose_ir::avg(amount.clone()), goose_ir::sum(amount)] {
+            let rewritten = join(
+                &input,
+                &[col("label")],
+                &[agg],
+                &HashMap::new(),
+                None,
+                &schema,
+                AggregatePlacement::Distributed,
+            )
+            .unwrap()
+            .unwrap();
+            let PhysicalPlan::Project { input, .. } = rewritten else {
+                panic!("expected eager projection")
+            };
+            let PhysicalPlan::HashJoin { right, .. } = *input else {
+                panic!("expected join")
+            };
+            let PhysicalPlan::Exchange {
+                input,
+                partitioning: Partitioning::Broadcast,
+            } = *right
+            else {
+                panic!("the join must receive broadcast partial states")
+            };
+            assert!(matches!(
+                *input,
+                PhysicalPlan::HashAgg {
+                    mode: HashAggMode::Partial,
+                    ..
+                }
+            ));
+        }
+    }
+
     #[test]
     fn eager_rollup_keeps_raw_rows_when_its_keys_already_identify_every_row() {
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
