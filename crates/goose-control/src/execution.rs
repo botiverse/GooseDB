@@ -1301,6 +1301,16 @@ fn log_dispatch(job: u64, execution: u64, observation: goose_exec::config::Dispa
                 "job_id":job, "execution_id":execution
             })
         }),
+        DispatchEvent::LayoutRepair {
+            exchange,
+            operator,
+            required,
+        } => goose_io::execution_log::warning("stage_partition_repair", || {
+            serde_json::json!({
+                "job_id":job, "execution_id":execution, "exchange":exchange,
+                "operator":operator, "required":format!("{required:?}")
+            })
+        }),
         DispatchEvent::Restart {
             reason,
             error,

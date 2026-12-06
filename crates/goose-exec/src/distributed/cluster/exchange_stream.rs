@@ -666,6 +666,7 @@ pub(super) struct StageExchanges<'a> {
     pub(super) task_details: bool,
     pub(super) single: Mutex<HashSet<u64>>,
     pub(super) replicated: Mutex<HashSet<u64>>,
+    pub(super) single_reader_outputs: Mutex<HashSet<u64>>,
     pub(super) failure: Mutex<Option<DistributedError>>,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) parent_cancelled: Option<&'a AtomicBool>,
@@ -703,6 +704,7 @@ impl<'a> StageExchanges<'a> {
                 == Some("1"),
             single: Mutex::default(),
             replicated: Mutex::default(),
+            single_reader_outputs: Mutex::default(),
             failure: Mutex::default(),
             cancelled: Arc::new(AtomicBool::new(false)),
             parent_cancelled: None,
@@ -782,9 +784,10 @@ impl<'a> StageExchanges<'a> {
         &self,
         plan: &mut PhysicalPlan,
         workers: usize,
+        layouts: &super::stage_layout::Layouts,
         run: &(impl Fn(&PhysicalPlan, u64, Partitioning) -> Result<(), DistributedError> + Sync),
     ) -> Result<(), DistributedError> {
-        super::stage_dag::StageDag::resolve(plan, workers, self, run)
+        super::stage_dag::StageDag::resolve(plan, workers, self, layouts, run)
     }
 
     pub(super) fn record_failure(&self, error: DistributedError) -> DistributedError {
