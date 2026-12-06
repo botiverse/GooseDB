@@ -34,11 +34,11 @@ use crate::planner::PhysicalPlan as P;
 
 /// Layouts of the exchange outputs selected by this execution. An inlined
 /// producer has no entry: its operators are visited in the consuming fragment.
-#[derive(Default)]
 pub(super) struct Layouts {
     sources: Mutex<HashMap<u64, Distribution>>,
     observer: Option<crate::config::DispatchObserver>,
     execution: u64,
+    pub(super) reject: bool,
 }
 
 impl Layouts {
@@ -47,6 +47,7 @@ impl Layouts {
             sources: Mutex::default(),
             observer,
             execution,
+            reject: cfg!(any(test, debug_assertions)),
         }
     }
 
@@ -92,27 +93,48 @@ impl Layouts {
         if workers == 1 || FragmentSources::inspect(plan, state).single {
             return Ok(Distribution::Single);
         }
-        self.walk(plan, workers, &mut |input, partition, operator| {
-            if cfg!(any(debug_assertions, test)) {
-                return Err(DistributedError::internal(format!("{operator} requires an additional distributed exchange {partition:?}")));
+        let mut repair = |input: &mut P, partition: Partitioning, operator, replicated| {
+            if self.reject {
+                return Err(DistributedError::internal(format!(
+                    "{operator} requires an additional distributed exchange {partition:?}"
+                )));
             }
             let id = state.next_exchange.fetch_add(1, Ordering::Relaxed);
             if let Some(observer) = self.observer {
-                (observer.emit)(observer.job, self.execution, crate::config::DispatchEvent::LayoutRepair { exchange:id, operator, required:&partition });
+                (observer.emit)(
+                    observer.job,
+                    self.execution,
+                    crate::config::DispatchEvent::LayoutRepair {
+                        exchange: id,
+                        operator,
+                        required: &partition,
+                    },
+                );
             }
             if matches!(partition, Partitioning::Single) {
                 state.single.lock().insert(id);
             }
             // Reading a replicated source on every worker would duplicate its
             // rows during the corrective shuffle. One reader has the full input.
-            if matches!(input, P::ExchangeSource { exchange_id, .. } if self.sources.lock().get(exchange_id) == Some(&Distribution::Broadcast)) {
+            if replicated {
                 state.single_reader_outputs.lock().insert(id);
             }
             run(input, id, partition.clone())?;
             *input = state.source(id, input);
             self.publish(id, &partition, input, Distribution::Any);
             Ok(())
-        })
+        };
+        let layout = self.walk(plan, workers, &mut repair)?;
+        if layout == Distribution::Broadcast {
+            repair(
+                plan,
+                Partitioning::RoundRobin(workers),
+                "Replicated fragment output",
+                true,
+            )?;
+            return Ok(Distribution::Any);
+        }
+        Ok(layout)
     }
 
     #[stacksafe::stacksafe]
@@ -120,7 +142,12 @@ impl Layouts {
         &self,
         plan: &mut P,
         workers: usize,
-        repair: &mut impl FnMut(&mut P, Partitioning, &'static str) -> Result<(), DistributedError>,
+        repair: &mut impl FnMut(
+            &mut P,
+            Partitioning,
+            &'static str,
+            bool,
+        ) -> Result<(), DistributedError>,
     ) -> Result<Distribution, DistributedError> {
         if let P::ExchangeSource { exchange_id, .. } = plan {
             return self
@@ -143,91 +170,172 @@ impl Layouts {
             }
         });
         status?;
-        match plan {
-            P::HashAgg {
+        let mut enforce = |children: &mut [Distribution],
+                           idx: usize,
+                           input: &mut P,
+                           part: Partitioning,
+                           operator| {
+            repair(
                 input,
+                part.clone(),
+                operator,
+                children[idx] == Distribution::Broadcast,
+            )?;
+            children[idx] = Distribution::from_partition(&part, &input.schema_ref());
+            Ok::<_, DistributedError>(())
+        };
+        // Rollup is single-worker only. Distributed RollupPartial feeds an ordinary Final.
+        let unary = match plan {
+            P::HashAgg {
                 mode: HashAggMode::Final,
                 group_exprs,
                 default_groups,
                 default_key_positions,
                 ..
-            } => {
-                let part = if group_exprs.is_empty() {
-                    Partitioning::Single
-                } else {
-                    Partitioning::Hash(
-                        crate::planner::partition_keys(group_exprs, default_key_positions),
-                        workers,
-                    )
-                };
-                if !children[0].colocates(&input.schema_ref(), &part, default_groups.is_empty()) {
-                    repair(input, part.clone(), "Final aggregate")?;
-                    children[0] = Distribution::from_partition(&part, &input.schema_ref());
-                }
+            } => Some((
+                crate::planner::hash_or_single_partitioning(
+                    group_exprs,
+                    default_key_positions,
+                    workers,
+                ),
+                default_groups.is_empty(),
+                "Final aggregate",
+            )),
+            P::Window { window_exprs, .. } => window_exprs.first().map(|w| {
+                (
+                    crate::planner::hash_or_single_partitioning(&w.partition_by, &[], workers),
+                    true,
+                    "Window",
+                )
+            }),
+            P::Distinct {
+                input,
+                partial: false,
+            } => Some((
+                crate::planner::properties::row_partitioning(&input.schema_ref(), workers),
+                true,
+                "Distinct",
+            )),
+            _ => None,
+        };
+        if let Some((part, subset, operator)) = unary {
+            let input = plan.unary_input_mut().expect("unary partition requirement");
+            if !children[0].colocates(&input.schema_ref(), &part, subset) {
+                enforce(&mut children, 0, input, part, operator)?;
             }
-            P::HashJoin { .. } | P::AsofJoin { .. } => {
-                let (left, right, on, broadcast_right, broadcast_left) = match plan {
-                    P::HashJoin {
-                        left,
-                        right,
-                        on,
-                        join_type,
-                        ..
-                    } => (
-                        left,
-                        right,
-                        on,
-                        !matches!(join_type, JoinType::Full | JoinType::Right),
-                        matches!(
-                            join_type,
-                            JoinType::Inner | JoinType::Right | JoinType::Cross
-                        ),
-                    ),
-                    P::AsofJoin {
-                        left, right, on, ..
-                    } => (left, right, on, true, false),
-                    _ => unreachable!(),
-                };
-                let l = &children[0];
-                let r = &children[1];
-                let broadcast = (*r == Distribution::Broadcast
-                    && *l != Distribution::Broadcast
-                    && broadcast_right)
-                    || (*l == Distribution::Broadcast
-                        && *r != Distribution::Broadcast
-                        && broadcast_left);
-                if !(broadcast || l == &Distribution::Single && r == &Distribution::Single) {
-                    let compatible = on.iter().all(|(a, b)| {
-                        a.data_type(&left.schema_ref())
-                            .ok()
-                            .zip(b.data_type(&right.schema_ref()).ok())
-                            .is_some_and(|(a, b)| a == b)
-                    });
-                    let alignment = JoinAlignment::from_layouts(
-                        (left, l.clone()),
-                        (right, r.clone()),
-                        if compatible { on } else { &[] },
-                        workers,
-                        true,
-                    );
-                    for (idx, (input, keys)) in [(left, alignment.left), (right, alignment.right)]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        if let Some(keys) = keys {
-                            let part = if keys.is_empty() {
-                                Partitioning::Single
-                            } else {
-                                Partitioning::Hash(keys, workers)
-                            };
-                            repair(input, part.clone(), "Join")?;
-                            children[idx] =
-                                Distribution::from_partition(&part, &input.schema_ref());
+        } else {
+            match &mut *plan {
+                P::Filter { .. } | P::Project { .. } if children[0] == Distribution::Broadcast => {
+                    return Ok(Distribution::Broadcast)
+                }
+                P::Union { inputs, .. } => {
+                    for (i, input) in inputs.iter_mut().enumerate() {
+                        if children[i] == Distribution::Broadcast {
+                            enforce(
+                                &mut children,
+                                i,
+                                input,
+                                Partitioning::RoundRobin(workers),
+                                "Union branch",
+                            )?;
                         }
                     }
                 }
+                P::SetOperation { inputs, .. } => {
+                    let requirements =
+                        crate::planner::properties::set_partitions(inputs, &children, workers);
+                    for (i, (input, part)) in inputs.iter_mut().zip(requirements).enumerate() {
+                        if !children[i].satisfies(&input.schema_ref(), &part, false) {
+                            enforce(&mut children, i, input, part, "Set operation")?;
+                        }
+                    }
+                }
+                P::HashJoin { .. } | P::AsofJoin { .. } => {
+                    let (left, right, on, broadcast_right, broadcast_left) = match plan {
+                        P::HashJoin {
+                            left,
+                            right,
+                            on,
+                            join_type,
+                            ..
+                        } => (
+                            left,
+                            right,
+                            on,
+                            !matches!(join_type, JoinType::Full | JoinType::Right),
+                            matches!(
+                                join_type,
+                                JoinType::Inner | JoinType::Right | JoinType::Cross
+                            ),
+                        ),
+                        P::AsofJoin {
+                            left, right, on, ..
+                        } => (left, right, on, true, false),
+                        _ => unreachable!(),
+                    };
+                    let l = &children[0];
+                    let r = &children[1];
+                    let broadcast = (*r == Distribution::Broadcast
+                        && *l != Distribution::Broadcast
+                        && broadcast_right)
+                        || (*l == Distribution::Broadcast
+                            && *r != Distribution::Broadcast
+                            && broadcast_left);
+                    if !(broadcast || l == &Distribution::Single && r == &Distribution::Single) {
+                        // Integer widths hash equal values to the same word. Decimal hashes
+                        // normalize their scale before mixing. Other unequal types gather.
+                        let compatible_types = |a: &goose_ir::DataType, b: &goose_ir::DataType| {
+                            a == b
+                                || a.is_integer() && b.is_integer()
+                                || matches!(
+                                    (a, b),
+                                    (
+                                        goose_ir::DataType::Decimal(..),
+                                        goose_ir::DataType::Decimal(..)
+                                    )
+                                )
+                        };
+                        let compatible = on.iter().all(|(a, b)| {
+                            a.data_type(&left.schema_ref())
+                                .ok()
+                                .zip(b.data_type(&right.schema_ref()).ok())
+                                .is_some_and(|(a, b)| compatible_types(&a, &b))
+                        });
+                        let alignment = JoinAlignment::from_layouts(
+                            (left, l.clone()),
+                            (right, r.clone()),
+                            if compatible { on } else { &[] },
+                            workers,
+                            true,
+                            compatible_types,
+                        );
+                        for (idx, (input, keys)) in
+                            [(left, alignment.left), (right, alignment.right)]
+                                .into_iter()
+                                .enumerate()
+                        {
+                            if let Some(keys) = keys {
+                                let part = if keys.is_empty() {
+                                    Partitioning::Single
+                                } else {
+                                    Partitioning::Hash(keys, workers)
+                                };
+                                enforce(&mut children, idx, input, part, "Join")?;
+                            }
+                        }
+                    }
+                }
+                p if p.unary_input().is_some() && children[0] == Distribution::Broadcast => {
+                    enforce(
+                        &mut children,
+                        0,
+                        p.unary_input_mut().unwrap(),
+                        Partitioning::RoundRobin(workers),
+                        "Replicated operator input",
+                    )?;
+                }
+                _ => {}
             }
-            _ => {}
         }
         Ok(distribution_from_children(plan, |i, _| children[i].clone()))
     }
@@ -241,6 +349,70 @@ mod tests {
     use goose_ir::Schema;
 
     use super::*;
+
+    #[test]
+    fn window_distinct_and_set_require_colocated_rows() {
+        use goose_ir::SetOp;
+        use goose_ir::WindowExpr;
+        use goose_ir::WindowFunc;
+        let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
+        let source = P::ExchangeSource {
+            exchange_id: 1,
+            schema: schema.clone(),
+            has_filter_or_reduction: false,
+            estimated_base_rows: None,
+        };
+        let window = P::Window {
+            input: Box::new(source.clone()),
+            partition_limit: None,
+            window_exprs: vec![WindowExpr {
+                func: WindowFunc::RowNumber,
+                args: vec![],
+                partition_by: vec![col("k")],
+                order_by: vec![],
+                frame: None,
+                filter: None,
+                output_name: "rn".into(),
+                data_type: DataType::Int64,
+            }],
+            schema: schema.clone(),
+        };
+        let distinct = P::Distinct {
+            input: Box::new(source.clone()),
+            partial: false,
+        };
+        let set = |op| P::SetOperation {
+            inputs: vec![source.clone(), source.clone()],
+            op,
+            all: true,
+            schema: schema.clone(),
+        };
+        for (mut plan, operator) in [
+            (window, "Window"),
+            (distinct, "Distinct"),
+            (set(SetOp::Intersect), "Set operation"),
+            (set(SetOp::Except), "Set operation"),
+        ] {
+            let layouts = Layouts::new(None, 0);
+            let catalog = HashMap::new();
+            let state = StageExchanges::new(&catalog, None);
+            let mut run = |_: &P, _: u64, _: Partitioning| panic!("unexpected dispatch");
+            layouts.publish(1, &Partitioning::RoundRobin(4), &source, Distribution::Any);
+            let error = layouts
+                .check_fragment(&mut plan, 4, &state, &mut run)
+                .unwrap_err();
+            assert!(error.message.starts_with(operator), "{}", error.message);
+            layouts.publish(
+                1,
+                &Partitioning::Hash(vec![col("k")], 4),
+                &source,
+                Distribution::Any,
+            );
+            layouts
+                .check_fragment(&mut plan, 4, &state, &mut run)
+                .unwrap();
+        }
+    }
 
     #[test]
     fn missing_probe_exchange_needs_the_build_key_position() {
@@ -262,7 +434,7 @@ mod tests {
             build_side: Default::default(),
             schema: schema.merge(&schema),
         };
-        let layouts = Layouts::default();
+        let layouts = Layouts::new(None, 0);
         let part = Partitioning::Hash(vec![col("k")], 4);
         layouts.publish(
             1,

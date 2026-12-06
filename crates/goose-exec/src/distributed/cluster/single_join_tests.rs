@@ -21,6 +21,8 @@ use goose_ir::Schema;
 use goose_vector::Vector;
 
 use super::*;
+use super::super::stage_layout::Layouts;
+use crate::planner::properties::Distribution;
 use crate::planner::PhysicalPlan as P;
 
 type Row = Vec<ScalarValue>;
@@ -42,7 +44,7 @@ fn rows(batches: &[RowVector]) -> Vec<Row> {
 
 // Install the real exchange output at its physical reader. Keep row and replica
 // identities outside the schema so they cannot change DISTINCT or join semantics.
-fn install(local: &LocalStages<'_>, schema: &Schema, input: &[Row], part: &Partitioning) -> P {
+fn install(local: &LocalStages<'_>, layouts: &Layouts, schema: &Schema, input: &[Row], part: &Partitioning) -> P {
     let id = local.state.next_exchange.fetch_add(1, Ordering::Relaxed);
 
     let source = P::ExchangeSource {
@@ -52,6 +54,7 @@ fn install(local: &LocalStages<'_>, schema: &Schema, input: &[Row], part: &Parti
         estimated_base_rows: None,
     };
 
+    layouts.publish(id, part, &source, Distribution::Any);
     if *part == Partitioning::Single {
         local.state.single.lock().insert(id);
     }
@@ -73,7 +76,7 @@ fn install(local: &LocalStages<'_>, schema: &Schema, input: &[Row], part: &Parti
     source
 }
 
-fn with_workers<T>(workers: usize, test: impl FnOnce(&LocalStages<'_>) -> T) -> T {
+fn with_workers<T>(workers: usize, test: impl FnOnce(&LocalStages<'_>, &Layouts) -> T) -> T {
     let catalog = HashMap::new();
     let config = ExecutionConfig::default();
     let state = StageExchanges::new(&catalog, None);
@@ -85,7 +88,7 @@ fn with_workers<T>(workers: usize, test: impl FnOnce(&LocalStages<'_>) -> T) -> 
         config: &config,
         inboxes: Default::default(),
         output: None,
-    })
+    }, &Layouts::new(None, 1))
 }
 
 #[test]
@@ -98,9 +101,9 @@ fn single_and_sharded_join_preserves_every_matching_row() {
     let sharded: Vec<_> = (0..4).map(row).collect();
     let mut observations = vec![];
     for single_on_left in [false, true] {
-        with_workers(4, |local| {
-            let single = install(local, &schema, &[row(99)], &Partitioning::Single);
-            let shards = install(local, &schema, &sharded, &Partitioning::RoundRobin(4));
+        with_workers(4, |local, layouts| {
+            let single = install(local, layouts, &schema, &[row(99)], &Partitioning::Single);
+            let shards = install(local, layouts, &schema, &sharded, &Partitioning::RoundRobin(4));
             let (left, right, projection) = if single_on_left {
                 (single, shards, (vec![], vec![0, 1]))
             } else {
@@ -117,7 +120,7 @@ fn single_and_sharded_join_preserves_every_matching_row() {
                 schema: schema.clone(),
                 output_projection: Some(projection),
             };
-            let mut actual = rows(&local.execute(&plan, None).unwrap().0);
+            let mut actual = rows(&local.execute(&plan, layouts, None).unwrap().0);
             actual.sort();
             observations.push(actual);
         })
@@ -143,9 +146,9 @@ fn mixed_join_layouts_preserve_matches_and_unmatched_rows() {
     ] {
         for single_left in [true, false] {
             let execute = |workers, peer: Partitioning| {
-                with_workers(workers, |local| {
-                    let single = install(local, &schema, &singleton, &Partitioning::Single);
-                    let other = install(local, &schema, &shards, &peer);
+                with_workers(workers, |local, layouts| {
+                    let single = install(local, layouts, &schema, &singleton, &Partitioning::Single);
+                    let other = install(local, layouts, &schema, &shards, &peer);
                     let (left, right) = if single_left {
                         (single, other)
                     } else {
@@ -166,7 +169,7 @@ fn mixed_join_layouts_preserve_matches_and_unmatched_rows() {
                         output_projection: None,
                         schema: Schema::new(fields),
                     };
-                    let mut result = rows(&local.execute(&plan, None).unwrap().0);
+                    let mut result = rows(&local.execute(&plan, layouts, None).unwrap().0);
                     result.sort();
                     result
                 })
