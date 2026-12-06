@@ -53,15 +53,10 @@ use crate::spill_buffer::SpillableBatchBuffer;
 fn key_entry_bytes(dt: &DataType) -> usize {
     match dt {
         DataType::Null => 0,
-        DataType::Int8
-        | DataType::Int16
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64 => 8,
-        DataType::Boolean => 1,
-        DataType::Int32 | DataType::Date32 | DataType::Float32 => 4,
-        DataType::Int64 | DataType::TimestampMicros | DataType::Float64 => 8,
+        DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
+        DataType::Int16 | DataType::UInt16 => 2,
+        DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Float32 => 4,
+        DataType::Int64 | DataType::UInt64 | DataType::TimestampMicros | DataType::Float64 => 8,
         DataType::Decimal(..) => 16,
         DataType::Utf8 | DataType::Binary => 32,
         DataType::Variant => 48,
@@ -134,10 +129,18 @@ pub(super) fn should_use_radix_scatter(
         return false;
     }
     let u = (groups as f64) / (rows_seen as f64);
+    // Radix stages 100% of raw input rows (risking multi-GB RSS when an early window
+    // later collapses into repeated groups). Only abandon in-place pre-aggregation
+    // when early uniqueness is genuinely high (>= 75%).
+    if u < 0.75 {
+        return false;
+    }
     let entry = entry_bytes.max(16) as f64;
     let peer_frac = (num_drivers - 1) as f64 / (num_drivers as f64);
     let partitioned_extra = u * ((entry + 64.0) + peer_frac * (2.0 * entry + 64.0));
-    let radix_extra = (stage_row_bytes.max(8) as f64) * 2.0;
+    // Include 256-way scatter write (64 B) plus Phase-2 re-probe (48 B) cache-line
+    // penalties per staged row to match the 64 B random-access unit on Partitioned.
+    let radix_extra = (stage_row_bytes.max(8) as f64) * 2.0 + 112.0;
     partitioned_extra >= radix_extra
 }
 
@@ -989,23 +992,30 @@ impl HashAggExec {
                 {
                     return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
                 }
-                hash_buf.resize(num_rows, 0);
-                for (ki, kv) in key_vecs.iter().enumerate() {
-                    goose_vector::hash_key_column(kv, hash_buf, ki, key_vecs.len());
-                }
+                let static_layout = packed::Layout::static_fixed(&self.key_types);
+                let reuse = table.keys.batch_scratch.take();
+                let packed = if let Some(layout) = static_layout {
+                    let batch = packed::Packed::batch_static(layout, &readers, num_rows, reuse);
+                    batch.fill_hashes(hash_buf);
+                    Some(batch)
+                } else {
+                    hash_buf.resize(num_rows, 0);
+                    for (ki, kv) in key_vecs.iter().enumerate() {
+                        goose_vector::hash_key_column(kv, hash_buf, ki, key_vecs.len());
+                    }
+                    packed::Packed::batch(
+                        std::slice::from_ref(table),
+                        &readers,
+                        hash_buf.len(),
+                        reuse,
+                    )
+                };
                 table.keys.prepare_batch_readers(
                     &readers,
                     super::table::StringArena::headroom(self.memory_pool.as_deref()),
                 );
                 gids_buf.clear();
                 gids_buf.reserve(active_n);
-                let reuse = table.keys.batch_scratch.take();
-                let packed = packed::Packed::batch(
-                    std::slice::from_ref(table),
-                    &readers,
-                    hash_buf.len(),
-                    reuse,
-                );
                 if packed.is_none() {
                     table.reserve_probe_slots(retained.as_deref_mut());
                 }
@@ -1025,10 +1035,19 @@ impl HashAggExec {
                 part_rows,
                 part_gids,
             } => {
-                hash_buf.resize(num_rows, 0);
-                for (ki, kv) in key_vecs.iter().enumerate() {
-                    goose_vector::hash_key_column(kv, hash_buf, ki, key_vecs.len());
-                }
+                let static_layout = packed::Layout::static_fixed(&self.key_types);
+                let reuse = partitions[0].keys.batch_scratch.take();
+                let packed = if let Some(layout) = static_layout {
+                    let batch = packed::Packed::batch_static(layout, &readers, num_rows, reuse);
+                    batch.fill_hashes(hash_buf);
+                    Some(batch)
+                } else {
+                    hash_buf.resize(num_rows, 0);
+                    for (ki, kv) in key_vecs.iter().enumerate() {
+                        goose_vector::hash_key_column(kv, hash_buf, ki, key_vecs.len());
+                    }
+                    packed::Packed::batch(partitions, &readers, hash_buf.len(), reuse)
+                };
                 scatter_partition_rows(
                     part_rows,
                     hash_buf,
@@ -1038,8 +1057,6 @@ impl HashAggExec {
                     false,
                     self.num_partitions,
                 );
-                let reuse = partitions[0].keys.batch_scratch.take();
-                let packed = packed::Packed::batch(partitions, &readers, hash_buf.len(), reuse);
                 for p in 0..self.num_partitions {
                     if !part_rows[p].is_empty() {
                         part_gids[p].clear();
@@ -1125,9 +1142,13 @@ impl HashAggExec {
             ),
             None => (key_vecs, arg_vecs.as_slice(), num_rows),
         };
-        stage.hash_buf.resize(num_rows, 0);
-        for (ki, kv) in key_vecs.iter().enumerate() {
-            goose_vector::hash_key_column(kv, &mut stage.hash_buf, ki, key_vecs.len());
+        if !(folded.is_none()
+            && packed::fill_static_hashes(&self.key_types, key_vecs, &mut stage.hash_buf))
+        {
+            stage.hash_buf.resize(num_rows, 0);
+            for (ki, kv) in key_vecs.iter().enumerate() {
+                goose_vector::hash_key_column(kv, &mut stage.hash_buf, ki, key_vecs.len());
+            }
         }
         stage.scatter_batch(key_vecs, arg_vecs, active_indices, num_rows)?;
         // Bounded external aggregation can flush these raw pieces directly. An

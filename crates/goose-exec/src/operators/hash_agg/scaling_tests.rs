@@ -39,6 +39,28 @@ fn string_group_tags_survive_rehash_and_full_hash_collisions() {
 }
 
 #[test]
+fn batch_probe_checks_keys_at_wrapped_neighbor_before_reusing_a_group() {
+    let mut table = GenericAggTable::new(vec![DataType::Int32], Arc::new(vec![]), 16);
+    let col =
+        Vector::from_scalars(&DataType::Int32, &[10, 20, 30].map(ScalarValue::Int32)).unwrap();
+    let resolved = ResolvedKeyVec::from_vector(&col);
+    let readers = [resolved.as_reader()];
+    let home = table.slots.len() as u64 - 1;
+    let other = home + table.slots.len() as u64;
+    let hashes = [home, other, other];
+    let mut groups = Vec::new();
+
+    table.probe_batch(None, &readers, &hashes, &[0, 1], &mut groups);
+    assert_eq!(groups, [0, 1]);
+    assert_eq!(table.slots[0], 1);
+
+    groups.clear();
+    table.probe_batch(None, &readers, &hashes, &[2, 1, 2, 0], &mut groups);
+    assert_eq!(groups, [2, 1, 2, 0]);
+    assert_eq!(table.num_groups, 3);
+}
+
+#[test]
 fn hash_table_reservation_counts_unused_group_capacity_and_shared_slabs() {
     let mut table =
         GenericAggTable::new(vec![DataType::Int32, DataType::Utf8], Arc::new(vec![]), 16);
@@ -165,6 +187,63 @@ fn packed_merge_preserves_collision_checks_at_both_word_widths() {
             assert_eq!(keys.get_scalar(i), ScalarValue::Int32(i as i32 + 1));
         }
     }
+}
+
+#[test]
+fn sparse_split_returns_only_nonempty_buckets_and_preserves_packed_keys() {
+    let types = vec![
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt8,
+        DataType::Int32,
+        DataType::Int32,
+    ];
+    let mut t = GenericAggTable::new(types.clone(), Arc::new(vec![]), 16);
+    let cols = [
+        Arc::new(
+            Vector::from_scalars(&DataType::UInt8, &[0, 1, 2, 3].map(ScalarValue::UInt8)).unwrap(),
+        ),
+        Arc::new(
+            Vector::from_scalars(
+                &DataType::UInt16,
+                &[10, 20, 30, 40].map(ScalarValue::UInt16),
+            )
+            .unwrap(),
+        ),
+        Arc::new(
+            Vector::from_scalars(&DataType::UInt8, &[1, 1, 2, 2].map(ScalarValue::UInt8)).unwrap(),
+        ),
+        Arc::new(
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[1999, 1999, 2000, 2000].map(ScalarValue::Int32),
+            )
+            .unwrap(),
+        ),
+        Arc::new(
+            Vector::from_scalars(&DataType::Int32, &[1, 2, 3, 4].map(ScalarValue::Int32)).unwrap(),
+        ),
+    ];
+    let resolved: Vec<_> = cols
+        .iter()
+        .map(|c| ResolvedKeyVec::from_vector(c.as_ref()))
+        .collect();
+    let readers: Vec<_> = resolved.iter().map(ResolvedKeyVec::as_reader).collect();
+    let packed = packed::Packed::batch(std::slice::from_ref(&t), &readers, 4, None).unwrap();
+    // Force all 4 keys into 2 distinct buckets out of 256.
+    let hashes = [5u64 << 48, 5u64 << 48, 200u64 << 48, 200u64 << 48];
+    let mut gids = Vec::new();
+    t.probe_batch(Some(&packed), &readers, &hashes, &[], &mut gids);
+    assert_eq!(gids, vec![0, 1, 2, 3]);
+
+    let nonempty = t.split_into_partitions_nonempty(256);
+    assert_eq!(nonempty.len(), 2);
+    assert_eq!(nonempty[0].0, 5);
+    assert_eq!(nonempty[0].1.num_groups, 2);
+    assert_eq!(nonempty[0].1.keys.packed.as_ref().unwrap().len(), 2);
+    assert_eq!(nonempty[1].0, 200);
+    assert_eq!(nonempty[1].1.num_groups, 2);
+    assert_eq!(nonempty[1].1.keys.packed.as_ref().unwrap().len(), 2);
 }
 
 #[test]
@@ -578,6 +657,9 @@ fn adaptive_radix_cost_model_and_thresholds_scale_with_width_drivers_and_memory(
     // Wide Utf8 with 50x reduction stays Partitioned, high-NDV switches to Radix.
     assert!(!should_use_radix_scatter(1_000, 50_000, 120, 110, 16));
     assert!(should_use_radix_scatter(4_000, 5_000, 120, 110, 16));
+    // Narrow packed keys with moderate early uniqueness (~60%) must stay Partitioned
+    // rather than staging raw rows across 256 radix buffers.
+    assert!(!should_use_radix_scatter(3_000, 5_000, 36, 45, 16));
 }
 
 #[test]
@@ -1887,6 +1969,71 @@ fn sparse_hits_can_use_row_scratch_when_slot_credit_would_fill_the_pool() {
                     _ => 1,
                 })
             );
+        }
+    }
+}
+
+#[test]
+fn index_budget_exact_miss_probe_matches_static_packed_hashes() {
+    use crate::memory_pool::MemoryReservation;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::UInt8, false),
+        Field::new("k1", DataType::UInt16, false),
+        Field::new("k2", DataType::Int32, false),
+    ]));
+    let output = Arc::new(Schema::new(vec![
+        schema.field(0).clone(),
+        schema.field(1).clone(),
+        schema.field(2).clone(),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let k0: Vec<_> = (0..11u8).map(ScalarValue::UInt8).collect();
+    let k1: Vec<_> = (0..11u16).map(|i| ScalarValue::UInt16(i * 10)).collect();
+    let k2: Vec<_> = (0..11i32).map(|i| ScalarValue::Int32(2000 + i)).collect();
+    let batch = scalar_batch(schema.clone(), &[&k0, &k1, &k2]);
+
+    for promote in [false, true] {
+        let pool = crate::MemoryPool::new(16 << 20);
+        let agg = HashAggExec::new(
+            vec![col("k0"), col("k1"), col("k2")],
+            &[count_star()],
+            &schema,
+            HashAggMode::Single,
+            output.clone(),
+            4,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool));
+        let mut driver = MemoryReservation::new(Some(pool.clone()), "driver");
+        let mut state = agg.new_driver_state();
+        if promote {
+            state.promote_if_needed(4, 0);
+        }
+        agg.ingest_driver_batch(&mut state, &batch, Some(&mut driver))
+            .unwrap();
+        let (private, slabs) = state.memory_breakdown();
+        driver.resize_state(private, slabs).unwrap();
+
+        // Exhaust all free pool bytes so speculative slot credit fails and
+        // exact miss admission must match every existing static-packed group.
+        let mut competitor = MemoryReservation::new(Some(pool.clone()), "competitor");
+        competitor.try_grow(pool.available_bytes()).unwrap();
+        assert!(
+            index_budget::admit(&mut state, &batch.columns, &batch, Some(&mut driver))
+                .unwrap()
+                .is_none()
+        );
+        agg.ingest_driver_batch(&mut state, &batch, Some(&mut driver))
+            .unwrap();
+        drop(competitor);
+
+        let batches = agg.finalize_parallel(vec![state], 1, 128).unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 11);
+        for b in batches {
+            for row in 0..b.num_rows {
+                assert_eq!(b.column(3).get_scalar(row), ScalarValue::Int64(2));
+            }
         }
     }
 }

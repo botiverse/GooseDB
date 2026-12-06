@@ -47,13 +47,19 @@ pub(super) fn batch(
                 selected[base + j]
             };
             let h = hashes[*r];
-            let entry = table.slots[h as usize & mask];
-            *g = if entry != u32::MAX && table.hashes[entry as usize] == h {
-                hits = true;
-                entry
-            } else {
-                u32::MAX
-            };
+            let home = h as usize & mask;
+            *g = u32::MAX;
+            for slot in [home, (home + 1) & mask] {
+                let entry = table.slots[slot];
+                if entry == u32::MAX {
+                    break;
+                }
+                if table.hashes[entry as usize] == h {
+                    *g = entry;
+                    hits = true;
+                    break;
+                }
+            }
         }
         if hits {
             for &i in &table.keys.compare_order {
@@ -323,8 +329,14 @@ impl GenericAggTable {
         let readers = resolved.each_ref().map(ResolvedKeyVec::as_reader);
         self.keys.prepare_batch_readers(&readers, 0);
         let mut hashes = [0; SLOTS];
-        for (i, key) in unique.iter().enumerate() {
-            goose_vector::hash_key_column(key, &mut hashes[..used], i, unique.len());
+        if let Some(layout) = super::packed::Layout::static_fixed(&self.keys.key_types) {
+            for (i, dst) in hashes[..used].iter_mut().enumerate() {
+                *dst = layout.hash_readers_row(&readers, i);
+            }
+        } else {
+            for (i, key) in unique.iter().enumerate() {
+                goose_vector::hash_key_column(key, &mut hashes[..used], i, unique.len());
+            }
         }
         for (i, hash) in hashes[..used].iter().enumerate() {
             seen[i] = self.find_or_insert_row(&readers, i, *hash);
