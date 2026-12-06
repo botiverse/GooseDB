@@ -14,6 +14,7 @@
 
 #[macro_use]
 mod rle_bitpack;
+pub mod col_profile;
 mod compiled_pred;
 mod decimal;
 mod dictionary_bytes;

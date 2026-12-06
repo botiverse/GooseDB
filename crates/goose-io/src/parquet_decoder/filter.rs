@@ -801,8 +801,18 @@ where
         }
     }
 
+    let mut rec = col_profile::ColumnRecorder::start(
+        col_meta.column_descr().name(),
+        "filter",
+        morsel_rows,
+        active_in.map_or(morsel_rows, <[u32]>::len),
+    );
+    let io_t0 = rec.is_active().then(fastant::Instant::now);
     let chunk_slice = load_column_chunk_slice(col_meta, load_chunk)?;
-    filter_column_morsel_from_chunk(
+    if let Some(t0) = io_t0 {
+        rec.record_io(chunk_slice.data().len(), t0.elapsed().as_nanos() as u64);
+    }
+    let res = filter_column_morsel_from_chunk(
         chunk_slice,
         rg_meta,
         col_meta,
@@ -815,7 +825,14 @@ where
         compiled,
         preds,
         keep_values,
-    )
+        &mut rec,
+    )?;
+    let out_rows = res.as_ref().map_or(0, |(rows, _)| rows.len());
+    if res.is_none() {
+        rec.stats.fallback_calls += 1;
+    }
+    rec.finish(out_rows);
+    Ok(res)
 }
 
 pub(crate) fn dictionary_may_match(
@@ -960,6 +977,7 @@ fn filter_column_morsel_from_chunk(
     compiled: Option<CompiledPreds>,
     preds: &[EarlyPredicate],
     keep_values: bool,
+    rec: &mut col_profile::ColumnRecorder,
 ) -> exn::Result<FilteredColumn, IoError> {
     let nulls = preds.iter().any(|p| matches!(p, EarlyPredicate::IsNull));
     let non_nulls = preds.iter().any(|p| matches!(p, EarlyPredicate::IsNotNull));
@@ -990,6 +1008,7 @@ fn filter_column_morsel_from_chunk(
                 .flatten(),
             &rest,
             keep_values,
+            rec,
         );
     }
     if let DataType::Decimal(p, s) = dt {
@@ -1009,6 +1028,7 @@ fn filter_column_morsel_from_chunk(
                     compiled,
                     &physical,
                     keep_values,
+                    rec,
                 )?
                 else {
                     return Ok(None);
@@ -1034,6 +1054,7 @@ fn filter_column_morsel_from_chunk(
             CompiledPreds::compile(&storage, &physical),
             &physical,
             keep_values,
+            rec,
         )?
         else {
             return Ok(None);
@@ -1117,6 +1138,7 @@ fn filter_column_morsel_from_chunk(
                 if active_in.is_none() && all_dict_only {
                     // Dense all-dictionary column: decompress & evaluate dictionary immediately
                     // so we can short-circuit the entire morsel if 0 dictionary entries match.
+                    let dt0 = rec.is_active().then(fastant::Instant::now);
                     let dict_slice = decompress_raw_page(
                         compression,
                         raw_page.compressed,
@@ -1125,6 +1147,14 @@ fn filter_column_morsel_from_chunk(
                         0,
                         &mut scratch.dict_buf,
                     )?;
+                    if let Some(t0) = dt0 {
+                        rec.stats.dict_pages += 1;
+                        rec.record_decompress(
+                            raw_page.compressed.len(),
+                            raw_page.uncompressed_size,
+                            t0.elapsed().as_nanos() as u64,
+                        );
+                    }
                     if let Some(comp) = &compiled {
                         let elem_sz = fixed_elem_size(dt);
                         let need = num_values.checked_mul(elem_sz).ok_or_else(|| {
@@ -1205,9 +1235,15 @@ fn filter_column_morsel_from_chunk(
                     .ok_or_else(|| {
                         IoError::data_corruption("Parquet page rows exceed the row group size")
                     })?;
+                if rec.is_active() {
+                    rec.stats.chunk_data_pages += 1;
+                }
                 if p_end <= morsel_start || page_row_base >= morsel_end {
                     page_row_base = p_end;
                     continue;
+                }
+                if rec.is_active() {
+                    rec.stats.window_pages += 1;
                 }
                 let lo = (page_row_base.max(morsel_start) - morsel_start) as u32;
                 let hi = (p_end.min(morsel_end) - morsel_start) as u32;
@@ -1217,6 +1253,10 @@ fn filter_column_morsel_from_chunk(
                 if selected.is_some_and(<[u32]>::is_empty) {
                     page_row_base = p_end;
                     continue;
+                }
+                if rec.is_active() {
+                    rec.stats.selected_pages += 1;
+                    rec.stats.rows_in_selected_pages += p_rows as u64;
                 }
                 // Page-index pruning often retains complete pages. Use the dense decoder for
                 // those pages even when adjacent pages have sparse selections.
@@ -1249,6 +1289,7 @@ fn filter_column_morsel_from_chunk(
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
         ) {
             if let Some(pd) = pending_dict.take() {
+                let dt0 = rec.is_active().then(fastant::Instant::now);
                 let dict_slice = decompress_raw_page(
                     compression,
                     pd.compressed,
@@ -1257,6 +1298,14 @@ fn filter_column_morsel_from_chunk(
                     0,
                     &mut scratch.dict_buf,
                 )?;
+                if let Some(t0) = dt0 {
+                    rec.stats.dict_pages += 1;
+                    rec.record_decompress(
+                        pd.compressed.len(),
+                        pd.uncompressed_size,
+                        t0.elapsed().as_nanos() as u64,
+                    );
+                }
                 let nv = pd.num_values;
                 if let Some(comp) = &compiled {
                     let elem_sz = fixed_elem_size(dt);
@@ -1315,6 +1364,7 @@ fn filter_column_morsel_from_chunk(
             }
         }
 
+        let dt0 = rec.is_active().then(fastant::Instant::now);
         let page_bytes = decompress_raw_page(
             compression,
             raw_page.compressed,
@@ -1323,6 +1373,13 @@ fn filter_column_morsel_from_chunk(
             v2_prefix,
             &mut scratch.page_buf,
         )?;
+        if let Some(t0) = dt0 {
+            rec.record_decompress(
+                raw_page.compressed.len(),
+                raw_page.uncompressed_size,
+                t0.elapsed().as_nanos() as u64,
+            );
+        }
         let Some(parsed) = parse_raw_data_page(
             &raw_page.kind,
             page_bytes,
