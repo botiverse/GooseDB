@@ -14,6 +14,7 @@
 
 mod bloom;
 mod filter;
+mod local_payload;
 mod local_snapshot;
 mod metadata;
 mod morsel;

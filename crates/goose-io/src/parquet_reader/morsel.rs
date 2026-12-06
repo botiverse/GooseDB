@@ -517,7 +517,10 @@ impl NativeColumns<'_> {
         fetched: Option<ColumnChunkSlice>,
     ) -> exn::Result<ColumnReader, IoError> {
         match &mut self.input {
-            ColumnInput::Local(_, open) => open(idx),
+            ColumnInput::Local(_, open) => match fetched {
+                Some(chunk) => open_slice_column_reader(self.group, idx, chunk),
+                None => open(idx),
+            },
             ColumnInput::Object(ctx, cached) => {
                 let chunk = match fetched.or_else(|| {
                     cached
@@ -783,6 +786,18 @@ fn read_native_columns(
         )?;
         return Ok(Some(()));
     }
+    let mut local_reads = match (&columns.input, active) {
+        (ColumnInput::Local(file, _), Some(_)) => {
+            let chunks = projection.iter().enumerate().filter_map(|(pos, &idx)| {
+                (cached[pos].is_none()
+                    && !columns.pages.is_some_and(|p| p.columns.contains_key(&idx))
+                    && supports_native_col(group, idx, &schema.field(pos).data_type))
+                .then(|| (idx, group.column(idx).byte_range()))
+            });
+            super::local_payload::start(file, chunks, output.max_bytes)
+        }
+        _ => Default::default(),
+    };
     let mut vectors = Vec::with_capacity(projection.len());
     for (pos, &idx) in projection.iter().enumerate() {
         let dt = &schema.field(pos).data_type;
@@ -794,7 +809,10 @@ fn read_native_columns(
                 dt,
             )?
         } else {
-            let mut fetched = None;
+            let mut fetched = local_reads
+                .remove(&idx)
+                .map(|read| read.finish())
+                .transpose()?;
             let vector = gather_payload_column_with_loader(
                 group,
                 idx,
@@ -803,6 +821,9 @@ fn read_native_columns(
                 morsel.num_rows,
                 active,
                 |start, len| {
+                    if let Some(chunk) = &fetched {
+                        return Ok(chunk.clone());
+                    }
                     let chunk = columns.load(idx, active, start, len)?;
                     // Sparse page slices cannot back a whole-column fallback reader.
                     if matches!(columns.input, ColumnInput::Object(..))
@@ -1229,7 +1250,7 @@ pub(crate) fn stream_planned_parquet_morsel(
         };
     }
 
-    // Local PreadFile zero-overhead fast path (100% synchronous, zero tokio involvement)
+    // Local reads share a positional file handle and cached metadata.
     let mut owned_pread: Option<PreadFile> = None;
     let owned_reader: Option<Arc<SerializedFileReader<PreadFile>>> = match &morsel.cached_reader {
         Some(_) => None,
