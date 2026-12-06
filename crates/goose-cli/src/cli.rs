@@ -518,6 +518,9 @@ pub struct SqlArgs {
     /// Print white-box operator execution profile
     #[arg(help_heading = "Execution & Output", long)]
     pub profile: bool,
+    /// Print per-table, per-column Parquet scan profile to stderr
+    #[arg(help_heading = "Execution & Output", long)]
+    pub scan_column_profile: bool,
     /// Save the operator profile of the last completed query as an offline HTML file.
     #[arg(
         help_heading = "Execution & Output",

@@ -64,7 +64,12 @@ fn main() {
                 unreachable!("handled before runtime startup")
             }
             Command::Job(args) => job::run(args).await,
-            Command::Sql(args) => sql::run(args).await,
+            Command::Sql(args) => {
+                if args.scan_column_profile {
+                    goose_io::parquet_decoder::col_profile::enable();
+                }
+                sql::run(args).await
+            }
             Command::Serve(args) => serve::run(*args).await,
             Command::Worker(args) => worker::run(args).await,
             Command::Config(ConfigCommand::Show(opts)) => config::client::ClientSettings::resolve(
@@ -85,6 +90,10 @@ fn main() {
             }
         }
     });
+
+    if let Some(report) = goose_io::parquet_decoder::col_profile::format_scan_column_profile() {
+        eprint!("{report}");
+    }
 
     if exit_code != 0 {
         std::process::exit(exit_code);

@@ -367,8 +367,19 @@ where
     }
     let max_def = col_meta.column_descr().max_def_level();
 
+    let expected_out = active_rows.map_or(morsel_rows, <[u32]>::len);
+    let mut rec = col_profile::ColumnRecorder::start(
+        col_meta.column_descr().name(),
+        "payload",
+        morsel_rows,
+        expected_out,
+    );
+    let io_t0 = rec.is_active().then(fastant::Instant::now);
     let chunk_slice = load_column_chunk_slice(col_meta, load_chunk)?;
-    gather_payload_column_from_chunk(
+    if let Some(t0) = io_t0 {
+        rec.record_io(chunk_slice.data().len(), t0.elapsed().as_nanos() as u64);
+    }
+    let res = gather_payload_column_from_chunk(
         chunk_slice,
         rg_meta,
         col_meta,
@@ -377,7 +388,13 @@ where
         morsel_start,
         morsel_rows,
         active_rows,
-    )
+        &mut rec,
+    )?;
+    if res.is_none() {
+        rec.stats.fallback_calls += 1;
+    }
+    rec.finish(if res.is_some() { expected_out } else { 0 });
+    Ok(res)
 }
 
 /// Materialize a contiguous interval using the page validity bitmap directly.
@@ -519,6 +536,7 @@ fn gather_payload_column_from_chunk(
     morsel_start: usize,
     morsel_rows: usize,
     active_rows: Option<&[u32]>,
+    rec: &mut col_profile::ColumnRecorder,
 ) -> exn::Result<Option<Vector>, IoError> {
     if let Some(storage) = parquet_integer_storage(dt) {
         return gather_payload_column_from_chunk(
@@ -530,6 +548,7 @@ fn gather_payload_column_from_chunk(
             morsel_start,
             morsel_rows,
             active_rows,
+            rec,
         )?
         .map(|vector| decode_parquet_integer(vector, dt))
         .transpose();
@@ -624,6 +643,12 @@ fn gather_payload_column_from_chunk(
                     .ok_or_else(|| {
                         IoError::data_corruption("Parquet page rows exceed the row group size")
                     })?;
+                if rec.is_active() {
+                    rec.stats.chunk_data_pages += 1;
+                    if p_end > morsel_start && page_row_base < morsel_end {
+                        rec.stats.window_pages += 1;
+                    }
+                }
                 let mut can_skip = p_end <= target_start;
                 if !can_skip {
                     if let Some(act) = active_rows {
@@ -638,6 +663,10 @@ fn gather_payload_column_from_chunk(
                 if can_skip {
                     page_row_base = p_end;
                     continue;
+                }
+                if rec.is_active() {
+                    rec.stats.selected_pages += 1;
+                    rec.stats.rows_in_selected_pages += p_rows as u64;
                 }
             }
         }
@@ -669,26 +698,33 @@ fn gather_payload_column_from_chunk(
                     }
                     _ => None,
                 };
-                let gather_integer = |storage: DataType, p, s| {
-                    gather_payload_column_from_chunk(
-                        chunk_slice.clone(),
-                        rg_meta,
-                        col_meta,
-                        max_def,
-                        &storage,
-                        morsel_start,
-                        morsel_rows,
-                        active_rows,
-                    )?
-                    .map(|v| decimal::widen(v, p, s))
-                    .transpose()
-                };
+                let gather_integer =
+                    |storage: DataType, p, s, rec: &mut col_profile::ColumnRecorder| {
+                        rec.stats.chunk_data_pages = 0;
+                        rec.stats.window_pages = 0;
+                        rec.stats.selected_pages = 0;
+                        rec.stats.rows_in_selected_pages = 0;
+                        gather_payload_column_from_chunk(
+                            chunk_slice.clone(),
+                            rg_meta,
+                            col_meta,
+                            max_def,
+                            &storage,
+                            morsel_start,
+                            morsel_rows,
+                            active_rows,
+                            rec,
+                        )?
+                        .map(|v| decimal::widen(v, p, s))
+                        .transpose()
+                    };
                 if let Some((storage, precision, scale)) = &decimal {
                     if pd.num_values > expected_out / 4 {
                         drop(scratch_guard);
-                        return gather_integer(storage.clone(), *precision, *scale);
+                        return gather_integer(storage.clone(), *precision, *scale, rec);
                     }
                 }
+                let dt0 = rec.is_active().then(fastant::Instant::now);
                 let dict_slice = decompress_raw_page(
                     compression,
                     pd.compressed,
@@ -697,6 +733,14 @@ fn gather_payload_column_from_chunk(
                     0,
                     &mut scratch.dict_buf,
                 )?;
+                if let Some(t0) = dt0 {
+                    rec.stats.dict_pages += 1;
+                    rec.record_decompress(
+                        pd.compressed.len(),
+                        pd.uncompressed_size,
+                        t0.elapsed().as_nanos() as u64,
+                    );
+                }
                 let nv = pd.num_values;
                 if is_fixed {
                     let need = nv.checked_mul(fixed_elem_size(dt)).ok_or_else(|| {
@@ -724,7 +768,7 @@ fn gather_payload_column_from_chunk(
                         );
                     } else {
                         drop(scratch_guard);
-                        return gather_integer(storage, precision, scale);
+                        return gather_integer(storage, precision, scale, rec);
                     }
                 } else {
                     let sparse_offsets = if active_rows.is_some()
@@ -758,6 +802,7 @@ fn gather_payload_column_from_chunk(
             }
         }
 
+        let dt0 = rec.is_active().then(fastant::Instant::now);
         let page_bytes = decompress_raw_page(
             compression,
             raw_page.compressed,
@@ -766,6 +811,13 @@ fn gather_payload_column_from_chunk(
             v2_prefix,
             &mut scratch.page_buf,
         )?;
+        if let Some(t0) = dt0 {
+            rec.record_decompress(
+                raw_page.compressed.len(),
+                raw_page.uncompressed_size,
+                t0.elapsed().as_nanos() as u64,
+            );
+        }
         let Some(parsed) = parse_raw_data_page(
             &raw_page.kind,
             page_bytes,

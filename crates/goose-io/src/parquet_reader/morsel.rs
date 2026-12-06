@@ -772,6 +772,7 @@ fn read_native_columns(
     }
     columns.prefetch_payload(projection, &cached)?;
     if rows > output.window_rows(group, projection, schema) {
+        let t0 = crate::parquet_decoder::col_profile::enabled().then(fastant::Instant::now);
         emit_payload_windows(
             &mut columns,
             projection,
@@ -781,18 +782,49 @@ fn read_native_columns(
             batch_size,
             output,
         )?;
+        if let Some(t0) = t0 {
+            let elapsed = t0.elapsed().as_nanos() as u64;
+            let s = crate::parquet_decoder::col_profile::ColProfileStats {
+                calls: 1,
+                rows_in: rows as u64,
+                rows_out: rows as u64,
+                total_ns: elapsed,
+                decode_ns: elapsed,
+                fallback_calls: 1,
+                ..Default::default()
+            };
+            crate::parquet_decoder::col_profile::record_extra("*", "windowed", s);
+        }
         return Ok(Some(()));
     }
     let mut vectors = Vec::with_capacity(projection.len());
     for (pos, &idx) in projection.iter().enumerate() {
         let dt = &schema.field(pos).data_type;
         let vector = if let Some(col) = cached[pos].take() {
-            col.narrow_to(
+            let t0 = crate::parquet_decoder::col_profile::enabled().then(fastant::Instant::now);
+            let v = col.narrow_to(
                 active.ok_or_else(|| {
                     IoError::internal("Internal error: cached filter col without active rows")
                 })?,
                 dt,
-            )?
+            )?;
+            if let Some(t0) = t0 {
+                let elapsed = t0.elapsed().as_nanos() as u64;
+                let s = crate::parquet_decoder::col_profile::ColProfileStats {
+                    calls: 1,
+                    rows_in: rows as u64,
+                    rows_out: rows as u64,
+                    total_ns: elapsed,
+                    decode_ns: elapsed,
+                    ..Default::default()
+                };
+                crate::parquet_decoder::col_profile::record_extra(
+                    group.column(idx).column_descr().name(),
+                    "narrow",
+                    s,
+                );
+            }
+            v
         } else {
             let mut fetched = None;
             let vector = gather_payload_column_with_loader(
@@ -815,14 +847,36 @@ fn read_native_columns(
             )?;
             match vector {
                 Some(v) => v,
-                None => decode_fallback_payload_column(
-                    columns.reader(idx, fetched)?,
-                    group.column(idx).column_descr(),
-                    dt,
-                    morsel.start_row_in_rg,
-                    morsel.num_rows,
-                    active,
-                )?,
+                None => {
+                    let t0 =
+                        crate::parquet_decoder::col_profile::enabled().then(fastant::Instant::now);
+                    let v = decode_fallback_payload_column(
+                        columns.reader(idx, fetched)?,
+                        group.column(idx).column_descr(),
+                        dt,
+                        morsel.start_row_in_rg,
+                        morsel.num_rows,
+                        active,
+                    )?;
+                    if let Some(t0) = t0 {
+                        let elapsed = t0.elapsed().as_nanos() as u64;
+                        let s = crate::parquet_decoder::col_profile::ColProfileStats {
+                            calls: 1,
+                            rows_in: morsel.num_rows as u64,
+                            rows_out: rows as u64,
+                            total_ns: elapsed,
+                            decode_ns: elapsed,
+                            fallback_calls: 1,
+                            ..Default::default()
+                        };
+                        crate::parquet_decoder::col_profile::record_extra(
+                            group.column(idx).column_descr().name(),
+                            "fallback",
+                            s,
+                        );
+                    }
+                    v
+                }
             }
         };
         vectors.push(Arc::new(vector));
@@ -832,13 +886,30 @@ fn read_native_columns(
     // Materialize numeric dictionaries at execution-vector granularity. The
     // row group keeps compact codes while consumers receive dense coefficients.
     crate::table_source::emit_window(batch, batch_size, &mut |mut batch| {
-        for column in &mut batch.columns {
+        for (pos, column) in batch.columns.iter_mut().enumerate() {
             if matches!(column.as_ref(), Vector::Dictionary(dict)
                 if matches!(dict.values.as_ref(), Vector::Flat(FlatVector::Decimal128 { .. })))
             {
+                let t0 = crate::parquet_decoder::col_profile::enabled().then(fastant::Instant::now);
                 *column = Arc::new(Vector::Flat(
                     column.try_to_flat().map_err(IoError::from_vector)?,
                 ));
+                if let Some(t0) = t0 {
+                    let elapsed = t0.elapsed().as_nanos() as u64;
+                    let s = crate::parquet_decoder::col_profile::ColProfileStats {
+                        calls: 1,
+                        rows_in: batch.num_rows as u64,
+                        rows_out: batch.num_rows as u64,
+                        total_ns: elapsed,
+                        decode_ns: elapsed,
+                        ..Default::default()
+                    };
+                    crate::parquet_decoder::col_profile::record_extra(
+                        group.column(projection[pos]).column_descr().name(),
+                        "dict2flat",
+                        s,
+                    );
+                }
             }
         }
         (output.emit)(batch)
@@ -1094,6 +1165,19 @@ pub(crate) fn stream_planned_parquet_morsel(
     max_window_bytes: usize,
     emit: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
+    let _table_scope =
+        crate::parquet_decoder::col_profile::TableScopeGuard::enter(&morsel.file_key, || {
+            let mut tags = Vec::new();
+            for rf in morsel.runtime_filters.iter() {
+                if !tags.contains(&rf.column_name) {
+                    tags.push(rf.column_name.clone());
+                }
+            }
+            if !morsel.scan_filters.is_empty() {
+                tags.push(format!("sf:{}", morsel.scan_filters.len()));
+            }
+            tags.join(",")
+        });
     let mut output = BatchOutput {
         max_bytes: max_window_bytes,
         emit,
@@ -1350,6 +1434,27 @@ fn read_parquet_morsel_fallback(
     stages: &[FilterStage],
     output: &mut BatchOutput<'_>,
 ) -> exn::Result<(), IoError> {
+    struct FallbackGuard(Option<(fastant::Instant, usize)>);
+    impl Drop for FallbackGuard {
+        fn drop(&mut self) {
+            if let Some((t0, rows)) = self.0.take() {
+                let elapsed = t0.elapsed().as_nanos() as u64;
+                let s = crate::parquet_decoder::col_profile::ColProfileStats {
+                    calls: 1,
+                    rows_in: rows as u64,
+                    total_ns: elapsed,
+                    decode_ns: elapsed,
+                    fallback_calls: 1,
+                    ..Default::default()
+                };
+                crate::parquet_decoder::col_profile::record_extra("*", "morsel_fallback", s);
+            }
+        }
+    }
+    let _fallback_guard = FallbackGuard(
+        crate::parquet_decoder::col_profile::enabled()
+            .then(|| (fastant::Instant::now(), morsel.num_rows)),
+    );
     let out_col_count = proj_indices.len();
     let mut slots: Vec<ColSlot> = Vec::with_capacity(out_col_count + stages.len());
     for &col_idx in proj_indices {
