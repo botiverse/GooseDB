@@ -150,7 +150,7 @@ impl LocalStages<'_> {
         sink: Option<(&Arc<dyn SinkRuntime>, &str)>,
     ) -> Result<StageRows<Vec<u8>>, DistributedError> {
         let single_sink = matches!((plan,sink),(PhysicalPlan::Sink{spec,..},Some((rt,_))) if rt.is_single_file_target(spec));
-        let sources = FragmentSources::inspect(plan, &self.state.single.lock());
+        let sources = FragmentSources::inspect(plan, self.state);
         let n = if single_sink || sources.single {
             1
         } else {
@@ -1996,3 +1996,7 @@ fn run_tasks<I: Send, T: Send>(
         None => Ok(results.into_iter().flatten().collect()),
     }
 }
+
+#[cfg(test)]
+#[path = "single_join_tests.rs"]
+mod single_join_tests;
