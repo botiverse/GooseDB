@@ -40,3 +40,4 @@ stacksafe = { workspace = true }
 
 [dev-dependencies]
 goose-io = { workspace = true }
+proptest.workspace = true
