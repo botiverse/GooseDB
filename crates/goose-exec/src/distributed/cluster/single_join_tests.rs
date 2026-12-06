@@ -20,8 +20,8 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::Vector;
 
-use super::*;
 use super::super::stage_layout::Layouts;
+use super::*;
 use crate::planner::properties::Distribution;
 use crate::planner::PhysicalPlan as P;
 
@@ -44,7 +44,13 @@ fn rows(batches: &[RowVector]) -> Vec<Row> {
 
 // Install the real exchange output at its physical reader. Keep row and replica
 // identities outside the schema so they cannot change DISTINCT or join semantics.
-fn install(local: &LocalStages<'_>, layouts: &Layouts, schema: &Schema, input: &[Row], part: &Partitioning) -> P {
+fn install(
+    local: &LocalStages<'_>,
+    layouts: &Layouts,
+    schema: &Schema,
+    input: &[Row],
+    part: &Partitioning,
+) -> P {
     let id = local.state.next_exchange.fetch_add(1, Ordering::Relaxed);
 
     let source = P::ExchangeSource {
@@ -81,14 +87,17 @@ fn with_workers<T>(workers: usize, test: impl FnOnce(&LocalStages<'_>, &Layouts)
     let config = ExecutionConfig::default();
     let state = StageExchanges::new(&catalog, None);
 
-    test(&LocalStages {
-        execution: 1,
-        workers,
-        state: &state,
-        config: &config,
-        inboxes: Default::default(),
-        output: None,
-    }, &Layouts::new(None, 1))
+    test(
+        &LocalStages {
+            execution: 1,
+            workers,
+            state: &state,
+            config: &config,
+            inboxes: Default::default(),
+            output: None,
+        },
+        &Layouts::new(None, 1),
+    )
 }
 
 #[test]
@@ -103,7 +112,13 @@ fn single_and_sharded_join_preserves_every_matching_row() {
     for single_on_left in [false, true] {
         with_workers(4, |local, layouts| {
             let single = install(local, layouts, &schema, &[row(99)], &Partitioning::Single);
-            let shards = install(local, layouts, &schema, &sharded, &Partitioning::RoundRobin(4));
+            let shards = install(
+                local,
+                layouts,
+                &schema,
+                &sharded,
+                &Partitioning::RoundRobin(4),
+            );
             let (left, right, projection) = if single_on_left {
                 (single, shards, (vec![], vec![0, 1]))
             } else {
@@ -147,7 +162,8 @@ fn mixed_join_layouts_preserve_matches_and_unmatched_rows() {
         for single_left in [true, false] {
             let execute = |workers, peer: Partitioning| {
                 with_workers(workers, |local, layouts| {
-                    let single = install(local, layouts, &schema, &singleton, &Partitioning::Single);
+                    let single =
+                        install(local, layouts, &schema, &singleton, &Partitioning::Single);
                     let other = install(local, layouts, &schema, &shards, &peer);
                     let (left, right) = if single_left {
                         (single, other)
@@ -188,4 +204,63 @@ fn mixed_join_layouts_preserve_matches_and_unmatched_rows() {
             }
         }
     }
+}
+
+#[test]
+fn exposed_single_after_graph_compilation_is_examined_and_repaired() {
+    let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
+    let row = vec![ScalarValue::Int32(7)];
+    with_workers(4, |local, _| {
+        let mut layouts = Layouts::new(None, 1);
+        let single = install(
+            local,
+            &layouts,
+            &schema,
+            std::slice::from_ref(&row),
+            &Partitioning::Single,
+        );
+        let single = P::Filter {
+            predicate: goose_ir::lit(true),
+            input: Box::new(single),
+        };
+        let sharded = install(
+            local,
+            &layouts,
+            &schema,
+            &vec![row.clone(); 4],
+            &Partitioning::RoundRobin(4),
+        );
+        let mut plan = P::HashJoin {
+            left: Box::new(single),
+            right: Box::new(sharded),
+            join_type: JoinType::Inner,
+            on: vec![(col("k"), col("k"))],
+            filter: None,
+            null_equals_null: vec![],
+            build_side: Default::default(),
+            output_projection: Some((vec![0], vec![])),
+            schema: schema.clone(),
+        };
+        // Start at the prepared fragment, after the compiler's gather pass.
+        let err = layouts
+            .check_fragment(&mut plan, 4, local.state, &mut |_, _, _| {
+                panic!("debug dispatched")
+            })
+            .unwrap_err();
+        assert!(err.message.starts_with("Join requires"));
+        layouts.reject = false;
+        let mut repairs = 0;
+        layouts
+            .check_fragment(&mut plan, 4, local.state, &mut |p, id, part| {
+                repairs += 1;
+                local.dispatch(p, Some((id, part)), None)?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(repairs > 0);
+        assert_eq!(
+            rows(&local.dispatch(&plan, None, None).unwrap().0),
+            vec![row; 4]
+        );
+    });
 }
