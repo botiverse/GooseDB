@@ -1328,3 +1328,191 @@ fn iceberg_prepares_snapshot_statistics_once_before_costing() {
         .all(|(k, _)| !k.ends_with("never-read.puffin")));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn driver_planning_aligns_multi_page_splits_and_keeps_single_page_groups_whole() {
+    use parquet::basic::Compression;
+    use parquet::basic::Encoding;
+    use parquet::column::writer::ColumnWriter;
+    use parquet::data_type::ByteArray;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::reader::FileReader;
+    use parquet::file::reader::SerializedFileReader;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let dir = crate::common::TestDir::new("page_aligned_driver_splits");
+
+    // 1. Multi-page indexed row group: splits strictly on page boundaries so each page is read
+    //    once.
+    let multi_path = dir.join("multi.parquet");
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_encoding(Encoding::PLAIN)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_data_page_row_count_limit(40)
+        .set_write_batch_size(40)
+        .build();
+    let mut writer = SerializedFileWriter::new(
+        std::fs::File::create(&multi_path).unwrap(),
+        Arc::new(parse_message_type("message r { REQUIRED BYTE_ARRAY s (UTF8); }").unwrap()),
+        Arc::new(props),
+    )
+    .unwrap();
+    let expected_multi: Vec<String> = (0..240)
+        .map(|i| format!("multi-row-{i:04}-{}", "p".repeat(400)))
+        .collect();
+    let mut rg = writer.next_row_group().unwrap();
+    let mut col = rg.next_column().unwrap().unwrap();
+    let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() else {
+        unreachable!()
+    };
+    let vals: Vec<ByteArray> = expected_multi
+        .iter()
+        .map(|s| ByteArray::from(s.as_str()))
+        .collect();
+    w.write_batch(&vals, None, None).unwrap();
+    col.close().unwrap();
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let meta = SerializedFileReader::new(std::fs::File::open(&multi_path).unwrap())
+        .unwrap()
+        .metadata()
+        .clone();
+    let chunk_bytes = meta.row_group(0).column(0).compressed_size() as usize;
+    assert!(chunk_bytes > 65_536);
+    let key = "multi.parquet".to_string();
+    let store = Arc::new(CountingStore {
+        objects: [(key.clone(), std::fs::read(&multi_path).unwrap().into())].into(),
+        ..Default::default()
+    });
+    let remote = ParquetTableSource::open_keys_with_object_store(
+        "multi",
+        vec![key],
+        store.clone(),
+        ObjectStoreScanOptions::default(),
+    )
+    .unwrap();
+    store.reads.lock().unwrap().clear();
+    let (morsels, _) = remote
+        .plan_morsels_for_drivers(Some(&[0]), &[], &[], 100, 4)
+        .unwrap();
+    assert_eq!(
+        morsels.len(),
+        3,
+        "240 rows / 40-row pages with m_size=100 -> [0..80, 80..160, 160..240]"
+    );
+    let actual: Vec<_> = morsels
+        .iter()
+        .flat_map(|m| remote.read_morsel(m, 32).unwrap())
+        .flat_map(|b| {
+            let b = b.compact();
+            (0..b.num_rows)
+                .map(|r| b.column(0).get_scalar(r))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        expected_multi
+            .into_iter()
+            .map(ScalarValue::Utf8)
+            .collect::<Vec<_>>()
+    );
+    let transferred: usize = store
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, range)| range.len)
+        .sum();
+    assert!(
+        transferred >= chunk_bytes && transferred <= chunk_bytes + 512,
+        "page-aligned split must read each page once: transferred={transferred}, chunk_bytes={chunk_bytes}"
+    );
+
+    // 2. Unindexed single-page row group within 2 * m_size: kept whole so chunk is read once.
+    let unindexed_path = dir.join("unindexed.parquet");
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_encoding(Encoding::PLAIN)
+        .set_compression(Compression::UNCOMPRESSED)
+        .set_data_page_size_limit(4 * 1024 * 1024)
+        .set_offset_index_disabled(true)
+        .build();
+    let mut writer = SerializedFileWriter::new(
+        std::fs::File::create(&unindexed_path).unwrap(),
+        Arc::new(parse_message_type("message r { REQUIRED BYTE_ARRAY s (UTF8); }").unwrap()),
+        Arc::new(props),
+    )
+    .unwrap();
+    let expected_unindexed: Vec<String> = (0..120)
+        .map(|i| format!("single-row-{i:04}-{}", "x".repeat(1024)))
+        .collect();
+    let mut rg = writer.next_row_group().unwrap();
+    let mut col = rg.next_column().unwrap().unwrap();
+    let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() else {
+        unreachable!()
+    };
+    let vals: Vec<ByteArray> = expected_unindexed
+        .iter()
+        .map(|s| ByteArray::from(s.as_str()))
+        .collect();
+    w.write_batch(&vals, None, None).unwrap();
+    col.close().unwrap();
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let meta = SerializedFileReader::new(std::fs::File::open(&unindexed_path).unwrap())
+        .unwrap()
+        .metadata()
+        .clone();
+    let single_chunk_bytes = meta.row_group(0).column(0).compressed_size() as usize;
+    assert!(single_chunk_bytes > 65_536);
+    let key2 = "unindexed.parquet".to_string();
+    let store2 = Arc::new(CountingStore {
+        objects: [(key2.clone(), std::fs::read(&unindexed_path).unwrap().into())].into(),
+        ..Default::default()
+    });
+    let remote2 = ParquetTableSource::open_keys_with_object_store(
+        "unindexed",
+        vec![key2],
+        store2.clone(),
+        ObjectStoreScanOptions::default(),
+    )
+    .unwrap();
+    store2.reads.lock().unwrap().clear();
+    let (morsels2, _) = remote2
+        .plan_morsels_for_drivers(Some(&[0]), &[], &[], 64, 16)
+        .unwrap();
+    assert_eq!(morsels2.len(), 1);
+    let actual2: Vec<_> = morsels2
+        .iter()
+        .flat_map(|m| remote2.read_morsel(m, 32).unwrap())
+        .flat_map(|b| {
+            let b = b.compact();
+            (0..b.num_rows)
+                .map(|r| b.column(0).get_scalar(r))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        actual2,
+        expected_unindexed
+            .into_iter()
+            .map(ScalarValue::Utf8)
+            .collect::<Vec<_>>()
+    );
+    let transferred2: usize = store2
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, range)| range.len)
+        .sum();
+    assert_eq!(
+        transferred2, single_chunk_bytes,
+        "unindexed single-page row group must be read exactly once"
+    );
+}

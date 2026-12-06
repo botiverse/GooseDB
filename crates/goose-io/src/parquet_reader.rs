@@ -38,6 +38,7 @@ use goose_ir::Schema;
 use goose_vector::ConstantVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
+use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::metadata::RowGroupMetaData;
 use parquet::file::reader::FileReader;
@@ -254,6 +255,27 @@ impl CachedParquetFile {
             store,
             coalesce,
         )
+    }
+
+    fn plan_offsets(
+        &self,
+        rg_idx: usize,
+        planned_columns: &[usize],
+        store: Option<&Arc<dyn ObjectStore>>,
+        coalesce: crate::object_store::CoalesceOptions,
+    ) -> exn::Result<Option<Arc<PageScanPlan>>, IoError> {
+        if self.arrow_cache.is_some() {
+            return Ok(None);
+        }
+        self.index_cache
+            .plan(&self.into(), rg_idx, planned_columns, None, store, coalesce)
+    }
+
+    fn planned_leaf_columns(&self, file_columns: &[usize]) -> Vec<usize> {
+        file_columns
+            .iter()
+            .flat_map(|&root| self.root_leaf_ranges[root].clone())
+            .collect()
     }
 
     fn projected_bytes(&self, rg: &RowGroupMetaData, file_projection: &[usize]) -> u64 {
@@ -1321,6 +1343,212 @@ pub(crate) fn row_group_stride(rows: usize, task_rows: usize, enough_groups: boo
     }
 }
 
+fn column_is_single_data_page(col_meta: &ColumnChunkMetaData) -> Option<bool> {
+    let stats = col_meta.page_encoding_stats()?;
+    let mut data_pages: u64 = 0;
+    for entry in stats {
+        if matches!(
+            entry.page_type,
+            parquet::basic::PageType::DATA_PAGE | parquet::basic::PageType::DATA_PAGE_V2
+        ) {
+            if entry.count < 0 {
+                return None;
+            }
+            data_pages = data_pages.saturating_add(entry.count as u64);
+        }
+    }
+    Some(data_pages <= 1)
+}
+
+fn partition_along_boundaries(
+    rg_rows: usize,
+    m_size: usize,
+    boundaries: &[usize],
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < rg_rows {
+        if rg_rows - start <= m_size {
+            ranges.push(start..rg_rows);
+            break;
+        }
+        let target = start.saturating_add(m_size);
+        let lo = boundaries.partition_point(|&b| b <= start);
+        let next = if lo >= boundaries.len() {
+            rg_rows
+        } else {
+            let idx = lo + boundaries[lo..].partition_point(|&b| b < target);
+            let cand_hi = boundaries.get(idx).copied();
+            let cand_lo = idx
+                .checked_sub(1)
+                .filter(|&i| i >= lo)
+                .map(|i| boundaries[i]);
+            match (cand_lo, cand_hi) {
+                (Some(a), Some(b)) => {
+                    if target - a <= b - target {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => rg_rows,
+            }
+        };
+        ranges.push(start..next);
+        start = next;
+    }
+    ranges
+}
+
+pub(crate) type PlannedRowGroupRanges = (Vec<Range<usize>>, Option<Arc<PageScanPlan>>);
+
+/// Plan row-group ranges aligned to independently seekable Parquet data pages.
+///
+/// - Never splits a row group whose planned leaf columns are single-page (from
+///   `page_encoding_stats` or `OffsetIndex`).
+/// - Never splits an unindexed row group within `2 * m_size` rows, preventing duplicate
+///   column-chunk reads, duplicate decompression, and mid-page breaks in zero-copy string decoding.
+/// - When splitting a multi-page indexed row group, cuts strictly at Parquet page boundaries and
+///   retains the `PageScanPlan` so each morsel reads only its own pages.
+pub(crate) fn plan_row_group_ranges(
+    rg_meta: &RowGroupMetaData,
+    rg_rows: usize,
+    planned_leaves: &[usize],
+    m_size: usize,
+    whole_groups: bool,
+    mut pages: Option<Arc<PageScanPlan>>,
+    load_offsets: impl FnOnce() -> exn::Result<Option<Arc<PageScanPlan>>, IoError>,
+) -> exn::Result<PlannedRowGroupRanges, IoError> {
+    if rg_rows == 0 {
+        return Ok((Vec::new(), pages));
+    }
+    let whole_group = || std::iter::once(0..rg_rows).collect::<Vec<_>>();
+    let stride = row_group_stride(rg_rows, m_size, whole_groups);
+    if rg_rows <= stride {
+        return Ok((whole_group(), pages));
+    }
+    let step_ranges = |step: usize, plan: Option<&PageScanPlan>| {
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        while start < rg_rows {
+            let count = (rg_rows - start).min(step);
+            let range = start..start + count;
+            if plan.is_none_or(|p| p.intersects(range.clone())) {
+                ranges.push(range);
+            }
+            start += count;
+        }
+        ranges
+    };
+    if planned_leaves.is_empty() {
+        let ranges = step_ranges(stride, pages.as_deref());
+        return Ok((ranges, pages));
+    }
+    // Footer-only single-page check avoids touching offset indexes when every
+    // planned column already reports at most one data page.
+    if planned_leaves
+        .iter()
+        .all(|&col| column_is_single_data_page(rg_meta.column(col)) == Some(true))
+    {
+        return Ok((whole_group(), pages));
+    }
+
+    let any_indexed = planned_leaves
+        .iter()
+        .any(|&col| rg_meta.column(col).offset_index_range().is_some());
+    let all_indexed = planned_leaves
+        .iter()
+        .all(|&col| rg_meta.column(col).offset_index_range().is_some());
+
+    let mut loaded_offsets_only = false;
+    if any_indexed && pages.is_none() {
+        pages = load_offsets()?;
+        loaded_offsets_only = pages.is_some();
+    }
+
+    if let Some(plan) = pages.as_ref() {
+        let multi_cols: Vec<usize> = planned_leaves
+            .iter()
+            .copied()
+            .filter(|col| plan.columns.contains_key(col))
+            .collect();
+        if multi_cols.is_empty() {
+            if all_indexed {
+                if loaded_offsets_only {
+                    pages = None;
+                }
+                return Ok((whole_group(), pages));
+            }
+        } else {
+            let multi_bytes: u64 = multi_cols
+                .iter()
+                .map(|&col| rg_meta.column(col).compressed_size().max(0) as u64)
+                .sum();
+            let total_bytes: u64 = planned_leaves
+                .iter()
+                .map(|&col| rg_meta.column(col).compressed_size().max(0) as u64)
+                .sum();
+            if rg_rows <= m_size.saturating_mul(2) && multi_bytes.saturating_mul(2) < total_bytes {
+                if loaded_offsets_only {
+                    pages = None;
+                }
+                return Ok((whole_group(), pages));
+            }
+            let first = &plan.columns[&multi_cols[0]];
+            let mut boundaries: Vec<usize> = first
+                .iter()
+                .map(|p| p.rows.start)
+                .filter(|&row| row > 0 && row < rg_rows)
+                .filter(|row| {
+                    multi_cols[1..].iter().all(|col| {
+                        plan.columns[col]
+                            .binary_search_by_key(row, |p| p.rows.start)
+                            .is_ok()
+                    })
+                })
+                .collect();
+            if boundaries.is_empty() {
+                let primary = multi_cols
+                    .iter()
+                    .copied()
+                    .max_by_key(|&col| rg_meta.column(col).compressed_size().max(0))
+                    .unwrap();
+                boundaries = plan.columns[&primary]
+                    .iter()
+                    .map(|p| p.rows.start)
+                    .filter(|&row| row > 0 && row < rg_rows)
+                    .collect();
+            }
+            if boundaries.is_empty() {
+                if loaded_offsets_only {
+                    pages = None;
+                }
+                return Ok((whole_group(), pages));
+            }
+            let mut ranges = partition_along_boundaries(rg_rows, m_size, &boundaries);
+            ranges.retain(|r| plan.intersects(r.clone()));
+            if ranges.len() <= 1 && loaded_offsets_only {
+                pages = None;
+            }
+            return Ok((ranges, pages));
+        }
+    }
+
+    if loaded_offsets_only {
+        pages = None;
+    }
+    // Unindexed row groups cannot seek past page 0 without re-reading the full
+    // column chunk; keep groups within 2 * m_size whole to avoid 2x I/O and
+    // duplicate decompression.
+    if rg_rows <= m_size.saturating_mul(2) {
+        return Ok((whole_group(), pages));
+    }
+    let ranges = step_ranges(m_size, pages.as_deref());
+    Ok((ranges, pages))
+}
+
 impl TableSource for ParquetTableSource {
     fn arm_morsels(&self, morsels: &[IoMorsel]) {
         if self.object_store.is_some() {
@@ -1762,13 +1990,7 @@ impl TableSource for ParquetTableSource {
         runtime_filters: &[RuntimeFilter],
         morsel_size: usize,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_morsels_for_drivers(
-            projection,
-            filters,
-            runtime_filters,
-            morsel_size,
-            usize::MAX,
-        )
+        self.plan_morsels_inner(projection, filters, runtime_filters, morsel_size, None)
     }
 
     fn plan_morsels_for_drivers(
@@ -1778,6 +2000,43 @@ impl TableSource for ParquetTableSource {
         runtime_filters: &[RuntimeFilter],
         morsel_size: usize,
         drivers: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.plan_morsels_inner(
+            projection,
+            filters,
+            runtime_filters,
+            morsel_size,
+            Some(drivers),
+        )
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        crate::table_source::collect_morsel(self, morsel, batch_size)
+    }
+
+    fn read_morsel_streaming(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
+        stream_parquet_or_hive(morsel, batch_size, max_window_bytes, on_batch)
+    }
+}
+
+impl ParquetTableSource {
+    fn plan_morsels_inner(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+        drivers: Option<usize>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         if self.files.is_empty() && self.lazy_files.is_empty() {
             return Ok((
@@ -1804,6 +2063,7 @@ impl TableSource for ParquetTableSource {
                 filters,
                 runtime_filters,
                 morsel_size,
+                drivers,
             );
         }
         let m_size = morsel_size.max(1);
@@ -1828,17 +2088,19 @@ impl TableSource for ParquetTableSource {
             sparse.excludes(stats)
                 || can_prune_with_filters(&zone_filters, &self.physical_schema, stats)
         };
-        let threshold = parallel_row_group_threshold(drivers);
-        let whole_groups = !has_empty_rf
-            && self.files.iter().map(|cf| cf.rg_stats.len()).sum::<usize>() >= threshold
-            && self
-                .files
-                .iter()
-                .flat_map(|cf| &cf.rg_stats)
-                .filter(|rg| !excludes(rg))
-                .take(threshold)
-                .count()
-                == threshold;
+        let whole_groups = drivers.is_some_and(|drivers| {
+            let threshold = parallel_row_group_threshold(drivers);
+            !has_empty_rf
+                && self.files.iter().map(|cf| cf.rg_stats.len()).sum::<usize>() >= threshold
+                && self
+                    .files
+                    .iter()
+                    .flat_map(|cf| &cf.rg_stats)
+                    .filter(|rg| !excludes(rg))
+                    .take(threshold)
+                    .count()
+                    == threshold
+        });
         let rf_arc = Arc::new(runtime_filters.to_vec());
         let sf_arc = Arc::new(filters.to_vec());
         let proj_indices: Vec<usize> = match projection {
@@ -1910,12 +2172,40 @@ impl TableSource for ParquetTableSource {
                 let rg_planned_bytes = cf.projected_bytes(rg_meta, &planned_columns);
                 stats.bytes_scanned += rg_planned_bytes;
 
-                let stride = row_group_stride(rg_rows, m_size, whole_groups);
-                let num_morsels_in_rg = if rg_rows == 0 {
-                    0
+                let (ranges, pages) = if drivers.is_some() {
+                    let planned_leaves = cf.planned_leaf_columns(&planned_columns);
+                    plan_row_group_ranges(
+                        rg_meta,
+                        rg_rows,
+                        &planned_leaves,
+                        m_size,
+                        whole_groups,
+                        pages,
+                        || {
+                            cf.plan_offsets(
+                                rg_idx,
+                                &planned_columns,
+                                self.object_store.as_ref(),
+                                self.object_store_opts.coalesce,
+                            )
+                        },
+                    )?
                 } else {
-                    rg_rows.div_ceil(stride)
+                    let mut ranges = Vec::new();
+                    let mut start = 0usize;
+                    while start < rg_rows {
+                        let count = (rg_rows - start).min(m_size);
+                        if pages
+                            .as_ref()
+                            .is_none_or(|p| p.intersects(start..start + count))
+                        {
+                            ranges.push(start..start + count);
+                        }
+                        start += count;
+                    }
+                    (ranges, pages)
                 };
+                let num_morsels_in_rg = ranges.len();
                 let slot_id_opt = if file_prefetch && pages.is_none() && num_morsels_in_rg > 0 {
                     let plan = build_rg_prefetch_plan(
                         cf,
@@ -1936,16 +2226,9 @@ impl TableSource for ParquetTableSource {
                     None
                 };
 
-                let mut start = 0usize;
-                while start < rg_rows {
-                    let count = (rg_rows - start).min(stride);
-                    if pages
-                        .as_ref()
-                        .is_some_and(|p| !p.intersects(start..start + count))
-                    {
-                        start += count;
-                        continue;
-                    }
+                for range in ranges {
+                    let start = range.start;
+                    let count = range.len();
                     let inner = ParquetMorsel {
                         file_key: cf.key.clone(),
                         row_group_idx: rg_idx,
@@ -1978,7 +2261,6 @@ impl TableSource for ParquetTableSource {
                         },
                         slot_id_opt,
                     ));
-                    start += count;
                 }
             }
             if !file_had_surviving_rg && meta.num_row_groups() > 0 {
@@ -1987,24 +2269,6 @@ impl TableSource for ParquetTableSource {
         }
 
         Ok((self.finish_morsels(pending, rg_plans), stats))
-    }
-
-    fn read_morsel(
-        &self,
-        morsel: &IoMorsel,
-        batch_size: usize,
-    ) -> exn::Result<Vec<RowVector>, IoError> {
-        crate::table_source::collect_morsel(self, morsel, batch_size)
-    }
-
-    fn read_morsel_streaming(
-        &self,
-        morsel: &IoMorsel,
-        batch_size: usize,
-        max_window_bytes: usize,
-        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
-    ) -> exn::Result<(), IoError> {
-        stream_parquet_or_hive(morsel, batch_size, max_window_bytes, on_batch)
     }
 }
 
@@ -2126,6 +2390,7 @@ impl ParquetTableSource {
         filters: &[Expr],
         runtime_filters: &[RuntimeFilter],
         morsel_size: usize,
+        drivers: Option<usize>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let m_size = morsel_size.max(1);
         let num_files = if !self.lazy_files.is_empty() {
@@ -2324,6 +2589,7 @@ impl ParquetTableSource {
                     || !scan_filters.is_empty()
                     || !runtime_filters.is_empty());
 
+            let mut surviving_groups = Vec::new();
             for rg_idx in 0..meta.num_row_groups() {
                 stats.total_row_groups += 1;
                 let rg_meta = meta.row_group(rg_idx);
@@ -2365,12 +2631,50 @@ impl ParquetTableSource {
                 file_had_surviving_rg = true;
                 let rg_planned_bytes = cf.projected_bytes(rg_meta, &planned_columns);
                 stats.bytes_scanned += rg_planned_bytes;
+                if rg_rows > 0 {
+                    surviving_groups.push((rg_idx, rg_rows, rg_offset, pages, rg_planned_bytes));
+                }
+            }
 
-                let num_morsels_in_rg = if rg_rows == 0 {
-                    0
+            let enough_groups = drivers.is_some_and(|drivers| {
+                surviving_groups.len() >= parallel_row_group_threshold(drivers)
+            });
+            let planned_leaves = cf.planned_leaf_columns(&planned_columns);
+            for (rg_idx, rg_rows, rg_offset, pages, rg_planned_bytes) in surviving_groups {
+                let rg_meta = meta.row_group(rg_idx);
+                let (ranges, pages) = if drivers.is_some() {
+                    plan_row_group_ranges(
+                        rg_meta,
+                        rg_rows,
+                        &planned_leaves,
+                        m_size,
+                        enough_groups,
+                        pages,
+                        || {
+                            cf.plan_offsets(
+                                rg_idx,
+                                &planned_columns,
+                                self.object_store.as_ref(),
+                                self.object_store_opts.coalesce,
+                            )
+                        },
+                    )?
                 } else {
-                    rg_rows.div_ceil(m_size)
+                    let mut ranges = Vec::new();
+                    let mut start = 0usize;
+                    while start < rg_rows {
+                        let count = (rg_rows - start).min(m_size);
+                        if pages
+                            .as_ref()
+                            .is_none_or(|p| p.intersects(start..start + count))
+                        {
+                            ranges.push(start..start + count);
+                        }
+                        start += count;
+                    }
+                    (ranges, pages)
                 };
+                let num_morsels_in_rg = ranges.len();
                 let slot_id_opt = if file_prefetch && pages.is_none() && num_morsels_in_rg > 0 {
                     let plan = build_rg_prefetch_plan(
                         cf,
@@ -2391,16 +2695,9 @@ impl ParquetTableSource {
                     None
                 };
 
-                let mut start = 0usize;
-                while start < rg_rows {
-                    let count = (rg_rows - start).min(m_size);
-                    if pages
-                        .as_ref()
-                        .is_some_and(|p| !p.intersects(start..start + count))
-                    {
-                        start += count;
-                        continue;
-                    }
+                for range in ranges {
+                    let start = range.start;
+                    let count = range.len();
                     let inner = ParquetMorsel {
                         file_key: cf.key.clone(),
                         row_group_idx: rg_idx,
@@ -2433,7 +2730,6 @@ impl ParquetTableSource {
                         },
                         slot_id_opt,
                     ));
-                    start += count;
                 }
             }
             if !file_had_surviving_rg && meta.num_row_groups() > 0 {

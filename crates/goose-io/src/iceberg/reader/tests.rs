@@ -441,6 +441,11 @@ fn page_candidates_keep_physical_offsets_for_identity_and_reordered_files() {
 
 #[test]
 fn surviving_groups_bound_split_size_and_preserve_delete_positions() {
+    use parquet::data_type::Int64Type;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
     let dir = std::env::temp_dir().join(format!("goose_ice_groups_{}", crate::new_run_id()));
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let values: Vec<_> = (0..72).map(ScalarValue::Int64).collect();
@@ -453,6 +458,38 @@ fn surviving_groups_bound_split_size_and_preserve_delete_positions() {
     .unwrap();
     IcebergTableWriter::write_table_v3(&dir, &schema, &[batch], None, 12, &[(0, vec![26])])
         .unwrap();
+    // Single-page row groups are kept whole even when fewer groups than drivers survive.
+    let single_page = IcebergTableSource::open("r", &dir, None).unwrap();
+    let (single_tasks, _) = single_page
+        .plan_morsels_for_drivers(None, &[], &[], 8, 4)
+        .unwrap();
+    assert_eq!(single_tasks.len(), 6);
+
+    // Multi-page indexed row groups split along page boundaries when groups < 2 * drivers.
+    let parquet = parse_message_type("message root { REQUIRED INT64 id = 1; }").unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(6)
+        .set_write_batch_size(6)
+        .build();
+    let mut writer = SerializedFileWriter::new(
+        std::fs::File::create(dir.join("data/part-00000.parquet")).unwrap(),
+        Arc::new(parquet),
+        Arc::new(props),
+    )
+    .unwrap();
+    for group_id in 0..6_i64 {
+        let mut rg = writer.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        let rows: Vec<i64> = (0..12).map(|i| 12 * group_id + i).collect();
+        col.typed::<Int64Type>()
+            .write_batch(&rows, None, None)
+            .unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+    }
+    writer.close().unwrap();
+
     let source = IcebergTableSource::open("r", &dir, None).unwrap();
     for (drivers, minimum, expected_splits) in [(3, 0, 6), (4, 0, 12), (2, 48, 4), (1, 48, 2)] {
         let (tasks, stats) = source

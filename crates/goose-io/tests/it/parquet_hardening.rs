@@ -1163,11 +1163,12 @@ fn native_decimals_filter_and_gather_nullable_plain_and_dictionary_pages() {
 #[test]
 fn row_group_morsels_adapt_to_surviving_groups_and_driver_count() {
     let fixture = Fixture::new("row-groups.parquet");
-    let mut file = writer(
-        &fixture.0,
-        "message data { REQUIRED INT64 k; }",
-        WriterProperties::builder().build(),
-    );
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(6)
+        .set_write_batch_size(6)
+        .build();
+    let mut file = writer(&fixture.0, "message data { REQUIRED INT64 k; }", props);
     for group_id in 0..6 {
         let mut group = file.next_row_group().unwrap();
         let mut col = group.next_column().unwrap().unwrap();
@@ -1197,6 +1198,68 @@ fn row_group_morsels_adapt_to_surviving_groups_and_driver_count() {
             output,
             (minimum..72).map(ScalarValue::Int64).collect::<Vec<_>>()
         );
+    }
+}
+
+#[test]
+fn single_page_and_unindexed_row_groups_are_not_split_by_driver_planning() {
+    use parquet::basic::Compression;
+    use parquet::basic::ZstdLevel;
+    use parquet::data_type::ByteArray;
+
+    for offset_index_disabled in [false, true] {
+        let fixture = Fixture::new("single-page.parquet");
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::PLAIN)
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_offset_index_disabled(offset_index_disabled)
+            .build();
+        let mut file = writer(
+            &fixture.0,
+            "message data { REQUIRED BYTE_ARRAY s (UTF8); }",
+            props,
+        );
+        let mut expected = Vec::new();
+        for group_id in 0..2 {
+            let mut group = file.next_row_group().unwrap();
+            let mut col = group.next_column().unwrap().unwrap();
+            let ColumnWriter::ByteArrayColumnWriter(w) = col.untyped() else {
+                unreachable!()
+            };
+            let values: Vec<ByteArray> = (0..100)
+                .map(|i| {
+                    let s = format!("row-{group_id:02}-{i:03}-payload-string");
+                    expected.push(ScalarValue::Utf8(s.clone()));
+                    ByteArray::from(s.as_str())
+                })
+                .collect();
+            w.write_batch(&values, None, None).unwrap();
+            col.close().unwrap();
+            group.close().unwrap();
+        }
+        file.close().unwrap();
+
+        let source = ParquetTableSource::open("r", vec![fixture.0.clone()]).unwrap();
+        let (morsels, _) = source
+            .plan_morsels_for_drivers(None, &[], &[], 64, 16)
+            .unwrap();
+        assert_eq!(
+            morsels.len(),
+            2,
+            "single-page row groups must not split (offset_index_disabled={offset_index_disabled})"
+        );
+        let actual: Vec<_> = morsels
+            .iter()
+            .flat_map(|m| source.read_morsel(m, 32).unwrap())
+            .flat_map(|b| {
+                let b = b.compact();
+                (0..b.num_rows)
+                    .map(|r| b.column(0).get_scalar(r))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(actual, expected);
     }
 }
 

@@ -1596,13 +1596,7 @@ impl TableSource for IcebergTableSource {
         runtime_filters: &[RuntimeFilter],
         morsel_size: usize,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
-        self.plan_morsels_for_drivers(
-            projection,
-            filters,
-            runtime_filters,
-            morsel_size,
-            usize::MAX,
-        )
+        self.plan_morsels_inner(projection, filters, runtime_filters, morsel_size, None)
     }
 
     fn plan_morsels_for_drivers(
@@ -1612,6 +1606,51 @@ impl TableSource for IcebergTableSource {
         runtime_filters: &[RuntimeFilter],
         morsel_size: usize,
         drivers: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.plan_morsels_inner(
+            projection,
+            filters,
+            runtime_filters,
+            morsel_size,
+            Some(drivers),
+        )
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        crate::table_source::collect_morsel(self, morsel, batch_size)
+    }
+
+    fn read_morsel_streaming(
+        &self,
+        morsel: &IoMorsel,
+        batch_size: usize,
+        max_window_bytes: usize,
+        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
+        if let Some(adapted) = morsel.downcast_custom::<IcebergAdaptedMorsel>() {
+            return stream_adapted_iceberg_morsel(adapted, batch_size, max_window_bytes, on_batch);
+        }
+        crate::parquet_reader::stream_parquet_or_hive(
+            morsel,
+            batch_size,
+            max_window_bytes,
+            on_batch,
+        )
+    }
+}
+
+impl IcebergTableSource {
+    fn plan_morsels_inner(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        morsel_size: usize,
+        drivers: Option<usize>,
     ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
         let m_size = morsel_size.max(1);
         let proj_opt = projection.map(|p| p.to_vec());
@@ -1871,13 +1910,50 @@ impl TableSource for IcebergTableSource {
 
             // Footers are loaded lazily. Decide from groups that survived in this
             // file, without opening other files just to size the current scan.
-            let enough_groups = surviving_groups.len()
-                >= crate::parquet_reader::parallel_row_group_threshold(drivers);
+            let enough_groups = drivers.is_some_and(|drivers| {
+                surviving_groups.len()
+                    >= crate::parquet_reader::parallel_row_group_threshold(drivers)
+            });
             for (rg_idx, rg_rows, cur_offset, pages, rg_planned_bytes) in surviving_groups {
                 let rg_meta = meta.row_group(rg_idx);
-                let stride =
-                    crate::parquet_reader::row_group_stride(rg_rows, m_size, enough_groups);
-                let num_morsels_in_rg = rg_rows.div_ceil(stride);
+                let (ranges, pages) = if drivers.is_some() {
+                    crate::parquet_reader::plan_row_group_ranges(
+                        rg_meta,
+                        rg_rows,
+                        &planned_leaves,
+                        m_size,
+                        enough_groups,
+                        pages,
+                        || {
+                            if flat {
+                                footer.indexes.plan(
+                                    &index_file,
+                                    rg_idx,
+                                    &planned_leaves,
+                                    None,
+                                    self.store.as_ref(),
+                                    self.object_store_opts.coalesce,
+                                )
+                            } else {
+                                Ok(None)
+                            }
+                        },
+                    )?
+                } else {
+                    let all = 0..rg_rows;
+                    let active = pages
+                        .as_ref()
+                        .map_or(std::slice::from_ref(&all), |p| p.rows.as_slice());
+                    let mut ranges = Vec::new();
+                    for range in active {
+                        for start in range.clone().step_by(m_size) {
+                            let count = (range.end - start).min(m_size);
+                            ranges.push(start..start + count);
+                        }
+                    }
+                    (ranges, pages)
+                };
+                let num_morsels_in_rg = ranges.len();
                 let slot_id_opt =
                     if pages.is_none() && use_fast_path && enable_prefetch && num_morsels_in_rg > 0
                     {
@@ -1905,75 +1981,67 @@ impl TableSource for IcebergTableSource {
                         None
                     };
 
-                let all = 0..rg_rows;
-                let ranges = pages
-                    .as_ref()
-                    .map_or(std::slice::from_ref(&all), |p| p.rows.as_slice());
                 for range in ranges {
-                    for start in range.clone().step_by(stride) {
-                        let count = (range.end - start).min(stride);
-                        if use_fast_path {
-                            morsel_slot_ids.push(slot_id_opt);
-                            raw_morsels.push(PendingIcebergMorsel::Parquet(
-                                ParquetMorsel {
-                                    file_key: resolved_key.clone(),
-                                    row_group_idx: rg_idx,
-                                    start_row_in_rg: start,
-                                    num_rows: count,
-                                    rg_file_row_offset: cur_offset,
-                                    rg_rows,
-                                    rg_planned_bytes,
-                                    projection: proj_opt.clone(),
-                                    struct_leaf_paths: None,
-                                    full_schema: self.schema.clone(),
-                                    delete_positions: delete_positions.clone(),
-                                    cached_reader: footer
-                                        .local
-                                        .as_ref()
-                                        .map(|(_, r)| Arc::clone(r)),
-                                    pread_file: footer.local.as_ref().map(|(p, _)| p.clone()),
-                                    runtime_filters: Arc::clone(&rf_arc),
-                                    scan_filters: Arc::clone(&sf_arc),
-                                    filter_feedback: filter_feedback.as_ref().map(Arc::clone),
-                                    object_store: self.store.as_ref().map(|store| {
-                                        Box::new(ObjectStoreMorselContext {
-                                            file_metadata: Arc::clone(&footer.metadata),
-                                            file_len: footer.file_len,
-                                            store: Arc::clone(store),
-                                            opts: self.object_store_opts.clone(),
-                                            prefetch_ticket: None,
-                                        })
-                                    }),
-                                },
-                                pages.clone(),
-                            ));
-                        } else {
-                            morsel_slot_ids.push(None);
-                            raw_morsels.push(PendingIcebergMorsel::Adapted(Box::new(
-                                IcebergAdaptedMorsel {
-                                    pages: pages.clone(),
-                                    projected: None,
-                                    file_key: resolved_key.clone(),
-                                    row_group_idx: rg_idx,
-                                    start_row_in_rg: start,
-                                    num_rows: count,
-                                    rg_file_row_offset: cur_offset,
-                                    rg_rows,
-                                    rg_planned_bytes,
-                                    projection: proj_opt.clone().or_else(|| {
-                                        (target_schema.len() != self.schema.len())
-                                            .then(|| (0..self.schema.len()).collect())
-                                    }),
-                                    full_schema: target_schema.clone(),
-                                    physical: adapted.as_ref().unwrap().clone(),
-                                    column_sources: Arc::clone(col_sources_arc.as_ref().unwrap()),
-                                    delete_positions: delete_positions.clone(),
-                                    eq_deletes: Arc::clone(&eq_deletes_arc),
-                                    runtime_filters: Arc::clone(&rf_arc),
-                                    scan_filters: Arc::clone(&sf_arc),
-                                },
-                            )));
-                        }
+                    let start = range.start;
+                    let count = range.len();
+                    if use_fast_path {
+                        morsel_slot_ids.push(slot_id_opt);
+                        raw_morsels.push(PendingIcebergMorsel::Parquet(
+                            ParquetMorsel {
+                                file_key: resolved_key.clone(),
+                                row_group_idx: rg_idx,
+                                start_row_in_rg: start,
+                                num_rows: count,
+                                rg_file_row_offset: cur_offset,
+                                rg_rows,
+                                rg_planned_bytes,
+                                projection: proj_opt.clone(),
+                                struct_leaf_paths: None,
+                                full_schema: self.schema.clone(),
+                                delete_positions: delete_positions.clone(),
+                                cached_reader: footer.local.as_ref().map(|(_, r)| Arc::clone(r)),
+                                pread_file: footer.local.as_ref().map(|(p, _)| p.clone()),
+                                runtime_filters: Arc::clone(&rf_arc),
+                                scan_filters: Arc::clone(&sf_arc),
+                                filter_feedback: filter_feedback.as_ref().map(Arc::clone),
+                                object_store: self.store.as_ref().map(|store| {
+                                    Box::new(ObjectStoreMorselContext {
+                                        file_metadata: Arc::clone(&footer.metadata),
+                                        file_len: footer.file_len,
+                                        store: Arc::clone(store),
+                                        opts: self.object_store_opts.clone(),
+                                        prefetch_ticket: None,
+                                    })
+                                }),
+                            },
+                            pages.clone(),
+                        ));
+                    } else {
+                        morsel_slot_ids.push(None);
+                        raw_morsels.push(PendingIcebergMorsel::Adapted(Box::new(
+                            IcebergAdaptedMorsel {
+                                pages: pages.clone(),
+                                projected: None,
+                                file_key: resolved_key.clone(),
+                                row_group_idx: rg_idx,
+                                start_row_in_rg: start,
+                                num_rows: count,
+                                rg_file_row_offset: cur_offset,
+                                rg_rows,
+                                rg_planned_bytes,
+                                projection: proj_opt.clone().or_else(|| {
+                                    (target_schema.len() != self.schema.len())
+                                        .then(|| (0..self.schema.len()).collect())
+                                }),
+                                full_schema: target_schema.clone(),
+                                physical: adapted.as_ref().unwrap().clone(),
+                                column_sources: Arc::clone(col_sources_arc.as_ref().unwrap()),
+                                delete_positions: delete_positions.clone(),
+                                eq_deletes: Arc::clone(&eq_deletes_arc),
+                                runtime_filters: Arc::clone(&rf_arc),
+                                scan_filters: Arc::clone(&sf_arc),
+                            },
+                        )));
                     }
                 }
             }
@@ -2003,32 +2071,6 @@ impl TableSource for IcebergTableSource {
             })
             .collect();
         Ok((morsels, stats))
-    }
-
-    fn read_morsel(
-        &self,
-        morsel: &IoMorsel,
-        batch_size: usize,
-    ) -> exn::Result<Vec<RowVector>, IoError> {
-        crate::table_source::collect_morsel(self, morsel, batch_size)
-    }
-
-    fn read_morsel_streaming(
-        &self,
-        morsel: &IoMorsel,
-        batch_size: usize,
-        max_window_bytes: usize,
-        on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
-    ) -> exn::Result<(), IoError> {
-        if let Some(adapted) = morsel.downcast_custom::<IcebergAdaptedMorsel>() {
-            return stream_adapted_iceberg_morsel(adapted, batch_size, max_window_bytes, on_batch);
-        }
-        crate::parquet_reader::stream_parquet_or_hive(
-            morsel,
-            batch_size,
-            max_window_bytes,
-            on_batch,
-        )
     }
 }
 
