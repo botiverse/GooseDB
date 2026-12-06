@@ -1180,13 +1180,25 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
         filter: None,
         order_by: vec![],
     };
-    for radix in [false, true] {
+    for (mode, radix) in [
+        (HashAggMode::Single, false),
+        (HashAggMode::Single, true),
+        (HashAggMode::Partial, true),
+    ] {
+        let stage_output = if mode == HashAggMode::Partial {
+            Arc::new(Schema::new(vec![
+                schema.field(0).clone(),
+                Field::new("moments", DataType::Binary, true),
+            ]))
+        } else {
+            output.clone()
+        };
         let mut agg = HashAggExec::new(
             vec![col("k")],
             std::slice::from_ref(&expr),
             &schema,
-            HashAggMode::Single,
-            output.clone(),
+            mode.clone(),
+            stage_output.clone(),
             8,
             OperatorMetrics::new_arc(),
         )
@@ -1220,7 +1232,27 @@ fn centered_integer_stddev_preserves_nulls_and_small_spreads_in_radix() {
             .unwrap();
             states.push(state);
         }
-        let batches = agg.finalize_parallel(states, 2, 1024).unwrap();
+        let mut batches = agg.finalize_parallel(states, 2, 1024).unwrap();
+        if mode == HashAggMode::Partial {
+            let mut final_agg = HashAggExec::new(
+                vec![col("k")],
+                std::slice::from_ref(&expr),
+                &stage_output,
+                HashAggMode::Final,
+                output.clone(),
+                8,
+                OperatorMetrics::new_arc(),
+            )
+            .unwrap();
+            final_agg.enable_shared_partitions(&stage_output, 2, None, false);
+            let mut states = vec![final_agg.new_driver_state(), final_agg.new_driver_state()];
+            for (index, batch) in batches.iter().enumerate() {
+                let state = &mut states[index % 2];
+                final_agg.ingest_batch(state, batch).unwrap();
+                assert!(!matches!(state, DriverAggState::Radix(_)));
+            }
+            batches = final_agg.finalize_parallel(states, 2, 1024).unwrap();
+        }
         assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 8192);
         for b in batches {
             for i in 0..b.num_rows {
