@@ -88,3 +88,39 @@ bookkeeping. Count a sample only once, including external string comparison
 samples on the corresponding caller path. The remaining replay samples include
 reader preparation and result validation. This measures user CPU time at sampled
 instructions; cache events require separate counters.
+
+## Slot occupancy and dimension string sources
+
+The ignored test `ds57_slot_load` compares steady-state lookups with the full key
+set on one table and on 64 tables. It inserts in a fixed order, starting from
+16 slots per table. The three arms use the resulting 70% growth policy, the
+capacity required to stay below 50%, and twice the original capacity. Only the
+slot index is rebuilt. An extra index doubling can distinguish an unchanged
+power-of-two capacity from an insensitive lookup. Counts report logical probe
+length, first-slot hits, number of tables grown and actual slots. They exclude
+the implementation's repeated first-slot inspection on a fallback. Six arm
+orders balance the timing. This experiment measures existing-group lookups after
+seeding. It does not time growth.
+
+The ignored test `ds57_dimension_sharing` compares two source layouts for the
+same uniformly sampled hits, group IDs and hashes. Set the following variables
+in addition to `GOOSE_DS57_KEYS`.
+
+| Variable | Value |
+| --- | --- |
+| `GOOSE_DS57_GROUP_COUNT` | `1024` or `full` |
+| `GOOSE_DS57_LAYOUT` | `rebuilt` or `shared` |
+| `GOOSE_DS57_ADDRESS_BP` | Observed same-address existing-group hits per 10,000 non-inline hits, in category, brand, call-center order. Use zero when the column has no non-inline hits. |
+| `GOOSE_DS57_PROFILE` | Set for the repeated sampling phase. Omit for three timed passes. |
+
+For instance, a local 16-thread SF1 census gave `0,7947,9759`. Measure the
+three rates on the input of interest. In the shared arm, each distinct dimension
+string has one source address. Selected groups use private insertion copies to
+reproduce the requested per-column hit rates, weighted by replay frequency.
+The fixture adopts the slabs before seeding, keeps inline and NULL values
+intact, and verifies both equality and actual address identity before timing.
+It checks every group ID and recomputes production hashes against the original
+input vectors. The fixture reproduces the measured sharing proportions. Its
+insertion order, subgroup frequencies, buffer layout and single-driver schedule
+are controlled choices. An original-query profile provides the comparison for
+attributing time to a particular server workload.

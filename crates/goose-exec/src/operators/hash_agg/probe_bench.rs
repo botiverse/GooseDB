@@ -382,7 +382,7 @@ fn ds57_slot_load() {
                 assert_eq!(bench.groups(), n);
                 let mut changed = 0;
                 for table in &mut bench.tables {
-                    if arm == 2 || (arm == 1 && table.num_groups * 2 >= table.slots.len()) {
+                    if arm == 2 || (arm == 1 && (table.num_groups + 1) * 2 >= table.slots.len()) {
                         table.rehash();
                         changed += 1;
                     }
@@ -420,6 +420,204 @@ fn ds57_slot_load() {
                     println!("DS57_LOAD,{pass},{arm},{name},{},{n},{changed},{slots},{},{},{steps},{ns_per_row:.3},{hist:?}",bench.tables.len(),counts.rows,hist[1]);
                 }
             }
+        }
+    }
+}
+
+/// A shared dimension byte allocation and a separate allocation of per-group
+/// copies model the two outcomes observed when inserting non-inline strings.
+struct DimensionColumn {
+    buffers: Arc<Vec<goose_vector::StringBuffer>>,
+    stored: Vec<StringView>,
+    incoming: Vec<StringView>,
+}
+
+impl DimensionColumn {
+    fn new(keys: &[Key], col: usize, visits: &[usize], target_bp: usize) -> Self {
+        let mut common = Vec::new();
+        let mut copied = Vec::new();
+        let mut dictionary = std::collections::HashMap::<&str, StringView>::new();
+        let mut stored = Vec::with_capacity(keys.len());
+        let mut incoming = Vec::with_capacity(keys.len());
+        let mut total = 0_i128;
+        let mut shared = 0_i128;
+        for (i, key) in keys.iter().enumerate() {
+            let (source, seed) = if let ScalarValue::Utf8(text) = &key[col] {
+                let bytes = text.as_bytes();
+                if bytes.len() <= StringView::INLINE_MAX {
+                    let v = StringView::new_inline(bytes);
+                    (v, v)
+                } else {
+                    let source = *dictionary.entry(text).or_insert_with(|| {
+                        let v =
+                            StringView::new_out_of_line(bytes, 0, common.len().try_into().unwrap());
+                        common.extend_from_slice(bytes);
+                        v
+                    });
+                    let weight = visits[i] as i128;
+                    total += weight;
+                    let target = total * target_bp as i128;
+                    let keep = ((shared + weight) * 10000 - target).abs()
+                        <= (shared * 10000 - target).abs();
+                    if keep {
+                        shared += weight;
+                        (source, source)
+                    } else {
+                        let v =
+                            StringView::new_out_of_line(bytes, 1, copied.len().try_into().unwrap());
+                        copied.extend_from_slice(bytes);
+                        (source, v)
+                    }
+                }
+            } else {
+                assert!(matches!(key[col], ScalarValue::Null(_)));
+                (StringView::default(), StringView::default())
+            };
+            stored.push(seed);
+            incoming.push(source);
+        }
+        Self {
+            buffers: Arc::new(vec![
+                goose_vector::StringBuffer::Owned(Arc::new(common)),
+                goose_vector::StringBuffer::Owned(Arc::new(copied)),
+            ]),
+            stored,
+            incoming,
+        }
+    }
+
+    fn install(&self, batch: &mut Batch, col: usize, seed: bool) {
+        let source = if seed { &self.stored } else { &self.incoming };
+        let descriptors: Vec<_> = batch.ids.iter().map(|&gid| source[gid]).collect();
+        let Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) = &mut batch.cols[col] else {
+            panic!("expected flat strings")
+        };
+        *views = goose_vector::AlignedBuffer::from_slice(&descriptors);
+        *buffers = Arc::clone(&self.buffers);
+    }
+}
+
+fn checked_sharing(bench: &Bench, hits: &[Batch]) -> [[usize; 2]; 3] {
+    let table = &bench.tables[0];
+    let mut counts = [[0; 2]; 3];
+    for batch in hits {
+        for (k, count) in counts.iter_mut().enumerate() {
+            let Vector::Flat(FlatVector::Utf8 { views, buffers, .. }) = &batch.cols[k] else {
+                unreachable!()
+            };
+            let StoredKeyCol::Bytes {
+                views: stored,
+                arena,
+                ..
+            } = &table.keys.key_cols[k]
+            else {
+                unreachable!()
+            };
+            for (row, id) in batch.ids.iter().enumerate() {
+                let v = &views[row];
+                if v.is_inline() {
+                    continue;
+                }
+                let input = v.as_bytes(buffers);
+                let packed = &stored[bench.gids[*id] as usize];
+                let (buf, off) = packed.out_of_line_loc();
+                let bytes = if buf as usize == arena.buffers.len() {
+                    &arena.tail[..]
+                } else {
+                    arena.buffers[buf as usize].as_slice()
+                };
+                let actual = &bytes[off as usize..off as usize + packed.len as usize];
+                assert_eq!(input, actual);
+                count[0] += 1;
+                count[1] += usize::from(std::ptr::eq(input.as_ptr(), actual.as_ptr()));
+            }
+        }
+    }
+    counts
+}
+
+#[test]
+#[ignore = "compare shared dimension storage with rebuilt strings on fixed hits"]
+fn ds57_dimension_sharing() {
+    assert!(!cfg!(debug_assertions));
+    let clock = GlobalContext::current();
+    let env = |key| clock.env_var_os(key).map(|v| v.into_string().unwrap());
+    let (keys, sample) = read_keys(Path::new(&env("GOOSE_DS57_KEYS").unwrap()));
+    let params =
+        env("GOOSE_DS57_ADDRESS_BP").expect("three same-address fractions in basis points");
+    let rates: Vec<usize> = params.split(',').map(|x| x.parse().unwrap()).collect();
+    assert_eq!(rates.len(), 3);
+    assert!(rates.iter().all(|r| *r <= 10000));
+    let count = env("GOOSE_DS57_GROUP_COUNT").unwrap_or_else(|| "full".to_string());
+    let n = if count == "full" {
+        keys.len()
+    } else {
+        count.parse().unwrap()
+    };
+    assert!((2..=keys.len()).contains(&n));
+    let shared = match env("GOOSE_DS57_LAYOUT").unwrap().as_str() {
+        "shared" => true,
+        "rebuilt" => false,
+        _ => panic!("choose rebuilt or shared"),
+    };
+    let mut bench = Bench::new(n, false);
+    let ids: Vec<_> = (0..n).collect();
+    let mut seed = stream(&keys, &ids, false);
+    let mut hits = uniform_hits(&keys, sample.len(), n, false);
+    if shared {
+        let mut frequency = vec![0_usize; n];
+        for b in &hits {
+            for id in &b.ids {
+                frequency[*id] += 1;
+            }
+        }
+        for (k, rate) in rates.iter().copied().enumerate() {
+            let column = DimensionColumn::new(&keys[..n], k, &frequency, rate);
+            // Model a shared allocation already encountered by this table; the
+            // measured fraction is controlled by the physical insertion view.
+            let StoredKeyCol::Bytes { arena, .. } = &mut bench.tables[0].keys.key_cols[k] else {
+                unreachable!()
+            };
+            arena.prepare_shared_input(&column.buffers, usize::MAX);
+            assert!(arena
+                .prepare_shared_input(&column.buffers, usize::MAX)
+                .is_some());
+            for b in &mut seed {
+                column.install(b, k, true);
+            }
+            for b in &mut hits {
+                column.install(b, k, false);
+            }
+        }
+    }
+    for b in seed.iter().chain(&hits) {
+        let mut check = vec![0; b.ids.len()];
+        for (col, v) in b.cols.iter().enumerate() {
+            goose_vector::hash_key_column(v, &mut check, col, b.cols.len());
+        }
+        assert_eq!(check, b.hashes);
+    }
+    bench.run(&seed, Mode::Seed, &clock);
+    assert_eq!(bench.groups(), n);
+    let observed = checked_sharing(&bench, &hits);
+    for (k, [external, same]) in observed.iter().copied().enumerate() {
+        if external > 0 {
+            let expected = if shared {
+                rates[k] as f64 / 10000.0
+            } else {
+                0.0
+            };
+            assert!((same as f64 / external as f64 - expected).abs() < 0.01);
+        }
+    }
+    println!("DS57_SHARING groups={n} shared={shared} [external,same_address]={observed:?}");
+    bench.run(&hits, Mode::Warm, &clock);
+    if env("GOOSE_DS57_PROFILE").is_some() {
+        replay_small_table(&mut bench, &hits, &clock);
+    } else {
+        for pass in 1..=3 {
+            let c = bench.run(&hits, Mode::Hit, &clock);
+            bench.report("dimension_hit", pass, n, c);
         }
     }
 }
