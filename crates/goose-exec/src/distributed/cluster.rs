@@ -23,6 +23,7 @@ mod join_filter;
 mod scan_credit;
 mod stage_dag;
 mod stage_join;
+mod stage_layout;
 mod stage_recovery;
 #[cfg(test)]
 mod tests;

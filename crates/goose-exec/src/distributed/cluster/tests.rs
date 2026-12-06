@@ -222,7 +222,7 @@ fn independent_stages_overlap_and_preserve_branch_order() {
     let rx = Mutex::new(rx);
     let ids = Mutex::new([0; 2]);
     stages
-        .resolve(&mut plan, 4, &|inner, id, _| {
+        .resolve(&mut plan, 4, &Default::default(), &|inner, id, _| {
             let PhysicalPlan::EmptyRelation {
                 produce_one_row, ..
             } = inner
@@ -277,7 +277,7 @@ fn concurrent_cte_consumers_observe_one_initialization_and_the_same_error() {
             }),
         };
         let count = AtomicUsize::new(0);
-        let result = stages.resolve(&mut plan, 4, &|_, _, _| {
+        let result = stages.resolve(&mut plan, 4, &Default::default(), &|_, _, _| {
             count.fetch_add(1, Ordering::Relaxed);
             if fail {
                 Err(DistributedError::internal("CTE producer failed"))
