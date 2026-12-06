@@ -65,6 +65,12 @@ pub trait StatisticsProvider: Send + Sync {
             })
     }
 
+    /// Domain used for ordinary equality joins. Sources that distinguish NULL
+    /// from matchable values can provide the non-NULL domain here.
+    fn equi_join_distinct_estimate(&self, table: &str, column: &str) -> Option<Estimate<u64>> {
+        self.distinct_estimate(table, column)
+    }
+
     /// Recorded during preparation and read only when explaining a plan.
     fn ignored_statistics(&self, _table: &str) -> Vec<&'static str> {
         Vec::new()
