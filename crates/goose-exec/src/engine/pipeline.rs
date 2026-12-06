@@ -2162,7 +2162,9 @@ fn build_driver_sink<'a>(
             )
             .split_budget(effective_drivers),
             Arc::clone(metrics),
-            prefix.clone(),
+            prefix
+                .as_ref()
+                .map(crate::operators::window::RankPrefix::driver),
         )),
         PipelineSinkKind::Stream(stream) => Ok(DriverSink::Stream(stream.writer())),
         PipelineSinkKind::Pull(sink) => Ok(DriverSink::Pull(sink)),
