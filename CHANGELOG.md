@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Avoid spooling a repeated inner join when selective consumers can reduce their independent results to a much smaller set of rows.
+
 - Deduplicate highly repetitive inputs before an INTERSECT DISTINCT when their projected columns have a small source domain.
 
 - Use exact integer membership when its bitmap fits the query budget and costs less than the hash lookup it replaces. A selective inner join can also filter the preceding join’s build scan. In a single-process SF100 run, forwarding customer keys to the orders scan reduced TPC-H Q8 from 3.947 to 3.505 seconds.
