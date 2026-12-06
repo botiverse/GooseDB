@@ -137,16 +137,9 @@ pub(crate) fn execute(
             metrics.clone(),
         )?
         .with_memory_pool(pool);
-        if config.num_drivers > 1 {
-            agg.enable_shared_partitions(
-                &partial_schema,
-                config.num_drivers,
-                config.memory_limit_bytes,
-                false,
-            );
-        }
         let specs = agg.agg_specs.clone();
-        if batches.iter().all(|(b, _)| b.active_rows() == 0) {
+        let rows = batches.iter().map(|(batch, _)| batch.active_rows()).sum();
+        if rows == 0 {
             if partial_result_types.is_some() || shard.is_some_and(|(id, _)| id != 0) {
                 return Ok(());
             }
@@ -210,6 +203,13 @@ pub(crate) fn execute(
                 Ok(vec![charge_partial(projected)?])
             })?;
         } else {
+            agg.enable_shared_partitions(
+                &partial_schema,
+                config.num_drivers,
+                config.memory_limit_bytes,
+                false,
+            );
+            agg.size_rollup_partitions(rows, count);
             let tasks = (0..count).collect::<Vec<_>>();
             let states = run_partition_merge_tasks(tasks, count, |d| {
                 let mut state = agg.new_driver_state();

@@ -568,6 +568,38 @@ fn adaptive_radix_cost_model_and_thresholds_scale_with_width_drivers_and_memory(
 }
 
 #[test]
+fn buffered_rollup_sizes_partitions_from_rows_and_available_memory() {
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let pool = crate::MemoryPool::new(96 << 20);
+    let for_rows = |rows| {
+        let mut agg = HashAggExec::new(
+            vec![col("k")],
+            &[],
+            &schema,
+            HashAggMode::Single,
+            schema.clone(),
+            256,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool));
+        agg.enable_shared_partitions(&schema, 16, Some(pool.limit_bytes()), false);
+        agg.size_rollup_partitions(rows, 16);
+        agg
+    };
+    assert_eq!(for_rows(16_384).num_partitions, 1);
+    assert_eq!(for_rows(138_626).num_partitions, 16);
+    assert_eq!(for_rows(usize::MAX).num_partitions, 256);
+
+    let mut other = crate::MemoryReservation::new(Some(pool.clone()), "other buffers");
+    other.try_grow(pool.available_bytes() - (1 << 20)).unwrap();
+    let agg = for_rows(16_384);
+    let needed = (16_384 * agg.est_entry_bytes).div_ceil((1 << 20) / 16 / 2);
+    assert!(agg.num_partitions >= needed && agg.num_partitions.is_power_of_two());
+    assert!(agg.num_partitions > 1);
+}
+
+#[test]
 fn wide_keys_promote_and_duplicate_tail_folds_staged_rows() {
     let make = |ty: DataType| {
         let schema = Arc::new(Schema::new(vec![Field::new("k", ty, false)]));
