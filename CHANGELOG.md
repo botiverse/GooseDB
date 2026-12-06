@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Size each buffered ROLLUP level from its input rows and available query memory. This reduced single-process TPC-DS SF100 query 18 elapsed time by 31.6% in three paired cold runs.
+
 - Number common table expressions by first appearance in each displayed plan so repeated EXPLAIN output is stable.
 
 - Avoid spooling a repeated inner join when selective consumers can reduce their independent results to a much smaller set of rows.

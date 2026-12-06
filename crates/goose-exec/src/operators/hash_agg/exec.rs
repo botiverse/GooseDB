@@ -664,6 +664,33 @@ impl HashAggExec {
         self.keep_radix_for_spill = spill_available && self.memory_pool.is_some();
     }
 
+    /// A materialized rollup level knows how many active rows it will ingest before
+    /// its drivers choose their first bucket. Keep small levels in local tables.
+    pub(super) fn size_rollup_partitions(&mut self, rows: usize, workers: usize) {
+        if !self.use_radix {
+            return;
+        }
+        let partitions = self.rollup_partition_count(rows, workers);
+        self.radix_partitions = partitions;
+        self.num_partitions = self.num_partitions.min(partitions);
+        self.use_radix = partitions > 1;
+    }
+
+    fn rollup_partition_count(&self, rows: usize, workers: usize) -> usize {
+        // A full partition amortizes scattering pieces and merging driver tables.
+        const TARGET_ROWS: usize = 16_384;
+        // Concurrent tables also need room for rehashing and output. Retain the
+        // existing fanout ceiling, which accounts for the cost of bucket metadata.
+        let rows_per_partition = self.memory_pool.as_ref().map_or(TARGET_ROWS, |pool| {
+            let workspace = pool.available_bytes() / workers.max(1) / 2;
+            (workspace / self.est_entry_bytes.max(self.radix_stage_row_bytes).max(1))
+                .clamp(1, TARGET_ROWS)
+        });
+        rows.div_ceil(rows_per_partition)
+            .clamp(1, self.radix_partitions)
+            .next_power_of_two()
+    }
+
     pub fn new_driver_state(&self) -> DriverAggState {
         if self.group_exprs.is_empty() {
             let mut accs = ColumnarAccs::new(Arc::clone(&self.agg_specs));
