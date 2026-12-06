@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
 
+- Number common table expressions by first appearance in each displayed plan so repeated EXPLAIN output is stable.
+
 - Avoid spooling a repeated inner join when selective consumers can reduce their independent results to a much smaller set of rows.
 
 - Deduplicate highly repetitive inputs before an INTERSECT DISTINCT when their projected columns have a small source domain.
