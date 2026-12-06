@@ -527,6 +527,15 @@ impl StatisticsProvider for SessionContext {
         self.resident_source(table)?.distinct_estimate(column)
     }
 
+    fn equi_join_distinct_estimate(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.resident_source(table)?
+            .equi_join_distinct_estimate(column)
+    }
+
     fn equality_rows(
         &self,
         table: &str,

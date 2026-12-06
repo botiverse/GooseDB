@@ -899,6 +899,20 @@ fn parquet_distinct_counts_require_evidence_for_every_non_null_group() {
     assert_eq!(table.estimated_distinct_count("sparse"), Some(6));
     assert_eq!(table.estimated_distinct_count("floats"), None);
     assert_eq!(table.estimated_distinct_count("code"), Some(4));
+    for (key, expected) in [
+        ("constant", 1),
+        ("missing", 0),
+        ("bounded", 3),
+        ("sparse", 6),
+    ] {
+        assert_eq!(
+            table
+                .equi_join_distinct_estimate(key)
+                .unwrap()
+                .costing_value(),
+            expected
+        );
+    }
     let text = |value: &str| ScalarValue::Utf8(value.into());
     assert_eq!(
         table.estimated_equality_rows("constant", &text("R")),

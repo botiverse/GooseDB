@@ -495,6 +495,11 @@ pub trait TableSource: Send + Sync {
             })
     }
 
+    /// Domain of a key in an ordinary equality join, excluding NULL when known.
+    fn equi_join_distinct_estimate(&self, column: &str) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.distinct_estimate(column)
+    }
+
     /// Estimated number of different values, when the source has column statistics.
     fn estimated_distinct_count(&self, column: &str) -> Option<u64> {
         self.column_stats(column)?
