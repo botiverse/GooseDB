@@ -1049,7 +1049,7 @@ fn price_join_pairs(
             let (ei, ej) = (estimates[i], estimates[j]);
             let mut inputs = Vec::new();
             let domains = |l: &Expr, r: &Expr| {
-                let lookup = |t: &str, c: &str| stats?.distinct_estimate(t, c);
+                let lookup = |t: &str, c: &str| stats?.equi_join_distinct_estimate(t, c);
                 [
                     key_domain(&leaves[i], l, cte_plans, lookup),
                     key_domain(&leaves[j], r, cte_plans, lookup),

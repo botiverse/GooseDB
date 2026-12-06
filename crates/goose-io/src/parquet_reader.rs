@@ -366,9 +366,15 @@ impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
 
 #[derive(Clone, Default)]
 struct ColumnEstimates {
-    ndv: OnceLock<Option<Estimate<u64>>>,
+    ndv: OnceLock<Option<DistinctCounts>>,
     frequencies: OnceLock<Option<Arc<[FrequencyBand]>>>,
     bounds: OnceLock<Option<goose_ir::ColumnStatistics>>,
+}
+
+#[derive(Clone, Copy)]
+struct DistinctCounts {
+    including_null: Estimate<u64>,
+    non_null: Estimate<u64>,
 }
 
 /// Groups with equal bounds and NDV contribute the same fraction for any literal.
@@ -1053,7 +1059,17 @@ impl ParquetTableSource {
         &self.keys
     }
 
-    fn column_ndv(&self, col: usize) -> Option<Estimate<u64>> {
+    fn distinct_counts(&self, name: &str) -> Option<DistinctCounts> {
+        let col = self.schema.index_of(name)?;
+        if col >= self.physical_schema.len() || !self.lazy_files.is_empty() {
+            return None;
+        }
+        *self.column_estimates[col]
+            .ndv
+            .get_or_init(|| self.column_ndv(col))
+    }
+
+    fn column_ndv(&self, col: usize) -> Option<DistinctCounts> {
         let integer = |v: &ScalarValue| match v {
             ScalarValue::Date32(n) => Some(i128::from(*n)),
             _ => v.as_integer(),
@@ -1157,28 +1173,35 @@ impl ParquetTableSource {
                 .chain(bytes.and_then(metadata::ByteDomain::ndv))
                 .min()?
         };
-        let limit = estimate
-            .saturating_add(u64::from(has_null))
-            .min(self.total_rows.costing_value());
-        // A row-group NDV sum is a valid ceiling. Overlap between groups is unknown.
-        // Without row-group counts keep the existing bound-only evidence.
-        if distinct_sum.is_none() || largest_group == 0 || same_value {
-            return Some(Estimate::Upper {
-                limit,
-                source: Provenance::ParquetFooter,
+        // A missing count leaves only the ceiling. For ordered ranges with
+        // complete counts, add every group and remove shared boundary values.
+        let point = distinct_sum
+            .filter(|_| largest_group > 0 && !same_value)
+            .map(|sum| {
+                shared_endpoints.map_or(largest_group, |n| sum.saturating_sub(n).max(largest_group))
             });
-        }
-        let lower = shared_endpoints
-            .zip(distinct_sum)
-            .map_or(largest_group, |(shared, sum)| {
-                sum.saturating_sub(shared).max(largest_group)
-            });
-        let lower = lower.saturating_add(u64::from(proven_null)).min(limit);
-        Some(Estimate::Capped {
-            point: lower,
-            point_source: Provenance::Distribution,
-            limit,
-            limit_source: Provenance::ParquetFooter,
+        let domain = |include_null: bool| {
+            let limit = estimate
+                .saturating_add(u64::from(include_null && has_null))
+                .min(self.total_rows.costing_value());
+            match point {
+                Some(value) => Estimate::Capped {
+                    point: value
+                        .saturating_add(u64::from(include_null && proven_null))
+                        .min(limit),
+                    point_source: Provenance::Distribution,
+                    limit,
+                    limit_source: Provenance::ParquetFooter,
+                },
+                None => Estimate::Upper {
+                    limit,
+                    source: Provenance::ParquetFooter,
+                },
+            }
+        };
+        Some(DistinctCounts {
+            including_null: domain(true),
+            non_null: domain(false),
         })
     }
 
@@ -1700,13 +1723,11 @@ impl TableSource for ParquetTableSource {
     }
 
     fn distinct_estimate(&self, name: &str) -> Option<Estimate<u64>> {
-        let col = self.schema.index_of(name)?;
-        if col >= self.physical_schema.len() || !self.lazy_files.is_empty() {
-            return None;
-        }
-        *self.column_estimates[col]
-            .ndv
-            .get_or_init(|| self.column_ndv(col))
+        Some(self.distinct_counts(name)?.including_null)
+    }
+
+    fn equi_join_distinct_estimate(&self, name: &str) -> Option<Estimate<u64>> {
+        Some(self.distinct_counts(name)?.non_null)
     }
 
     fn estimated_distinct_count(&self, name: &str) -> Option<u64> {
