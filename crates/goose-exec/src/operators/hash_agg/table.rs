@@ -229,7 +229,7 @@ impl StringArena {
     /// views from `input_buffers` can be stored via `rebase(view, base)` with zero
     /// byte copies.
     pub(super) fn headroom(pool: Option<&crate::MemoryPool>) -> usize {
-        pool.filter(|p| p.limit_bytes() < usize::MAX)
+        pool.filter(|p| p.is_bounded())
             .map_or(usize::MAX, |p| p.available_bytes() / 4)
     }
 
@@ -1762,6 +1762,77 @@ impl Utf8AggTable {
     pub(super) fn find_or_insert_null(&mut self) -> u32 {
         self.keys
             .find_or_insert_null(&mut self.num_groups, &mut self.hashes, &mut self.accs)
+    }
+
+    pub(super) fn probe_utf8_batch(
+        &mut self,
+        flat: &FlatVector,
+        hashes: &[u64],
+        selected: Option<&[usize]>,
+        check_nulls: bool,
+        headroom: usize,
+        out: &mut Vec<u32>,
+    ) {
+        #[inline(always)]
+        fn probe(
+            table: &mut Utf8AggTable,
+            buffers: &[StringBuffer],
+            nulls: Option<&Bitmap>,
+            hashes: &[u64],
+            base: Option<u32>,
+            rows: impl ExactSizeIterator<Item = (usize, StringView)>,
+            out: &mut Vec<u32>,
+        ) {
+            out.clear();
+            out.reserve(rows.len());
+            match nulls {
+                None => {
+                    for (r, v) in rows {
+                        out.push(table.find_or_insert_view_with_base(v, buffers, base, hashes[r]));
+                    }
+                }
+                Some(bm) => {
+                    for (r, v) in rows {
+                        out.push(if bm.is_set(r) {
+                            table.find_or_insert_view_with_base(v, buffers, base, hashes[r])
+                        } else {
+                            table.find_or_insert_null()
+                        });
+                    }
+                }
+            }
+        }
+        let FlatVector::Utf8 {
+            views,
+            buffers,
+            nulls,
+        } = flat
+        else {
+            unreachable!()
+        };
+        let views = views.as_slice();
+        let nulls = nulls.as_ref().filter(|_| check_nulls);
+        let base = self.keys.arena.prepare_shared_input(buffers, headroom);
+        match selected {
+            None => probe(
+                self,
+                buffers,
+                nulls,
+                hashes,
+                base,
+                views.iter().copied().enumerate(),
+                out,
+            ),
+            Some(rows) => probe(
+                self,
+                buffers,
+                nulls,
+                hashes,
+                base,
+                rows.iter().map(|&r| (r, views[r])),
+                out,
+            ),
+        }
     }
 }
 
