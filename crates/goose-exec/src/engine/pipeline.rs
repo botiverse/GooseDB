@@ -1812,6 +1812,8 @@ fn decompose_for_sink<'plan>(
                 filter_lineage::preceding_build_key(rev_nodes[spec.rev_idx], next, ctx)
             });
         if let Some((field, source)) = target {
+            // The early build still receives compatible filters from completed
+            // siblings. A filter from the current unbuilt join is advisory.
             if let Some(next) = pending.next_if(|next| next.rev_idx == next_idx) {
                 built_joins[next_idx] = Some(build(next, &built_joins, None)?);
             }
@@ -1826,7 +1828,13 @@ fn decompose_for_sink<'plan>(
                             .map(|f| f.with_producer_join_id(table.metrics.join_id).advisory());
                     }
                 }
-                Some(BuiltJoin::ElidedExactRf { rf, .. }) => {
+                Some(BuiltJoin::ElidedExactRf { rf, .. })
+                    if scan_proj_schema
+                        .as_ref()
+                        .and_then(|schema| schema.field_by_name(&rf.column_name))
+                        .is_some_and(|source| source.data_type == field.data_type) =>
+                {
+                    // A widened probe can have a narrower exact bitset at its source scan.
                     let mut filter = rf.clone().advisory();
                     filter.column_name = field.name;
                     incoming = Some(filter);
