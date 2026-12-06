@@ -46,6 +46,7 @@ const MAX_QUEUED_STAGES: usize = 1024;
 const INITIAL_FRAME_MAX_WAIT: Duration = Duration::from_secs(5);
 pub(crate) mod mux;
 pub(super) mod mux_client;
+mod reactor;
 const PUSH_SHUFFLE_HEADER_BYTES: usize = 1 + 8 + 8 + 2 + 4;
 
 pub(super) fn pool_sizes(cpus: usize) -> (usize, usize) {
@@ -847,83 +848,9 @@ fn send_scoped_rpc_typed(
     unwrap_rpc_response(addr, resp)
 }
 
-struct QueuedConn {
-    stream: TcpStream,
-    last_activity: Instant,
-    served_any: bool,
-}
-
-struct RpcQueue {
-    state: Mutex<(VecDeque<QueuedConn>, VecDeque<QueuedConn>)>,
-    available: Condvar,
-    closed: AtomicBool,
-    max_len: usize,
-}
-
-impl RpcQueue {
-    fn new(max_len: usize) -> Self {
-        Self {
-            state: Mutex::new((VecDeque::new(), VecDeque::new())),
-            available: Condvar::new(),
-            closed: AtomicBool::new(false),
-            max_len,
-        }
-    }
-
-    fn has_fresh(&self) -> bool {
-        !self.state.lock().0.is_empty()
-    }
-
-    fn has_idle(&self) -> bool {
-        !self.state.lock().1.is_empty()
-    }
-
-    fn push_fresh(&self, stream: TcpStream) -> bool {
-        let mut q = self.state.lock();
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        // Evict an excess idle keep-alive socket before rejecting a freshly accepted connection.
-        if q.0.len() + q.1.len() >= self.max_len && q.1.pop_front().is_none() {
-            return false;
-        }
-        q.0.push_back(QueuedConn {
-            stream,
-            last_activity: Instant::now(),
-            served_any: false,
-        });
-        self.available.notify_one();
-        true
-    }
-
-    fn push_idle(&self, conn: QueuedConn) -> bool {
-        let mut q = self.state.lock();
-        if self.closed.load(Ordering::Acquire) || q.0.len() + q.1.len() >= self.max_len {
-            return false;
-        }
-        q.1.push_back(conn);
-        self.available.notify_one();
-        true
-    }
-
-    fn pop(&self, shutdown: &AtomicBool) -> Option<QueuedConn> {
-        let mut q = self.state.lock();
-        loop {
-            if let Some(conn) = q.0.pop_front().or_else(|| q.1.pop_front()) {
-                return Some(conn);
-            }
-            if shutdown.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
-                return None;
-            }
-            let _ = self.available.wait_for(&mut q, Duration::from_millis(50));
-        }
-    }
-
-    fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.available.notify_all();
-    }
-}
+use reactor::IdleReturn;
+use reactor::QueuedConn;
+use reactor::ReadyQueue;
 
 pub(super) struct BoundedQueue<T> {
     pending: Mutex<VecDeque<T>>,
@@ -961,12 +888,14 @@ impl<T> BoundedQueue<T> {
             if shutdown.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
                 return None;
             }
-            let _ = self.available.wait_for(&mut q, Duration::from_millis(50));
+            self.available.wait(&mut q);
         }
     }
 
     pub(super) fn close(&self) {
+        let mut q = self.pending.lock();
         self.closed.store(true, Ordering::Release);
+        q.clear();
         self.available.notify_all();
     }
 }
@@ -985,12 +914,9 @@ struct ListenerQueues {
     transfers: Arc<StageQueue>,
 }
 
-/// Idle connections poll shutdown separately from the absolute in-frame deadline.
-/// When other connections are queued behind the pool, idle keep-alive sockets yield back onto the
-/// idle queue (without closing the live socket) so fresh bursts are served immediately without
-/// triggering client keep-alive reset races.
-/// Unserved sockets are capped at `timeout.min(INITIAL_FRAME_MAX_WAIT)` so silent connections
-/// cannot pin RPC worker threads for the full 60s keep-alive window.
+/// Fresh and idle keep-alive sockets wait in the readiness reactor rather than occupying RPC
+/// worker threads. Unserved sockets are capped at `timeout.min(INITIAL_FRAME_MAX_WAIT)` so silent
+/// connections cannot stay open for the full 60s keep-alive window.
 /// Blocking stage/compaction requests are handed off to a separate bounded stage-execution pool
 /// so inbound `PushShuffleChunk` / `CancelJob` / `Ping` leaf RPCs can never deadlock behind them.
 struct ListenerPolicy {
@@ -1023,144 +949,111 @@ fn authenticate_connection(
 fn serve_connection(
     conn: QueuedConn,
     shutdown: &Arc<AtomicBool>,
-    queue: &RpcQueue,
+    idle_return: &IdleReturn,
     work_queues: Option<&ListenerQueues>,
     policy: &ListenerPolicy,
     respond: &impl Fn(WireMessage, Option<TcpStream>) -> WireMessage,
 ) {
     let QueuedConn {
         mut stream,
-        mut last_activity,
-        mut served_any,
+        served_any,
+        ..
     } = conn;
-    // BSD can inherit O_NONBLOCK from the listener. Framed I/O uses blocking deadlines.
-    if stream.set_nonblocking(false).is_err() {
+    if shutdown.load(Ordering::Acquire) {
         return;
     }
-    let _ = stream.set_nodelay(true);
     let initial_timeout = policy.timeout.min(INITIAL_FRAME_MAX_WAIT);
-    while !shutdown.load(Ordering::Acquire) {
-        let idle_limit = if served_any {
-            Duration::from_secs(60)
-        } else {
-            initial_timeout
-        };
-        if last_activity.elapsed() >= idle_limit {
-            break;
-        }
-        let fresh_waiting = served_any && queue.has_fresh();
-        let idle_waiting = served_any && !fresh_waiting && queue.has_idle();
-        let poll_timeout = if fresh_waiting {
-            Duration::from_millis(1)
-        } else if idle_waiting {
-            Duration::from_millis(10)
-        } else {
-            Duration::from_millis(50)
-        };
-        if stream.set_read_timeout(Some(poll_timeout)).is_err() {
-            break;
-        }
-        match stream.peek(&mut [0]) {
-            Ok(0) => break,
-            Ok(_) => {
-                if let Some(expected) = policy.auth.as_ref().filter(|_| !served_any) {
-                    if !authenticate_connection(&mut stream, expected, initial_timeout) {
-                        break;
-                    }
-                    served_any = true;
-                    last_activity = Instant::now();
-                    continue;
-                }
-                let Ok(header) = read_header(&mut stream, policy.max_frame, policy.timeout) else {
-                    break;
-                };
-                if let Some(queues) = work_queues.filter(|_| is_bulk_tag(header.tag)) {
-                    if let Err((mut s, _)) = queues
-                        .transfers
-                        .push((stream, IncomingRequest::Body(header)))
-                    {
-                        let _ = write_frame(
-                            &mut s,
-                            &WireMessage::error(
-                                goose_ir::ErrorCode::QuotaExceeded,
-                                "Worker transfer queue is saturated",
-                            ),
-                        );
-                    }
-                    return;
-                }
-                let msg = match read_body(&mut stream, header) {
-                    Ok(msg) => msg,
-                    Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
-                        let _ = write_frame(
-                            &mut stream,
-                            &WireMessage::error(e.code, e.message.clone()),
-                        );
-                        break;
-                    }
-                    Err(_) => break,
-                };
-                if matches!(msg, WireMessage::OpenShuffleMux) {
-                    if let Some(mux) = &policy.mux {
-                        mux.accept(stream, shutdown.clone());
-                    }
-                    return;
-                }
-                if let Some(queues) = work_queues {
-                    if msg.is_blocking_stage_message()
-                        || msg.drains_job()
-                        || msg.transfers_shuffle()
-                    {
-                        let accepted = if msg.drains_job() {
-                            queues
-                                .drains
-                                .push((stream, IncomingRequest::Decoded(Box::new(msg))))
-                                .map_err(|(s, _)| s)
-                        } else if msg.transfers_shuffle() {
-                            queues
-                                .transfers
-                                .push((stream, IncomingRequest::Decoded(Box::new(msg))))
-                                .map_err(|(s, _)| s)
-                        } else {
-                            queues.stages.push((stream, msg)).map_err(|(s, _)| s)
-                        };
-                        if let Err(mut s) = accepted {
-                            let _ = write_frame(
-                                &mut s,
-                                &WireMessage::error(
-                                    goose_ir::ErrorCode::QuotaExceeded,
-                                    "Worker request queue is saturated",
-                                ),
-                            );
-                        }
-                        return;
-                    }
-                }
-                if write_frame(&mut stream, &respond(msg, None)).is_err() {
-                    break;
-                }
-                served_any = true;
-                last_activity = Instant::now();
+    if !served_any {
+        if let Some(expected) = policy.auth.as_ref() {
+            // Treat an immediate clean EOF before any auth byte as a normal close.
+            if stream.set_read_timeout(Some(initial_timeout)).is_err() {
+                return;
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) =>
-            {
-                if served_any && (queue.has_fresh() || queue.has_idle()) {
-                    let _ = queue.push_idle(QueuedConn {
-                        stream,
-                        last_activity,
-                        served_any: true,
-                    });
-                    return;
-                }
+            match stream.peek(&mut [0]) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
             }
-            Err(_) => break,
+            if !authenticate_connection(&mut stream, expected, initial_timeout) {
+                return;
+            }
+            if !shutdown.load(Ordering::Acquire) {
+                let _ = idle_return.return_idle(QueuedConn {
+                    stream,
+                    last_activity: Instant::now(),
+                    served_any: true,
+                });
+            }
+            return;
         }
+    }
+    let Ok(header) = read_header(&mut stream, policy.max_frame, policy.timeout) else {
+        return;
+    };
+    if let Some(queues) = work_queues.filter(|_| is_bulk_tag(header.tag)) {
+        if let Err((mut s, _)) = queues
+            .transfers
+            .push((stream, IncomingRequest::Body(header)))
+        {
+            let _ = write_frame(
+                &mut s,
+                &WireMessage::error(
+                    goose_ir::ErrorCode::QuotaExceeded,
+                    "Worker transfer queue is saturated",
+                ),
+            );
+        }
+        return;
+    }
+    let msg = match read_body(&mut stream, header) {
+        Ok(msg) => msg,
+        Err(e) if e.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+            let _ = write_frame(&mut stream, &WireMessage::error(e.code, e.message.clone()));
+            return;
+        }
+        Err(_) => return,
+    };
+    if matches!(msg, WireMessage::OpenShuffleMux) {
+        if let Some(mux) = &policy.mux {
+            mux.accept(stream, shutdown.clone());
+        }
+        return;
+    }
+    if let Some(queues) = work_queues {
+        if msg.is_blocking_stage_message() || msg.drains_job() || msg.transfers_shuffle() {
+            let accepted = if msg.drains_job() {
+                queues
+                    .drains
+                    .push((stream, IncomingRequest::Decoded(Box::new(msg))))
+                    .map_err(|(s, _)| s)
+            } else if msg.transfers_shuffle() {
+                queues
+                    .transfers
+                    .push((stream, IncomingRequest::Decoded(Box::new(msg))))
+                    .map_err(|(s, _)| s)
+            } else {
+                queues.stages.push((stream, msg)).map_err(|(s, _)| s)
+            };
+            if let Err(mut s) = accepted {
+                let _ = write_frame(
+                    &mut s,
+                    &WireMessage::error(
+                        goose_ir::ErrorCode::QuotaExceeded,
+                        "Worker request queue is saturated",
+                    ),
+                );
+            }
+            return;
+        }
+    }
+    if write_frame(&mut stream, &respond(msg, None)).is_err() {
+        return;
+    }
+    if !shutdown.load(Ordering::Acquire) {
+        let _ = idle_return.return_idle(QueuedConn {
+            stream,
+            last_activity: Instant::now(),
+            served_any: true,
+        });
     }
 }
 
@@ -1200,6 +1093,7 @@ pub(crate) fn start_stage_listener(
     respond: impl Fn(WireMessage, Option<TcpStream>) -> WireMessage + Send + Sync + 'static,
 ) -> io::Result<JoinHandle<()>> {
     listener.set_nonblocking(true)?;
+    let (idle_return, mut idle_rx) = IdleReturn::channel(MAX_QUEUED_CONNECTIONS)?;
     let respond = Arc::new(respond);
     let (stage_threads, split_threads) = pool_sizes(host_cpus());
     let pool_size = if credit_server {
@@ -1218,145 +1112,152 @@ pub(crate) fn start_stage_listener(
         timeout,
         auth,
     });
+    let initial_timeout = policy.timeout.min(INITIAL_FRAME_MAX_WAIT);
+    let listener_name = if credit_server {
+        "goose-credit-listener"
+    } else {
+        "goose-worker-listener"
+    };
     let context = goose_ir::GlobalContext::current();
-    thread::Builder::new().spawn(move || {
-        let _context = context.enter();
-        let queue = Arc::new(RpcQueue::new(MAX_QUEUED_CONNECTIONS));
-        let work_queues = (!credit_server).then(|| {
-            let q = queue.clone();
-            let respond = respond.clone();
-            let sh = shutdown.clone();
-            let stage = StageSessions::new(
-                MAX_QUEUED_STAGES,
-                stage_threads,
-                move |(mut stream, msg)| {
-                    let output = match msg {
-                        WireMessage::RunStage {
-                            stream_results: true,
-                            ..
-                        } => match stream.try_clone() {
-                            Ok(socket) => Some(socket),
-                            Err(_) => return,
-                        },
-                        _ => None,
-                    };
-                    let streaming = output.is_some();
-                    let reply = respond(msg, output);
-                    let reusable = !streaming || matches!(&reply, WireMessage::StageResult { .. });
-                    if write_frame(&mut stream, &reply).is_ok()
-                        && reusable
-                        && !sh.load(Ordering::Acquire)
-                    {
-                        let _ = q.push_idle(QueuedConn {
-                            stream,
-                            last_activity: Instant::now(),
-                            served_any: true,
-                        });
-                    }
-                },
-            );
-            ListenerQueues {
-                stages: stage,
-                drains: Arc::new(StageQueue::new(MAX_QUEUED_STAGES)),
-                transfers: Arc::new(StageQueue::new(MAX_QUEUED_STAGES)),
-            }
-        });
-        let mut workers =
-            Vec::with_capacity(pool_size + usize::from(!credit_server) * stage_threads);
-        for idx in 0..pool_size {
-            let q = Arc::clone(&queue);
-            let queues = work_queues.clone();
-            let sh = Arc::clone(&shutdown);
-            let policy = Arc::clone(&policy);
-            let resp = Arc::clone(&respond);
-            let name = if credit_server {
-                format!("goose-credit-rpc-{idx}")
-            } else {
-                format!("goose-worker-rpc-{idx}")
-            };
-            let context = context.clone();
-            if let Ok(handle) = thread::Builder::new().name(name).spawn(move || {
-                let _context = context.enter();
-                while let Some(conn) = q.pop(&sh) {
-                    serve_connection(conn, &sh, &q, queues.as_ref(), &policy, resp.as_ref());
+    thread::Builder::new()
+        .name(listener_name.into())
+        .spawn(move || {
+            let _context = context.enter();
+            let ready_queue = Arc::new(ReadyQueue::new(MAX_QUEUED_CONNECTIONS));
+            let work_queues = (!credit_server).then(|| {
+                let idle = Arc::clone(&idle_return);
+                let respond = respond.clone();
+                let sh = shutdown.clone();
+                let stage = StageSessions::new(
+                    MAX_QUEUED_STAGES,
+                    stage_threads,
+                    move |(mut stream, msg)| {
+                        let output = match msg {
+                            WireMessage::RunStage {
+                                stream_results: true,
+                                ..
+                            } => match stream.try_clone() {
+                                Ok(socket) => Some(socket),
+                                Err(_) => return,
+                            },
+                            _ => None,
+                        };
+                        let streaming = output.is_some();
+                        let reply = respond(msg, output);
+                        let reusable =
+                            !streaming || matches!(&reply, WireMessage::StageResult { .. });
+                        if write_frame(&mut stream, &reply).is_ok()
+                            && reusable
+                            && !sh.load(Ordering::Acquire)
+                        {
+                            let _ = idle.return_idle(QueuedConn {
+                                stream,
+                                last_activity: Instant::now(),
+                                served_any: true,
+                            });
+                        }
+                    },
+                );
+                ListenerQueues {
+                    stages: stage,
+                    drains: Arc::new(StageQueue::new(MAX_QUEUED_STAGES)),
+                    transfers: Arc::new(StageQueue::new(MAX_QUEUED_STAGES)),
                 }
-            }) {
-                workers.push(handle);
+            });
+            let mut workers =
+                Vec::with_capacity(pool_size + usize::from(!credit_server) * stage_threads);
+            for idx in 0..pool_size {
+                let rq = Arc::clone(&ready_queue);
+                let idle = Arc::clone(&idle_return);
+                let queues = work_queues.clone();
+                let sh = Arc::clone(&shutdown);
+                let policy = Arc::clone(&policy);
+                let resp = Arc::clone(&respond);
+                let name = if credit_server {
+                    format!("goose-credit-rpc-{idx}")
+                } else {
+                    format!("goose-worker-rpc-{idx}")
+                };
+                let context = context.clone();
+                if let Ok(handle) = thread::Builder::new().name(name).spawn(move || {
+                    let _context = context.enter();
+                    while let Some(conn) = rq.pop(&sh) {
+                        serve_connection(conn, &sh, &idle, queues.as_ref(), &policy, resp.as_ref());
+                    }
+                }) {
+                    workers.push(handle);
+                }
             }
-        }
-        if let Some(queues) = &work_queues {
-            for (name, sq, count) in [
-                ("drain", &queues.drains, 2),
-                ("shuffle", &queues.transfers, split_threads),
-            ] {
-                for idx in 0..count {
-                    let sq = Arc::clone(sq);
-                    let q = Arc::clone(&queue);
-                    let sh = Arc::clone(&shutdown);
-                    let resp = Arc::clone(&respond);
-                    let context = context.clone();
-                    if let Ok(handle) = thread::Builder::new()
-                        .name(format!("goose-worker-{name}-{idx}"))
-                        .spawn(move || {
-                            let _context = context.enter();
-                            while let Some((mut stream, request)) = sq.pop(&sh) {
-                                let reply = match request {
-                                    IncomingRequest::Decoded(msg) => resp(*msg, None),
-                                    IncomingRequest::Body(header) => {
-                                        match read_body(&mut stream, header) {
-                                            Ok(msg) => resp(msg, None),
-                                            Err(e) => {
-                                                let _ = write_frame(
-                                                    &mut stream,
-                                                    &WireMessage::error(e.code, e.message.clone()),
-                                                );
-                                                continue;
+            if let Some(queues) = &work_queues {
+                for (name, sq, count) in [
+                    ("drain", &queues.drains, 2),
+                    ("shuffle", &queues.transfers, split_threads),
+                ] {
+                    for idx in 0..count {
+                        let sq = Arc::clone(sq);
+                        let idle = Arc::clone(&idle_return);
+                        let sh = Arc::clone(&shutdown);
+                        let resp = Arc::clone(&respond);
+                        let context = context.clone();
+                        if let Ok(handle) = thread::Builder::new()
+                            .name(format!("goose-worker-{name}-{idx}"))
+                            .spawn(move || {
+                                let _context = context.enter();
+                                while let Some((mut stream, request)) = sq.pop(&sh) {
+                                    let reply = match request {
+                                        IncomingRequest::Decoded(msg) => resp(*msg, None),
+                                        IncomingRequest::Body(header) => {
+                                            match read_body(&mut stream, header) {
+                                                Ok(msg) => resp(msg, None),
+                                                Err(e) => {
+                                                    let _ = write_frame(
+                                                        &mut stream,
+                                                        &WireMessage::error(
+                                                            e.code,
+                                                            e.message.clone(),
+                                                        ),
+                                                    );
+                                                    continue;
+                                                }
                                             }
                                         }
+                                    };
+                                    if write_frame(&mut stream, &reply).is_ok()
+                                        && !sh.load(Ordering::Acquire)
+                                    {
+                                        let _ = idle.return_idle(QueuedConn {
+                                            stream,
+                                            last_activity: Instant::now(),
+                                            served_any: true,
+                                        });
                                     }
-                                };
-                                if write_frame(&mut stream, &reply).is_ok()
-                                    && !sh.load(Ordering::Acquire)
-                                {
-                                    let _ = q.push_idle(QueuedConn {
-                                        stream,
-                                        last_activity: Instant::now(),
-                                        served_any: true,
-                                    });
                                 }
-                            }
-                        })
-                    {
-                        workers.push(handle);
+                            })
+                        {
+                            workers.push(handle);
+                        }
                     }
                 }
             }
-        }
-        let mut backoff = 0usize;
-        while !shutdown.load(Ordering::Acquire) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    backoff = 0;
-                    let _ = queue.push_fresh(stream);
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::park_timeout(Duration::from_micros([500, 2000, 5000][backoff]));
-                    backoff = (backoff + 1).min(2);
-                }
-                Err(_) => break,
+            reactor::run_reactor(
+                listener,
+                &shutdown,
+                &mut idle_rx,
+                &ready_queue,
+                MAX_QUEUED_CONNECTIONS,
+                initial_timeout,
+            );
+            idle_return.close();
+            ready_queue.close();
+            if let Some(queues) = &work_queues {
+                queues.stages.close();
+                queues.drains.close();
+                queues.transfers.close();
             }
-        }
-        queue.close();
-        if let Some(queues) = &work_queues {
-            queues.stages.close();
-            queues.drains.close();
-            queues.transfers.close();
-        }
-        for handle in workers {
-            let _ = handle.join();
-        }
-    })
+            for handle in workers {
+                let _ = handle.join();
+            }
+        })
 }
 
 #[cfg(test)]
@@ -1960,5 +1861,65 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         handle.thread().unpark();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn reused_keepalive_connection_is_not_delayed_by_silent_idle_peers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let handle = start_listener(listener, Arc::clone(&shutdown), false, |msg| match msg {
+            WireMessage::Ping { .. } => WireMessage::Ack,
+            WireMessage::PushShuffleChunk { .. } => WireMessage::PushShuffleAck,
+            other => WireMessage::error(
+                goose_ir::ErrorCode::Internal,
+                format!("unexpected message: {other:?}"),
+            ),
+        })
+        .unwrap();
+
+        // Keep more silent keep-alive sockets open than RPC worker threads so any timed peek
+        // loop on idle connections would stall every subsequent round-trip on the active socket.
+        let silent_count = pool_sizes(host_cpus()).0 + 16;
+        let mut silent_peers = Vec::with_capacity(silent_count);
+        for _ in 0..silent_count {
+            let mut stream = connect(&addr).unwrap();
+            stream.set_nodelay(true).unwrap();
+            write_frame(&mut stream, &WireMessage::ping()).unwrap();
+            assert!(matches!(read_frame(&mut stream).unwrap(), WireMessage::Ack));
+            silent_peers.push(stream);
+        }
+
+        let mut active = connect(&addr).unwrap();
+        active.set_nodelay(true).unwrap();
+        let chunk = WireMessage::PushShuffleChunk {
+            job_id: 7,
+            exchange_id: 2,
+            bucket_id: 3,
+            chunk_bytes: vec![11; 640],
+        };
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            write_frame(&mut active, &chunk).unwrap();
+            assert!(matches!(
+                read_frame(&mut active).unwrap(),
+                WireMessage::PushShuffleAck
+            ));
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "200 sequential reused-socket shuffle pushes took {elapsed:?} with {silent_count} silent peers"
+        );
+
+        let t_stop = Instant::now();
+        shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+        assert!(
+            t_stop.elapsed() < Duration::from_secs(1),
+            "listener with silent keep-alive peers must shut down promptly without unpark"
+        );
+        drop(active);
+        drop(silent_peers);
     }
 }
