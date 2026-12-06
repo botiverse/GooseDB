@@ -62,3 +62,29 @@ including shared string allocations counted once across tables. `shared_bytes` i
 the shared subset. The retained total includes accumulator capacity. Only part of
 that memory is touched on a hit. A trend with table size measures size sensitivity;
 attributing it to a particular CPU cache or memory stall needs further evidence.
+
+## Sample the 1,024-group lookup
+
+A separate ignored test replays the same 1,024-group, uniformly sampled, fully
+populated table 300 times. It omits the per-call clocks during sampling. Bind the
+binary to the same core. On Linux one way to retain instruction source locations
+while keeping the optimized probe is:
+
+```sh
+cargo test --locked --release -p goose-exec --lib --no-run \
+  --config 'profile.release.package.goose-exec.debug="line-tables-only"' \
+  --config 'profile.release.package.goose-exec.strip="none"'
+# Set test_binary to the executable printed by the build above.
+GOOSE_DS57_KEYS="$key_dir" perf record -e cpu-clock:u -F 999 --call-graph dwarf,4096 \
+  -o "$profile_dir/small.perf" -- taskset -c "$cpu" "$test_binary" \
+  --exact operators::hash_agg::probe_bench::ds57_sample_small_table --ignored
+perf script --no-inline -i "$profile_dir/small.perf" -F ip,sym,symoff,dso,dsoff
+```
+
+Select stacks under `replay_small_table` with an active `probe_batch`. Use the
+sampled instruction and its inlined callers to separate the first-slot gather,
+block equality, collision fallback (including its scalar equality), and output
+bookkeeping. Count a sample only once, including external string comparison
+samples on the corresponding caller path. The remaining replay samples include
+reader preparation and result validation. This measures user CPU time at sampled
+instructions; cache events require separate counters.

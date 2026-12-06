@@ -235,6 +235,17 @@ impl Bench {
     }
 }
 
+fn uniform_hits(keys: &[Key], rows: usize, n: usize, part: bool) -> Vec<Batch> {
+    let mut state = 57_u64;
+    let uniform: Vec<_> = (0..rows)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((((state >> 32) * n as u64) >> 32) as usize).min(n - 1)
+        })
+        .collect();
+    stream(keys, &uniform, part)
+}
+
 fn sweep(keys: &[Key], sample: &[usize], n: usize, part: bool, clock: &GlobalContext) {
     let size = n - n.div_ceil(8);
     let initial: Vec<_> = (0..size).collect();
@@ -243,14 +254,7 @@ fn sweep(keys: &[Key], sample: &[usize], n: usize, part: bool, clock: &GlobalCon
     let new_keys = stream(keys, &extra, part);
     // Fixed pseudorandom uniform probes control the distribution across cardinalities.
     // The additional empirical run retains the exact sample IDs and frequencies.
-    let mut state = 57_u64;
-    let uniform: Vec<_> = (0..sample.len())
-        .map(|_| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            ((((state >> 32) * n as u64) >> 32) as usize).min(n - 1)
-        })
-        .collect();
-    let hits = stream(keys, &uniform, part);
+    let hits = uniform_hits(keys, sample.len(), n, part);
     let empirical = (n == keys.len()).then(|| stream(keys, sample, part));
     for pass in 1..=3 {
         let mut table = Bench::new(n, part);
@@ -307,4 +311,35 @@ fn ds57_probe_sweep() {
         sweep(&keys, &sample, n, false, &clock);
     }
     sweep(&keys, &sample, keys.len(), true, &clock);
+}
+
+/// Marker for filtering sampled stacks. Construction and precalculating hashes precede it.
+#[inline(never)]
+fn replay_small_table(table: &mut Bench, hits: &[Batch], clock: &GlobalContext) {
+    for _ in 0..300 {
+        table.run(hits, Mode::Warm, clock);
+    }
+}
+
+#[test]
+#[ignore = "instruction-level sampling of the 1024-group hits only"]
+fn ds57_sample_small_table() {
+    let clock = GlobalContext::current();
+    let dir = clock
+        .env_var_os("GOOSE_DS57_KEYS")
+        .expect("set GOOSE_DS57_KEYS");
+    let (keys, sample) = read_keys(Path::new(&dir));
+    let n = 1024;
+    assert!(keys.len() >= n);
+    let mut table = Bench::new(n, false);
+    let initial: Vec<_> = (0..n - n / 8).collect();
+    let extra: Vec<_> = (initial.len()..n).collect();
+    let seed = stream(&keys, &initial, false);
+    let added = stream(&keys, &extra, false);
+    table.run(&seed, Mode::Seed, &clock);
+    table.run(&added, Mode::Seed, &clock);
+    let hits = uniform_hits(&keys, sample.len(), n, false);
+    table.run(&hits, Mode::Warm, &clock);
+    replay_small_table(&mut table, &hits, &clock);
+    assert_eq!(table.groups(), n);
 }
