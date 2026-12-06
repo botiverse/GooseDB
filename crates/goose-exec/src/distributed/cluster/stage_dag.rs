@@ -498,6 +498,7 @@ impl StageDag {
         plan: &mut PhysicalPlan,
         workers: usize,
         state: &StageExchanges<'_>,
+        layouts: &super::stage_layout::Layouts,
         run: &(impl Fn(&PhysicalPlan, u64, Partitioning) -> Result<(), DistributedError> + Sync),
     ) -> Result<(), DistributedError> {
         state.check_aborted()?;
@@ -512,9 +513,15 @@ impl StageDag {
         )?;
         graph.run(state, &HashMap::new(), &|_, _| true, &|mut stage, _| {
             crate::planner::build_side::prepare(&mut stage.plan, state.catalog);
+            let layout =
+                layouts.check_fragment(&mut stage.plan, workers, state, &mut |p, id, part| {
+                    run(p, id, part)
+                })?;
+            layouts.publish(stage.exchange, &stage.partitioning, &stage.plan, layout);
             run(&stage.plan, stage.exchange, stage.partitioning)?;
             Ok(Output::Materialized)
         })?;
+        layouts.check_fragment(plan, workers, state, &mut |p, id, part| run(p, id, part))?;
         Ok(())
     }
 
@@ -680,6 +687,7 @@ impl StageDag {
                 (env.mark_live_query)();
             }
         }
+        let layouts = super::stage_layout::Layouts::new(env.config.dispatch_observer, env.job_id);
         let ids: Vec<_> = graph.stages.iter().map(|stage| stage.exchange).collect();
         let inline = graph
             .stages
@@ -775,13 +783,6 @@ impl StageDag {
                             .map_err(|e| DistributedError::new(e.code, e.message.clone()))?;
                     }
                 }
-                if pipelines.contains(&stage.exchange) {
-                    return Ok(Output::Pipeline(PipelineEdge {
-                        plan,
-                        partition: stage.partitioning,
-                        exchange: stage.exchange,
-                    }));
-                }
                 let promoted =
                     if let Some(i) = stage.promote_from {
                         let eid = ids[i];
@@ -800,6 +801,7 @@ impl StageDag {
                                 );
                         if small {
                             super::aqe::promote_exchange_to_broadcast(eid, env)?;
+                            layouts.promoted(eid);
                         }
                         small
                     } else {
@@ -808,13 +810,23 @@ impl StageDag {
                 if promoted {
                     return Ok(Output::Inline(plan));
                 }
+                let mut pipeline = stage.pipeline;
+                let layout = layouts.check(&mut plan, &mut pipeline, env)?;
+                layouts.publish(stage.exchange, &stage.partitioning, &plan, layout);
+                if pipelines.contains(&stage.exchange) {
+                    return Ok(Output::Pipeline(PipelineEdge {
+                        plan,
+                        partition: stage.partitioning,
+                        exchange: stage.exchange,
+                    }));
+                }
                 let slot = stage.key_slot.filter(|_| publish);
                 let key = Coordinator::run_and_record_exchange(
                     &plan,
                     stage.exchange,
                     stage.partitioning,
                     slot,
-                    stage.pipeline,
+                    pipeline,
                     pushes.get(&stage.exchange).copied(),
                     env,
                 )?;
@@ -826,12 +838,14 @@ impl StageDag {
             },
         )?;
         inputs.prepare(&mut root, &outputs, &inline);
+        let mut pipeline = outputs.into_iter().find_map(|out| match out {
+            Output::Pipeline(edge) => Some(edge),
+            _ => None,
+        });
+        layouts.check(&mut root, &mut pipeline, env)?;
         Ok(ResolvedRoot {
             plan: root,
-            pipeline: outputs.into_iter().find_map(|out| match out {
-                Output::Pipeline(edge) => Some(edge),
-                _ => None,
-            }),
+            pipeline,
         })
     }
 

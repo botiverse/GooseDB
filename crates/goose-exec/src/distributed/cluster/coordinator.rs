@@ -119,6 +119,7 @@ impl LocalStages<'_> {
     fn execute(
         &self,
         plan: &PhysicalPlan,
+        layouts: &super::stage_layout::Layouts,
         runtime: Option<&Arc<dyn SinkRuntime>>,
     ) -> Result<QueryRows, DistributedError> {
         let sink = runtime_for_sink(plan, runtime)?;
@@ -127,7 +128,7 @@ impl LocalStages<'_> {
             None => plan.clone(),
         };
         self.state
-            .resolve(&mut plan, self.workers, &|child, eid, part| {
+            .resolve(&mut plan, self.workers, layouts, &|child, eid, part| {
                 let (_, profile, _) = self.dispatch(child, Some((eid, part)), None)?;
                 self.state.record_exchange_profile(eid, profile);
                 Ok(())
@@ -151,7 +152,10 @@ impl LocalStages<'_> {
     ) -> Result<StageRows<Vec<u8>>, DistributedError> {
         let single_sink = matches!((plan,sink),(PhysicalPlan::Sink{spec,..},Some((rt,_))) if rt.is_single_file_target(spec));
         let sources = FragmentSources::inspect(plan, &self.state.single.lock());
-        let n = if single_sink || sources.single {
+        let single_reader = outgoing
+            .as_ref()
+            .is_some_and(|(id, _)| self.state.single_reader_outputs.lock().contains(id));
+        let n = if single_sink || single_reader || sources.single {
             1
         } else {
             self.workers
@@ -955,7 +959,11 @@ impl Coordinator {
                     output,
                 };
                 let (batches, root, summary) = local
-                    .execute(plan, effective_sink_runtime.as_ref())
+                    .execute(
+                        plan,
+                        &super::stage_layout::Layouts::new(config.dispatch_observer, job_id),
+                        effective_sink_runtime.as_ref(),
+                    )
                     .map_err(Exn::new)?;
                 Ok((
                     batches,
@@ -1582,7 +1590,18 @@ impl Coordinator {
         let keep_ring = outgoing
             .as_ref()
             .is_some_and(|out| out.exchange_id & SHARED_EXCHANGE != 0);
-        let inputs = plan_stage_inputs(plan, keep_ring, sink.is_some_and(|s| s.single_file), &env)?;
+        let single_reader = outgoing.as_ref().is_some_and(|out| {
+            env.stages
+                .single_reader_outputs
+                .lock()
+                .contains(&out.exchange_id)
+        });
+        let inputs = plan_stage_inputs(
+            plan,
+            keep_ring,
+            single_reader || sink.is_some_and(|s| s.single_file),
+            &env,
+        )?;
         Self::dispatch_tcp(plan, &env, outgoing, inputs, None, sink)
     }
 
@@ -1996,3 +2015,7 @@ fn run_tasks<I: Send, T: Send>(
         None => Ok(results.into_iter().flatten().collect()),
     }
 }
+
+#[cfg(test)]
+#[path = "stage_layout_tests.rs"]
+mod stage_layout_tests;
