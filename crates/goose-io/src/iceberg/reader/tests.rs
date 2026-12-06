@@ -440,6 +440,116 @@ fn page_candidates_keep_physical_offsets_for_identity_and_reordered_files() {
 }
 
 #[test]
+fn adapted_page_pruned_driver_morsels_preserve_row_offsets_and_deletes() {
+    use parquet::data_type::Int64Type;
+    use parquet::file::properties::EnabledStatistics;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+
+    let ids = (0..64).collect::<Vec<i64>>();
+    let vals = (1000..1064).collect::<Vec<i64>>();
+    let dir = std::env::temp_dir().join(format!("goose_ice_adapt_pages_{}", crate::new_run_id()));
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]);
+    let make_col = |xs: &[i64]| {
+        Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &xs.iter()
+                    .copied()
+                    .map(ScalarValue::Int64)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )
+    };
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![make_col(&ids), make_col(&vals)],
+    )
+    .unwrap();
+    IcebergTableWriter::write_table_v3(&dir, &schema, &[batch], None, 1024, &[(0, vec![40])])
+        .unwrap();
+    // Reorder physical columns and include an extra physical field to force the adapted path.
+    let parquet = parse_message_type(
+        "message root { REQUIRED INT64 old_field = 99; REQUIRED INT64 val = 2; REQUIRED INT64 id = 1; }",
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_dictionary_enabled(false)
+        .set_data_page_row_count_limit(8)
+        .set_write_batch_size(8)
+        .build();
+    let mut writer = SerializedFileWriter::new(
+        std::fs::File::create(dir.join("data/part-00000.parquet")).unwrap(),
+        Arc::new(parquet),
+        Arc::new(props),
+    )
+    .unwrap();
+    let mut rg = writer.next_row_group().unwrap();
+    for data in [&ids, &vals, &ids] {
+        let mut column = rg.next_column().unwrap().unwrap();
+        column
+            .typed::<Int64Type>()
+            .write_batch(data, None, None)
+            .unwrap();
+        column.close().unwrap();
+    }
+    rg.close().unwrap();
+    writer.close().unwrap();
+
+    let source = IcebergTableSource::open("t", &dir, None).unwrap();
+    for (filters, expected_ids) in [
+        (
+            vec![col("id").gte(lit(32_i64))],
+            (32..64).collect::<Vec<_>>(),
+        ),
+        (
+            vec![col("id").gte(lit(24_i64))],
+            (24..64).collect::<Vec<_>>(),
+        ),
+        (
+            vec![goose_ir::Expr::InList {
+                expr: Box::new(col("id")),
+                list: vec![lit(4_i64), lit(40_i64), lit(52_i64)],
+                negated: false,
+            }],
+            vec![4, 40, 52],
+        ),
+    ] {
+        let expected: Vec<ScalarValue> = expected_ids
+            .into_iter()
+            .filter(|&i| i != 40)
+            .map(|i| ScalarValue::Int64(1000 + i))
+            .collect();
+        for (drivers, morsel_size) in [(1, 1024), (1, 16), (4, 16)] {
+            let (splits, _) = source
+                .plan_morsels_for_drivers(Some(&[1]), &filters, &[], morsel_size, drivers)
+                .unwrap();
+            let actual: Vec<ScalarValue> = splits
+                .iter()
+                .flat_map(|s| source.read_morsel(s, 8).unwrap())
+                .map(|b| b.compact())
+                .flat_map(|b| {
+                    (0..b.num_rows)
+                        .map(|r| b.column(0).get_scalar(r))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "filters={filters:?} drivers={drivers} morsel_size={morsel_size}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn surviving_groups_bound_split_size_and_preserve_delete_positions() {
     use parquet::data_type::Int64Type;
     use parquet::file::properties::WriterProperties;

@@ -1413,6 +1413,26 @@ pub(crate) type PlannedRowGroupRanges = (Vec<Range<usize>>, Option<Arc<PageScanP
 ///   zero-copy string decoding.
 /// - When splitting a multi-page indexed row group, cuts strictly at Parquet page boundaries and
 ///   retains the `PageScanPlan` so each morsel reads only its own pages.
+fn clip_ranges_to_pages(
+    ranges: Vec<std::ops::Range<usize>>,
+    pages: Option<&PageScanPlan>,
+) -> Vec<std::ops::Range<usize>> {
+    let Some(plan) = pages else {
+        return ranges;
+    };
+    let mut clipped = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        for active in &plan.rows {
+            let start = range.start.max(active.start);
+            let end = range.end.min(active.end);
+            if start < end {
+                clipped.push(start..end);
+            }
+        }
+    }
+    clipped
+}
+
 pub(crate) fn plan_row_group_ranges(
     rg_meta: &RowGroupMetaData,
     rg_rows: usize,
@@ -1425,23 +1445,22 @@ pub(crate) fn plan_row_group_ranges(
     if rg_rows == 0 {
         return Ok((Vec::new(), pages));
     }
-    let whole_group = || std::iter::once(0..rg_rows).collect::<Vec<_>>();
+    let whole_group = |pages: Option<&PageScanPlan>| {
+        clip_ranges_to_pages(std::iter::once(0..rg_rows).collect(), pages)
+    };
     let stride = row_group_stride(rg_rows, m_size, whole_groups);
     if rg_rows <= stride {
-        return Ok((whole_group(), pages));
+        return Ok((whole_group(pages.as_deref()), pages));
     }
     if planned_leaves.is_empty() {
         let mut ranges = Vec::new();
         let mut start = 0usize;
         while start < rg_rows {
             let count = (rg_rows - start).min(stride);
-            let range = start..start + count;
-            if pages.as_deref().is_none_or(|p| p.intersects(range.clone())) {
-                ranges.push(range);
-            }
+            ranges.push(start..start + count);
             start += count;
         }
-        return Ok((ranges, pages));
+        return Ok((clip_ranges_to_pages(ranges, pages.as_deref()), pages));
     }
     // Footer-only single-page check avoids touching offset indexes when every
     // planned column already reports at most one data page.
@@ -1449,7 +1468,7 @@ pub(crate) fn plan_row_group_ranges(
         .iter()
         .all(|&col| column_is_single_data_page(rg_meta.column(col)) == Some(true))
     {
-        return Ok((whole_group(), pages));
+        return Ok((whole_group(pages.as_deref()), pages));
     }
 
     let any_indexed = planned_leaves
@@ -1480,7 +1499,7 @@ pub(crate) fn plan_row_group_ranges(
                 if loaded_offsets_only {
                     pages = None;
                 }
-                return Ok((whole_group(), pages));
+                return Ok((whole_group(pages.as_deref()), pages));
             }
             let first = &plan.columns[&multi_cols[0]];
             let mut boundaries: Vec<usize> = first
@@ -1526,10 +1545,12 @@ pub(crate) fn plan_row_group_ranges(
                 if loaded_offsets_only {
                     pages = None;
                 }
-                return Ok((whole_group(), pages));
+                return Ok((whole_group(pages.as_deref()), pages));
             }
-            let mut ranges = partition_along_boundaries(rg_rows, m_size, &boundaries);
-            ranges.retain(|r| plan.intersects(r.clone()));
+            let ranges = clip_ranges_to_pages(
+                partition_along_boundaries(rg_rows, m_size, &boundaries),
+                Some(plan),
+            );
             if ranges.len() <= 1 && loaded_offsets_only {
                 pages = None;
             }
@@ -1543,7 +1564,7 @@ pub(crate) fn plan_row_group_ranges(
     // Unindexed row groups (or groups whose indexed columns are all single-page)
     // cannot seek past page 0 without re-reading the full column chunk; keep the
     // row group whole to avoid k-fold I/O and decompression amplification.
-    Ok((whole_group(), pages))
+    Ok((whole_group(pages.as_deref()), pages))
 }
 
 impl TableSource for ParquetTableSource {
