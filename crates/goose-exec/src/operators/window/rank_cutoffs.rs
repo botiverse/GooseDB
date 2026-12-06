@@ -133,16 +133,20 @@ pub(super) fn filter(
     {
         return Ok(batch);
     }
-    let pk = eval_expr(partition, &batch)?;
-    let sk = eval_expr(&order.expr, &batch)?;
+    let partition_vector = eval_expr(partition, &batch)?;
+    let score_vector = eval_expr(&order.expr, &batch)?;
     let (
         Vector::Flat(FlatVector::Utf8 {
-            views, nulls: pn, ..
+            views,
+            nulls: partition_validity,
+            ..
         }),
         Vector::Flat(FlatVector::Decimal128 {
-            values, nulls: sn, ..
+            values,
+            nulls: score_validity,
+            ..
         }),
-    ) = (pk.as_ref(), sk.as_ref())
+    ) = (partition_vector.as_ref(), score_vector.as_ref())
     else {
         return Ok(batch);
     };
@@ -160,9 +164,15 @@ pub(super) fn filter(
     }
     let mut keep = Vec::with_capacity(n);
     for row in batch.active_indices() {
-        let retained = if sn.as_ref().is_some_and(|mask| !mask.is_set(row)) {
+        let retained = if score_validity
+            .as_ref()
+            .is_some_and(|mask| !mask.is_set(row))
+        {
             true
-        } else if pn.as_ref().is_some_and(|mask| !mask.is_set(row)) {
+        } else if partition_validity
+            .as_ref()
+            .is_some_and(|mask| !mask.is_set(row))
+        {
             state.null.keep(values[row], k)
         } else {
             state.keep(&views[row], values[row], k)
