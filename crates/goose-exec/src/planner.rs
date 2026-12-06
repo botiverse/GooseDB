@@ -608,6 +608,18 @@ fn remap_preference(
         .unwrap_or_default()
 }
 
+pub(crate) fn hash_or_single_partitioning(
+    keys: &[Expr],
+    positions: &[usize],
+    num_workers: usize,
+) -> Partitioning {
+    if keys.is_empty() {
+        Partitioning::Single
+    } else {
+        Partitioning::Hash(partition_keys(keys, positions), num_workers)
+    }
+}
+
 fn partition_keys(group_keys: &[Expr], positions: &[usize]) -> Vec<Expr> {
     if positions.is_empty() {
         group_keys.to_vec()

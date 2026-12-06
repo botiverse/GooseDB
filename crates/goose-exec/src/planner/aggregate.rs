@@ -247,18 +247,6 @@ pub(super) fn partial(
     ))
 }
 
-fn hash_or_single_partitioning(
-    keys: &[Expr],
-    positions: &[usize],
-    num_workers: usize,
-) -> Partitioning {
-    if keys.is_empty() {
-        Partitioning::Single
-    } else {
-        Partitioning::Hash(partition_keys(keys, positions), num_workers)
-    }
-}
-
 pub(super) fn plan_distinct(input: PhysicalPlan, num_workers: usize) -> PhysicalPlan {
     Required::distinct(&input.schema(), num_workers).enforce(input)
 }
