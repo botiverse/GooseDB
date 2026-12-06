@@ -416,7 +416,7 @@ type TypedKeys = Vec<(Expr, DataType)>;
 
 /// Ordered, typed hash keys name the worker that owns each matching row.
 #[derive(Clone, Debug, PartialEq)]
-enum Distribution {
+pub(crate) enum Distribution {
     Any,
     Single,
     Broadcast,
@@ -449,7 +449,7 @@ fn typed_keys(exprs: &[Expr], schema: &Schema) -> Option<TypedKeys> {
 }
 
 impl Distribution {
-    fn from_partition(part: &Partitioning, schema: &Schema) -> Self {
+    pub(crate) fn from_partition(part: &Partitioning, schema: &Schema) -> Self {
         match part {
             Partitioning::Single => Distribution::Single,
             Partitioning::Broadcast => Distribution::Broadcast,
@@ -461,7 +461,7 @@ impl Distribution {
         }
     }
 
-    fn colocates(&self, schema: &Schema, keys: &Partitioning, subset: bool) -> bool {
+    pub(crate) fn colocates(&self, schema: &Schema, keys: &Partitioning, subset: bool) -> bool {
         *self == Distribution::Single || self.satisfies(schema, keys, subset)
     }
 
@@ -548,6 +548,15 @@ pub(crate) fn hash_partitioning(plan: &P) -> Option<Partitioning> {
 }
 
 fn delivered_distribution(plan: &P) -> Distribution {
+    distribution_from_children(plan, |_, child| delivered_distribution(child))
+}
+
+/// Derive a node's layout from its actual child layouts. The stage dispatcher
+/// supplies the committed or inlined sources after adaptive decisions.
+pub(crate) fn distribution_from_children(
+    plan: &P,
+    mut child: impl FnMut(usize, &P) -> Distribution,
+) -> Distribution {
     let derived = match plan {
         P::Exchange { partitioning, .. }
         | P::CteRef {
@@ -561,8 +570,8 @@ fn delivered_distribution(plan: &P) -> Distribution {
         | P::Sort { input, .. }
         | P::TopN { input, .. }
         | P::Limit { input, .. }
-        | P::Distinct { input, .. }
-        | P::WithCtes { body: input, .. } => delivered_distribution(input),
+        | P::Distinct { input, .. } => child(0, input),
+        P::WithCtes { ctes, body } => child(ctes.len(), body),
         P::Project {
             input,
             exprs,
@@ -571,7 +580,7 @@ fn delivered_distribution(plan: &P) -> Distribution {
             let source = input.schema();
             let mut projected = goose_ir::properties::projected_slots(exprs, &source, schema);
             remap(
-                delivered_distribution(input),
+                child(0, input),
                 |key| projected(column_index(key, &source)?),
                 schema,
             )
@@ -585,7 +594,7 @@ fn delivered_distribution(plan: &P) -> Distribution {
         } if !matches!(mode, HashAggMode::RollupPartial(_) | HashAggMode::Rollup) => {
             let keys = typed_keys(group_exprs, &input.schema()).unwrap_or_default();
             remap(
-                delivered_distribution(input),
+                child(0, input),
                 |k| keys.iter().position(|(g, _)| g == k),
                 schema,
             )
@@ -621,7 +630,7 @@ fn delivered_distribution(plan: &P) -> Distribution {
                 _ => (false, &[][..]),
             };
             let owner = if right_owner { right } else { left };
-            let delivery = delivered_distribution(owner);
+            let delivery = child(usize::from(right_owner), owner);
             if !matches!(delivery, Distribution::Hash(..)) {
                 return if delivery == Distribution::Broadcast {
                     Distribution::Any
@@ -656,13 +665,9 @@ fn delivered_distribution(plan: &P) -> Distribution {
             )
         }
         P::Union { inputs, schema } | P::SetOperation { inputs, schema, .. } => {
-            let mut branches = inputs.iter().map(|p| {
+            let mut branches = inputs.iter().enumerate().map(|(i, p)| {
                 let source = p.schema();
-                remap(
-                    delivered_distribution(p),
-                    |k| column_index(k, &source),
-                    schema,
-                )
+                remap(child(i, p), |k| column_index(k, &source), schema)
             });
             let first = branches.next().unwrap_or(Distribution::Any);
             if branches.all(|b| b == first) {
@@ -689,10 +694,10 @@ fn exchange(input: P, partitioning: Partitioning) -> P {
     }
 }
 
-pub(super) struct JoinAlignment {
+pub(crate) struct JoinAlignment {
     workers: usize,
-    left: Option<Vec<Expr>>,
-    right: Option<Vec<Expr>>,
+    pub(crate) left: Option<Vec<Expr>>,
+    pub(crate) right: Option<Vec<Expr>>,
 }
 
 impl JoinAlignment {
@@ -704,20 +709,32 @@ impl JoinAlignment {
         lbytes: u64,
         rbytes: u64,
     ) -> Self {
+        Self::from_layouts(
+            (left, delivered_distribution(left)),
+            (right, delivered_distribution(right)),
+            on,
+            n,
+            lbytes >= rbytes,
+        )
+    }
+
+    pub(crate) fn from_layouts(
+        (left, left_layout): (&P, Distribution),
+        (right, right_layout): (&P, Distribution),
+        on: &[(Expr, Expr)],
+        n: usize,
+        prefer_left: bool,
+    ) -> Self {
         let (lk, rk): (Vec<_>, Vec<_>) = on.iter().cloned().unzip();
         if let (Some(ls), Some(rs)) = (
             typed_keys(&lk, &left.schema()),
             typed_keys(&rk, &right.schema()),
         ) {
             let compatible = |idx: &Vec<usize>| idx.iter().all(|&i| ls[i].1 == rs[i].1);
-            let l = delivered_distribution(left)
-                .positions(&ls, n)
-                .filter(compatible);
-            let r = delivered_distribution(right)
-                .positions(&rs, n)
-                .filter(compatible);
+            let l = left_layout.positions(&ls, n).filter(compatible);
+            let r = right_layout.positions(&rs, n).filter(compatible);
             // When they use different valid subsets, retain the larger side.
-            let chosen = if lbytes >= rbytes {
+            let chosen = if prefer_left {
                 l.as_ref().or(r.as_ref())
             } else {
                 r.as_ref().or(l.as_ref())

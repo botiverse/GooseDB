@@ -126,12 +126,16 @@ impl LocalStages<'_> {
             Some(rt) => constrain_custom_sink_stage(plan, rt.as_ref(), self.workers).into_owned(),
             None => plan.clone(),
         };
-        self.state
-            .resolve(&mut plan, self.workers, &|child, eid, part| {
+        self.state.resolve(
+            &mut plan,
+            self.workers,
+            &super::stage_layout::Layouts::new(self.config.dispatch_observer, self.execution),
+            &|child, eid, part| {
                 let (_, profile, _) = self.dispatch(child, Some((eid, part)), None)?;
                 self.state.record_exchange_profile(eid, profile);
                 Ok(())
-            })?;
+            },
+        )?;
         crate::planner::build_side::prepare(&mut plan, self.state.catalog);
         let Some(runtime) = sink else {
             let (rows, profile, _) = self.dispatch(&plan, None, None)?;
@@ -151,7 +155,10 @@ impl LocalStages<'_> {
     ) -> Result<StageRows<Vec<u8>>, DistributedError> {
         let single_sink = matches!((plan,sink),(PhysicalPlan::Sink{spec,..},Some((rt,_))) if rt.is_single_file_target(spec));
         let sources = FragmentSources::inspect(plan, self.state);
-        let n = if single_sink || sources.single {
+        let single_reader = outgoing
+            .as_ref()
+            .is_some_and(|(id, _)| self.state.single_reader_outputs.lock().contains(id));
+        let n = if single_sink || single_reader || sources.single {
             1
         } else {
             self.workers
@@ -1582,7 +1589,18 @@ impl Coordinator {
         let keep_ring = outgoing
             .as_ref()
             .is_some_and(|out| out.exchange_id & SHARED_EXCHANGE != 0);
-        let inputs = plan_stage_inputs(plan, keep_ring, sink.is_some_and(|s| s.single_file), &env)?;
+        let single_reader = outgoing.as_ref().is_some_and(|out| {
+            env.stages
+                .single_reader_outputs
+                .lock()
+                .contains(&out.exchange_id)
+        });
+        let inputs = plan_stage_inputs(
+            plan,
+            keep_ring,
+            single_reader || sink.is_some_and(|s| s.single_file),
+            &env,
+        )?;
         Self::dispatch_tcp(plan, &env, outgoing, inputs, None, sink)
     }
 

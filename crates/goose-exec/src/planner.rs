@@ -608,7 +608,7 @@ fn remap_preference(
         .unwrap_or_default()
 }
 
-fn partition_keys(group_keys: &[Expr], positions: &[usize]) -> Vec<Expr> {
+pub(crate) fn partition_keys(group_keys: &[Expr], positions: &[usize]) -> Vec<Expr> {
     if positions.is_empty() {
         group_keys.to_vec()
     } else {

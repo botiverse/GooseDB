@@ -51,6 +51,11 @@ pub struct StageSplitPolicy {
 #[derive(Debug)]
 pub enum DispatchEvent<'a> {
     Started,
+    LayoutRepair {
+        exchange: u64,
+        operator: &'static str,
+        required: &'a goose_ir::Partitioning,
+    },
     Restart {
         reason: &'static str,
         error: goose_ir::ErrorCode,
