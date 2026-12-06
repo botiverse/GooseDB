@@ -239,6 +239,36 @@ mod tests {
     }
 
     #[test]
+    fn equal_decimal_scales_and_integer_widths_route_to_the_same_bucket() {
+        let hash = |ty, value, index, width| {
+            let vector = Vector::from_scalars(&ty, &[value]).unwrap();
+            let mut hashes = [17];
+            hash_key_column(&vector, &mut hashes, index, width);
+            hashes[0]
+        };
+        for (index, width) in [(0, 1), (0, 2), (1, 2)] {
+            assert_eq!(
+                hash(
+                    DataType::Decimal(10, 2),
+                    ScalarValue::Decimal128(1230, 10, 2),
+                    index,
+                    width
+                ),
+                hash(
+                    DataType::Decimal(15, 3),
+                    ScalarValue::Decimal128(12300, 15, 3),
+                    index,
+                    width
+                )
+            );
+            assert_eq!(
+                hash(DataType::Int32, ScalarValue::Int32(-19), index, width),
+                hash(DataType::Int64, ScalarValue::Int64(-19), index, width)
+            );
+        }
+    }
+
+    #[test]
     fn paired_integer_keys_hash_the_concatenated_words_across_encodings() {
         let first = Vector::Constant(ConstantVector {
             value: ScalarValue::Int32(-3),
