@@ -599,7 +599,138 @@ impl MorselThreadPool {
             QuantumStep::Done
         });
     }
+}
 
+thread_local! {
+    static IN_PARALLEL_DROP: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ParallelDropGuard(bool);
+
+impl ParallelDropGuard {
+    fn enter() -> Option<Self> {
+        if std::thread::panicking() {
+            return None;
+        }
+        IN_PARALLEL_DROP.with(|active| {
+            if active.get() {
+                None
+            } else {
+                active.set(true);
+                Some(Self(true))
+            }
+        })
+    }
+}
+
+impl Drop for ParallelDropGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            IN_PARALLEL_DROP.with(|active| active.set(false));
+        }
+    }
+}
+
+/// Synchronously drops `items` across pool workers in chunks so freeing many or
+/// large buffers completes in parallel before returning to the caller.
+pub(crate) fn parallel_drop_vec<T: Send>(mut items: Vec<T>, min_items: usize, max_workers: usize) {
+    let pool = MorselThreadPool::global();
+    let workers = max_workers.min(pool.num_workers());
+    if items.len() < min_items || workers <= 1 {
+        drop(items);
+        return;
+    }
+    let Some(_guard) = ParallelDropGuard::enter() else {
+        drop(items);
+        return;
+    };
+    let workers = workers.min(items.len());
+    let chunk = items.len().div_ceil(workers);
+    let mut chunks = Vec::with_capacity(workers);
+    while !items.is_empty() {
+        let take = chunk.min(items.len());
+        let tail = items.split_off(items.len() - take);
+        chunks.push(Mutex::new(Some(tail)));
+    }
+    pool.scope(chunks.len(), &|i| {
+        let _nested = ParallelDropGuard::enter();
+        drop(chunks[i].lock().take());
+    });
+}
+
+/// Synchronously drops one or more `VecDeque<T>` across pool workers before returning.
+pub(crate) fn parallel_drop_deques<T: Send>(
+    mut deques: Vec<std::collections::VecDeque<T>>,
+    min_items: usize,
+) {
+    let total: usize = deques.iter().map(std::collections::VecDeque::len).sum();
+    let pool = MorselThreadPool::global();
+    let workers = pool.num_workers();
+    if total < min_items || workers <= 1 {
+        drop(deques);
+        return;
+    }
+    let Some(_guard) = ParallelDropGuard::enter() else {
+        drop(deques);
+        return;
+    };
+    if deques.len() == 1 {
+        let mut dq = deques.pop().expect("single deque");
+        let parts = workers.min(dq.len());
+        let chunk = dq.len().div_ceil(parts);
+        let mut chunks = Vec::with_capacity(parts);
+        while !dq.is_empty() {
+            let take = chunk.min(dq.len());
+            let tail = dq.split_off(dq.len() - take);
+            chunks.push(Mutex::new(Some(tail)));
+        }
+        pool.scope(chunks.len(), &|i| {
+            let _nested = ParallelDropGuard::enter();
+            drop(chunks[i].lock().take());
+        });
+        return;
+    }
+    let slots: Vec<_> = deques
+        .into_iter()
+        .filter(|d| !d.is_empty())
+        .map(|d| Mutex::new(Some(d)))
+        .collect();
+    if slots.len() <= 1 {
+        drop(slots);
+        return;
+    }
+    pool.map(slots.len(), workers, |i| {
+        let _nested = ParallelDropGuard::enter();
+        drop(slots[i].lock().take());
+    });
+}
+
+/// Synchronously executes heterogeneous owned drop closures across pool workers before returning.
+pub(crate) fn parallel_drop_tasks(tasks: Vec<Box<dyn FnOnce() + Send>>) {
+    let pool = MorselThreadPool::global();
+    let workers = pool.num_workers();
+    if tasks.len() <= 1 || workers <= 1 {
+        for task in tasks {
+            task();
+        }
+        return;
+    }
+    let Some(_guard) = ParallelDropGuard::enter() else {
+        for task in tasks {
+            task();
+        }
+        return;
+    };
+    let slots: Vec<_> = tasks.into_iter().map(|t| Mutex::new(Some(t))).collect();
+    pool.map(slots.len(), workers, |i| {
+        let _nested = ParallelDropGuard::enter();
+        if let Some(task) = slots[i].lock().take() {
+            task();
+        }
+    });
+}
+
+impl MorselThreadPool {
     pub(crate) fn worker_usage(&self) -> Vec<crate::distributed::slots::DriverUsage> {
         let q = self.state.queue.lock();
         let mut runnable = q.running.clone();
@@ -1434,5 +1565,46 @@ mod tests {
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 24);
         caller.join().unwrap();
+    }
+
+    #[test]
+    fn parallel_drop_helpers_finish_synchronously_and_guard_reentrancy() {
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let vec_items: Vec<_> = (0..512).map(|_| CountDrop(Arc::clone(&dropped))).collect();
+        parallel_drop_vec(vec_items, 64, 4);
+        assert_eq!(dropped.load(Ordering::Relaxed), 512);
+
+        let dq1: std::collections::VecDeque<_> =
+            (0..300).map(|_| CountDrop(Arc::clone(&dropped))).collect();
+        let dq2: std::collections::VecDeque<_> =
+            (0..300).map(|_| CountDrop(Arc::clone(&dropped))).collect();
+        parallel_drop_deques(vec![dq1, dq2], 64);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1112);
+
+        let single_dq: std::collections::VecDeque<_> =
+            (0..200).map(|_| CountDrop(Arc::clone(&dropped))).collect();
+        parallel_drop_deques(vec![single_dq], 64);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1312);
+
+        // Nested parallel_drop_vec inside parallel_drop_tasks must complete without recursion
+        // deadlock.
+        let nested_tasks: Vec<Box<dyn FnOnce() + Send>> = (0..4)
+            .map(|_| {
+                let d = Arc::clone(&dropped);
+                Box::new(move || {
+                    let inner: Vec<_> = (0..100).map(|_| CountDrop(Arc::clone(&d))).collect();
+                    parallel_drop_vec(inner, 16, 4);
+                }) as Box<dyn FnOnce() + Send>
+            })
+            .collect();
+        parallel_drop_tasks(nested_tasks);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1712);
     }
 }

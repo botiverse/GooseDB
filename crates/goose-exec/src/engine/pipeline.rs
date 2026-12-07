@@ -1039,7 +1039,7 @@ fn build_one_join(
     };
     let ht = match build_result {
         Ok(table) => {
-            drop(build_batches);
+            crate::pool::parallel_drop_vec(build_batches, 256, ctx.config.num_drivers);
             drop(input_charge);
             Arc::new(table)
         }
@@ -3331,6 +3331,22 @@ pub(super) fn run_decomposed_pipeline_in_stage(
     for step in &steps {
         current_prof = step_profile_node(step, current_prof);
     }
+    let mut drop_tasks = Vec::new();
+    let mut tables_to_drop = Vec::new();
+    for step in steps {
+        if let StreamStep::HashJoinProbe { table, .. } = step {
+            if let Ok(mut owned) = Arc::try_unwrap(table) {
+                if owned.build_batch.num_rows >= 262_144 {
+                    owned.push_drop_tasks(&mut drop_tasks);
+                }
+                tables_to_drop.push(owned);
+            }
+        }
+    }
+    if !drop_tasks.is_empty() {
+        crate::pool::parallel_drop_tasks(drop_tasks);
+    }
+    drop(tables_to_drop);
 
     Ok(PipelineResult {
         sink_result,

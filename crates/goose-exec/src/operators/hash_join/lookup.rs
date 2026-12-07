@@ -1017,6 +1017,32 @@ impl Lookup {
         }
     }
 
+    pub(crate) fn push_drop_tasks(self, tasks: &mut Vec<Box<dyn FnOnce() + Send>>) {
+        for key in self.keys {
+            tasks.push(Box::new(move || drop(key)));
+        }
+        if !self.buckets.is_empty() {
+            let buckets = self.buckets;
+            tasks.push(Box::new(move || drop(buckets)));
+        }
+        if !self.next.is_empty() {
+            let next = self.next;
+            tasks.push(Box::new(move || drop(next)));
+        }
+        match self.storage {
+            Storage::DomainU64 { values, .. } if !values.is_empty() => {
+                tasks.push(Box::new(move || drop(values)));
+            }
+            Storage::DomainU128 { values, .. } if !values.is_empty() => {
+                tasks.push(Box::new(move || drop(values)));
+            }
+            Storage::Generic(hashes) if !hashes.is_empty() => {
+                tasks.push(Box::new(move || drop(hashes)));
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn probe<'a>(
         &'a self,
         keys: &'a [FlatVector],

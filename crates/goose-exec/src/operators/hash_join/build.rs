@@ -637,7 +637,7 @@ impl HashJoinTable {
                 build_keys.push(Arc::new(concat_column_fast(&dt, &refs, n, drivers)?));
             }
         }
-        drop(compacted);
+        crate::pool::parallel_drop_vec(compacted, 256, drivers);
         drop(keys_phase);
         let lookup = {
             let _phase = goose_ir::timeline::phase("construct lookup");

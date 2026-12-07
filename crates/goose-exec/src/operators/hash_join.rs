@@ -180,4 +180,29 @@ impl HashJoinTable {
             .as_ref()
             .map_or(usize::MAX, |p| p.reserved_bytes())
     }
+
+    pub(crate) fn push_drop_tasks(&mut self, tasks: &mut Vec<Box<dyn FnOnce() + Send>>) {
+        for col in std::mem::take(&mut self.build_batch.columns) {
+            tasks.push(Box::new(move || drop(col)));
+        }
+        if let Some(index) = self.index.take() {
+            index.push_drop_tasks(tasks);
+        }
+        let matched = std::mem::take(&mut self.matched_build);
+        if !matched.is_empty() {
+            tasks.push(Box::new(move || drop(matched)));
+        }
+    }
+}
+
+impl Drop for HashJoinTable {
+    fn drop(&mut self) {
+        const MIN_PARALLEL_DROP_ROWS: usize = 262_144;
+        if self.build_batch.num_rows < MIN_PARALLEL_DROP_ROWS || self.drivers <= 1 {
+            return;
+        }
+        let mut tasks = Vec::new();
+        self.push_drop_tasks(&mut tasks);
+        crate::pool::parallel_drop_tasks(tasks);
+    }
 }

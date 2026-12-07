@@ -1952,3 +1952,45 @@ fn parallel_sharded_and_atomic_lookup_match_single_worker() {
         assert_eq!(got, exp_sorted, "atomic fallback row={row}");
     }
 }
+
+#[test]
+fn large_hash_join_table_parallel_drop_releases_pool_synchronously() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let n = 270_000usize;
+    let ks: Vec<i64> = (0..n).map(|i| i as i64).collect();
+    let vs: Vec<i64> = (0..n).map(|i| (i * 3) as i64).collect();
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from(ks),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from(vs),
+                nulls: None,
+            })),
+        ],
+    )
+    .unwrap();
+    let pool = MemoryPool::new(128 * 1024 * 1024);
+    let ht = HashJoinTable::build_with_input_charge(
+        vec![batch],
+        schema,
+        &[col("k")],
+        JoinType::Right,
+        None,
+        OperatorMetrics::new_arc(),
+        4,
+        Some(Arc::clone(&pool)),
+        None,
+        &[],
+    )
+    .unwrap();
+    assert!(pool.reserved_bytes() > 0);
+    drop(ht);
+    assert_eq!(pool.reserved_bytes(), 0);
+}

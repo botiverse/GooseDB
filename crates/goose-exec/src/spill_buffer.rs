@@ -122,6 +122,24 @@ impl ReplayableBatches {
     }
 }
 
+impl Drop for ReplayableBatches {
+    fn drop(&mut self) {
+        let mut deques = Vec::new();
+        for cursor in std::mem::take(&mut self.parts) {
+            if let BatchBacking::Resident(arc) = cursor.backing {
+                if let Ok(slots) = Arc::try_unwrap(arc) {
+                    if !slots.is_empty() {
+                        deques.push(slots);
+                    }
+                }
+            }
+        }
+        if !deques.is_empty() {
+            crate::pool::parallel_drop_deques(deques, 256);
+        }
+    }
+}
+
 /// Driver-safe queue. Reservations are owned by occupied memory slots and remain live
 /// when streams are concatenated. The lock covers claiming an index, never reading it.
 #[derive(Default)]
@@ -132,18 +150,47 @@ pub(crate) struct BatchStream {
     schema: Option<Arc<Schema>>,
 }
 
+impl Drop for BatchStream {
+    fn drop(&mut self) {
+        let segments = std::mem::take(self.segments.get_mut());
+        let mut deques = Vec::new();
+        for (segment, _) in segments {
+            match segment {
+                Segment::Memory(slots) => {
+                    if !slots.is_empty() {
+                        deques.push(slots);
+                    }
+                }
+                Segment::Indexed(BatchCursor {
+                    backing: BatchBacking::Resident(arc),
+                    ..
+                }) => {
+                    if let Ok(slots) = Arc::try_unwrap(arc) {
+                        if !slots.is_empty() {
+                            deques.push(slots);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !deques.is_empty() {
+            crate::pool::parallel_drop_deques(deques, 256);
+        }
+    }
+}
+
 impl BatchStream {
     pub(crate) fn concat(streams: impl IntoIterator<Item = Self>) -> Self {
         let mut segments = VecDeque::new();
         let mut batches = 0usize;
         let mut rows = 0usize;
-        for stream in streams {
+        for mut stream in streams {
+            let stream_schema = stream.schema.take();
             segments.extend(
-                stream
-                    .segments
-                    .into_inner()
+                std::mem::take(stream.segments.get_mut())
                     .into_iter()
-                    .map(|(segment, schema)| (segment, stream.schema.clone().or(schema))),
+                    .map(|(segment, schema)| (segment, stream_schema.clone().or(schema))),
             );
             batches = batches.saturating_add(stream.batches);
             rows = rows.saturating_add(stream.rows);
@@ -202,13 +249,13 @@ impl BatchStream {
             .any(|(s, _)| matches!(s, Segment::Pull(_)));
         // Blocking operators already expose charged resident slots and immutable spill
         // files. Only a one-shot pull source needs copying into a spillable buffer.
-        let stream = if has_pull {
+        let mut stream = if has_pull {
             self.into_buffer(buffer, check)?
         } else {
             self
         };
         let mut parts = Vec::new();
-        for (segment, _) in stream.segments.into_inner() {
+        for (segment, _) in std::mem::take(stream.segments.get_mut()) {
             check()?;
             parts.push(match segment {
                 Segment::Memory(slots) => BatchCursor {
@@ -232,7 +279,7 @@ impl BatchStream {
 
     /// Divide resident input into contiguous ranges. Moving the occupied slots
     /// transfers their reservations; concatenating driver outputs restores order.
-    pub(crate) fn into_ordered_ranges(self, drivers: usize) -> Vec<Self> {
+    pub(crate) fn into_ordered_ranges(mut self, drivers: usize) -> Vec<Self> {
         if drivers <= 1
             || self.batches <= 1
             || self
@@ -256,12 +303,13 @@ impl BatchStream {
             )])),
             schema: None,
         };
-        for (segment, schema) in self.segments.into_inner() {
+        let stream_schema = self.schema.take();
+        for (segment, schema) in std::mem::take(self.segments.get_mut()) {
             let Segment::Memory(batches) = segment else {
                 unreachable!()
             };
             for mut slot in batches {
-                if let Some(schema) = self.schema.as_ref().or(schema.as_ref()) {
+                if let Some(schema) = stream_schema.as_ref().or(schema.as_ref()) {
                     slot.batch.schema = schema.clone();
                 }
                 rows += slot.batch.active_rows();
@@ -1222,5 +1270,59 @@ mod tests {
         drop(stream);
         drop(runtime);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn parallel_drop_releases_large_stream_and_replayable_reservations_synchronously() {
+        let pool = MemoryPool::new(64 * 1024 * 1024);
+        let metrics = OperatorMetrics::new_arc();
+        let make_stream = |parts: usize, per_part: usize| {
+            let mut streams = Vec::with_capacity(parts);
+            for p in 0..parts {
+                let mut buf = SpillableBatchBuffer::new(
+                    Some(Arc::clone(&pool)),
+                    None,
+                    Arc::clone(&metrics),
+                    "ParallelDropTest",
+                );
+                for i in 0..per_part {
+                    buf.push(batch((p * per_part + i) as i64, 16)).unwrap();
+                }
+                streams.push(buf.finish().unwrap());
+            }
+            BatchStream::concat(streams)
+        };
+
+        // Multi-segment BatchStream (>= 256 batches) synchronously frees 100% of reservations on
+        // drop.
+        let stream = make_stream(4, 96);
+        assert!(pool.reserved_bytes() > 0);
+        drop(stream);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // Single-segment BatchStream (>= 256 batches) synchronously frees 100% of reservations on
+        // drop.
+        let single = make_stream(1, 300);
+        assert!(pool.reserved_bytes() > 0);
+        drop(single);
+        assert_eq!(pool.reserved_bytes(), 0);
+
+        // ReplayableBatches (>= 256 batches across 4 parts) synchronously frees 100% of
+        // reservations on drop.
+        let replay_stream = make_stream(4, 96);
+        let replay = replay_stream
+            .into_replayable(
+                SpillableBatchBuffer::new(
+                    Some(Arc::clone(&pool)),
+                    None,
+                    Arc::clone(&metrics),
+                    "ReplayDropTest",
+                ),
+                &|| Ok(()),
+            )
+            .unwrap();
+        assert!(pool.reserved_bytes() > 0);
+        drop(replay);
+        assert_eq!(pool.reserved_bytes(), 0);
     }
 }
