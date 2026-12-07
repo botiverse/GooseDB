@@ -23,6 +23,9 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+[lints]
+workspace = true
+
 [dev-dependencies]
 opendal = { workspace = true, features = ["services-s3"] }
 opendal-http-transport-reqwest = { workspace = true }

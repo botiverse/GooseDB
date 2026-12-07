@@ -33,7 +33,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2021"
-homepage = "https://github.com/leiysky/GooseDB"
+homepage = "https://goosedb.org"
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/leiysky/GooseDB"
