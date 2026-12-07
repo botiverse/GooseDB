@@ -253,6 +253,11 @@ impl AggSpillCoordinator {
         let spilling = AtomicBool::new(false);
         let emit = |batch: RowVector| {
             check_cancelled(cancelled, parent_cancelled)?;
+            if crate::flow::is_active() {
+                self.exec
+                    .metrics
+                    .add_output_bytes(batch.decoded_bytes() as u64);
+            }
             self.exec.metrics.add_rows_out(batch.num_rows as u64);
             self.exec.metrics.add_batches_out(1);
             let batch = match completed {
@@ -521,6 +526,11 @@ impl AggSpillCoordinator {
                 &mut reservation,
                 |batch, _| {
                     check_cancelled(cancelled, parent_cancelled)?;
+                    if crate::flow::is_active() {
+                        self.exec
+                            .metrics
+                            .add_output_bytes(batch.decoded_bytes() as u64);
+                    }
                     self.exec.metrics.add_rows_out(batch.num_rows as u64);
                     self.exec.metrics.add_batches_out(1);
                     emit(batch)
