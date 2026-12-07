@@ -594,6 +594,52 @@ pub(crate) fn charge_batch(
     Ok(reservation)
 }
 
+pub(crate) fn try_precharge_batch(
+    batch: &RowVector,
+    pool: Option<Arc<MemoryPool>>,
+    label: &'static str,
+    allow_spill: bool,
+    wave_budget: Option<&std::sync::atomic::AtomicUsize>,
+) -> exn::Result<Option<(usize, MemoryReservation)>, ExecError> {
+    let private = batch_private_bytes(batch);
+    let track = pool.is_some();
+    let mut reservation = MemoryReservation::new(pool, label);
+    if track {
+        let mut slabs = SharedSlabs::default();
+        batch.visit_allocations(|id, size| {
+            slabs.insert((id, size), size);
+        });
+        if let Some(budget) = wave_budget {
+            let est = slabs
+                .values()
+                .fold(private, |sum, &size| sum.saturating_add(size));
+            let mut rem = budget.load(std::sync::atomic::Ordering::Relaxed);
+            loop {
+                let Some(next) = rem.checked_sub(est) else {
+                    return Ok(None);
+                };
+                match budget.compare_exchange_weak(
+                    rem,
+                    next,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(cur) => rem = cur,
+                }
+            }
+        }
+        match reservation.charge_batch(private, slabs, None) {
+            Ok(()) => {}
+            Err(err) if err.code == ErrorCode::MemoryLimitExceeded && allow_spill => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(Some((private, reservation)))
+}
+
 fn batch_private_bytes(batch: &RowVector) -> usize {
     size_of::<BufferedBatch>().saturating_add(
         batch
@@ -655,8 +701,87 @@ impl SpillableBatchBuffer {
         self
     }
 
+    pub(crate) fn is_spilling(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    pub(crate) fn soft_limit_headroom(&self) -> usize {
+        if self.writer.is_some() {
+            return 0;
+        }
+        self.soft_limit
+            .map_or(usize::MAX, |cap| cap.saturating_sub(self.memory_bytes))
+    }
+
+    pub(crate) fn has_spill_runtime(&self) -> bool {
+        self.runtime.is_some()
+    }
+
+    pub(crate) fn pool(&self) -> Option<Arc<MemoryPool>> {
+        self.pool.clone()
+    }
+
+    pub(crate) fn label(&self) -> &'static str {
+        self.label
+    }
+
     pub(crate) fn push(&mut self, batch: RowVector) -> exn::Result<(), ExecError> {
         self.push_with_charge(batch, None)
+    }
+
+    /// Appends a batch whose `MemoryReservation` was pre-charged off-lock via
+    /// [`try_precharge_batch`], preserving identical soft-limit and spill semantics.
+    pub(crate) fn push_precharged(
+        &mut self,
+        batch: RowVector,
+        precharged: Option<(usize, MemoryReservation)>,
+    ) -> exn::Result<(), ExecError> {
+        let rows = batch.active_rows();
+        if rows == 0 {
+            return Ok(());
+        }
+        let Some((private, reservation)) = precharged else {
+            return self.push(batch);
+        };
+        if self.writer.is_some() {
+            drop(reservation);
+            return self.push(batch);
+        }
+        let live_bytes = self.soft_limit.map(|_| {
+            reservation
+                .slab_keys()
+                .filter(|key| !self.slabs.contains(key))
+                .fold(
+                    self.memory_bytes.saturating_add(private),
+                    |sum, (_, size)| sum.saturating_add(size),
+                )
+        });
+        let fits_soft_limit = live_bytes
+            .zip(self.soft_limit)
+            .is_none_or(|(live, cap)| live <= cap);
+        if !fits_soft_limit {
+            drop(reservation);
+            let runtime = self.runtime.as_ref().expect("spill requires a runtime");
+            let mut writer = runtime
+                .create_spill_file(self.label)
+                .map_err(ExecError::from_io)?;
+            let bytes = writer.write_batch(&batch).map_err(ExecError::from_io)?;
+            self.metrics.add_spill_files(1);
+            self.metrics.add_spilled_bytes(bytes);
+            self.writer = Some(writer);
+        } else {
+            if let Some(live_bytes) = live_bytes {
+                self.memory_bytes = live_bytes;
+                self.slabs.extend(reservation.slab_keys());
+            }
+            self.in_memory.push_back(BufferedBatch {
+                batch,
+                reservation: Some(reservation),
+            });
+        }
+        self.batches += 1;
+        self.rows += rows;
+        Ok(())
     }
 
     pub(crate) fn push_with_charge(
@@ -1216,6 +1341,129 @@ mod tests {
         for expected in [1, 2, 514] {
             let batch = stream.next_batch().unwrap().unwrap();
             assert_eq!(batch.column(0).get_scalar(0), ScalarValue::Int64(expected));
+        }
+        assert!(stream.next_batch().unwrap().is_none());
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(stream);
+        drop(runtime);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn precharged_push_preserves_soft_limit_spill_order_and_zeroes_pool() {
+        let pool = MemoryPool::new(4 * 1024);
+        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
+        let dir = runtime.query_dir().to_path_buf();
+        let metrics = OperatorMetrics::new_arc();
+        let mut buffer = SpillableBatchBuffer::new(
+            Some(Arc::clone(&pool)),
+            Some(runtime.clone()),
+            Arc::clone(&metrics),
+            "Precharged",
+        );
+
+        let b1 = batch(10, 1);
+        let p1 =
+            try_precharge_batch(&b1, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
+        assert!(p1.is_some());
+        let b2 = batch(20, 512);
+        // Large batch either fails hard limit (returns None) or exceeds soft_limit (1 KiB) on push.
+        let p2 =
+            try_precharge_batch(&b2, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
+        let b3 = batch(30, 1);
+        // Precharged BEFORE buffer transitioned to spilling; push_precharged must drop p3 and
+        // spill b3 to preserve exact FIFO order without leaking its reservation.
+        let p3 =
+            try_precharge_batch(&b3, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
+
+        buffer.push_precharged(b1, p1).unwrap();
+        assert!(!buffer.is_spilling());
+        buffer.push_precharged(b2, p2).unwrap();
+        assert!(buffer.is_spilling());
+        buffer.push_precharged(b3, p3).unwrap();
+
+        let stream = buffer.finish().unwrap();
+        assert_eq!(stream.num_rows(), 514);
+        assert_eq!(stream.num_batches(), 3);
+        assert_eq!(metrics.snapshot().spill_files, 1);
+        for expected in [10, 20, 30] {
+            let out = stream.next_batch().unwrap().unwrap();
+            assert_eq!(out.column(0).get_scalar(0), ScalarValue::Int64(expected));
+        }
+        assert!(stream.next_batch().unwrap().is_none());
+        assert_eq!(pool.reserved_bytes(), 0);
+        drop(stream);
+        drop(runtime);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn precharged_wave_budget_respects_soft_limit_and_avoids_premature_spill() {
+        let pool = MemoryPool::new(32 * 1024);
+        let soft_limit = pool.limit_bytes() / 4; // 8 KiB
+        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
+        let dir = runtime.query_dir().to_path_buf();
+        let metrics = OperatorMetrics::new_arc();
+        let mut buffer = SpillableBatchBuffer::new(
+            Some(Arc::clone(&pool)),
+            Some(runtime.clone()),
+            Arc::clone(&metrics),
+            "WaveBudget",
+        );
+
+        let wave_budget = std::sync::atomic::AtomicUsize::new(buffer.soft_limit_headroom());
+        assert_eq!(
+            wave_budget.load(std::sync::atomic::Ordering::Relaxed),
+            soft_limit
+        );
+
+        // Precharge 16 batches (~2 KiB each = 32 KiB total = 4x soft_limit) concurrently before
+        // pushing any of them. The wave budget must cap live reservations strictly at soft_limit.
+        let mut prepared = Vec::new();
+        for i in 0..16i64 {
+            let b = batch(i * 1000, 256);
+            let p = try_precharge_batch(
+                &b,
+                Some(Arc::clone(&pool)),
+                "WaveBudget",
+                true,
+                Some(&wave_budget),
+            )
+            .unwrap();
+            prepared.push((b, p));
+        }
+        assert!(
+            pool.peak_bytes() <= soft_limit,
+            "wave precharge peak {} exceeded soft_limit {}",
+            pool.peak_bytes(),
+            soft_limit
+        );
+        assert!(
+            prepared.iter().any(|(_, p)| p.is_some()),
+            "at least one batch must fit within soft_limit"
+        );
+        assert!(
+            prepared.iter().any(|(_, p)| p.is_none()),
+            "batches beyond soft_limit must skip precharge instead of spiking pool"
+        );
+
+        for (b, p) in prepared {
+            buffer.push_precharged(b, p).unwrap();
+        }
+        assert!(buffer.is_spilling());
+        assert!(
+            pool.peak_bytes() <= soft_limit,
+            "post-push peak {} exceeded soft_limit {}",
+            pool.peak_bytes(),
+            soft_limit
+        );
+
+        let stream = buffer.finish().unwrap();
+        assert_eq!(stream.num_batches(), 16);
+        assert_eq!(stream.num_rows(), 16 * 256);
+        for i in 0..16i64 {
+            let out = stream.next_batch().unwrap().unwrap();
+            assert_eq!(out.column(0).get_scalar(0), ScalarValue::Int64(i * 1000));
         }
         assert!(stream.next_batch().unwrap().is_none());
         assert_eq!(pool.reserved_bytes(), 0);
