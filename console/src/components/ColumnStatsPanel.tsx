@@ -1,9 +1,9 @@
 import { X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
-import { fmtNum } from "../lib/format";
+import { fmtNum, formatNumericText, isNumericDataType } from "../lib/format";
 import { computeColumnStats, type ColumnQuickStats } from "../lib/sql";
-import type { ColumnStatsDto, FieldDto, JobColumnStatsResponse } from "../types";
+import type { ColumnStatsDto, FieldDto, JobColumnStatsResponse, ResultFilterSpec } from "../types";
 
 interface NormalizedColStat extends ColumnQuickStats {
   distinctCapped?: boolean;
@@ -11,7 +11,7 @@ interface NormalizedColStat extends ColumnQuickStats {
 
 function typeGlyph(rawType: string): string {
   const label = rawType.toLowerCase();
-  if (/^(u?int|bigint|smallint|tinyint|hugeint|float|double|real|decimal|numeric)/.test(label)) return "123";
+  if (isNumericDataType(rawType)) return "123";
   if (/^(utf8|string|varchar|char|text|largeutf8)/.test(label)) return "Aa";
   if (/^bool/.test(label)) return "T/F";
   if (/^(date|time|timestamp|interval|duration)/.test(label)) return "◷";
@@ -24,11 +24,7 @@ function fmtEdge(n: number): string {
 }
 
 function fmtBound(raw: string): string {
-  if (/^-?\d+$/.test(raw)) {
-    const n = Number(raw);
-    if (Number.isSafeInteger(n)) return fmtNum(n);
-  }
-  return raw;
+  return formatNumericText(raw) ?? raw;
 }
 
 function dtoToStat(dto: ColumnStatsDto): NormalizedColStat {
@@ -108,6 +104,7 @@ export function ColumnStatsPanel({
   rows,
   offset,
   totalRows,
+  filters,
   onClose,
 }: {
   jobId: number;
@@ -115,6 +112,7 @@ export function ColumnStatsPanel({
   rows: unknown[][];
   offset: number;
   totalRows: number;
+  filters?: ResultFilterSpec[];
   onClose: () => void;
 }) {
   const [query, setQuery] = useState("");
@@ -122,13 +120,15 @@ export function ColumnStatsPanel({
   const [loading, setLoading] = useState(true);
   const [fallbackError, setFallbackError] = useState(false);
 
+  const filterKey = useMemo(() => JSON.stringify(filters ?? []), [filters]);
+
   useEffect(() => {
     const controller = new AbortController();
     setServerStats(null);
     setLoading(true);
     setFallbackError(false);
     api
-      .jobColumnStats(jobId, controller.signal)
+      .jobColumnStats(jobId, controller.signal, filters)
       .then((res) => {
         if (!controller.signal.aborted) {
           setServerStats(res);
@@ -142,7 +142,7 @@ export function ColumnStatsPanel({
         }
       });
     return () => controller.abort();
-  }, [jobId]);
+  }, [jobId, filterKey]);
 
   const fallbackStats = useMemo(
     () => (serverStats ? [] : computeColumnStats(rows, schema)),
