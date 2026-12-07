@@ -1952,3 +1952,143 @@ fn parallel_sharded_and_atomic_lookup_match_single_worker() {
         assert_eq!(got, exp_sorted, "atomic fallback row={row}");
     }
 }
+
+#[test]
+fn parallel_build_concat_preserves_mixed_flat_dictionary_constant_and_utf8_columns() {
+    use goose_vector::AlignedBuffer;
+    use goose_vector::DictionaryVector;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("dt", DataType::Date32, true),
+        Field::new("amt", DataType::Decimal(15, 2), true),
+        Field::new("label", DataType::Utf8, true),
+    ]));
+    let chunk = 12_000usize;
+    let mut batches = Vec::with_capacity(6);
+    for b in 0..6usize {
+        let base = (b * chunk) as i64;
+        let k = Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..chunk)
+                    .map(|i| ScalarValue::Int64(base + i as i64))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        let dt = match b % 3 {
+            0 => {
+                // Dictionary with both outer nulls and inner value nulls.
+                let dict_vals = Arc::new(
+                    Vector::from_scalars(
+                        &DataType::Date32,
+                        &[
+                            ScalarValue::Date32(10_000),
+                            ScalarValue::Null(DataType::Date32),
+                            ScalarValue::Date32(10_002),
+                        ],
+                    )
+                    .unwrap(),
+                );
+                let indices: Vec<u32> = (0..chunk).map(|i| (i % 3) as u32).collect();
+                let mut outer = MutableBitmap::with_capacity(chunk);
+                for i in 0..chunk {
+                    outer.push(i % 7 != 0);
+                }
+                Arc::new(Vector::Dictionary(DictionaryVector {
+                    indices: AlignedBuffer::from_slice(&indices),
+                    values: dict_vals,
+                    nulls: Some(outer.freeze()),
+                }))
+            }
+            1 => Arc::new(Vector::new_constant(
+                if b == 1 {
+                    ScalarValue::Date32(10_500)
+                } else {
+                    ScalarValue::Null(DataType::Date32)
+                },
+                chunk,
+            )),
+            _ => Arc::new(
+                Vector::from_scalars(
+                    &DataType::Date32,
+                    &(0..chunk)
+                        .map(|i| {
+                            if i % 5 == 0 {
+                                ScalarValue::Null(DataType::Date32)
+                            } else {
+                                ScalarValue::Date32(11_000 + (i % 17) as i32)
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            ),
+        };
+        let amt = Arc::new(
+            Vector::from_scalars(
+                &DataType::Decimal(15, 2),
+                &(0..chunk)
+                    .map(|i| {
+                        if i % 13 == 0 {
+                            ScalarValue::Null(DataType::Decimal(15, 2))
+                        } else {
+                            ScalarValue::Decimal128((base + i as i64) as i128 * 100, 15, 2)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        let label = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..chunk)
+                    .map(|i| {
+                        if i % 11 == 0 {
+                            ScalarValue::Null(DataType::Utf8)
+                        } else {
+                            ScalarValue::Utf8(format!("out-of-line-payload-batch-{b}-row-{i}"))
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        batches.push(RowVector::new(schema.clone(), vec![k, dt, amt, label]).unwrap());
+    }
+
+    let seq = HashJoinTable::build_with_drivers(
+        batches.clone(),
+        schema.clone(),
+        &[col("k")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        1,
+    )
+    .unwrap();
+    let par = HashJoinTable::build_with_drivers(
+        batches,
+        schema,
+        &[col("k")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+        4,
+    )
+    .unwrap();
+
+    assert_eq!(seq.build_batch.num_rows, 72_000);
+    assert_eq!(par.build_batch.num_rows, 72_000);
+    for col_idx in 0..4 {
+        for row in (0..72_000).step_by(17) {
+            assert_eq!(
+                par.build_batch.column(col_idx).get_scalar(row),
+                seq.build_batch.column(col_idx).get_scalar(row),
+                "col={col_idx} row={row}"
+            );
+        }
+    }
+}

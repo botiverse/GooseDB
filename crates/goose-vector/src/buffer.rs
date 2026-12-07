@@ -615,6 +615,33 @@ impl<T: Copy + Default + Send + Sync + 'static> MutableBuffer<T> {
         unsafe { std::slice::from_raw_parts_mut(self.raw.ptr.as_ptr(), self.len) }
     }
 
+    pub fn spare_capacity_mut(&mut self) -> &mut [std::mem::MaybeUninit<T>] {
+        if self.len >= self.raw.cap {
+            return &mut [];
+        }
+        // SAFETY: `self.raw.ptr` owns `self.raw.cap` elements and `MaybeUninit<T>` has the same
+        // layout as `T` with no initialization requirement.
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.raw
+                    .ptr
+                    .as_ptr()
+                    .add(self.len)
+                    .cast::<std::mem::MaybeUninit<T>>(),
+                self.raw.cap - self.len,
+            )
+        }
+    }
+
+    /// Sets the buffer length after initializing elements directly through `spare_capacity_mut`.
+    ///
+    /// # Safety
+    /// `new_len <= self.capacity()` and every element in `0..new_len` must be initialized.
+    pub unsafe fn set_len(&mut self, new_len: usize) {
+        debug_assert!(new_len <= self.raw.cap);
+        self.len = new_len;
+    }
+
     pub fn freeze(self) -> AlignedBuffer<T> {
         let ptr = if self.len == 0 {
             NonNull::dangling()
