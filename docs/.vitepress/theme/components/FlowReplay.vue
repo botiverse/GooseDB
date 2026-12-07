@@ -26,11 +26,24 @@ import {
 } from '../../flow/dagLayout'
 import {
   computeEdgeFlowSpeed,
+  computeSmoothedOperatorVisuals,
   FLOW_DASH_PERIOD,
   interpolateFrame,
   type InterpolatedFlowFrame,
   type InterpolatedOperatorState,
+  type SmoothedOperatorVisual,
 } from '../../flow/interpolate'
+import {
+  advanceSmartPlayhead,
+  computeSmartPacingSchedule,
+  detectQueryPhases,
+  formatPhaseRangeSec,
+  getPacingAtTime,
+  SMART_SLOWMO_SPEED,
+  type PacingRegime,
+  type QueryPhase,
+  type SmartPacingSchedule,
+} from '../../flow/pacing'
 import {
   formatByteRate,
   formatBytes,
@@ -48,7 +61,7 @@ import {
   type WorkerSamplePoint,
 } from '../../flow/parser'
 
-type PresetKey = 'q1' | 'q9'
+type PresetKey = 'q1' | 'q9' | 'q9-before'
 
 const props = withDefaults(
   defineProps<{
@@ -57,7 +70,7 @@ const props = withDefaults(
   }>(),
   {
     lang: 'en',
-    initialQuery: 'q1',
+    initialQuery: 'q9',
   },
 )
 
@@ -71,7 +84,7 @@ const inlineGapPatternId = `${svgUid}-inline-gap-hatch`
 const nodeShadowId = `${svgUid}-node-shadow`
 
 const REAL_Q1_HASH = 'c408818053fac6b2'
-const REAL_Q9_HASH = '8175b3ed4b294be0'
+const REAL_Q9_HASHES = new Set(['339a45928fc0e199', '8175b3ed4b294be0'])
 
 const PRESETS: Record<
   PresetKey,
@@ -86,10 +99,17 @@ const PRESETS: Record<
   },
   q9: {
     path: '/samples/flow/q9.real.jsonl',
-    labelEn: 'TPC-H Q9',
-    labelZh: 'TPC-H Q9',
-    queryLabel: 'TPC-H Q9 (SF100)',
-    defaultT: 13423,
+    labelEn: 'Q9 (after)',
+    labelZh: 'Q9 (修复后)',
+    queryLabel: 'TPC-H Q9 · after #251 (SF100)',
+    defaultT: 4059,
+  },
+  'q9-before': {
+    path: '/samples/flow/q9-before251.real.jsonl',
+    labelEn: 'Q9 (before)',
+    labelZh: 'Q9 (修复前)',
+    queryLabel: 'TPC-H Q9 · before #251 (SF100)',
+    defaultT: 5520,
   },
 }
 
@@ -101,8 +121,10 @@ const loading = ref<boolean>(true)
 const dragOver = ref<boolean>(false)
 
 const playheadMs = ref<number>(0)
+const throttledTextMs = ref<number>(0)
 const isPlaying = ref<boolean>(false)
 const speed = ref<number>(1)
+const smartPacing = ref<boolean>(true)
 const selectedOpId = ref<string | null>(null)
 const hoveredOpId = ref<string | null>(null)
 const prefersReducedMotion = ref<boolean>(false)
@@ -119,10 +141,21 @@ const scrubTarget = ref<'swim' | 'inline'>('swim')
 const edgeFlowPhases: Record<string, number> = {}
 const flowPhaseTick = ref<number>(0)
 
+// Throttle numeric rate & KPI text updates to ~4.5 Hz (~220 ms) during active playback
+// so numbers stay calm and readable without 60fps digit flicker.
+const TEXT_THROTTLE_MS = 220
+
 let rafId: number | null = null
 let lastRafTs = 0
+let lastTextFlushTs = 0
 let reducedMotionAccumMs = 0
 let reducedMotionMql: MediaQueryList | null = null
+
+function syncPlayheadImmediate(nextMs: number) {
+  playheadMs.value = nextMs
+  throttledTextMs.value = nextMs
+  lastTextFlushTs = 0
+}
 
 function onReducedMotionChange(event: MediaQueryListEvent) {
   prefersReducedMotion.value = event.matches
@@ -139,6 +172,8 @@ function resetEdgeFlowPhases() {
 function stopPlayback() {
   isPlaying.value = false
   reducedMotionAccumMs = 0
+  throttledTextMs.value = playheadMs.value
+  lastTextFlushTs = 0
   if (rafId !== null && typeof cancelAnimationFrame !== 'undefined') {
     cancelAnimationFrame(rafId)
     rafId = null
@@ -151,20 +186,21 @@ function advanceEdgeFlowPhases(dtWallMs: number) {
   if (!frame || frame.inGlobalGap) return
   const dtSec = dtWallMs / 1000
   if (dtSec <= 0) return
-  const speedScale = Math.sqrt(speed.value)
+  const visuals = smoothedVisuals.value
+  const effScale = Math.pow(Math.max(0.35, Math.min(3.5, effectiveSpeed.value)), 0.35)
   let moved = false
   for (const edge of dagLayout.value.edges) {
-    const src = frame.operators[edge.from]
-    if (!src || src.has_gap || !src.active) continue
+    const vis = visuals[edge.from]
+    if (!vis || !vis.active) continue
     const velocity = computeEdgeFlowSpeed(
-      src.bytes_out_per_s,
-      src.rows_out_per_s,
+      vis.bytesOutPerS,
+      vis.rowsOutPerS,
       trace.value.maxEdgeBytesPerS,
       trace.value.maxEdgeRowsPerS,
     )
     if (velocity > 0) {
       const prev = edgeFlowPhases[edge.id] ?? 0
-      edgeFlowPhases[edge.id] = (prev + velocity * speedScale * dtSec) % FLOW_DASH_PERIOD
+      edgeFlowPhases[edge.id] = (prev + velocity * effScale * dtSec) % FLOW_DASH_PERIOD
       moved = true
     }
   }
@@ -183,16 +219,17 @@ function tickPlayback(now: number) {
 
   if (prefersReducedMotion.value) {
     // Reduced motion: step cleanly frame-to-frame without sub-frame interpolation or dash motion.
-    reducedMotionAccumMs += dtWall * speed.value
+    reducedMotionAccumMs += dtWall * effectiveSpeed.value
     const stepMs = trace.value.header.sample_ms
     if (reducedMotionAccumMs >= stepMs) {
       const steps = Math.floor(reducedMotionAccumMs / stepMs)
       reducedMotionAccumMs -= steps * stepMs
       const curIdx = cursorState.value.frameIndex
       const nextIdx = Math.min(trace.value.timestamps.length - 1, curIdx + steps)
-      playheadMs.value = trace.value.timestamps[nextIdx] ?? trace.value.maxT
+      const nextT = trace.value.timestamps[nextIdx] ?? trace.value.maxT
+      syncPlayheadImmediate(nextT)
       if (nextIdx >= trace.value.timestamps.length - 1 || playheadMs.value >= trace.value.maxT) {
-        playheadMs.value = trace.value.maxT
+        syncPlayheadImmediate(trace.value.maxT)
         stopPlayback()
         return
       }
@@ -201,13 +238,21 @@ function tickPlayback(now: number) {
     return
   }
 
-  const nextT = playheadMs.value + dtWall * speed.value
+  const sched = pacingSchedule.value
+  const nextT = sched
+    ? advanceSmartPlayhead(sched, playheadMs.value, dtWall, speed.value, smartPacing.value)
+    : playheadMs.value + dtWall * speed.value
+
   if (nextT >= trace.value.maxT) {
-    playheadMs.value = trace.value.maxT
+    syncPlayheadImmediate(trace.value.maxT)
     stopPlayback()
     return
   }
   playheadMs.value = nextT
+  if (lastTextFlushTs === 0 || now - lastTextFlushTs >= TEXT_THROTTLE_MS) {
+    throttledTextMs.value = nextT
+    lastTextFlushTs = now
+  }
   advanceEdgeFlowPhases(dtWall)
   rafId = requestAnimationFrame(tickPlayback)
 }
@@ -219,11 +264,14 @@ function togglePlay() {
     return
   }
   if (playheadMs.value >= trace.value.maxT) {
-    playheadMs.value = trace.value.minT
+    syncPlayheadImmediate(trace.value.minT)
     resetEdgeFlowPhases()
+  } else {
+    throttledTextMs.value = playheadMs.value
   }
   isPlaying.value = true
   lastRafTs = 0
+  lastTextFlushTs = 0
   reducedMotionAccumMs = 0
   rafId = requestAnimationFrame(tickPlayback)
 }
@@ -235,18 +283,28 @@ function stepBy(deltaSteps: number) {
   if (prefersReducedMotion.value && !cursorState.value.inGlobalGap && trace.value.timestamps.length > 0) {
     const curIdx = cursorState.value.frameIndex
     const nextIdx = Math.max(0, Math.min(trace.value.timestamps.length - 1, curIdx + deltaSteps))
-    playheadMs.value = trace.value.timestamps[nextIdx]
+    syncPlayheadImmediate(trace.value.timestamps[nextIdx])
     return
   }
   const target = Math.max(
     trace.value.minT,
     Math.min(trace.value.maxT, playheadMs.value + deltaSteps * stepMs),
   )
-  playheadMs.value = target
+  syncPlayheadImmediate(target)
 }
 
 function setSpeed(nextSpeed: number) {
   speed.value = nextSpeed
+}
+
+function setSmartPacing(enabled: boolean) {
+  smartPacing.value = enabled
+}
+
+function jumpToPhase(phase: QueryPhase) {
+  if (!trace.value) return
+  const target = Math.max(trace.value.minT, Math.min(trace.value.maxT, phase.jumpMs))
+  syncPlayheadImmediate(target)
 }
 
 function defaultStartTime(parsed: ParsedFlowTrace, preset?: PresetKey): number {
@@ -268,9 +326,9 @@ function applyParsedTrace(parsed: ParsedFlowTrace, source: PresetKey | 'custom',
   hoveredOpId.value = null
   loadError.value = ''
   if (typeof explicitT === 'number' && Number.isFinite(explicitT)) {
-    playheadMs.value = Math.max(parsed.minT, Math.min(parsed.maxT, explicitT))
+    syncPlayheadImmediate(Math.max(parsed.minT, Math.min(parsed.maxT, explicitT)))
   } else {
-    playheadMs.value = defaultStartTime(parsed, source === 'custom' ? undefined : source)
+    syncPlayheadImmediate(defaultStartTime(parsed, source === 'custom' ? undefined : source))
   }
 }
 
@@ -340,8 +398,12 @@ onMounted(() => {
     }
     const params = new URLSearchParams(window.location.search)
     const qParam = params.get('query')?.toLowerCase()
-    if (qParam === 'q1' || qParam === 'q9') {
-      preset = qParam
+    if (qParam === 'q1') {
+      preset = 'q1'
+    } else if (qParam === 'q9' || qParam === 'q9-after' || qParam === 'q9-after251' || qParam === 'after251') {
+      preset = 'q9'
+    } else if (qParam === 'q9-before' || qParam === 'q9-before251' || qParam === 'before251') {
+      preset = 'q9-before'
     }
     const tParam = params.get('t')
     if (tParam !== null && tParam.trim() !== '') {
@@ -404,7 +466,7 @@ const displayTimeMs = computed<number>(() => {
 
 const maxTimeMinWidth = computed<string>(() => {
   const maxStr = trace.value ? formatTimeMs(trace.value.maxT) : '10,000 ms'
-  return `${Math.max(maxStr.length, 6)}ch`
+  return `${Math.max(maxStr.length + 1, 8)}ch`
 })
 
 const dagLayout = computed<DagLayoutResult>(() => {
@@ -412,11 +474,120 @@ const dagLayout = computed<DagLayoutResult>(() => {
   return layoutOperatorDag(trace.value.header.plan)
 })
 
+const pacingSchedule = computed<SmartPacingSchedule | null>(() => {
+  if (!trace.value) return null
+  return computeSmartPacingSchedule(trace.value)
+})
+
+const queryPhases = computed<QueryPhase[]>(() => {
+  if (!trace.value) return []
+  return detectQueryPhases(trace.value)
+})
+
+const activePhaseId = computed<string | null>(() => {
+  const phases = queryPhases.value
+  if (phases.length === 0) return null
+  const t = playheadMs.value
+  for (let i = 0; i < phases.length; i++) {
+    const p = phases[i]
+    if (t < p.endMs || i === phases.length - 1) {
+      return p.id
+    }
+  }
+  return phases[phases.length - 1].id
+})
+
+const activePacing = computed<{ speed: number; regime: PacingRegime }>(() => {
+  if (!smartPacing.value || !pacingSchedule.value) {
+    return { speed: 1, regime: 'normal' }
+  }
+  return getPacingAtTime(pacingSchedule.value, playheadMs.value)
+})
+
+const effectiveSpeed = computed<number>(() => activePacing.value.speed * speed.value)
+
+const pacingChipState = computed<{
+  label: string
+  tone: 'slowmo' | 'fastfwd' | 'normal'
+  title: string
+}>(() => {
+  const eff = effectiveSpeed.value
+  const speedText = eff < 1 ? `${eff.toFixed(2)}×` : `${eff.toFixed(1)}×`
+  if (!smartPacing.value) {
+    return {
+      label: isZh.value ? `${speedText} 原速` : `${speedText} real`,
+      tone: 'normal',
+      title: isZh.value
+        ? '均匀真实时间倍速回放'
+        : 'Uniform real-time playback speed',
+    }
+  }
+  const regime = activePacing.value.regime
+  if (regime === 'slowmo') {
+    return {
+      label: isZh.value ? `${speedText} 慢放` : `${speedText} slow-mo`,
+      tone: 'slowmo',
+      title: isZh.value
+        ? '智能变速：突发/阶段切换自动慢放'
+        : 'Smart pacing: automatic slow-motion on bursts & phase transitions',
+    }
+  }
+  if (regime === 'fastfwd' || regime === 'cruise') {
+    return {
+      label: isZh.value ? `${speedText} 快进` : `${speedText} fast-fwd`,
+      tone: 'fastfwd',
+      title: isZh.value
+        ? '智能变速：静默/平稳段自动快进'
+        : 'Smart pacing: automatic fast-forward across flatline / steady stretches',
+    }
+  }
+  return {
+    label: isZh.value ? `${speedText} 常速` : `${speedText} normal`,
+    tone: 'normal',
+    title: isZh.value
+      ? '智能变速：常规活跃流速'
+      : 'Smart pacing: normal speed on sustained multi-edge flow',
+  }
+})
+
+const smoothedVisuals = computed<Record<string, SmoothedOperatorVisual>>(() => {
+  if (!trace.value || trace.value.frames.length === 0) return {}
+  if (prefersReducedMotion.value && currentFrame.value) {
+    const out: Record<string, SmoothedOperatorVisual> = {}
+    const inGap = currentFrame.value.inGlobalGap
+    for (const [id, op] of Object.entries(currentFrame.value.operators)) {
+      out[id] = {
+        bytesOutPerS: inGap ? null : op.bytes_out_per_s,
+        rowsOutPerS: inGap ? null : op.rows_out_per_s,
+        activity: !inGap && op.active ? 1 : 0,
+        active: !inGap && op.active,
+        isDecayTail: false,
+      }
+    }
+    return out
+  }
+  return computeSmoothedOperatorVisuals(trace.value, playheadMs.value)
+})
+
+const useThrottledText = computed(() => isPlaying.value && !isScrubbing.value && !prefersReducedMotion.value)
+
+const textDisplayFrame = computed<InterpolatedFlowFrame | null>(() => {
+  if (!trace.value || trace.value.frames.length === 0) return null
+  if (!useThrottledText.value) return currentFrame.value
+  return interpolateFrame(trace.value, throttledTextMs.value)
+})
+
+const throttledVisuals = computed<Record<string, SmoothedOperatorVisual>>(() => {
+  if (!trace.value || trace.value.frames.length === 0) return {}
+  if (!useThrottledText.value) return smoothedVisuals.value
+  return computeSmoothedOperatorVisuals(trace.value, throttledTextMs.value)
+})
+
 const activePipelines = computed<Set<number>>(() => {
   const set = new Set<number>()
   if (!currentFrame.value || cursorState.value.inGlobalGap) return set
-  for (const op of Object.values(currentFrame.value.operators)) {
-    if (op.active) set.add(op.pipeline)
+  for (const [id, op] of Object.entries(currentFrame.value.operators)) {
+    if (op.active || smoothedVisuals.value[id]?.active) set.add(op.pipeline)
   }
   return set
 })
@@ -449,14 +620,35 @@ const headerQueryLabel = computed(() => {
   return 'query'
 })
 
+const headerDurationLabel = computed(() => {
+  if (!trace.value) return ''
+  const ms = trace.value.durationMs
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)} s` : `${Math.round(ms)} ms`
+})
+
+const headerCapacityLabel = computed(() => {
+  if (!trace.value) return ''
+  const wCount = trace.value.header.workers.length
+  const cores = trace.value.workerCoreCount
+  if (cores > 0) {
+    if (wCount <= 1) {
+      return isZh.value ? `${cores} 核` : `${cores} cores`
+    }
+    return isZh.value ? `${wCount} 个 worker · ${cores} 核` : `${wCount} workers · ${cores} cores`
+  }
+  if (isZh.value) return `${wCount} 个 worker`
+  return wCount === 1 ? '1 worker' : `${wCount} workers`
+})
+
 const hasDiskActivity = computed(() => (trace.value?.maxDiskBytes ?? 0) > 0)
 const hasS3Activity = computed(() => (trace.value?.maxS3Bytes ?? 0) > 0)
 const kpiCount = computed(() => 2 + (hasDiskActivity.value ? 1 : 0) + (hasS3Activity.value ? 1 : 0))
 
 const isRealQ9 = computed(
   () =>
-    trace.value?.header.queryHash === REAL_Q9_HASH ||
-    (activeSource.value === 'q9' && trace.value?.header.synthetic === false),
+    REAL_Q9_HASHES.has(trace.value?.header.queryHash ?? '') ||
+    ((activeSource.value === 'q9' || activeSource.value === 'q9-before') &&
+      trace.value?.header.synthetic === false),
 )
 
 const isRealQ1 = computed(
@@ -471,69 +663,188 @@ function opLabelById(opId: string): string {
   return formatOperatorLabel(planNode.kind, planNode.table)
 }
 
-const peakEdgeLabel = computed<string>(() => {
-  const f = currentFrame.value
-  if (!f || cursorState.value.inGlobalGap || !f.peak_edge_from || !f.peak_edge_to) return ''
-  return `${opLabelById(f.peak_edge_from)} → ${opLabelById(f.peak_edge_to)}`
+const kpiPeakEdge = computed<{
+  rate: number | null
+  from: string | null
+  to: string | null
+  label: string
+}>(() => {
+  const f = textDisplayFrame.value
+  if (!trace.value || !f || f.inGlobalGap) {
+    return { rate: null, from: null, to: null, label: '' }
+  }
+  if (!useThrottledText.value) {
+    const label =
+      f.peak_edge_from && f.peak_edge_to
+        ? `${opLabelById(f.peak_edge_from)} → ${opLabelById(f.peak_edge_to)}`
+        : ''
+    return {
+      rate: f.peak_edge_bytes_per_s,
+      from: f.peak_edge_from,
+      to: f.peak_edge_to,
+      label,
+    }
+  }
+  const vis = throttledVisuals.value
+  let bestRate = 0
+  let bestFrom: string | null = null
+  let bestTo: string | null = null
+  for (const dst of trace.value.header.plan) {
+    for (const srcId of dst.children) {
+      const r = vis[srcId]?.bytesOutPerS ?? 0
+      if (r > bestRate) {
+        bestRate = r
+        bestFrom = srcId
+        bestTo = dst.id
+      }
+    }
+  }
+  const label = bestFrom && bestTo ? `${opLabelById(bestFrom)} → ${opLabelById(bestTo)}` : ''
+  return { rate: bestRate, from: bestFrom, to: bestTo, label }
 })
 
-function incomingProbeOp(opId: string): OperatorAggregateAtTime | null {
-  if (!trace.value || !currentFrame.value) return null
-  const planNode = trace.value.header.plan.find((n) => n.id === opId)
-  if (!planNode || planNode.children.length === 0) return null
-  if (planNode.children.length === 1) {
-    return currentFrame.value.operators[planNode.children[0]] ?? null
-  }
-  const op = currentFrame.value.operators[opId]
-  if (!op) return null
-  const split = splitInputsForOp(op)
-  if (split?.probe) return split.probe
-  return currentFrame.value.operators[planNode.children[0]] ?? null
+const peakEdgeLabel = computed<string>(() => kpiPeakEdge.value.label)
+
+interface PrimaryHeroEdgeInfo {
+  edge: PositionedEdge
+  maxRawBytesPerS: number
+  maxSmoothedBytesPerS: number
+  peakFrameIdx: number
+  peakMult: number
+  fixedPillW: number
+  edgeLabel: string
 }
 
+/**
+ * Anchors the primary hero edge & `Peak · ...` callout pill stably once per trace
+ * so it never teleports between unrelated edges during playback.
+ */
+const primaryHeroEdgeInfo = computed<PrimaryHeroEdgeInfo | null>(() => {
+  if (!trace.value || trace.value.frames.length === 0) return null
+  const layout = dagLayout.value
+  const frames = trace.value.frames
+
+  let best: PrimaryHeroEdgeInfo | null = null
+  for (const edge of layout.edges) {
+    if (edge.orientation !== 'horizontal') continue
+    const cardBottom = edge.midY + layout.nodeHeight / 2
+    const blockedBelow = layout.nodes.some(
+      (n) => n.y >= cardBottom - 2 && n.x < edge.midX + 60 && n.x + n.width > edge.midX - 60,
+    )
+    if (blockedBelow) continue
+
+    let maxRaw = 0
+    let peakIdx = 0
+    for (let i = 0; i < frames.length; i++) {
+      const r = frames[i].operators[edge.from]?.bytes_out_per_s ?? 0
+      if (r > maxRaw) {
+        maxRaw = r
+        peakIdx = i
+      }
+    }
+    if (maxRaw <= 0) continue
+
+    if (!best || maxRaw > best.maxRawBytesPerS) {
+      const peakVis = computeSmoothedOperatorVisuals(trace.value, frames[peakIdx].t_ms)[edge.from]
+      const maxSmoothed = Math.max(peakVis?.bytesOutPerS ?? 0, maxRaw * 0.5)
+      const peakFrame = frames[peakIdx]
+      const planNode = trace.value.header.plan.find((n) => n.id === edge.from)
+      let baseRate = 0
+      if (planNode && planNode.children.length > 0) {
+        const probeChild =
+          planNode.children.find((cid) => {
+            const cn = trace.value!.header.plan.find((p) => p.id === cid)
+            return cn && cn.pipeline === planNode.pipeline
+          }) ?? planNode.children[0]
+        baseRate = peakFrame.operators[probeChild]?.bytes_out_per_s ?? 0
+      }
+      const peakMult = baseRate > 0 ? Math.round(maxRaw / baseRate) : 0
+      const peakRateText = formatByteRate(maxRaw)
+      const sampleLabel =
+        peakMult >= 2
+          ? isZh.value
+            ? `峰值 · ${peakRateText} (${peakMult}×)`
+            : `Peak · ${peakRateText} (${peakMult}×)`
+          : isZh.value
+            ? `峰值 · ${peakRateText}`
+            : `Peak · ${peakRateText}`
+      const fixedPillW = Math.max(106, Math.round(sampleLabel.length * 6.5 + 22))
+      best = {
+        edge,
+        maxRawBytesPerS: maxRaw,
+        maxSmoothedBytesPerS: maxSmoothed,
+        peakFrameIdx: peakIdx,
+        peakMult,
+        fixedPillW,
+        edgeLabel: `${opLabelById(edge.from)} → ${opLabelById(edge.to)}`,
+      }
+    }
+  }
+  return best
+})
+
+/**
+ * Overall query headline takeaway anchored stably to the full trace story
+ * (never flips sentences back and forth mid-playback).
+ */
 const headlineTakeaway = computed<string>(() => {
-  if (!trace.value || !currentFrame.value) return ''
-  if (cursorState.value.inGlobalGap) {
+  if (!trace.value) return ''
+  const t = trace.value
+  const frames = t.frames
+  if (frames.length === 0) return ''
+
+  if (isRealQ9.value) {
+    let peakIdx = 0
+    let peakRate = 0
+    for (let i = 0; i < frames.length; i++) {
+      const r = frames[i].operators.n9?.bytes_out_per_s ?? 0
+      if (r > peakRate) {
+        peakRate = r
+        peakIdx = i
+      }
+    }
+    const pf = frames[peakIdx]
+    const inRate = pf?.operators.n8?.bytes_out_per_s ?? null
+    const endRate = pf?.operators.n11?.bytes_out_per_s ?? null
+    const mult = inRate && inRate > 0 && peakRate > 0 ? Math.round(peakRate / inRate) : 0
+    const memPeak = formatBytes(t.maxMemoryBytes)
+    const peakStr = formatByteRate(peakRate)
+    const endStr = formatByteRate(endRate)
+    const multEn = mult >= 2 ? ` ~${mult}×` : ''
+    const multZh = mult >= 2 ? `约 ${mult}×` : ''
+    const stallPhase = queryPhases.value.find((p) => p.kind === 'stall')
+    if (stallPhase) {
+      const stallSec = ((stallPhase.endMs - stallPhase.startMs) / 1000).toFixed(1)
+      const stallRange = formatPhaseRangeSec(stallPhase.startMs, stallPhase.endMs)
+      const multParen = mult >= 2 ? ` (${mult}×)` : ''
+      return isZh.value
+        ? `构建 5 张哈希表（${memPeak}）；${stallSec}s 单线程阻塞（${stallRange}）后探测达 ${peakStr}${multParen}。`
+        : `5 build tables (${memPeak}); ${stallSec}s single-thread stall (${stallRange}) before ${peakStr} probe${multParen}.`
+    }
     return isZh.value
-      ? '采样缺口 — 瞬时速率暂停，不做插值。'
-      : 'Sample gap — instantaneous rates paused without interpolation.'
+      ? `构建 5 张哈希表（${memPeak}）；lineitem 探测扩增${multZh}至 ${peakStr}，Project 收窄至 ${endStr}。`
+      : `5 build tables (${memPeak}); lineitem probe expands${multEn} to ${peakStr}, Project trims to ${endStr}.`
   }
-  const f = currentFrame.value
-  if (isRealQ9.value && f.peak_edge_from === 'n9' && f.peak_edge_to === 'n10') {
-    const probeIn = incomingProbeOp('n9')
-    const inBytesPerS = probeIn?.bytes_out_per_s ?? f.operators.n8?.bytes_out_per_s ?? null
-    const peakBytesPerS = f.operators.n9?.bytes_out_per_s ?? null
-    const startRate = formatByteRate(inBytesPerS)
-    const peakRate = formatByteRate(peakBytesPerS)
-    const endRate = formatByteRate(f.operators.n11?.bytes_out_per_s ?? null)
-    const mult =
-      inBytesPerS !== null && inBytesPerS > 0 && peakBytesPerS !== null && peakBytesPerS > 0
-        ? Math.round(peakBytesPerS / inBytesPerS)
-        : 0
-    const multEn = mult >= 2 ? ` (~${mult}×)` : ''
-    const multZh = mult >= 2 ? `（约 ${mult}×）` : ''
+
+  if (isRealQ1.value) {
+    const peakStr = formatByteRate(t.maxEdgeBytesPerS)
+    const lastRows = frames[frames.length - 1]?.operators.n3?.rows_out ?? 4
     return isZh.value
-      ? `关联 lineitem 使数据流从 ${startRate} 扩增到 ${peakRate}${multZh}，Project 投影后收窄到 ${endRate}。`
-      : `Joining lineitem expands flow from ${startRate} to ${peakRate}${multEn}; Project shrinks it to ${endRate}.`
+      ? `ParquetScan 最高以 ${peakStr} 解码 lineitem，HashAgg 将全量数据流归约为 ${formatExactInt(lastRows)} 行结果。`
+      : `ParquetScan decodes lineitem up to ${peakStr}; HashAgg absorbs the entire stream into ${formatExactInt(lastRows)} output rows.`
   }
-  if (isRealQ1.value && f.peak_edge_from === 'n0' && f.peak_edge_to === 'n1') {
-    const scanRate = formatByteRate(f.operators.n0?.bytes_out_per_s ?? null)
+
+  const hero = primaryHeroEdgeInfo.value
+  if (hero) {
+    const peakStr = formatByteRate(hero.maxRawBytesPerS)
     return isZh.value
-      ? `ParquetScan 以 ${scanRate} 解码，HashAgg 全部吞并归约。`
-      : `ParquetScan decodes at ${scanRate} and HashAgg absorbs it all.`
+      ? `全程峰值流速 ${peakStr}（${hero.edgeLabel}），共 ${t.header.plan.length} 个算子 · ${formatTimeMs(t.durationMs)}。`
+      : `Peak dataflow ${peakStr} on ${hero.edgeLabel} across ${t.header.plan.length} ops · ${formatTimeMs(t.durationMs)}.`
   }
-  if (f.peak_edge_from && f.peak_edge_to && f.peak_edge_bytes_per_s > 0) {
-    const rate = formatByteRate(f.peak_edge_bytes_per_s)
-    const edgeName = peakEdgeLabel.value || `${f.peak_edge_from} → ${f.peak_edge_to}`
-    return isZh.value
-      ? `峰值流速 ${rate}（${edgeName}）。`
-      : `Peak flow ${rate} on ${edgeName}.`
-  }
-  const ops = Object.values(f.operators)
-  if (ops.length > 0 && ops.every((o) => o.progress >= 0.999)) {
-    return isZh.value ? '查询执行完毕 — 所有算子已收尾。' : 'Query complete — all operators finished.'
-  }
-  return isZh.value ? '等待算子数据流启动。' : 'Waiting for active operator dataflow.'
+
+  return isZh.value
+    ? `${t.header.plan.length} 个算子执行轨迹 · 总耗时 ${formatTimeMs(t.durationMs)}。`
+    : `${t.header.plan.length}-operator execution trace · ${formatTimeMs(t.durationMs)} total.`
 })
 
 function effectiveSingleInputRates(op: OperatorAggregateAtTime): {
@@ -568,68 +879,88 @@ function splitInputsForOp(op: OperatorAggregateAtTime): {
   return { probe, builds }
 }
 
-const frameActivePeak = computed(() => {
-  const f = currentFrame.value
-  if (!f || cursorState.value.inGlobalGap) {
-    return { bytesPerS: 0, rowsPerS: 0 }
-  }
-  let maxRows = 0
-  if (trace.value) {
-    for (const dst of trace.value.header.plan) {
-      for (const srcId of dst.children) {
-        const r = f.operators[srcId]?.rows_out_per_s ?? 0
-        if (r > maxRows) maxRows = r
-      }
-    }
-  }
-  return {
-    bytesPerS: f.peak_edge_bytes_per_s,
-    rowsPerS: maxRows,
-  }
-})
-
 function edgeMetrics(edge: PositionedEdge) {
   const src = opState(edge.from)
   const inGap = cursorState.value.inGlobalGap || Boolean(src?.has_gap)
-  const bytesPerS = inGap ? null : (src?.bytes_out_per_s ?? null)
-  const rowsPerS = inGap ? null : (src?.rows_out_per_s ?? null)
-  const activity = inGap ? 0 : (src?.activity ?? 0)
+  const vis = inGap ? null : (smoothedVisuals.value[edge.from] ?? null)
+  const visualBytesPerS = vis?.bytesOutPerS ?? null
+  const visualRowsPerS = vis?.rowsOutPerS ?? null
+  const activity = vis?.activity ?? 0
   const active =
     !inGap &&
-    activity > 0.01 &&
-    ((bytesPerS !== null && bytesPerS > 0) || (rowsPerS !== null && rowsPerS > 0))
+    Boolean(vis?.active) &&
+    activity > 0.02 &&
+    ((visualBytesPerS !== null && visualBytesPerS > 0) || (visualRowsPerS !== null && visualRowsPerS > 0))
+
+  // Strictly global fixed edge width scale (NEVER re-normalized per frame!).
   const width =
     active && trace.value
       ? computeEdgeStrokeWidth(
-          bytesPerS,
-          rowsPerS,
+          visualBytesPerS,
+          visualRowsPerS,
           trace.value.maxEdgeBytesPerS,
           trace.value.maxEdgeRowsPerS,
-          frameActivePeak.value,
         )
       : 1.5
+
+  // Highlight the primary peak edge (or current active peak when above 15% of global max).
+  const isPrimaryHero =
+    primaryHeroEdgeInfo.value !== null &&
+    primaryHeroEdgeInfo.value.edge.from === edge.from &&
+    primaryHeroEdgeInfo.value.edge.to === edge.to
   const isPeak =
     active &&
-    currentFrame.value?.peak_edge_from === edge.from &&
-    currentFrame.value?.peak_edge_to === edge.to
+    (isPrimaryHero ||
+      (visualBytesPerS !== null &&
+        trace.value !== null &&
+        trace.value.maxEdgeBytesPerS > 0 &&
+        visualBytesPerS >= trace.value.maxEdgeBytesPerS * 0.45))
+
   const flowSpeed =
     active && trace.value
       ? computeEdgeFlowSpeed(
-          bytesPerS,
-          rowsPerS,
+          visualBytesPerS,
+          visualRowsPerS,
           trace.value.maxEdgeBytesPerS,
           trace.value.maxEdgeRowsPerS,
         )
       : 0
-  let rateLabel = ''
-  if (active) {
-    if (bytesPerS !== null && bytesPerS >= 1000) {
-      rateLabel = formatByteRate(bytesPerS)
-    } else if (rowsPerS !== null && rowsPerS >= 1) {
-      rateLabel = formatRowRate(rowsPerS)
+
+  // Displayed edge rate text: throttled at ~4.5 Hz during playback using smoothed values;
+  // exact instantaneous values when paused or manually scrubbing.
+  let displayBytesPerS: number | null = null
+  let displayRowsPerS: number | null = null
+  if (!inGap) {
+    if (useThrottledText.value) {
+      const tVis = throttledVisuals.value[edge.from]
+      displayBytesPerS = tVis?.bytesOutPerS ?? null
+      displayRowsPerS = tVis?.rowsOutPerS ?? null
+    } else {
+      const rawBytes = src?.bytes_out_per_s ?? null
+      const rawRows = src?.rows_out_per_s ?? null
+      displayBytesPerS = rawBytes !== null && rawBytes > 0 ? rawBytes : vis?.isDecayTail ? visualBytesPerS : rawBytes
+      displayRowsPerS = rawRows !== null && rawRows > 0 ? rawRows : vis?.isDecayTail ? visualRowsPerS : rawRows
     }
   }
-  return { active, activity, width, bytesPerS, rowsPerS, isPeak, rateLabel, flowSpeed }
+
+  let rateLabel = ''
+  if (active && activity >= 0.16) {
+    if (displayBytesPerS !== null && displayBytesPerS >= 1000) {
+      rateLabel = formatByteRate(displayBytesPerS)
+    } else if (displayRowsPerS !== null && displayRowsPerS >= 1) {
+      rateLabel = formatRowRate(displayRowsPerS)
+    }
+  }
+  return {
+    active,
+    activity,
+    width,
+    bytesPerS: displayBytesPerS,
+    rowsPerS: displayRowsPerS,
+    isPeak,
+    rateLabel,
+    flowSpeed,
+  }
 }
 
 function edgeDashArray(width: number): string {
@@ -708,36 +1039,38 @@ const heroCallout = computed<{
   opacity: number
 } | null>(() => {
   if (!trace.value || !currentFrame.value || cursorState.value.inGlobalGap) return null
-  const f = currentFrame.value
-  if (!f.peak_edge_from || !f.peak_edge_to || f.peak_edge_bytes_per_s <= 0) return null
-  const edge = dagLayout.value.edges.find((e) => e.from === f.peak_edge_from && e.to === f.peak_edge_to)
-  if (!edge || edge.orientation !== 'horizontal') return null
+  const hero = primaryHeroEdgeInfo.value
+  if (!hero) return null
 
-  const cardBottom = edge.midY + dagLayout.value.nodeHeight / 2
-  // Ensure space directly underneath this horizontal edge is unobstructed by lower nodes.
-  const blockedBelow = dagLayout.value.nodes.some(
-    (n) => n.y >= cardBottom - 2 && n.x < edge.midX + 60 && n.x + n.width > edge.midX - 60,
-  )
-  if (blockedBelow) return null
+  const { edge, maxSmoothedBytesPerS, fixedPillW } = hero
+  const vis = smoothedVisuals.value[edge.from]
+  const visRate = vis?.bytesOutPerS ?? 0
+  if (!vis?.active || visRate <= 0 || maxSmoothedBytesPerS <= 0) return null
+
+  // Smoothly fade in as the primary hero edge ramps toward its peak (never teleports!).
+  const ratioToOwnPeak = visRate / maxSmoothedBytesPerS
+  const opacity = Math.max(0, Math.min(1, (ratioToOwnPeak - 0.12) / 0.43))
+  if (opacity <= 0.02) return null
+
+  const dispRate = useThrottledText.value
+    ? (throttledVisuals.value[edge.from]?.bytesOutPerS ?? visRate)
+    : (currentFrame.value.operators[edge.from]?.bytes_out_per_s ?? visRate)
+  const rateText = formatByteRate(dispRate > 0 ? dispRate : visRate)
+
+  let label = isZh.value ? `峰值 · ${rateText}` : `Peak · ${rateText}`
+  if (hero.peakMult >= 2) {
+    label = isZh.value
+      ? `峰值 · ${rateText} (${hero.peakMult}×)`
+      : `Peak · ${rateText} (${hero.peakMult}×)`
+  }
 
   const m = edgeMetrics(edge)
-  if (!m.active || m.activity <= 0.04) return null
-  const rateText = formatByteRate(f.peak_edge_bytes_per_s)
-  let label = isZh.value ? `峰值 · ${rateText}` : `Peak · ${rateText}`
-  const probeIn = incomingProbeOp(edge.from)
-  const baseRate = probeIn?.bytes_out_per_s ?? 0
-  if (baseRate > 0) {
-    const mult = Math.round(f.peak_edge_bytes_per_s / baseRate)
-    if (mult >= 2) {
-      label = isZh.value ? `峰值 · ${rateText} (${mult}×)` : `Peak · ${rateText} (${mult}×)`
-    }
-  }
-  const pillW = Math.max(96, Math.round(label.length * 6.4 + 20))
-  const halfW = pillW / 2
+  const cardBottom = edge.midY + dagLayout.value.nodeHeight / 2
+  const halfW = fixedPillW / 2
   const pillX = Math.max(halfW + 8, Math.min(dagLayout.value.width - halfW - 8, edge.midX))
   const pillY = cardBottom + 21
   const tipY = edge.midY + m.width / 2 + 4
-  return { edge, tipY, pillX, pillY, pillW, label, opacity: m.activity }
+  return { edge, tipY, pillX, pillY, pillW: fixedPillW, label, opacity }
 })
 
 // Click-to-open operator detail drawer (hidden by default until a node is clicked)
@@ -814,10 +1147,10 @@ const SWIM_PAD_T = 34
 const SWIM_PAD_B = 14
 const SWIM_PLOT_W = SWIM_W - SWIM_PAD_L - SWIM_PAD_R
 
-const INLINE_W = 280
+const INLINE_W = 480
 const INLINE_H = 46
-const INLINE_PAD_L = 6
-const INLINE_PAD_R = 6
+const INLINE_PAD_L = 8
+const INLINE_PAD_R = 8
 const INLINE_PAD_T = 15
 const INLINE_PAD_B = 3
 const INLINE_PLOT_W = INLINE_W - INLINE_PAD_L - INLINE_PAD_R
@@ -910,7 +1243,7 @@ function computeTimeTicks(targetTicks: number, endSnapFactor = 0.45): number[] {
 }
 
 const timeTicks = computed<number[]>(() => computeTimeTicks(6, 0.45))
-const inlineTimeTicks = computed<number[]>(() => computeTimeTicks(4, 0.72))
+const inlineTimeTicks = computed<number[]>(() => computeTimeTicks(5, 0.55))
 
 interface StackedBucketRects {
   key: string
@@ -1033,17 +1366,49 @@ const workerLaneGeometry = computed(() => {
   })
 })
 
+function buildSlowMoRectsForGeometry(
+  padL: number,
+  plotW: number,
+): Array<{ key: string; x: number; w: number; startMs: number; endMs: number }> {
+  const sched = pacingSchedule.value
+  if (!sched || sched.slowMoBands.length === 0) return []
+  return sched.slowMoBands.map((band, idx) => {
+    const x1 = mapTimeToX(band.startMs, padL, plotW)
+    const x2 = mapTimeToX(band.endMs, padL, plotW)
+    const w = Math.max(2.5, x2 - x1)
+    return {
+      key: `slowmo-${idx}-${band.startMs}-${band.endMs}`,
+      x: x1,
+      w,
+      startMs: band.startMs,
+      endMs: band.endMs,
+    }
+  })
+}
+
+const swimSlowMoRects = computed(() => buildSlowMoRectsForGeometry(SWIM_PAD_L, SWIM_PLOT_W))
+const inlineSlowMoRects = computed(() => buildSlowMoRectsForGeometry(INLINE_PAD_L, INLINE_PLOT_W))
+
 const workerLanes = computed(() => {
   const scale = workerByteScale.value
+  const f = textDisplayFrame.value
   return workerLaneGeometry.value.map((lane) => {
-    const cur = currentFrame.value?.workers[lane.worker] ?? null
-    const sample = cursorState.value.inGlobalGap ? null : (cur?.sample ?? null)
-    const inGap = cursorState.value.inGlobalGap || Boolean(cur?.in_gap)
+    const cur = f?.workers[lane.worker] ?? null
+    const sample = !f || f.inGlobalGap ? null : (cur?.sample ?? null)
+    const inGap = Boolean(f?.inGlobalGap) || Boolean(cur?.in_gap)
     const totalBytes = sample ? sample.mem_bytes + sample.disk_bytes + sample.s3_interval_bytes : 0
+    // Keep playhead level bar synced to exact 60fps cursor position.
+    const liveCur = currentFrame.value?.workers[lane.worker] ?? null
+    const liveSample = cursorState.value.inGlobalGap ? null : (liveCur?.sample ?? null)
+    const liveTotal = liveSample
+      ? liveSample.mem_bytes + liveSample.disk_bytes + liveSample.s3_interval_bytes
+      : 0
     const innerH = Math.max(8, lane.h - 6)
     const baselineY = lane.y + lane.h - 3
     const cursorH =
-      !inGap && totalBytes > 0 ? Math.min(innerH, Math.max(1.5, (totalBytes / scale) * innerH)) : 0
+      !cursorState.value.inGlobalGap && liveTotal > 0
+        ? Math.min(innerH, Math.max(1.5, (liveTotal / scale) * innerH))
+        : 0
     const cursorTopY = baselineY - cursorH
     return {
       ...lane,
@@ -1075,15 +1440,21 @@ const inlineTrackGeometry = computed(() => {
 const inlineWorkerTrack = computed(() => {
   const geom = inlineTrackGeometry.value
   if (!geom) return null
-  const cur = currentFrame.value?.workers[geom.worker] ?? null
-  const sample = cursorState.value.inGlobalGap ? null : (cur?.sample ?? null)
-  const inGap = cursorState.value.inGlobalGap || Boolean(cur?.in_gap)
+  const f = textDisplayFrame.value
+  const cur = f?.workers[geom.worker] ?? null
+  const sample = !f || f.inGlobalGap ? null : (cur?.sample ?? null)
+  const inGap = Boolean(f?.inGlobalGap) || Boolean(cur?.in_gap)
   const totalBytes = sample ? sample.mem_bytes + sample.disk_bytes + sample.s3_interval_bytes : 0
+  const liveCur = currentFrame.value?.workers[geom.worker] ?? null
+  const liveSample = cursorState.value.inGlobalGap ? null : (liveCur?.sample ?? null)
+  const liveTotal = liveSample
+    ? liveSample.mem_bytes + liveSample.disk_bytes + liveSample.s3_interval_bytes
+    : 0
   const innerH = Math.max(8, INLINE_BAR_H - 4)
   const baselineY = INLINE_PAD_T + INLINE_BAR_H - 2
   const cursorH =
-    !inGap && totalBytes > 0
-      ? Math.min(innerH, Math.max(1.5, (totalBytes / workerByteScale.value) * innerH))
+    !cursorState.value.inGlobalGap && liveTotal > 0
+      ? Math.min(innerH, Math.max(1.5, (liveTotal / workerByteScale.value) * innerH))
       : 0
   const cursorTopY = baselineY - cursorH
   return {
@@ -1119,7 +1490,7 @@ function scrubFromPointer(event: PointerEvent, mode: 'swim' | 'inline') {
   const svgX = ((event.clientX - rect.left) / rect.width) * viewW
   const rel = Math.max(0, Math.min(1, (svgX - padL) / plotW))
   const rawT = trace.value.minT + rel * trace.value.durationMs
-  playheadMs.value = Math.max(trace.value.minT, Math.min(trace.value.maxT, rawT))
+  syncPlayheadImmediate(Math.max(trace.value.minT, Math.min(trace.value.maxT, rawT)))
 }
 
 function onTrackPointerDown(event: PointerEvent, mode: 'swim' | 'inline') {
@@ -1149,7 +1520,7 @@ function onTrackPointerUp(event: PointerEvent) {
 function onSliderInput(event: Event) {
   stopPlayback()
   const val = Number((event.target as HTMLInputElement).value)
-  if (Number.isFinite(val)) playheadMs.value = val
+  if (Number.isFinite(val)) syncPlayheadImmediate(val)
 }
 
 function onKeyDown(event: KeyboardEvent) {
@@ -1238,17 +1609,11 @@ const memoryKpiTooltip = computed(() => {
           <span>·</span>
           <span>{{ isZh ? `${trace.header.plan.length} 个算子` : `${trace.header.plan.length} ops` }}</span>
           <span>·</span>
-          <span>
-            {{
-              isZh
-                ? `${trace.header.workers.length} 个 worker`
-                : trace.header.workers.length === 1
-                  ? '1 worker'
-                  : `${trace.header.workers.length} workers`
-            }}
-          </span>
+          <span>{{ headerCapacityLabel }}</span>
           <span>·</span>
           <span>{{ trace.header.sample_ms }} ms</span>
+          <span>·</span>
+          <span>{{ headerDurationLabel }}</span>
         </p>
         <p v-else class="bench-sub">
           {{ isZh ? '正在加载采样数据…' : 'Loading sample trace…' }}
@@ -1272,6 +1637,14 @@ const memoryKpiTooltip = computed(() => {
             @click="loadPreset('q9')"
           >
             {{ isZh ? PRESETS.q9.labelZh : PRESETS.q9.labelEn }}
+          </button>
+          <button
+            type="button"
+            class="filter-pill"
+            :class="{ active: activeSource === 'q9-before' }"
+            @click="loadPreset('q9-before')"
+          >
+            {{ isZh ? PRESETS['q9-before'].labelZh : PRESETS['q9-before'].labelEn }}
           </button>
         </div>
 
@@ -1317,23 +1690,27 @@ const memoryKpiTooltip = computed(() => {
     </div>
 
     <template v-if="trace && currentFrame">
-      <!-- Compact 2-KPI Strip (Peak edge flow + Memory by default; Disk/S3 only when > 0) -->
+      <!-- Compact 2-KPI Strip (Active edge flow + Memory by default; Disk/S3 only when > 0) -->
       <dl class="bench-kpis flow-kpis" :style="{ '--kpi-cols': String(kpiCount) }">
         <div class="bench-kpi">
           <dt :title="peakEdgeKpiTooltip">
             <span class="swatch swatch-goose" />
-            <span>{{ isZh ? '最大边流量' : 'Peak edge flow' }}</span>
-            <span
-              class="flow-kpi-edge"
-              :class="{ 'is-empty': !peakEdgeLabel }"
-            >
-              {{ peakEdgeLabel || '\u00A0' }}
+            <span>{{ isZh ? '当前边流量' : 'Active edge flow' }}</span>
+            <span v-if="trace.maxEdgeBytesPerS > 0" class="flow-kpi-edge-peak">
+              {{ isZh ? `峰值 ${formatByteRate(trace.maxEdgeBytesPerS)}` : `peak ${formatByteRate(trace.maxEdgeBytesPerS)}` }}
             </span>
             <span class="flow-kpi-info" :title="peakEdgeKpiTooltip" aria-hidden="true">?</span>
           </dt>
-          <dd class="bench-kpi-val">
+          <dd class="bench-kpi-val flow-kpi-val-row">
             <span class="accent-num">
-              {{ cursorState.inGlobalGap ? '—' : formatByteRate(currentFrame.peak_edge_bytes_per_s) }}
+              {{ kpiPeakEdge.rate === null ? '—' : formatByteRate(kpiPeakEdge.rate) }}
+            </span>
+            <span
+              class="flow-kpi-edge"
+              :class="{ 'is-empty': !peakEdgeLabel }"
+              :title="peakEdgeLabel"
+            >
+              {{ peakEdgeLabel || '\u00A0' }}
             </span>
           </dd>
         </div>
@@ -1348,7 +1725,9 @@ const memoryKpiTooltip = computed(() => {
             <span class="flow-kpi-info" :title="memoryKpiTooltip" aria-hidden="true">?</span>
           </dt>
           <dd class="bench-kpi-val">
-            <span>{{ cursorState.inGlobalGap ? '—' : formatBytes(currentFrame.total_mem_bytes) }}</span>
+            <span>
+              {{ !textDisplayFrame || textDisplayFrame.inGlobalGap ? '—' : formatBytes(textDisplayFrame.total_mem_bytes) }}
+            </span>
           </dd>
         </div>
 
@@ -1363,7 +1742,9 @@ const memoryKpiTooltip = computed(() => {
             >?</span>
           </dt>
           <dd class="bench-kpi-val">
-            <span>{{ cursorState.inGlobalGap ? '—' : formatBytes(currentFrame.total_disk_bytes) }}</span>
+            <span>
+              {{ !textDisplayFrame || textDisplayFrame.inGlobalGap ? '—' : formatBytes(textDisplayFrame.total_disk_bytes) }}
+            </span>
           </dd>
         </div>
 
@@ -1371,8 +1752,8 @@ const memoryKpiTooltip = computed(() => {
           <dt
             :title="
               isZh
-                ? `累计读取 ${formatBytes(currentFrame.total_s3_bytes_read)}`
-                : `Cumulative read ${formatBytes(currentFrame.total_s3_bytes_read)}`
+                ? `累计读取 ${formatBytes((textDisplayFrame ?? currentFrame).total_s3_bytes_read)}`
+                : `Cumulative read ${formatBytes((textDisplayFrame ?? currentFrame).total_s3_bytes_read)}`
             "
           >
             <span class="swatch swatch-s3" />
@@ -1381,15 +1762,15 @@ const memoryKpiTooltip = computed(() => {
               class="flow-kpi-info"
               :title="
                 isZh
-                  ? `累计读取 ${formatBytes(currentFrame.total_s3_bytes_read)}`
-                  : `Cumulative read ${formatBytes(currentFrame.total_s3_bytes_read)}`
+                  ? `累计读取 ${formatBytes((textDisplayFrame ?? currentFrame).total_s3_bytes_read)}`
+                  : `Cumulative read ${formatBytes((textDisplayFrame ?? currentFrame).total_s3_bytes_read)}`
               "
               aria-hidden="true"
             >?</span>
           </dt>
           <dd class="bench-kpi-val">
             <span>
-              {{ cursorState.inGlobalGap ? '—' : formatByteRate(currentFrame.total_s3_bytes_per_s) }}
+              {{ !textDisplayFrame || textDisplayFrame.inGlobalGap ? '—' : formatByteRate(textDisplayFrame.total_s3_bytes_per_s) }}
             </span>
           </dd>
         </div>
@@ -1540,12 +1921,18 @@ const memoryKpiTooltip = computed(() => {
                     :key="node.id"
                     class="dag-node"
                     :class="{
-                      'is-active': Boolean(opState(node.id)?.active) && !cursorState.inGlobalGap,
-                      'is-done': isOpCompleted(opState(node.id)),
-                      'is-idle': (opState(node.id)?.progress ?? 0) === 0 && !opState(node.id)?.active,
+                      'is-active':
+                        (Boolean(opState(node.id)?.active) || Boolean(smoothedVisuals[node.id]?.active)) &&
+                        !cursorState.inGlobalGap,
+                      'is-done': isOpCompleted(opState(node.id)) && !smoothedVisuals[node.id]?.active,
+                      'is-idle':
+                        (opState(node.id)?.progress ?? 0) === 0 &&
+                        !opState(node.id)?.active &&
+                        !smoothedVisuals[node.id]?.active,
                       'is-dimmed':
                         hasActivePipeline &&
                         !opState(node.id)?.active &&
+                        !smoothedVisuals[node.id]?.active &&
                         selectedOpId !== node.id &&
                         hoveredOpId !== node.id,
                       'is-selected': selectedOpId === node.id,
@@ -1871,6 +2258,34 @@ const memoryKpiTooltip = computed(() => {
                   rx="3"
                 />
 
+                <!-- Smart-pacing slow-motion highlight bands (strictly linear in real time) -->
+                <g v-if="smartPacing && swimSlowMoRects.length > 0" class="swim-slowmo-bands">
+                  <template v-for="band in swimSlowMoRects" :key="`${lane.worker}-${band.key}`">
+                    <rect
+                      class="scrubber-slowmo-band"
+                      :x="band.x"
+                      :y="lane.y + 0.5"
+                      :width="band.w"
+                      :height="lane.h - 1"
+                    >
+                      <title>
+                        {{
+                          isZh
+                            ? `高亮区 = ${SMART_SLOWMO_SPEED}× 慢放（${formatTimeMs(band.startMs)} – ${formatTimeMs(band.endMs)}）`
+                            : `Highlighted = ${SMART_SLOWMO_SPEED}× slow-mo (${formatTimeMs(band.startMs)} – ${formatTimeMs(band.endMs)})`
+                        }}
+                      </title>
+                    </rect>
+                    <rect
+                      class="scrubber-slowmo-cap"
+                      :x="band.x"
+                      :y="lane.y"
+                      :width="band.w"
+                      height="2"
+                    />
+                  </template>
+                </g>
+
                 <line
                   class="swim-mid-guide"
                   :x1="SWIM_PAD_L"
@@ -1995,6 +2410,45 @@ const memoryKpiTooltip = computed(() => {
         </div>
       </div>
 
+      <!-- Phase Chapter Jump Chips + Slow-Mo Track Legend -->
+      <div v-if="queryPhases.length > 0" class="flow-phase-bar">
+        <div
+          class="flow-phase-chips"
+          role="group"
+          :aria-label="isZh ? '查询执行阶段跳转' : 'Query execution phase chapters'"
+        >
+          <span class="flow-phase-prefix">{{ isZh ? '阶段' : 'Phases' }}</span>
+          <button
+            v-for="phase in queryPhases"
+            :key="phase.id"
+            type="button"
+            class="flow-phase-chip"
+            :class="{ active: activePhaseId === phase.id, 'is-stall': phase.kind === 'stall' }"
+            @click="jumpToPhase(phase)"
+          >
+            <span class="flow-phase-name">{{ isZh ? phase.labelZh : phase.labelEn }}</span>
+            <span class="flow-phase-range">({{ formatPhaseRangeSec(phase.startMs, phase.endMs) }})</span>
+          </button>
+        </div>
+
+        <span
+          class="flow-slowmo-legend"
+          :class="{ 'is-hidden': !smartPacing || !pacingSchedule || pacingSchedule.slowMoBands.length === 0 }"
+          :title="
+            isZh
+              ? '时间轴保持真实毫秒线性刻度；高亮区间自动以 0.35× 慢放，静默段自动快进'
+              : 'Scrubber axis stays linear in real milliseconds; highlighted bands auto-play at 0.35× slow-mo while flatlines fast-forward'
+          "
+        >
+          <span class="swatch-slowmo" />
+          {{
+            isZh
+              ? `高亮区 = ${SMART_SLOWMO_SPEED}× 慢放`
+              : `Highlighted = ${SMART_SLOWMO_SPEED}× slow-mo`
+          }}
+        </span>
+      </div>
+
       <!-- Shared Playback Controls (with embedded single-worker storage-tier timeline when workers === 1) -->
       <div class="flow-controls" :class="{ 'is-single-worker': isSingleWorker }">
         <div class="flow-btn-group">
@@ -2088,6 +2542,34 @@ const memoryKpiTooltip = computed(() => {
               :height="INLINE_BAR_H"
               rx="4"
             />
+
+            <!-- Smart-pacing slow-motion highlight bands (strictly linear in real time) -->
+            <g v-if="smartPacing && inlineSlowMoRects.length > 0" class="inline-slowmo-bands">
+              <template v-for="band in inlineSlowMoRects" :key="band.key">
+                <rect
+                  class="scrubber-slowmo-band"
+                  :x="band.x"
+                  :y="INLINE_PAD_T + 0.5"
+                  :width="band.w"
+                  :height="INLINE_BAR_H - 1"
+                >
+                  <title>
+                    {{
+                      isZh
+                        ? `高亮区 = ${SMART_SLOWMO_SPEED}× 慢放（${formatTimeMs(band.startMs)} – ${formatTimeMs(band.endMs)}）`
+                        : `Highlighted = ${SMART_SLOWMO_SPEED}× slow-mo (${formatTimeMs(band.startMs)} – ${formatTimeMs(band.endMs)})`
+                    }}
+                  </title>
+                </rect>
+                <rect
+                  class="scrubber-slowmo-cap"
+                  :x="band.x"
+                  :y="INLINE_PAD_T"
+                  :width="band.w"
+                  height="2.2"
+                />
+              </template>
+            </g>
 
             <!-- Hatched gaps (never interpolated) -->
             <rect
@@ -2232,6 +2714,39 @@ const memoryKpiTooltip = computed(() => {
         </div>
 
         <div class="flow-controls-right">
+          <div
+            class="flow-pacing-toggle"
+            role="group"
+            :aria-label="isZh ? '回放变速模式' : 'Playback pacing mode'"
+          >
+            <button
+              type="button"
+              class="flow-pacing-btn"
+              :class="{ active: smartPacing }"
+              :title="
+                isZh
+                  ? '智能变速：突发/阶段切换自动 0.35× 慢放，单线程阻塞保持 1.0× 原速，平稳段平滑快进'
+                  : 'Smart pacing: 0.35× slow-mo on bursts & surges, 1.0× normal speed on single-thread stalls, smooth cruise on steady stretches'
+              "
+              @click="setSmartPacing(true)"
+            >
+              {{ isZh ? '智能变速' : 'Smart' }}
+            </button>
+            <button
+              type="button"
+              class="flow-pacing-btn"
+              :class="{ active: !smartPacing }"
+              :title="
+                isZh
+                  ? '原速模式：严格按真实墙钟 1× 匀速回放'
+                  : 'Real-time mode: uniform 1× wall-clock playback'
+              "
+              @click="setSmartPacing(false)"
+            >
+              {{ isZh ? '原速' : 'Real-time' }}
+            </button>
+          </div>
+
           <div class="flow-speed-group" role="group" :aria-label="isZh ? '播放倍速' : 'Playback speed'">
             <button
               v-for="s in [0.5, 1, 2]"
@@ -2246,9 +2761,16 @@ const memoryKpiTooltip = computed(() => {
           </div>
 
           <div class="flow-time-readout">
-            <span class="flow-time-cur" :style="{ minWidth: maxTimeMinWidth }">{{ formatTimeMs(displayTimeMs) }}</span>
+            <span class="flow-time-cur" :style="{ width: maxTimeMinWidth }">{{ formatTimeMs(displayTimeMs) }}</span>
             <span class="flow-time-sep">/</span>
             <span class="flow-time-max">{{ formatTimeMs(trace.maxT) }}</span>
+            <span
+              class="flow-pacing-chip"
+              :class="`is-${pacingChipState.tone}`"
+              :title="pacingChipState.title"
+            >
+              {{ pacingChipState.label }}
+            </span>
             <span v-if="cursorState.inGlobalGap" class="flow-gap-chip">
               {{ isZh ? '缺口' : 'GAP' }}
             </span>
@@ -2262,10 +2784,10 @@ const memoryKpiTooltip = computed(() => {
           <summary>{{ isZh ? '关于采样数据' : 'About the data' }}</summary>
           <p class="bench-method">
             <template v-if="isZh">
-              格式 <code>{{ trace.header.format }}</code><template v-if="trace.header.commit">（commit <code>{{ trace.header.commit }}</code>）</template>：累计计数保留原值，瞬时速率在浏览器端由相邻样本计算；查询中途采样为无锁非原子快照（单输入算子瞬时入速以上游出速为界，查询结束时总行数与总字节数严格守恒）。超过 <code>1.5 × sample_ms</code> 的采样空窗以斜线缺口渲染，不做插值。支持拖放或点击「加载 .jsonl」导入任意采样文件。
+              格式 <code>{{ trace.header.format }}</code><template v-if="trace.header.commit && trace.header.commit !== 'unknown'">（commit <code>{{ trace.header.commit }}</code>）</template>：累计计数保留原值，瞬时速率在浏览器端由相邻样本计算；查询中途采样为无锁非原子快照（单输入算子瞬时入速以上游出速为界，查询结束时总行数与总字节数严格守恒）。超过 <code>1.5 × sample_ms</code> 的采样空窗以斜线缺口渲染，不做插值。支持拖放或点击「加载 .jsonl」导入任意采样文件。
             </template>
             <template v-else>
-              Format <code>{{ trace.header.format }}</code><template v-if="trace.header.commit"> (commit <code>{{ trace.header.commit }}</code>)</template>: raw cumulative counters stay intact and instantaneous rates are derived client-side from adjacent samples. Mid-frame ticks are lock-free non-atomic snapshots (single-input rates are bounded by upstream output; end-of-query totals conserve rows and bytes exactly). Intervals wider than <code>1.5 × sample_ms</code> render as hatched gaps without interpolation. Drop or load any local <code>.jsonl</code> trace to inspect runs.
+              Format <code>{{ trace.header.format }}</code><template v-if="trace.header.commit && trace.header.commit !== 'unknown'"> (commit <code>{{ trace.header.commit }}</code>)</template>: raw cumulative counters stay intact and instantaneous rates are derived client-side from adjacent samples. Mid-frame ticks are lock-free non-atomic snapshots (single-input rates are bounded by upstream output; end-of-query totals conserve rows and bytes exactly). Intervals wider than <code>1.5 × sample_ms</code> render as hatched gaps without interpolation. Drop or load any local <code>.jsonl</code> trace to inspect runs.
             </template>
           </p>
         </details>

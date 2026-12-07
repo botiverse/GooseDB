@@ -2968,6 +2968,13 @@ html.dark .arch-diagram-card {
   --flow-edge-idle: #94a3b8;
   --flow-mem-soft: rgba(65, 139, 230, 0.12);
   --flow-mem-text: #1d5fb8;
+  --flow-slowmo-fill: rgba(217, 119, 6, 0.16);
+  --flow-slowmo-cap: #d97706;
+  --flow-slowmo-text: #92400e;
+  --flow-slowmo-border: rgba(217, 119, 6, 0.38);
+  --flow-fastfwd-bg: rgba(37, 86, 196, 0.10);
+  --flow-fastfwd-text: #1e40af;
+  --flow-fastfwd-border: rgba(37, 86, 196, 0.28);
   --flow-shadow-outer: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 20px rgba(15, 23, 42, 0.06);
   --flow-shadow-ctrl: 0 1px 2px rgba(15, 23, 42, 0.05);
   container-type: inline-size;
@@ -2992,6 +2999,13 @@ html.dark .flow-widget {
   --flow-edge-idle: #525f73;
   --flow-mem-soft: rgba(73, 147, 238, 0.16);
   --flow-mem-text: #7cb6fa;
+  --flow-slowmo-fill: rgba(245, 158, 11, 0.22);
+  --flow-slowmo-cap: #f59e0b;
+  --flow-slowmo-text: #fbbf24;
+  --flow-slowmo-border: rgba(245, 158, 11, 0.42);
+  --flow-fastfwd-bg: rgba(134, 174, 247, 0.15);
+  --flow-fastfwd-text: #93c5fd;
+  --flow-fastfwd-border: rgba(134, 174, 247, 0.34);
   --flow-shadow-outer: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 26px rgba(0, 0, 0, 0.38);
   --flow-shadow-ctrl: 0 1px 2px rgba(0, 0, 0, 0.28);
 }
@@ -3051,12 +3065,24 @@ html.dark .flow-widget {
   font-variant-numeric: tabular-nums;
 }
 
+.flow-kpi-val-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.flow-kpi-val-row > .accent-num {
+  flex-shrink: 0;
+}
+
 .flow-kpi-edge {
   padding: 1px 6px;
   border-radius: 4px;
-  background: var(--accent-soft);
-  color: var(--brand-text);
-  font: 600 10.5px/1.35 var(--font-mono);
+  background: var(--surface-subtle);
+  color: var(--ink-muted);
+  font: 500 11px/1.35 var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
@@ -3068,6 +3094,17 @@ html.dark .flow-widget {
   visibility: hidden;
 }
 
+.flow-kpi-edge-peak {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--brand-text);
+  font: 600 10.5px/1.35 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .flow-kpi-mem-peak {
   padding: 1px 6px;
   border-radius: 4px;
@@ -3076,6 +3113,7 @@ html.dark .flow-widget {
   font: 600 10.5px/1.35 var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .flow-kpi-info {
@@ -3284,6 +3322,100 @@ html.dark .flow-widget {
   font: 500 12.5px/1.4 var(--font-sans);
 }
 
+/* Phase Chapter Jump Chips + Slow-Mo Track Legend */
+.flow-phase-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 6px 16px;
+  border-top: 1px solid var(--flow-border-subtle);
+  background: var(--flow-card-bg);
+}
+
+.flow-phase-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.flow-phase-prefix {
+  color: var(--ink-muted);
+  font: 600 11px/1.3 var(--font-sans);
+  margin-right: 2px;
+}
+
+.flow-phase-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--flow-border);
+  border-radius: 999px;
+  background: var(--flow-canvas-bg);
+  color: var(--ink-2);
+  font: 600 11px/1.35 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.flow-phase-chip:hover {
+  border-color: var(--brand-text);
+  color: var(--ink);
+}
+
+.flow-phase-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--brand-text);
+  color: var(--brand-text);
+}
+
+.flow-phase-chip.is-stall {
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--flow-border));
+}
+
+.flow-phase-chip.is-stall.active {
+  background: var(--warn-soft);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.flow-phase-range {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  opacity: 0.85;
+}
+
+.flow-slowmo-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ink-muted);
+  font: 500 11px/1.35 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.flow-slowmo-legend.is-hidden {
+  visibility: hidden;
+}
+
+.swatch-slowmo {
+  display: inline-block;
+  width: 12px;
+  height: 9px;
+  border-radius: 2px;
+  background: var(--flow-slowmo-fill);
+  border-top: 2px solid var(--flow-slowmo-cap);
+  border-left: 1px solid var(--flow-slowmo-border);
+  border-right: 1px solid var(--flow-slowmo-border);
+  border-bottom: 1px solid var(--flow-slowmo-border);
+}
+
 /* Playback Controls & Integrated Single-Worker Timeline Scrubber */
 .flow-controls {
   display: flex;
@@ -3342,8 +3474,8 @@ html.dark .flow-widget {
 }
 
 .flow-inline-scrubber {
-  flex: 1 1 320px;
-  min-width: 240px;
+  flex: 1 1 230px;
+  min-width: 190px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3366,24 +3498,24 @@ html.dark .flow-widget {
 
 .inline-axis-label {
   fill: var(--ink-muted);
-  font: 500 8px/1 var(--font-mono);
+  font: 500 9px/1 var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
 .flow-inline-readout {
   display: inline-flex;
   align-items: center;
-  flex: 0 0 152px;
-  width: 152px;
+  flex: 0 0 138px;
+  width: 138px;
   box-sizing: border-box;
   gap: 6px;
-  padding: 4px 8px;
+  padding: 4px 7px;
   border: 1px solid var(--flow-border);
   border-radius: 7px;
   background: var(--flow-card-bg);
   box-shadow: var(--flow-shadow-ctrl);
   color: var(--ink-2);
-  font: 600 11px/1.3 var(--font-mono);
+  font: 600 10.5px/1.3 var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
@@ -3406,7 +3538,40 @@ html.dark .flow-widget {
   flex-wrap: wrap;
   align-items: center;
   flex-shrink: 0;
-  gap: 8px;
+  gap: 6px;
+}
+
+.flow-pacing-toggle {
+  display: inline-flex;
+  flex-shrink: 0;
+  border: 1px solid var(--flow-border);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--flow-card-bg);
+  box-shadow: var(--flow-shadow-ctrl);
+}
+
+.flow-pacing-btn {
+  padding: 4px 7px;
+  border-right: 1px solid var(--flow-border-subtle);
+  color: var(--ink-2);
+  font: 600 11px/1.3 var(--font-sans);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.flow-pacing-btn:last-child {
+  border-right: 0;
+}
+
+.flow-pacing-btn:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.flow-pacing-btn.active {
+  background: var(--accent-run-bg);
+  color: var(--accent-run-ink);
 }
 
 .flow-speed-group {
@@ -3420,10 +3585,10 @@ html.dark .flow-widget {
 }
 
 .flow-speed-btn {
-  padding: 4px 8px;
+  padding: 4px 7px;
   border-right: 1px solid var(--flow-border-subtle);
   color: var(--ink-2);
-  font: 600 11.5px/1.3 var(--font-mono);
+  font: 600 11px/1.3 var(--font-mono);
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
@@ -3447,14 +3612,45 @@ html.dark .flow-widget {
   align-items: center;
   flex-shrink: 0;
   gap: 5px;
-  padding: 4px 10px;
+  padding: 3px 8px;
   border: 1px solid var(--flow-border);
   border-radius: 7px;
   background: var(--flow-card-bg);
   box-shadow: var(--flow-shadow-ctrl);
-  font: 600 11.5px/1.3 var(--font-mono);
+  font: 600 11px/1.3 var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.flow-pacing-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 98px;
+  width: 98px;
+  box-sizing: border-box;
+  margin-left: 2px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--flow-border-subtle);
+  background: var(--flow-canvas-bg);
+  color: var(--ink-2);
+  font: 600 10px/1.35 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.flow-pacing-chip.is-slowmo {
+  background: var(--flow-slowmo-fill);
+  border-color: var(--flow-slowmo-border);
+  color: var(--flow-slowmo-text);
+}
+
+.flow-pacing-chip.is-fastfwd {
+  background: var(--flow-fastfwd-bg);
+  border-color: var(--flow-fastfwd-border);
+  color: var(--flow-fastfwd-text);
 }
 
 .flow-time-cur {
@@ -4023,6 +4219,17 @@ html.dark .flow-widget {
   will-change: transform;
 }
 
+.scrubber-slowmo-band {
+  fill: var(--flow-slowmo-fill);
+  pointer-events: none;
+}
+
+.scrubber-slowmo-cap {
+  fill: var(--flow-slowmo-cap);
+  fill-opacity: 0.85;
+  pointer-events: none;
+}
+
 .scrubber-played-fill {
   fill: var(--brand-text);
   fill-opacity: 0.065;
@@ -4087,7 +4294,8 @@ html.dark .playhead-head {
   .dag-pipe-group,
   .dag-edge-group,
   .dag-node,
-  .dag-node-bg {
+  .dag-node-bg,
+  .flow-phase-chip {
     transition: none;
   }
 }
