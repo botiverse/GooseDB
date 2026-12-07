@@ -552,7 +552,7 @@ pub(crate) fn hash_partitioning(plan: &P) -> Option<Partitioning> {
     }
 }
 
-fn delivered_distribution(plan: &P) -> Distribution {
+pub(super) fn delivered_distribution(plan: &P) -> Distribution {
     distribution_from_children(plan, |_, child| delivered_distribution(child))
 }
 
