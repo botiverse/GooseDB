@@ -1667,3 +1667,377 @@ fn physical_filter_rows_uses_group_key_ndv_for_final_hash_agg() {
         "expected grouped Final HashAgg estimate near NDV=100, got {est}"
     );
 }
+
+#[test]
+fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_setop() {
+    use goose_ir::next_column_id;
+    let schema = |a: &str, b: &str| {
+        Schema::new(vec![
+            Field::new(a, DataType::Utf8, true).with_id(next_column_id()),
+            Field::new(b, DataType::Int64, true).with_id(next_column_id()),
+        ])
+    };
+    let s1 = schema("l_name", "l_id");
+    let s2 = schema("r_name", "r_id");
+    let s3 = schema("w_name", "w_id");
+    let out1 = schema("l_name", "l_id");
+    let out2 = schema("l_name", "l_id");
+
+    let mk_vals = |s: &Schema, rows: &[(&str, i64)]| L::Values {
+        schema: s.clone(),
+        rows: rows
+            .iter()
+            .map(|&(k, v)| vec![ScalarValue::Utf8(k.into()), ScalarValue::Int64(v)])
+            .collect(),
+    };
+    let cfg = ExecutionConfig::default();
+    let catalog = HashMap::new();
+    let planner = PhysicalPlanner::new(&cfg, &catalog);
+
+    // 1. Chained 3-way EXCEPT/INTERSECT with Distinct inputs (DS87/DS38 shape): must lower to
+    //    LeftAnti/LeftSemi HashJoin with null_equals_null=[true, true] and zero extra post-join
+    //    Distinct nodes.
+    for (op, expected_join) in [
+        (SetOp::Except, JoinType::LeftAnti),
+        (SetOp::Intersect, JoinType::LeftSemi),
+    ] {
+        let a = L::Distinct {
+            input: Box::new(mk_vals(&s1, &[("a", 1), ("a", 1), ("b", 2), ("c", 3)])),
+        };
+        let b = L::Distinct {
+            input: Box::new(mk_vals(&s2, &[("b", 2), ("b", 2)])),
+        };
+        let c = L::Distinct {
+            input: Box::new(mk_vals(&s3, &[("c", 3), ("c", 3)])),
+        };
+        let inner = L::SetOperation {
+            inputs: vec![a, b],
+            op,
+            all: false,
+            schema: out1.clone(),
+        };
+        let outer = L::SetOperation {
+            inputs: vec![inner, c],
+            op,
+            all: false,
+            schema: out2.clone(),
+        };
+        let plan = planner.plan(&outer).unwrap();
+        let mut joins = 0usize;
+        let mut distincts = 0usize;
+        let mut setops = 0usize;
+        plan.visit(&mut |node| match node {
+            PhysicalPlan::HashJoin {
+                join_type,
+                null_equals_null,
+                ..
+            } => {
+                assert_eq!(*join_type, expected_join);
+                assert_eq!(null_equals_null, &[true, true]);
+                joins += 1;
+            }
+            PhysicalPlan::Distinct { .. } => distincts += 1,
+            PhysicalPlan::SetOperation { .. } => setops += 1,
+            _ => {}
+        });
+        assert_eq!(setops, 0, "all=false {op:?} must not use SetOperation");
+        assert_eq!(joins, 2, "3-way {op:?} should produce 2 parallel joins");
+        assert_eq!(
+            distincts, 3,
+            "provably distinct left inputs must not add post-join Distinct"
+        );
+    }
+
+    // 2. Non-distinct left input must add a post-join Distinct.
+    let non_distinct = L::SetOperation {
+        inputs: vec![
+            mk_vals(&s1, &[("a", 1), ("a", 1), ("b", 2)]),
+            mk_vals(&s2, &[("b", 2)]),
+        ],
+        op: SetOp::Except,
+        all: false,
+        schema: out1.clone(),
+    };
+    let plan = planner.plan(&non_distinct).unwrap();
+    let mut distincts = 0usize;
+    plan.visit(&mut |node| {
+        if matches!(node, PhysicalPlan::Distinct { .. }) {
+            distincts += 1;
+        }
+    });
+    assert_eq!(distincts, 1);
+
+    // 3. EXCEPT ALL / INTERSECT ALL (all=true) must stay PhysicalPlan::SetOperation and preserve
+    //    exact bag multiplicity.
+    for (op, expected_rows) in [(SetOp::Except, 2usize), (SetOp::Intersect, 1usize)] {
+        let bag = L::SetOperation {
+            inputs: vec![
+                mk_vals(&s1, &[("a", 1), ("a", 1), ("b", 2)]),
+                mk_vals(&s2, &[("a", 1)]),
+            ],
+            op,
+            all: true,
+            schema: out1.clone(),
+        };
+        let plan = planner.plan(&bag).unwrap();
+        assert!(
+            matches!(plan, PhysicalPlan::SetOperation { all: true, .. }),
+            "{op:?} ALL must keep PhysicalPlan::SetOperation"
+        );
+        let (batches, _) = Coordinator::execute(&plan, &cfg, &catalog).unwrap();
+        let total: usize = batches.iter().map(RowVector::active_rows).sum();
+        assert_eq!(total, expected_rows, "{op:?} ALL bag count mismatch");
+    }
+}
+
+#[test]
+fn lowered_set_operations_handle_nulls_duplicates_empty_left_and_all_null_right() {
+    use goose_ir::next_column_id;
+    let mk_schema = |a: &str, b: &str| {
+        Schema::new(vec![
+            Field::new(a, DataType::Utf8, true).with_id(next_column_id()),
+            Field::new(b, DataType::Int64, true).with_id(next_column_id()),
+        ])
+    };
+    let row = |s: Option<&str>, v: Option<i64>| {
+        vec![
+            s.map_or(ScalarValue::Null(DataType::Utf8), |x| {
+                ScalarValue::Utf8(x.into())
+            }),
+            v.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64),
+        ]
+    };
+    let collect_sorted = |batches: Vec<RowVector>| {
+        let mut out = Vec::new();
+        for b in batches {
+            let b = b.compact();
+            for r in 0..b.num_rows {
+                let c0 = match b.column(0).get_scalar(r) {
+                    ScalarValue::Null(_) => None,
+                    ScalarValue::Utf8(s) => Some(s),
+                    other => panic!("unexpected col0 {other:?}"),
+                };
+                let c1 = match b.column(1).get_scalar(r) {
+                    ScalarValue::Null(_) => None,
+                    ScalarValue::Int64(v) => Some(v),
+                    other => panic!("unexpected col1 {other:?}"),
+                };
+                out.push((c0, c1));
+            }
+        }
+        out.sort();
+        out
+    };
+
+    let modes = [
+        ExecutionMode::Local,
+        ExecutionMode::DistributedInProcess { num_workers: 4 },
+    ];
+    let catalog = HashMap::new();
+
+    for mode in modes {
+        let cfg = ExecutionConfig::default().with_execution_mode(mode);
+        let planner = PhysicalPlanner::new(&cfg, &catalog);
+
+        let run_case = |op: SetOp,
+                        left_rows: Vec<Vec<ScalarValue>>,
+                        right_rows: Vec<Vec<ScalarValue>>,
+                        wrap_distinct: bool| {
+            let ls = mk_schema("l_k", "l_v");
+            let rs = mk_schema("r_k", "r_v");
+            let os = mk_schema("l_k", "l_v");
+            let mut l = L::Values {
+                schema: ls,
+                rows: left_rows,
+            };
+            let mut r = L::Values {
+                schema: rs,
+                rows: right_rows,
+            };
+            if wrap_distinct {
+                l = L::Distinct { input: Box::new(l) };
+                r = L::Distinct { input: Box::new(r) };
+            }
+            let plan = planner
+                .plan(&L::SetOperation {
+                    inputs: vec![l, r],
+                    op,
+                    all: false,
+                    schema: os,
+                })
+                .unwrap();
+            let (batches, _) = Coordinator::execute(&plan, &cfg, &catalog).unwrap();
+            collect_sorted(batches)
+        };
+
+        // Case 1: NULL == NULL, left duplicates, right duplicates (both raw and Distinct-wrapped).
+        for wrap in [false, true] {
+            let left = vec![
+                row(Some("a"), Some(1)),
+                row(Some("a"), Some(1)),
+                row(Some("a"), None),
+                row(Some("a"), None),
+                row(None, Some(2)),
+                row(None, None),
+                row(None, None),
+                row(Some("b"), Some(3)),
+            ];
+            let right = vec![
+                row(Some("a"), None),
+                row(Some("a"), None),
+                row(None, None),
+                row(None, None),
+                row(Some("c"), Some(9)),
+            ];
+            assert_eq!(
+                run_case(SetOp::Except, left.clone(), right.clone(), wrap),
+                vec![
+                    (None, Some(2)),
+                    (Some("a".into()), Some(1)),
+                    (Some("b".into()), Some(3)),
+                ],
+                "EXCEPT null/dup mismatch (wrap={wrap})"
+            );
+            assert_eq!(
+                run_case(SetOp::Intersect, left, right, wrap),
+                vec![(None, None), (Some("a".into()), None)],
+                "INTERSECT null/dup mismatch (wrap={wrap})"
+            );
+        }
+
+        // Case 2: Empty left input.
+        let right_nonempty = vec![row(Some("a"), Some(1)), row(None, None)];
+        assert!(run_case(SetOp::Except, vec![], right_nonempty.clone(), false).is_empty());
+        assert!(run_case(SetOp::Intersect, vec![], right_nonempty, false).is_empty());
+
+        // Case 3: Right side has ONLY all-NULL keys.
+        let left_with_null = vec![
+            row(Some("x"), Some(1)),
+            row(None, Some(1)),
+            row(None, None),
+            row(None, None),
+        ];
+        let left_without_all_null = vec![row(Some("x"), Some(1)), row(None, Some(1))];
+        let right_all_null = vec![row(None, None), row(None, None)];
+        assert_eq!(
+            run_case(
+                SetOp::Except,
+                left_with_null.clone(),
+                right_all_null.clone(),
+                false
+            ),
+            vec![(None, Some(1)), (Some("x".into()), Some(1))]
+        );
+        assert_eq!(
+            run_case(
+                SetOp::Intersect,
+                left_with_null,
+                right_all_null.clone(),
+                false
+            ),
+            vec![(None, None)]
+        );
+        assert!(run_case(
+            SetOp::Intersect,
+            left_without_all_null,
+            right_all_null,
+            false
+        )
+        .is_empty());
+    }
+}
+
+#[test]
+fn lowered_set_operations_spill_under_tight_memory_preserving_null_equality() {
+    use goose_ir::next_column_id;
+    let dir = std::env::temp_dir().join(format!("goose-setop-spill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mk_schema = |a: &str, b: &str| {
+        Schema::new(vec![
+            Field::new(a, DataType::Utf8, true).with_id(next_column_id()),
+            Field::new(b, DataType::Int64, true).with_id(next_column_id()),
+        ])
+    };
+    let make_rows = |range: std::ops::Range<i64>, include_nulls: bool| {
+        let mut rows: Vec<Vec<ScalarValue>> = range
+            .map(|i| {
+                vec![
+                    ScalarValue::Utf8(format!("payload-{i:06}-{}", "x".repeat(48))),
+                    ScalarValue::Int64(i),
+                ]
+            })
+            .collect();
+        if include_nulls {
+            rows.push(vec![
+                ScalarValue::Null(DataType::Utf8),
+                ScalarValue::Null(DataType::Int64),
+            ]);
+            rows.push(vec![
+                ScalarValue::Utf8("null-right-key".into()),
+                ScalarValue::Null(DataType::Int64),
+            ]);
+        }
+        rows
+    };
+
+    let cfg = ExecutionConfig::default()
+        .with_num_drivers(4)
+        .with_memory_limit_bytes(Some(512 * 1024));
+    let catalog = HashMap::new();
+    let planner = PhysicalPlanner::new(&cfg, &catalog);
+
+    // Left: 0..2000 + 2 null rows (2002 distinct); Right: 1000..3000 + same 2 null rows (2002
+    // rows). EXCEPT => 0..1000 (1000 rows, no null rows); INTERSECT => 1000..2000 + 2 null rows
+    // (1002 rows).
+    for (op, expected_rows) in [
+        (SetOp::Except, make_rows(0..1000, false)),
+        (SetOp::Intersect, make_rows(1000..2000, true)),
+    ] {
+        let ls = mk_schema("lk", "lv");
+        let rs = mk_schema("rk", "rv");
+        let os = mk_schema("lk", "lv");
+        let logical = L::SetOperation {
+            inputs: vec![
+                L::Distinct {
+                    input: Box::new(L::Values {
+                        schema: ls,
+                        rows: make_rows(0..2000, true),
+                    }),
+                },
+                L::Distinct {
+                    input: Box::new(L::Values {
+                        schema: rs,
+                        rows: make_rows(1000..3000, true),
+                    }),
+                },
+            ],
+            op,
+            all: false,
+            schema: os,
+        };
+        let plan = planner.plan(&logical).unwrap();
+        let spill_rt: Arc<dyn goose_vector::SpillRuntime> =
+            Arc::new(goose_io::DiskSpillRuntime::new(dir.clone()));
+        let ctx =
+            crate::engine::ExecutionContext::local(&cfg, &catalog).with_spill_runtime(spill_rt);
+        let (batches, profile) = crate::engine::execute_physical_plan(&plan, &ctx).unwrap();
+        let mut actual: Vec<Vec<ScalarValue>> = Vec::new();
+        for b in batches {
+            let b = b.compact();
+            for r in 0..b.num_rows {
+                actual.push(vec![b.column(0).get_scalar(r), b.column(1).get_scalar(r)]);
+            }
+        }
+        let mut expected = expected_rows;
+        actual.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        expected.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        assert_eq!(actual, expected, "spilled {op:?} result rows mismatch");
+        assert!(
+            profile.aggregate_spilled_bytes() > 0,
+            "expected tight 512 KiB pool to exercise Grace spill for {op:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
