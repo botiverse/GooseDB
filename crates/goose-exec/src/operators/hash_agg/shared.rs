@@ -25,6 +25,8 @@
 //! core (zero mutexes, zero cross-core cache-line migration, zero D-way hash table merge),
 //! emitted immediately, and dropped to keep peak memory low.
 
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -85,11 +87,11 @@ pub(super) fn compute_radix_partitions(
     parts
 }
 
-/// Saved small `Local` table retained when a driver switches into lock-free radix scatter.
+/// Saved pre-aggregated tables retained when a driver switches into lock-free radix scatter.
 pub(super) enum SavedLocal {
-    I64(I64AggTable),
-    Utf8(Utf8AggTable),
-    Row(GenericAggTable),
+    I64(Vec<I64AggTable>),
+    Utf8(Vec<Utf8AggTable>),
+    Row(Vec<GenericAggTable>),
 }
 
 macro_rules! on_saved {
@@ -104,11 +106,19 @@ macro_rules! on_saved {
 
 impl SavedLocal {
     pub(super) fn approx_memory_bytes(&self) -> usize {
-        on_saved!(self, t => t.approx_memory_bytes())
+        on_saved!(self, ts => ts
+            .iter()
+            .fold(0usize, |n, t| n.saturating_add(t.approx_memory_bytes())))
+    }
+
+    fn approx_memory_bytes_dedup(&self, slabs: &mut SharedSlabs) -> usize {
+        on_saved!(self, ts => ts
+            .iter()
+            .fold(0usize, |n, t| n.saturating_add(t.approx_memory_bytes_dedup(slabs))))
     }
 
     fn has_groups(&self) -> bool {
-        on_saved!(self, t => t.num_groups > 0)
+        on_saved!(self, ts => ts.iter().any(|t| t.num_groups > 0))
     }
 }
 
@@ -437,13 +447,26 @@ pub(crate) struct DriverRadixStage {
     key_types: Vec<DataType>,
     arg_types: Vec<Option<DataType>>,
     pub(super) hash_buf: Vec<u64>,
+    pub(super) packed_scratch: Option<packed::Packed>,
     part_rows: Vec<Vec<usize>>,
 }
 
 impl DriverRadixStage {
-    pub(super) fn saved_integer_table(&mut self) -> Option<&mut I64AggTable> {
+    #[cfg(test)]
+    pub(super) fn saved_local_table_count(&self) -> usize {
+        self.saved_local
+            .as_ref()
+            .map_or(0, |saved| on_saved!(saved, ts => ts.len()))
+    }
+
+    pub(super) fn saved_integer_table(&mut self, hash: u64) -> Option<&mut I64AggTable> {
         match &mut self.saved_local {
-            Some(SavedLocal::I64(table)) => Some(table),
+            Some(SavedLocal::I64(tables))
+                if !tables.is_empty() && tables.len().is_power_of_two() =>
+            {
+                let p = (hash >> 48) as usize & (tables.len() - 1);
+                Some(&mut tables[p])
+            }
             _ => None,
         }
     }
@@ -495,6 +518,7 @@ impl DriverRadixStage {
             key_types: key_types.to_vec(),
             arg_types: arg_types.to_vec(),
             hash_buf: Vec::new(),
+            packed_scratch: None,
             part_rows: vec![Vec::new(); num_partitions],
         }
     }
@@ -533,7 +557,13 @@ impl DriverRadixStage {
         mut emit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
         if let Some(saved) = self.saved_local.take() {
-            on_saved!(saved, t => t.emit_batches_with(schema, &HashAggMode::Partial, batch_size, &mut emit)?);
+            on_saved!(saved, ts => {
+                for t in ts {
+                    if t.num_groups > 0 {
+                        t.emit_batches_with(schema, &HashAggMode::Partial, batch_size, &mut emit)?;
+                    }
+                }
+            });
         }
         let final_stage = self.final_stage;
         for (_, piece) in self.into_pieces() {
@@ -550,7 +580,7 @@ impl DriverRadixStage {
         let saved = self
             .saved_local
             .as_ref()
-            .map_or(0, |s| on_saved!(s, t => t.approx_memory_bytes_dedup(slabs)));
+            .map_or(0, |s| s.approx_memory_bytes_dedup(slabs));
         let mut bytes = self
             .approx_memory_bytes()
             .saturating_sub(self.saved_local_bytes)
@@ -570,6 +600,10 @@ impl DriverRadixStage {
     pub(super) fn approx_memory_bytes(&self) -> usize {
         let mut bytes = self.saved_local_bytes
             + self.hash_buf.capacity() * size_of::<u64>()
+            + self
+                .packed_scratch
+                .as_ref()
+                .map_or(0, packed::Packed::allocated_bytes)
             + self.part_rows.capacity() * size_of::<Vec<usize>>()
             + self.parts.capacity() * size_of::<StagePart>();
         bytes += self.sealed_bytes + self.sealed.capacity() * size_of::<(usize, StagePart)>();
@@ -602,6 +636,7 @@ impl DriverRadixStage {
         driver: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
         self.hash_buf = Vec::new();
+        self.packed_scratch = None;
         for rows in &mut self.part_rows {
             *rows = Vec::new();
         }
@@ -693,7 +728,10 @@ impl DriverRadixStage {
         // one input batch at a time, including Binary and Variant materialization.
         for (p, rows) in self.part_rows.iter().enumerate() {
             let part = &mut self.parts[p];
-            if !rows.is_empty() && part.num_rows > 0 && part.num_rows + rows.len() > num_rows {
+            if !rows.is_empty()
+                && part.num_rows > 0
+                && part.num_rows + rows.len() > num_rows.max(4096)
+            {
                 self.sealed_bytes += part.allocated_bytes();
                 let empty = StagePart::new(&self.key_types, &self.arg_types);
                 self.sealed.push((p, std::mem::replace(part, empty)));
@@ -814,10 +852,39 @@ fn pre_adopt_partition_utf8_slabs(
     }
 }
 
+#[derive(Default)]
+pub(super) struct RadixFinalizeStats {
+    parts: AtomicU64,
+    rehashes: AtomicU64,
+    alloc_bytes: AtomicU64,
+}
+
+impl RadixFinalizeStats {
+    fn record_partition(&self, rehashes: u64, alloc_bytes: usize) {
+        self.parts.fetch_add(1, Ordering::Relaxed);
+        self.rehashes.fetch_add(rehashes, Ordering::Relaxed);
+        self.alloc_bytes
+            .fetch_add(alloc_bytes as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn note(&self) -> Option<String> {
+        let parts = self.parts.load(Ordering::Relaxed);
+        if parts == 0 {
+            return None;
+        }
+        let rehashes = self.rehashes.load(Ordering::Relaxed);
+        let alloc_bytes = self.alloc_bytes.load(Ordering::Relaxed);
+        Some(format!(
+            "radix_finalize: parts={parts}, rehashes={rehashes}, alloc_bytes={alloc_bytes}"
+        ))
+    }
+}
+
 pub(super) struct RadixFinalizeParams<'a> {
     pub(super) pool: Option<&'a Arc<MemoryPool>>,
     pub(super) spill: Option<&'a super::spill::AggSpillCoordinator>,
     pub(super) sink: Option<super::FinalGroupSink<'a>>,
+    pub(super) stats: Option<&'a RadixFinalizeStats>,
     pub(super) key_types: &'a [DataType],
     pub(super) specs: &'a Arc<Vec<AggSpec>>,
     pub(super) radix_partitions: usize,
@@ -918,6 +985,7 @@ where
                 return Ok(Vec::new());
             }
         }
+        let rehashes_before = tbl.rehash_count;
         prepare_part(&mut tbl, &stages);
         let mut gids = Vec::new();
         let mut pieces = stages.into_iter();
@@ -981,6 +1049,12 @@ where
                     tbl.reserve_for_additional(extra);
                 }
             }
+        }
+        if let Some(stats) = params.stats {
+            stats.record_partition(
+                tbl.rehash_count.saturating_sub(rehashes_before),
+                tbl.approx_memory_bytes(),
+            );
         }
         tbl.emit_final_batches(
             params.output_schema,
@@ -1066,19 +1140,30 @@ pub(super) fn finalize_radix(
                 total_p1_rows = total_p1_rows.saturating_add(stage.local_rows_seen);
                 if let Some(saved) = stage.saved_local.take() {
                     match saved {
-                        SavedLocal::I64(t) if t.num_groups > 0 => {
-                            total_p1_groups = total_p1_groups.saturating_add(t.num_groups);
-                            local_i64.push(t);
+                        SavedLocal::I64(ts) => {
+                            for t in ts {
+                                if t.num_groups > 0 {
+                                    total_p1_groups = total_p1_groups.saturating_add(t.num_groups);
+                                    local_i64.push(t);
+                                }
+                            }
                         }
-                        SavedLocal::Utf8(t) if t.num_groups > 0 => {
-                            total_p1_groups = total_p1_groups.saturating_add(t.num_groups);
-                            local_utf8.push(t);
+                        SavedLocal::Utf8(ts) => {
+                            for t in ts {
+                                if t.num_groups > 0 {
+                                    total_p1_groups = total_p1_groups.saturating_add(t.num_groups);
+                                    local_utf8.push(t);
+                                }
+                            }
                         }
-                        SavedLocal::Row(t) if t.num_groups > 0 => {
-                            total_p1_groups = total_p1_groups.saturating_add(t.num_groups);
-                            local_row.push(t);
+                        SavedLocal::Row(ts) => {
+                            for t in ts {
+                                if t.num_groups > 0 {
+                                    total_p1_groups = total_p1_groups.saturating_add(t.num_groups);
+                                    local_row.push(t);
+                                }
+                            }
                         }
-                        _ => {}
                     }
                 }
                 for (p, piece) in stage.into_pieces() {
@@ -1106,14 +1191,44 @@ pub(super) fn finalize_radix(
                 total_p1_rows = total_p1_rows.saturating_add(rows_seen);
                 local_row.push(table);
             }
-            DriverAggState::I64(AdaptiveState::Partitioned { partitions, .. }) => {
-                local_i64.extend(partitions.into_iter().filter(|t| t.num_groups > 0));
+            DriverAggState::I64(AdaptiveState::Partitioned {
+                partitions,
+                rows_seen,
+                ..
+            }) => {
+                total_p1_rows = total_p1_rows.saturating_add(rows_seen);
+                for t in partitions {
+                    if t.num_groups > 0 {
+                        total_p1_groups = total_p1_groups.saturating_add(t.num_groups);
+                        local_i64.push(t);
+                    }
+                }
             }
-            DriverAggState::Utf8(AdaptiveState::Partitioned { partitions, .. }) => {
-                local_utf8.extend(partitions.into_iter().filter(|t| t.num_groups > 0));
+            DriverAggState::Utf8(AdaptiveState::Partitioned {
+                partitions,
+                rows_seen,
+                ..
+            }) => {
+                total_p1_rows = total_p1_rows.saturating_add(rows_seen);
+                for t in partitions {
+                    if t.num_groups > 0 {
+                        total_p1_groups = total_p1_groups.saturating_add(t.num_groups);
+                        local_utf8.push(t);
+                    }
+                }
             }
-            DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => {
-                local_row.extend(partitions.into_iter().filter(|t| t.num_groups > 0));
+            DriverAggState::Row(AdaptiveState::Partitioned {
+                partitions,
+                rows_seen,
+                ..
+            }) => {
+                total_p1_rows = total_p1_rows.saturating_add(rows_seen);
+                for t in partitions {
+                    if t.num_groups > 0 {
+                        total_p1_groups = total_p1_groups.saturating_add(t.num_groups);
+                        local_row.push(t);
+                    }
+                }
             }
             _ => {}
         }
@@ -1172,43 +1287,64 @@ pub(super) fn finalize_radix(
                 piece.part
             },
         ),
-        KeyKind::Row(types) => finalize_radix_kind(
-            local_row,
-            &types,
-            per_part_stages,
-            params,
-            radix_partitions,
-            p1_unique_ratio,
-            final_stage,
-            |tbl, stages| {
-                for (ci, col) in tbl.keys.key_cols.iter_mut().enumerate() {
-                    if let StoredKeyCol::Bytes { arena, .. } = col {
-                        pre_adopt_partition_utf8_slabs(arena, stages, ci, headroom());
+        KeyKind::Row(types) => {
+            let static_layout = packed::Layout::static_fixed(&types);
+            finalize_radix_kind(
+                local_row,
+                &types,
+                per_part_stages,
+                params,
+                radix_partitions,
+                p1_unique_ratio,
+                final_stage,
+                |tbl, stages| {
+                    if tbl.num_groups == 0 && tbl.keys.packed.is_none() {
+                        if let Some(layout) = static_layout.as_ref() {
+                            tbl.keys.packed = Some(packed::Packed::empty_static(layout.clone()));
+                        }
                     }
-                }
-            },
-            |tbl, gids, mut piece| {
-                let key_vecs: Vec<Vector> = std::mem::take(&mut piece.part.key_cols)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(ki, c)| c.into_vector(piece.key_utf8_bufs[ki].as_ref()))
-                    .collect();
-                let resolved: Vec<ResolvedKeyVec<'_>> =
-                    key_vecs.iter().map(ResolvedKeyVec::from_vector).collect();
-                let readers: Vec<KeyColReader<'_>> =
-                    resolved.iter().map(ResolvedKeyVec::as_reader).collect();
-                let hashes = std::mem::take(&mut piece.part.hashes);
-                gids.clear();
-                gids.reserve(hashes.len());
-                tbl.keys.prepare_batch_readers(&readers, headroom());
-                let reuse = tbl.keys.batch_scratch.take();
-                let packed =
-                    packed::Packed::batch(std::slice::from_ref(tbl), &readers, hashes.len(), reuse);
-                tbl.probe_batch(packed.as_ref(), &readers, &hashes, &[], gids);
-                tbl.keys.batch_scratch = packed;
-                piece.part
-            },
-        ),
+                    for (ci, col) in tbl.keys.key_cols.iter_mut().enumerate() {
+                        if let StoredKeyCol::Bytes { arena, .. } = col {
+                            pre_adopt_partition_utf8_slabs(arena, stages, ci, headroom());
+                        }
+                    }
+                },
+                |tbl, gids, mut piece| {
+                    let key_vecs: Vec<Vector> = std::mem::take(&mut piece.part.key_cols)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ki, c)| c.into_vector(piece.key_utf8_bufs[ki].as_ref()))
+                        .collect();
+                    let resolved: Vec<ResolvedKeyVec<'_>> =
+                        key_vecs.iter().map(ResolvedKeyVec::from_vector).collect();
+                    let readers: Vec<KeyColReader<'_>> =
+                        resolved.iter().map(ResolvedKeyVec::as_reader).collect();
+                    let hashes = std::mem::take(&mut piece.part.hashes);
+                    gids.clear();
+                    gids.reserve(hashes.len());
+                    tbl.keys.prepare_batch_readers(&readers, headroom());
+                    let reuse = tbl.keys.batch_scratch.take();
+                    let packed = if let Some(layout) = static_layout.as_ref() {
+                        Some(packed::Packed::batch_static(
+                            layout.clone(),
+                            &readers,
+                            hashes.len(),
+                            reuse,
+                        ))
+                    } else {
+                        packed::Packed::batch(
+                            std::slice::from_ref(tbl),
+                            &readers,
+                            hashes.len(),
+                            reuse,
+                        )
+                    };
+                    tbl.probe_batch(packed.as_ref(), &readers, &hashes, &[], gids);
+                    tbl.keys.batch_scratch = packed;
+                    piece.part
+                },
+            )
+        }
     }
 }
 
@@ -1301,11 +1437,11 @@ mod tests {
     fn scatter_scratch_and_consumed_pieces_release_their_driver_charge() {
         let pool = MemoryPool::unbounded();
         let mut charge = MemoryReservation::new(Some(pool.clone()), "RadixDriver");
-        let saved = SavedLocal::I64(I64AggTable::with_config(
+        let saved = SavedLocal::I64(vec![I64AggTable::with_config(
             &DataType::Int64,
             Arc::default(),
             16,
-        ));
+        )]);
         let mut stage = DriverRadixStage::new(saved, 0, &[DataType::Int64], &[], false, 2);
         let data = (0..256)
             .map(goose_ir::ScalarValue::Int64)
