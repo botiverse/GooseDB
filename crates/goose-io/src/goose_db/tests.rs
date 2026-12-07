@@ -287,9 +287,9 @@ fn nan_is_not_a_zone_map_bound() {
     );
     let mut out = Cursor::new(Vec::new());
     out.set_position(DATA_START);
-    let stripe = write_stripe(&mut out, &schema, &values, &StripeOptions::default()).unwrap();
-    assert!(stripe.columns[0].stats().unwrap().min.is_none());
-    assert!(stripe.columns[0].stats().unwrap().max.is_none());
+    let (stripe, _) = write_stripe(&mut out, &schema, &values, &StripeOptions::default()).unwrap();
+    assert!(stripe.columns[0].min.is_none());
+    assert!(stripe.columns[0].max.is_none());
 }
 
 #[test]
@@ -312,6 +312,14 @@ fn explicit_codecs_roundtrip_and_check_block_crc() {
             &data.schema,
             &GooseWriteOptions {
                 compression: Some(name.into()),
+                column_options: [(
+                    data.schema.field(0).name.clone(),
+                    GooseColumnWriteOptions {
+                        encoding: Some("frame".into()),
+                        compression: Some(name.into()),
+                    },
+                )]
+                .into(),
                 ..GooseWriteOptions::default()
             },
         )
@@ -321,15 +329,35 @@ fn explicit_codecs_roundtrip_and_check_block_crc() {
         let mut encoded = encoded.into_inner();
         std::fs::write(&path, &encoded).unwrap();
         let db = inspect(&path);
-        let col = &db.catalog.tables["data"].stripes[0].columns[0];
-        assert_eq!(col.codec, codec);
+        let col = db
+            .catalog
+            .table("data")
+            .unwrap()
+            .stripe(0)
+            .unwrap()
+            .column(0)
+            .unwrap()
+            .to_owned_meta()
+            .unwrap();
+        let ColumnLayout::Blocks {
+            codec: got_codec,
+            ref blocks,
+            ..
+        } = col.layout
+        else {
+            panic!("expected Blocks layout");
+        };
+        assert_eq!(
+            std::mem::discriminant(&got_codec),
+            std::mem::discriminant(&codec)
+        );
         let direct = crate::pread::PreadFile::open(&path).unwrap();
         let payload = col
             .read_payload(Some(&direct), &mut std::iter::empty())
             .unwrap();
         assert_eq!(payload.as_slice().len() as u64, col.uncompressed_len);
         assert_eq!(scan(&db.open_table("data", None).unwrap()), [data]);
-        encoded[col.blocks[0].offset as usize] ^= 0x80;
+        encoded[blocks[0].offset as usize] ^= 0x80;
         std::fs::write(&path, encoded).unwrap();
         let direct_error = col
             .read_payload(Some(&direct), &mut std::iter::empty())
@@ -817,9 +845,16 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
         std::fs::write(&path, fragment.finish().unwrap().0.into_inner()).unwrap();
 
         let db = inspect(&path);
-        let chunk = &db.catalog.tables["data"].stripes[0].columns[0];
-        assert!(chunk.uncompressed_len < 1024);
-        assert_eq!(chunk.logical_bytes, 320_000);
+        let chunk = db
+            .catalog
+            .table("data")
+            .unwrap()
+            .stripe(0)
+            .unwrap()
+            .column(0)
+            .unwrap();
+        assert!(chunk.uncompressed_len() < 1024);
+        assert_eq!(chunk.logical_bytes(), 320_000);
         let src = db.open_table("data", None).unwrap();
         let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
         assert!(src
@@ -865,13 +900,12 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
     .unwrap();
     let db = inspect(&path);
     let stripe_rows = |table: &str| {
-        db.catalog.tables[table]
-            .stripes
-            .iter()
-            .map(|s| s.num_rows)
+        let tv = db.catalog.table(table).unwrap();
+        (0..tv.num_stripes())
+            .map(|i| tv.stripe(i).unwrap().num_rows())
             .collect::<Vec<_>>()
     };
-    assert_eq!(stripe_rows("narrow"), [65_536, 65_536, 65_536, 65_536, 9]);
+    assert_eq!(stripe_rows("narrow"), [131_072, 131_072, 9]);
     assert_eq!(stripe_rows("wide"), [2048, 2048, 1904]);
     assert_eq!(stripe_rows("huge"), [63, 7]);
     assert_eq!(stripe_rows("variant"), [2048, 2048, 1904]);
@@ -892,10 +926,9 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
     let path = dir.0.join("exact.goose");
     std::fs::write(&path, fragment.finish().unwrap().0.into_inner()).unwrap();
     let db = inspect(&path);
-    let rows: Vec<_> = db.catalog.tables["data"]
-        .stripes
-        .iter()
-        .map(|s| s.num_rows)
+    let tv = db.catalog.table("data").unwrap();
+    let rows: Vec<_> = (0..tv.num_stripes())
+        .map(|i| tv.stripe(i).unwrap().num_rows())
         .collect();
     assert_eq!(rows, [100_000, 100_000, 62_153]);
     assert!(StripeSizing::default()
@@ -904,7 +937,7 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
 
     let report = compact_goose_db(dir.0.join("sizes.goose"), true).unwrap();
     assert_eq!(report.tables, 4);
-    assert_eq!(report.stripes_after, 13);
+    assert_eq!(report.stripes_after, 11);
 }
 
 #[test]
@@ -1042,43 +1075,152 @@ fn catalog_deltas_bound_history_and_checkpoint_without_rewriting_data() {
 }
 
 #[test]
-fn catalog_rejects_a_checked_self_reference_and_uses_alternate_root() {
+fn valid_root_corrupted_catalog_never_rolls_back_or_truncates() {
     let dir = TestDir::new();
-    let path = dir.0.join("catalog-cycle.goose");
-    let original = ints(&[27]);
+    let path = dir.0.join("catalog-no-rollback.goose");
+    let first = ints(&[27]);
+    GooseDb::append_batches(&path, "t", &first.schema, std::slice::from_ref(&first)).unwrap();
+    let second = ints(&[42]);
+    GooseDb::append_batches(&path, "t", &second.schema, std::slice::from_ref(&second)).unwrap();
+    let gen2 = inspect(&path);
+    let len_before = std::fs::metadata(&path).unwrap().len();
+
+    // 1. Corrupt 1 byte of the newest generation's catalog while keeping both root slots valid.
+    //    Open and subsequent append MUST fail with DataCorruption and leave file length untouched
+    //    (never roll back to gen 1 and truncate gen 2's data).
+    let mut raw = std::fs::read(&path).unwrap();
+    raw[gen2.root.catalog_offset as usize] ^= 0xFF;
+    std::fs::write(&path, raw).unwrap();
+    let open_err =
+        GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())
+            .err()
+            .expect("corrupted catalog on valid root must fail, never roll back");
+    assert_eq!(open_err.code, ErrorCode::DataCorruption);
+    let append_err =
+        GooseDb::append_batches(&path, "t", &second.schema, std::slice::from_ref(&second))
+            .expect_err("append onto corrupted latest catalog must fail, never truncate");
+    assert_eq!(append_err.code, ErrorCode::DataCorruption);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len(),
+        len_before,
+        "file length must remain unchanged after failed open/append"
+    );
+
+    // 2. A valid-CRC gen 2 commit with an unsupported/malformed FlatBuffers payload MUST NOT
+    //    silently roll back to stale gen 1.
+    let path_fatal = dir.0.join("catalog-fatal.goose");
     GooseDb::append_batches(
-        &path,
+        &path_fatal,
         "t",
-        &original.schema,
-        std::slice::from_ref(&original),
+        &first.schema,
+        std::slice::from_ref(&first),
     )
     .unwrap();
-    let before = inspect(&path);
+    let before2 = inspect(&path_fatal);
     let mut out = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(&path)
+        .open(&path_fatal)
         .unwrap();
-    let offset = out.seek(SeekFrom::End(0)).unwrap();
-    let payload = serde_json::to_vec(&serde_json::json!({
-        "magic": "GOOSEDB1",
-        "version": VERSION,
-        "base": {
-            "offset": offset,
-            "compressed_len": 1,
-            "uncompressed_len": 1,
-            "crc32": 0,
-        },
-        "ops": [{"drop_table": {"name": "t"}}],
-    }))
+    out.seek(SeekFrom::End(0)).unwrap();
+    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
+    publish_local(
+        &mut admitted,
+        before2.root.generation + 1,
+        b"NOT_A_FLATBUFFER",
+    )
     .unwrap();
-    // Publish a valid root and CRC whose catalog chain itself is invalid.
-    let mut out = crate::local_io::AdmittedFile::new(out).unwrap();
-    publish_local(&mut out, before.root.generation + 1, &payload).unwrap();
-    let recovered = inspect(&path);
-    assert_eq!(recovered.root, before.root);
-    assert_eq!(scan(&recovered.open_table("t", None).unwrap()), [original]);
-    assert!(recovered.storage_stats().reclaimable_bytes > 0);
+    drop(admitted);
+    let err =
+        GooseDb::inspect_location(&path_fatal.to_string_lossy(), StorageCredentials::default())
+            .err()
+            .expect("valid-CRC invalid catalog must fail, never roll back");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // 3. Truncating a file shorter than the newest valid-CRC root's `committed_len` MUST fail
+    //    fatally on open and append, leaving file length untouched (never rolling back to gen 1).
+    let path_trunc = dir.0.join("truncated-gen2.goose");
+    GooseDb::append_batches(
+        &path_trunc,
+        "t",
+        &first.schema,
+        std::slice::from_ref(&first),
+    )
+    .unwrap();
+    GooseDb::append_batches(
+        &path_trunc,
+        "t",
+        &second.schema,
+        std::slice::from_ref(&second),
+    )
+    .unwrap();
+    let trunc_len = std::fs::metadata(&path_trunc).unwrap().len() - 16;
+    OpenOptions::new()
+        .write(true)
+        .open(&path_trunc)
+        .unwrap()
+        .set_len(trunc_len)
+        .unwrap();
+    let open_err =
+        GooseDb::inspect_location(&path_trunc.to_string_lossy(), StorageCredentials::default())
+            .err()
+            .expect("truncated gen 2 file must fail, never roll back");
+    assert_eq!(open_err.code, ErrorCode::DataCorruption);
+    let append_err = GooseDb::append_batches(
+        &path_trunc,
+        "t",
+        &second.schema,
+        std::slice::from_ref(&second),
+    )
+    .expect_err("append onto truncated gen 2 file must fail, never truncate to gen 1");
+    assert_eq!(append_err.code, ErrorCode::DataCorruption);
+    assert_eq!(std::fs::metadata(&path_trunc).unwrap().len(), trunc_len);
+
+    // 4. Writing a valid-CRC root into the wrong header slot MUST fail fatally on open and append,
+    //    leaving file length untouched.
+    let path_wrong_slot = dir.0.join("wrong-slot.goose");
+    GooseDb::append_batches(
+        &path_wrong_slot,
+        "t",
+        &first.schema,
+        std::slice::from_ref(&first),
+    )
+    .unwrap();
+    GooseDb::append_batches(
+        &path_wrong_slot,
+        "t",
+        &second.schema,
+        std::slice::from_ref(&second),
+    )
+    .unwrap();
+    let ws_gen2 = inspect(&path_wrong_slot).root;
+    let ws_len = std::fs::metadata(&path_wrong_slot).unwrap().len();
+    let mut ws_raw = std::fs::read(&path_wrong_slot).unwrap();
+    let right_slot = ws_gen2.slot() as usize;
+    let wrong_slot = if right_slot == 0 { ROOT_BYTES } else { 0 };
+    // Put gen 2's valid-CRC header bytes into the wrong slot and zero out the right slot + tail.
+    let gen2_hdr = ws_gen2.encode(HEADER);
+    ws_raw[wrong_slot..wrong_slot + ROOT_BYTES].copy_from_slice(&gen2_hdr);
+    ws_raw[right_slot..right_slot + ROOT_BYTES].fill(0);
+    let tail_pos = ws_raw.len() - ROOT_BYTES;
+    ws_raw[tail_pos..].fill(0);
+    std::fs::write(&path_wrong_slot, &ws_raw).unwrap();
+    let open_err = GooseDb::inspect_location(
+        &path_wrong_slot.to_string_lossy(),
+        StorageCredentials::default(),
+    )
+    .err()
+    .expect("valid-CRC root in wrong header slot must fail fatally");
+    assert_eq!(open_err.code, ErrorCode::DataCorruption);
+    let append_err = GooseDb::append_batches(
+        &path_wrong_slot,
+        "t",
+        &second.schema,
+        std::slice::from_ref(&second),
+    )
+    .expect_err("append onto wrong-slot root must fail without truncating");
+    assert_eq!(append_err.code, ErrorCode::DataCorruption);
+    assert_eq!(std::fs::metadata(&path_wrong_slot).unwrap().len(), ws_len);
 }
 
 #[test]
@@ -1168,7 +1310,8 @@ fn native_reads_hidden_filter_before_payload_and_reopens_changed_generation() {
         .unwrap();
     assert_eq!(splits.len(), 1);
     let staged = splits[0].downcast_custom::<GooseMorsel>().unwrap();
-    let limit = staged.columns[staged.predicates[0].0].effective_bytes() as usize;
+    let cols = source.morsel_columns(staged).unwrap();
+    let limit = cols[staged.predicates[0].0].effective_bytes() as usize;
     let rejected = source.read_stripe(&splits[0], limit).unwrap();
     assert_eq!(rejected.num_rows, 0);
     let rf = RuntimeFilter::from_i64_keys("id", &[3]);
@@ -1183,4 +1326,1671 @@ fn native_reads_hidden_filter_before_payload_and_reopens_changed_generation() {
     assert_eq!(kept.get_row(0), input.get_row(1)[1..]);
     GooseDb::append_batches(&path, "records", &schema, &[input]).unwrap();
     assert!(inspect(&path).root.generation > db.root.generation);
+}
+
+fn compat_corpus_schema_and_batch() -> (Schema, RowVector) {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k32", DataType::Int32, true),
+        Field::new("d", DataType::Date32, false),
+        Field::new("amt", DataType::Decimal(12, 2), true),
+        Field::new("score", DataType::Float64, true),
+        Field::new("flag", DataType::Boolean, false),
+        Field::new("label", DataType::Utf8, true),
+        Field::new("raw", DataType::Binary, true),
+    ]);
+    let n = 64usize;
+    let id = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let k32 = (0..n)
+        .map(|i| {
+            if i % 7 == 0 {
+                ScalarValue::Null(DataType::Int32)
+            } else {
+                ScalarValue::Int32((i as i32) * 3 - 50)
+            }
+        })
+        .collect();
+    let d = (0..n)
+        .map(|i| ScalarValue::Date32(19_000 + i as i32))
+        .collect();
+    let amt = (0..n)
+        .map(|i| {
+            if i % 11 == 0 {
+                ScalarValue::Null(DataType::Decimal(12, 2))
+            } else {
+                ScalarValue::Decimal128((i as i128) * 125 - 1000, 12, 2)
+            }
+        })
+        .collect();
+    let score = (0..n)
+        .map(|i| {
+            if i % 9 == 0 {
+                ScalarValue::Null(DataType::Float64)
+            } else {
+                ScalarValue::Float64((i as f64) * 0.5 - 10.0)
+            }
+        })
+        .collect();
+    let flag = (0..n).map(|i| ScalarValue::Boolean(i % 2 == 0)).collect();
+    let label = (0..n)
+        .map(|i| {
+            if i % 13 == 0 {
+                ScalarValue::Null(DataType::Utf8)
+            } else if i % 2 == 0 {
+                ScalarValue::Utf8(format!("k{i}"))
+            } else {
+                ScalarValue::Utf8(format!("https://service.goose.internal/v2/items/{i:06}"))
+            }
+        })
+        .collect();
+    let raw = (0..n)
+        .map(|i| {
+            if i % 5 == 0 {
+                ScalarValue::Null(DataType::Binary)
+            } else {
+                ScalarValue::Binary(vec![(i as u8), (i.wrapping_mul(7)) as u8, 0xAB, 0xCD])
+            }
+        })
+        .collect();
+    let data = batch(&schema, &[id, k32, d, amt, score, flag, label, raw]);
+    (schema, data)
+}
+
+fn compat_rle_const_schema_and_batch() -> (Schema, RowVector) {
+    let schema = Schema::new(vec![
+        Field::new("run_id", DataType::Int64, false),
+        Field::new("const_tag", DataType::Utf8, false),
+        Field::new("all_null", DataType::Int32, true),
+        Field::new("wide_dec", DataType::Decimal(38, 4), true),
+    ]);
+    let n = 128usize;
+    let run_id = (0..n)
+        .map(|i| ScalarValue::Int64((i / 32) as i64))
+        .collect();
+    let const_tag = (0..n)
+        .map(|_| ScalarValue::Utf8("constant-tag".into()))
+        .collect();
+    let all_null = (0..n).map(|_| ScalarValue::Null(DataType::Int32)).collect();
+    let wide_dec = (0..n)
+        .map(|i| {
+            if i % 16 == 0 {
+                ScalarValue::Null(DataType::Decimal(38, 4))
+            } else {
+                ScalarValue::Decimal128(i128::from(i64::MAX) + 1_000 + (i as i128), 38, 4)
+            }
+        })
+        .collect();
+    let data = batch(&schema, &[run_id, const_tag, all_null, wide_dec]);
+    (schema, data)
+}
+
+fn compat_fsst_schema_and_batch() -> (Schema, RowVector) {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("trace_id", DataType::Utf8, false),
+    ]);
+    let n = 4_096usize;
+    let id = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let mut state = 0x5EED_CAFE_1234_5678u64;
+    let trace_id = (0..n)
+        .map(|i| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let a = state;
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let b = state;
+            let prefix = if i % 64 == 0 { "err_" } else { "ok__" };
+            ScalarValue::Utf8(format!("{prefix}{a:016x}{b:012x}"))
+        })
+        .collect();
+    let data = batch(&schema, &[id, trace_id]);
+    (schema, data)
+}
+
+#[test]
+fn compat_corpus_reads_v1_samples_and_rejects_unknown_version() {
+    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
+    let (schema, expected) = compat_corpus_schema_and_batch();
+
+    // 1. Frozen greenfield v1 base fixture (FlatBuffers catalog + PGI1 paged columns).
+    let base_path = fixture_dir.join("sample_base.goose");
+    let db_base = inspect(&base_path);
+    assert_eq!(db_base.format_version(), VERSION);
+    assert!(db_base.page_index_bytes() > 0);
+    let src_base = db_base.open_table("compat", Some("compat")).unwrap();
+    let got_base = RowVector::concat(Arc::new(schema), &scan(&src_base)).unwrap();
+    assert_eq!(got_base, expected);
+
+    // 2. Frozen v1 RLE / Constant / all-null / wide-Decimal fixture.
+    let (rle_schema, rle_expected) = compat_rle_const_schema_and_batch();
+    let rle_path = fixture_dir.join("sample_rle_const.goose");
+    let db_rle = inspect(&rle_path);
+    assert_eq!(db_rle.format_version(), VERSION);
+    let src_rle = db_rle.open_table("rle_const", Some("rle_const")).unwrap();
+    let got_rle = RowVector::concat(Arc::new(rle_schema), &scan(&src_rle)).unwrap();
+    assert_eq!(got_rle, rle_expected);
+
+    // 3. Frozen v1 FSST string fixture + encoded-domain prefix pushdown verification.
+    let (fsst_schema, fsst_expected) = compat_fsst_schema_and_batch();
+    let fsst_path = fixture_dir.join("sample_fsst.goose");
+    let db_fsst = inspect(&fsst_path);
+    assert_eq!(db_fsst.format_version(), VERSION);
+    let src_fsst = db_fsst.open_table("traces", Some("traces")).unwrap();
+    let got_fsst = RowVector::concat(Arc::new(fsst_schema), &scan(&src_fsst)).unwrap();
+    assert_eq!(got_fsst, fsst_expected);
+    let like_filter = Expr::ScalarFunction {
+        func: goose_ir::ScalarFunc::Like,
+        args: vec![
+            Expr::Column {
+                id: Default::default(),
+                qualifier: None,
+                name: "trace_id".into(),
+                data_type: DataType::Utf8,
+            },
+            Expr::Literal(ScalarValue::Utf8("err_%".into())),
+        ],
+        data_type: DataType::Boolean,
+    };
+    let (morsels, _) = src_fsst
+        .plan_morsels(Some(&[0]), &[like_filter], 4096)
+        .unwrap();
+    let matched: usize = morsels
+        .iter()
+        .flat_map(|m| src_fsst.read_morsel(m, 4096).unwrap())
+        .map(|b| b.active_rows())
+        .sum();
+    assert_eq!(matched, 64);
+
+    // 4. Frozen unknown-version fixture (VERSION = 99, valid magic & CRC32).
+    let v99_path = fixture_dir.join("sample_v99_unknown.goose");
+    let err = GooseDb::inspect_location(&v99_path.to_string_lossy(), StorageCredentials::default())
+        .err()
+        .expect("unknown version 99 must be rejected");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+    assert!(
+        err.message.contains("Unsupported Goose format version 99"),
+        "expected clear version error, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn root_feature_flags_prevent_rollback_and_enforce_ro_compat() {
+    let dir = TestDir::new();
+    let original = ints(&[10, 20, 30]);
+
+    // 1. Latest generation (slot 1, gen 2) has unknown incompat_features -> MUST reject, NEVER
+    //    silently roll back to gen 1 in slot 0!
+    let incompat_path = dir.0.join("incompat.goose");
+    GooseDb::append_batches(
+        &incompat_path,
+        "t",
+        &original.schema,
+        std::slice::from_ref(&original),
+    )
+    .unwrap();
+    let before = inspect(&incompat_path);
+    let mut raw = std::fs::read(&incompat_path).unwrap();
+    let mut gen2 = before.root;
+    gen2.generation += 1;
+    gen2.incompat_features = 1u64 << 0;
+    let slot1 = gen2.slot() as usize;
+    raw[slot1..slot1 + ROOT_BYTES].copy_from_slice(&gen2.encode(HEADER));
+    std::fs::write(&incompat_path, &raw).unwrap();
+    let err = GooseDb::inspect_location(
+        &incompat_path.to_string_lossy(),
+        StorageCredentials::default(),
+    )
+    .err()
+    .expect("unknown incompat_features in slot 1 must fail and never roll back");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+    assert!(
+        err.message
+            .contains("Unsupported Goose incompatible feature"),
+        "unexpected error: {}",
+        err.message
+    );
+
+    // 2. Unknown version in slot 1 MUST NOT silently roll back to gen 1 in slot 0.
+    let v99_slot1_path = dir.0.join("v99_slot1.goose");
+    GooseDb::append_batches(
+        &v99_slot1_path,
+        "t",
+        &original.schema,
+        std::slice::from_ref(&original),
+    )
+    .unwrap();
+    let before = inspect(&v99_slot1_path);
+    let mut raw = std::fs::read(&v99_slot1_path).unwrap();
+    let mut gen2 = before.root;
+    gen2.generation += 1;
+    gen2.version = 99;
+    let slot1 = gen2.slot() as usize;
+    raw[slot1..slot1 + ROOT_BYTES].copy_from_slice(&gen2.encode(HEADER));
+    std::fs::write(&v99_slot1_path, &raw).unwrap();
+    let err = GooseDb::inspect_location(
+        &v99_slot1_path.to_string_lossy(),
+        StorageCredentials::default(),
+    )
+    .err()
+    .expect("unknown version in slot 1 must fail and never roll back");
+    assert!(err.message.contains("Unsupported Goose format version 99"));
+
+    // 3. Non-zero reserved byte with valid CRC MUST fail as unsupported, never roll back.
+    let resv_path = dir.0.join("reserved.goose");
+    GooseDb::append_batches(
+        &resv_path,
+        "t",
+        &original.schema,
+        std::slice::from_ref(&original),
+    )
+    .unwrap();
+    let before = inspect(&resv_path);
+    let mut raw = std::fs::read(&resv_path).unwrap();
+    let mut gen2_hdr = before.root.encode(HEADER);
+    gen2_hdr[HEADER.version + 3] = 0x01; // non-zero reserved byte
+    let crc = crc32fast::hash(&gen2_hdr[..HEADER.crc]);
+    gen2_hdr[HEADER.crc..HEADER.crc + 4].copy_from_slice(&crc.to_le_bytes());
+    let slot1 = ROOT_BYTES;
+    raw[slot1..slot1 + ROOT_BYTES].copy_from_slice(&gen2_hdr);
+    std::fs::write(&resv_path, &raw).unwrap();
+    let err =
+        GooseDb::inspect_location(&resv_path.to_string_lossy(), StorageCredentials::default())
+            .err()
+            .expect("non-zero reserved bytes must fail as unsupported");
+    assert!(err.message.contains("reserved bytes"));
+
+    // 4. Unknown ro_compat_features -> read succeeds, write/append/drop rejected!
+    let ro_path = dir.0.join("ro_compat.goose");
+    GooseDb::append_batches(
+        &ro_path,
+        "t",
+        &original.schema,
+        std::slice::from_ref(&original),
+    )
+    .unwrap();
+    let before = inspect(&ro_path);
+    let mut raw = std::fs::read(&ro_path).unwrap();
+    let mut ro_root = before.root;
+    ro_root.ro_compat_features = 1u64 << 3;
+    let slot0 = ro_root.slot() as usize;
+    let footer_start = (ro_root.committed_len - ROOT_BYTES as u64) as usize;
+    raw[slot0..slot0 + ROOT_BYTES].copy_from_slice(&ro_root.encode(HEADER));
+    raw[footer_start..footer_start + ROOT_BYTES].copy_from_slice(&ro_root.encode(FOOTER));
+    std::fs::write(&ro_path, &raw).unwrap();
+    // Reads work cleanly:
+    let db_ro = inspect(&ro_path);
+    assert_eq!(
+        scan(&db_ro.open_table("t", None).unwrap()),
+        std::slice::from_ref(&original)
+    );
+    // Append and drop are rejected:
+    let append_err = GooseDb::append_batches(
+        &ro_path,
+        "t",
+        &original.schema,
+        std::slice::from_ref(&original),
+    )
+    .expect_err("append to ro_compat file must be rejected");
+    assert_eq!(append_err.code, ErrorCode::InvalidSql);
+    assert!(append_err.message.contains("read-only-compatible"));
+    let drop_err =
+        GooseDb::drop_table(&ro_path, "t").expect_err("drop on ro_compat file must be rejected");
+    assert_eq!(drop_err.code, ErrorCode::InvalidSql);
+}
+
+#[test]
+fn v2_page_level_zone_map_pruning_skips_pages_and_saves_bytes() {
+    let dir = TestDir::new();
+    let path = dir.0.join("pruning.goose");
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]);
+    let n = 65_536usize; // 16 pages of 4,096 rows inside a single stripe.
+    let ks: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let payloads: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Utf8(format!("payload-row-{i:08}-{}", "x".repeat(48))))
+        .collect();
+    let data = batch(&schema, &[ks, payloads]);
+    GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&data)).unwrap();
+
+    let db = inspect(&path);
+    assert_eq!(db.format_version(), VERSION);
+    assert!(db.page_index_bytes() > 0);
+
+    // Full scan baseline.
+    let src_full = db.open_table("t", None).unwrap();
+    let (m_full, _) = src_full.plan_morsels(None, &[], 4096).unwrap();
+    assert_eq!(m_full.len(), 1);
+    let full_rows: usize = m_full
+        .iter()
+        .flat_map(|m| src_full.read_morsel(m, 4096).unwrap())
+        .map(|b| b.active_rows())
+        .sum();
+    assert_eq!(full_rows, n);
+    let full_metrics = src_full.scan_metrics();
+    assert_eq!(full_metrics.total_pages, 16);
+    assert_eq!(full_metrics.pruned_pages, 0);
+
+    // Selective filter touching only page 0 (k < 1000): skips 15/16 pages!
+    let src_sel = db.open_table("t", None).unwrap();
+    let filter = goose_ir::col("k").lt(Expr::Literal(ScalarValue::Int64(1000)));
+    let (m_sel, _) = src_sel
+        .plan_morsels(None, std::slice::from_ref(&filter), 4096)
+        .unwrap();
+    let sel_rows: usize = m_sel
+        .iter()
+        .flat_map(|m| src_sel.read_morsel(m, 4096).unwrap())
+        .map(|b| b.active_rows())
+        .sum();
+    assert_eq!(sel_rows, 1000);
+    let sel_metrics = src_sel.scan_metrics();
+    assert_eq!(sel_metrics.total_pages, 16);
+    assert_eq!(sel_metrics.pruned_pages, 15);
+    assert!(
+        sel_metrics.bytes_read * 4 < full_metrics.bytes_read,
+        "expected >4x I/O reduction from page pruning: sel={} vs full={}",
+        sel_metrics.bytes_read,
+        full_metrics.bytes_read
+    );
+}
+
+#[test]
+fn v2_fsst_encoded_domain_eq_and_prefix_like_pushdown() {
+    let dir = TestDir::new();
+    let path = dir.0.join("fsst.goose");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("url", DataType::Utf8, false),
+    ]);
+    let n = 20_480usize; // 5 pages -> eligible for FSST.
+    let ids: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || -> u64 {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let urls: Vec<ScalarValue> = (0..n)
+        .map(|i| {
+            let prefix = match i % 5 {
+                0 => "aa00",
+                1 => "bb11",
+                2 => "cc22",
+                3 => "dd33",
+                _ => "ee44",
+            };
+            let hi = next_u64();
+            let lo = next_u64();
+            ScalarValue::Utf8(format!("{prefix}{hi:016x}{lo:012x}"))
+        })
+        .collect();
+    let data = batch(&schema, &[ids, urls.clone()]);
+    GooseDb::append_batches(&path, "web", &schema, std::slice::from_ref(&data)).unwrap();
+
+    let db = inspect(&path);
+    let url_col = db
+        .catalog
+        .table("web")
+        .unwrap()
+        .stripe(0)
+        .unwrap()
+        .column(1)
+        .unwrap();
+    assert!(
+        url_col.paged_meta().unwrap().unwrap().fsst.is_some(),
+        "expected FSST table on URL column"
+    );
+
+    // 1. Exact Eq pushdown (encoded-domain compare, zero string decode for non-matches).
+    let target_str = match &urls[12_345] {
+        ScalarValue::Utf8(s) => s.clone(),
+        _ => unreachable!(),
+    };
+    let src_eq = db.open_table("web", None).unwrap();
+    let eq_filter = goose_ir::col("url").eq(Expr::Literal(ScalarValue::Utf8(target_str.clone())));
+    let (m_eq, _) = src_eq
+        .plan_morsels(None, std::slice::from_ref(&eq_filter), 4096)
+        .unwrap();
+    let eq_batches: Vec<RowVector> = m_eq
+        .iter()
+        .flat_map(|m| src_eq.read_morsel(m, 4096).unwrap())
+        .map(|b| b.compact())
+        .filter(|b| b.num_rows > 0)
+        .collect();
+    assert_eq!(eq_batches.len(), 1);
+    assert_eq!(eq_batches[0].num_rows, 1);
+    assert_eq!(eq_batches[0].get_row(0)[0], ScalarValue::Int64(12_345));
+
+    // 2. Prefix LIKE pushdown (prefix-only FSST decode).
+    let src_pfx = db.open_table("web", None).unwrap();
+    let pfx_filter = Expr::ScalarFunction {
+        func: goose_ir::ScalarFunc::Like,
+        args: vec![
+            Expr::Column {
+                id: Default::default(),
+                qualifier: None,
+                name: "url".into(),
+                data_type: DataType::Utf8,
+            },
+            Expr::Literal(ScalarValue::Utf8("dd33%".into())),
+        ],
+        data_type: DataType::Boolean,
+    };
+    let (m_pfx, _) = src_pfx
+        .plan_morsels(Some(&[0]), std::slice::from_ref(&pfx_filter), 4096)
+        .unwrap();
+    let pfx_count: usize = m_pfx
+        .iter()
+        .flat_map(|m| src_pfx.read_morsel(m, 4096).unwrap())
+        .map(|b| b.active_rows())
+        .sum();
+    assert_eq!(pfx_count, n / 5);
+}
+
+#[test]
+fn v2_dict_bitpack_predicate_and_page_crc_corruption() {
+    let dir = TestDir::new();
+    let path = dir.0.join("dict_crc.goose");
+    let schema = Schema::new(vec![
+        Field::new("flag", DataType::Utf8, false),
+        Field::new("v", DataType::Int64, false),
+    ]);
+    let n = 8_192usize;
+    let flags: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Utf8(["AIR", "RAIL", "SHIP", "TRUCK"][i % 4].into()))
+        .collect();
+    let vs: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let data = batch(&schema, &[flags, vs]);
+    GooseDb::append_batches(&path, "d", &schema, std::slice::from_ref(&data)).unwrap();
+
+    let db = inspect(&path);
+    let flag_paged = db
+        .catalog
+        .table("d")
+        .unwrap()
+        .stripe(0)
+        .unwrap()
+        .column(0)
+        .unwrap()
+        .paged_meta()
+        .unwrap()
+        .unwrap();
+    assert!(flag_paged.dict.is_some());
+
+    let src = db.open_table("d", None).unwrap();
+    let filter = goose_ir::col("flag").eq(Expr::Literal(ScalarValue::Utf8("RAIL".into())));
+    let (morsels, _) = src
+        .plan_morsels(None, std::slice::from_ref(&filter), 4096)
+        .unwrap();
+    let rows: usize = morsels
+        .iter()
+        .flat_map(|m| src.read_morsel(m, 4096).unwrap())
+        .map(|b| b.active_rows())
+        .sum();
+    assert_eq!(rows, n / 4);
+
+    // Flip 1 bit inside the first paged payload and confirm CRC32 detects corruption.
+    let mut raw = std::fs::read(&path).unwrap();
+    let page_off = flag_paged.data_offset as usize;
+    raw[page_off] ^= 0x40;
+    std::fs::write(&path, raw).unwrap();
+    let corrupted = inspect(&path).open_table("d", None).unwrap();
+    let (morsels, _) = corrupted.plan_morsels(None, &[], 4096).unwrap();
+    let err = corrupted.read_morsel(&morsels[0], 4096).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+    assert!(err.message.contains("checksum"));
+}
+
+#[test]
+fn pgi1_forward_compat_skips_unknown_stats_and_extra_fixed_bytes() {
+    use super::paged::PageCodec;
+    use super::paged::PageEncoding;
+    use super::paged::PageEntry;
+    use super::paged::PageMinMax;
+    use super::paged::PAGE_INDEX_MAGIC;
+    use super::paged::PAGE_INDEX_VERSION;
+
+    // Craft a future PGI1 index with:
+    // - fixed_entry_bytes = 30 (4 extra trailing bytes per entry)
+    // - compat_flags = 0x0007 (non-zero compat flags -> ignored)
+    // - 2 TLV stat records: unknown stat_kind = 99, plus stat_kind = 1 with unknown min_max tag =
+    //   77
+    let mut buf = Vec::new();
+    buf.extend_from_slice(PAGE_INDEX_MAGIC);
+    buf.extend_from_slice(&PAGE_INDEX_VERSION.to_le_bytes());
+    buf.extend_from_slice(&30u16.to_le_bytes()); // fixed_entry_bytes = 26 + 4
+    buf.extend_from_slice(&0u16.to_le_bytes()); // incompat_flags = 0
+    buf.extend_from_slice(&7u16.to_le_bytes()); // compat_flags = 7 (ignored)
+    buf.extend_from_slice(&1u32.to_le_bytes()); // page_count = 1
+
+    // Entry fixed 26 bytes + 4 extra bytes:
+    buf.extend_from_slice(&0u32.to_le_bytes()); // rel_offset
+    buf.extend_from_slice(&16u32.to_le_bytes()); // compressed_len
+    buf.extend_from_slice(&16u32.to_le_bytes()); // uncompressed_len
+    buf.extend_from_slice(&0x1234u32.to_le_bytes()); // crc32
+    buf.extend_from_slice(&100u32.to_le_bytes()); // num_rows
+    buf.extend_from_slice(&0u32.to_le_bytes()); // null_count
+    buf.push(PageEncoding::Plain as u8);
+    buf.push(PageCodec::None as u8);
+    buf.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // future extra fixed field
+
+    // Variable stats block: TLV1 (kind=99, len=5) + TLV2 (kind=1, len=4, unknown tag=77)
+    let stats_payload: Vec<u8> = vec![
+        99, 5, 0, 1, 2, 3, 4, 5, // unknown stat_kind 99
+        1, 4, 0, 77, 0xAA, 0xBB, 0xCC, // minmax with unknown tag 77 -> degrades to None
+    ];
+    buf.extend_from_slice(&(stats_payload.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&stats_payload);
+
+    let decoded = PageIndex::decode(&buf, 1, 16).unwrap();
+    assert_eq!(decoded.pages.len(), 1);
+    assert_eq!(decoded.pages[0].num_rows, 100);
+    assert_eq!(decoded.pages[0].min_max, PageMinMax::None);
+
+    // Unknown incompat_flags bit must fail explicitly.
+    let mut bad_flags = buf.clone();
+    bad_flags[8..10].copy_from_slice(&(1u16 << 15).to_le_bytes());
+    let err = PageIndex::decode(&bad_flags, 1, 16).unwrap_err();
+    assert!(err.message.contains("incompatible flags"));
+
+    // Unknown version must fail explicitly.
+    let mut bad_ver = buf;
+    bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
+    let err = PageIndex::decode(&bad_ver, 1, 16).unwrap_err();
+    assert!(err.message.contains("page index version 2"));
+
+    // Roundtrip normal PGI1 entry with Bytes truncation flags.
+    let idx = PageIndex {
+        pages: vec![PageEntry {
+            rel_offset: 0,
+            compressed_len: 10,
+            uncompressed_len: 10,
+            crc32: 1,
+            num_rows: 10,
+            null_count: 0,
+            encoding: PageEncoding::Plain,
+            codec: PageCodec::None,
+            min_max: PageMinMax::Bytes {
+                lo: b"abc".to_vec(),
+                hi: b"xyz".to_vec(),
+                truncated_flags: 0,
+            },
+            sub_blocks: Vec::new(),
+        }],
+    };
+    let enc = idx.encode();
+    let dec = PageIndex::decode(&enc, 1, 10).unwrap();
+    assert_eq!(dec.pages[0].min_max, idx.pages[0].min_max);
+}
+
+#[test]
+fn extension_type_fallback_kv_metadata_and_advisory_write_options() {
+    use super::catalog_generated::goose::format as fb;
+    use super::schema::GooseField;
+    use super::schema::GooseLogicalType;
+    use super::schema::GooseSchema;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("ext.goose");
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Binary, false),
+    ]);
+    let data = batch(
+        &schema,
+        &[
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(2)],
+            vec![
+                ScalarValue::Binary(vec![0x01, 0x02, 0x03]),
+                ScalarValue::Binary(vec![0x04, 0x05, 0x06]),
+            ],
+        ],
+    );
+    GooseDb::append_batches(&path, "geo", &schema, std::slice::from_ref(&data)).unwrap();
+    let db = inspect(&path);
+    let mut owned = db.catalog.materialize_owned().unwrap();
+    // Attach file-, table-, field-, and column-chunk-level KV metadata, an unknown Extension
+    // logical type on `payload` backed by Binary, and an unrecognized write hint!
+    owned.metadata.insert("file.owner".into(), "goose".into());
+    let tbl = owned.tables.get_mut("geo").unwrap();
+    tbl.metadata.insert("sort_key".into(), "id".into());
+    tbl.schema.fields[1].logical_type = GooseLogicalType::Extension {
+        name: "geo.wkb.v99".into(),
+        metadata: Some("crs=EPSG:4326".into()),
+    };
+    tbl.schema.fields[1]
+        .metadata
+        .insert("unit".into(), "wkb".into());
+    tbl.stripes[0].columns[1]
+        .metadata
+        .insert("custom_stat".into(), "ok".into());
+    tbl.options.compression = Some("future_codec_v9".into());
+
+    let mut out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    out.seek(SeekFrom::End(0)).unwrap();
+    let fb_bytes = encode_snapshot_fb(&owned).unwrap();
+    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
+    publish_local(&mut admitted, db.root.generation + 1, &fb_bytes).unwrap();
+    drop(admitted);
+
+    // Reopen: unknown write option warns & ignores, unknown Extension reads as Binary,
+    // and all 3 levels of KV metadata roundtrip intact!
+    let reopened = inspect(&path);
+    assert_eq!(
+        reopened
+            .catalog
+            .file_metadata
+            .get("file.owner")
+            .map(String::as_str),
+        Some("goose")
+    );
+    let loc = &reopened.catalog.tables["geo"];
+    assert_eq!(loc.metadata.get("sort_key").map(String::as_str), Some("id"));
+    assert_eq!(
+        loc.schema.fields[1]
+            .metadata
+            .get("unit")
+            .map(String::as_str),
+        Some("wkb")
+    );
+    let got = scan(&reopened.open_table("geo", None).unwrap());
+    assert_eq!(got, [data]);
+
+    // Reserved nested List type in schema fails explicitly as unsupported (never panics).
+    let list_schema = GooseSchema {
+        fields: vec![GooseField {
+            id: 1,
+            name: "tags".into(),
+            physical_type: fb::PhysicalType::Null,
+            logical_type: GooseLogicalType::List {
+                element: Box::new(GooseField {
+                    id: 2,
+                    name: "item".into(),
+                    physical_type: fb::PhysicalType::Binary,
+                    logical_type: GooseLogicalType::Utf8,
+                    nullable: true,
+                    metadata: BTreeMap::new(),
+                }),
+            },
+            nullable: true,
+            metadata: BTreeMap::new(),
+        }],
+        metadata: BTreeMap::new(),
+    };
+    let err = list_schema.to_ir().unwrap_err();
+    assert!(err.message.contains("Unsupported Goose nested type List"));
+}
+
+#[test]
+fn mixed_stripe_filter_on_non_paged_column_returns_matching_rows() {
+    let dir = TestDir::new();
+    let path = dir.0.join("mixed.goose");
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8, false),
+    ]);
+    let n = 5_000usize;
+    let ks: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let vs: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Utf8(format!("val-{i}")))
+        .collect();
+    let data = batch(&schema, &[ks, vs]);
+    // Column `k` uses Blocks (`frame`), column `v` uses Paged -> mixed stripe!
+    let mut fragment = GooseFragment::new(
+        Cursor::new(Vec::new()),
+        &schema,
+        &GooseWriteOptions {
+            column_options: [(
+                "k".into(),
+                GooseColumnWriteOptions {
+                    encoding: Some("frame".into()),
+                    compression: None,
+                },
+            )]
+            .into(),
+            ..GooseWriteOptions::default()
+        },
+    )
+    .unwrap();
+    fragment.write_batch(&data).unwrap();
+    std::fs::write(&path, fragment.finish().unwrap().0.into_inner()).unwrap();
+
+    let src = inspect(&path).open_table("data", None).unwrap();
+    let filter = goose_ir::col("k").eq(Expr::Literal(ScalarValue::Int64(4_500)));
+    let (morsels, _) = src.plan_morsels(None, &[filter], 4096).unwrap();
+    let rows: Vec<RowVector> = morsels
+        .iter()
+        .flat_map(|m| src.read_morsel(m, 4096).unwrap())
+        .map(|b| b.compact())
+        .filter(|b| b.num_rows > 0)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].num_rows, 1);
+    assert_eq!(rows[0].get_row(0)[1], ScalarValue::Utf8("val-4500".into()));
+}
+
+#[test]
+fn table_level_hll_merges_accurately_across_stripes_and_timestamps_store_nanos() {
+    let dir = TestDir::new();
+    let path = dir.0.join("hll_ts.goose");
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("ts", DataType::TimestampMicros, false),
+    ]);
+    // Write 4 separate stripes with overlapping ranges [0..20_000) across 20_000 distinct keys
+    // so per-stripe ranges overlap completely — table-level 1024-reg HLL must still estimate ~20K!
+    let mut all_batches = Vec::new();
+    for s in 0..4usize {
+        let mut ks = Vec::with_capacity(5_000);
+        let mut ts = Vec::with_capacity(5_000);
+        for i in 0..5_000usize {
+            let key = (i * 4 + s) as i64;
+            ks.push(ScalarValue::Int64(key));
+            ts.push(ScalarValue::TimestampMicros(
+                1_700_000_000_000_000 + key * 100,
+            ));
+        }
+        let b = batch(&schema, &[ks, ts]);
+        GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&b)).unwrap();
+        all_batches.push(b);
+    }
+    let db = inspect(&path);
+    let src = db.open_table("t", None).unwrap();
+    let ndv = src.distinct_estimate("k").unwrap().costing_value();
+    assert!(
+        (16_000..=24_000).contains(&ndv),
+        "expected table-level merged HLL NDV near 20,000, got {ndv}"
+    );
+    // Verify TimestampMicros roundtrip & pruning via Unix nanoseconds on disk!
+    let expected = RowVector::concat(Arc::new(schema), &all_batches).unwrap();
+    let got = RowVector::concat(Arc::new(src.schema().clone()), &scan(&src)).unwrap();
+    assert_eq!(got, expected);
+
+    let target_ts = 1_700_000_000_000_000i64 + 19_999 * 100;
+    let filter = goose_ir::col("ts").eq(Expr::Literal(ScalarValue::TimestampMicros(target_ts)));
+    let (morsels, _) = src.plan_morsels(None, &[filter], 4096).unwrap();
+    let matched: usize = morsels
+        .iter()
+        .flat_map(|m| src.read_morsel(m, 4096).unwrap())
+        .map(|b| b.active_rows())
+        .sum();
+    assert_eq!(matched, 1);
+}
+
+#[test]
+fn decimal_scale_mismatch_and_int32_rf_never_unsoundly_prune_page() {
+    use super::paged::PageCodec;
+    use super::paged::PageEncoding;
+    use super::paged::PageEntry;
+    use super::paged::PageMinMax;
+    use crate::parquet_decoder::EarlyPredicate;
+
+    let entry = PageEntry {
+        rel_offset: 0,
+        compressed_len: 16,
+        uncompressed_len: 16,
+        crc32: 0,
+        num_rows: 100,
+        null_count: 0,
+        encoding: PageEncoding::ForBitPack,
+        codec: PageCodec::None,
+        min_max: PageMinMax::I128(100, 200),
+        sub_blocks: Vec::new(),
+    };
+    let dec_col = DataType::Decimal(18, 2);
+    // Different scale (scale 0 vs column scale 2) must NOT prune.
+    let mismatch_pred = EarlyPredicate::Cmp {
+        op: goose_ir::BinaryOp::Eq,
+        lit: ScalarValue::Decimal128(1, 18, 0),
+    };
+    assert!(!page_pruned_by_predicates(
+        &entry,
+        &dec_col,
+        &[mismatch_pred]
+    ));
+
+    // Int32 RuntimeFilter on a Decimal column must NOT prune.
+    let i32_rf = RuntimeFilter::from_i32_keys("amt", &[1]);
+    assert!(!page_pruned_by_predicates(
+        &entry,
+        &dec_col,
+        &[EarlyPredicate::Runtime(i32_rf)]
+    ));
+}
+
+#[test]
+fn fuzz_corrupted_flatbuffers_catalog_never_panics() {
+    let mut seed = 0xCAFE_BABE_1234_5678u64;
+    let mut next_u64 = || -> u64 {
+        seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    // Build one valid FlatBuffers catalog snapshot to mutate as well as pure random payloads.
+    let (schema, data) = compat_corpus_schema_and_batch();
+    let dir = TestDir::new();
+    let seed_path = dir.0.join("seed.goose");
+    GooseDb::append_batches(&seed_path, "compat", &schema, &[data]).unwrap();
+    let db = inspect(&seed_path);
+    let owned = db.catalog.materialize_owned().unwrap();
+    let valid_fb = encode_snapshot_fb(&owned).unwrap();
+
+    // 1. Pure random byte slices with and without the "GSDB" file identifier.
+    for i in 0..200usize {
+        let len = (next_u64() as usize) % 512;
+        let mut buf = vec![0u8; len];
+        for b in &mut buf {
+            *b = (next_u64() & 0xFF) as u8;
+        }
+        if i % 2 == 0 && buf.len() >= 8 {
+            buf[4..8].copy_from_slice(b"GSDB");
+        }
+        if let Err(err) = VerifiedSegment::new(Bytes::from(buf)) {
+            assert_eq!(err.code, ErrorCode::DataCorruption);
+        }
+    }
+
+    // 2. Single- and multi-byte mutations + truncations of a valid FlatBuffers catalog, exercising
+    //    both `VerifiedSegment::new` and full `read_catalog` (never panics!).
+    for i in 0..300usize {
+        let mut mutated = valid_fb.clone();
+        match i % 3 {
+            0 => {
+                // Random truncation
+                let new_len = (next_u64() as usize) % mutated.len().max(1);
+                mutated.truncate(new_len);
+            }
+            1 => {
+                // Flip 1..=4 random bytes
+                let flips = 1 + (next_u64() as usize % 4);
+                for _ in 0..flips {
+                    let pos = (next_u64() as usize) % mutated.len();
+                    mutated[pos] ^= (1u8 << ((next_u64() as u8) & 7)) | 0x01;
+                }
+            }
+            _ => {
+                // Overwrite a random 4-byte offset with extreme values (0xFFFF_FFFF / 0)
+                if mutated.len() >= 12 {
+                    let pos = 8 + ((next_u64() as usize) % (mutated.len() - 12));
+                    let v: u32 = if i % 2 == 0 { u32::MAX } else { 0 };
+                    mutated[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let mut cursor = Cursor::new(vec![0u8; DATA_START as usize]);
+        cursor.set_position(DATA_START);
+        if let Ok(root) = write_footer(&mut cursor, 1, &mutated) {
+            let _ = write_slot(&mut cursor, root);
+            let bytes = Bytes::from(cursor.into_inner());
+            let len = bytes.len() as u64;
+            let res = read_committed_catalog(len, root_from_tail(&bytes, len), |off, sz| {
+                let s = off as usize;
+                Ok(bytes.slice(s..s + sz))
+            });
+            if let Err(err) = res {
+                assert_eq!(err.code, ErrorCode::DataCorruption);
+            }
+        }
+    }
+}
+
+#[test]
+fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
+    use super::schema::decode_scalar_bound;
+    use super::schema::encode_scalar_bound;
+    use super::schema::MAX_SCALAR_BYTES_LEN;
+
+    // 1. Unknown future scalar tag returns Ok(None) (conservative skip-pruning) instead of error.
+    assert_eq!(decode_scalar_bound(&[0xEE, 1, 2, 3], false).unwrap(), None);
+    assert_eq!(decode_scalar_bound(&[0xEE, 1, 2, 3], true).unwrap(), None);
+
+    // 2. Strings > 64 bytes cap encoded bound length at <= 65 bytes (1 tag + 64B prefix), preserve
+    //    a sound lower bound on min, and omit upper bound on max.
+    let long_a = "a".repeat(200);
+    let long_z = "z".repeat(200);
+    let enc_min = encode_scalar_bound(&ScalarValue::Utf8(long_a.clone()), false).unwrap();
+    let enc_max = encode_scalar_bound(&ScalarValue::Utf8(long_z.clone()), true).unwrap();
+    assert!(enc_min.len() <= 1 + MAX_SCALAR_BYTES_LEN);
+    assert!(enc_max.len() <= 1 + MAX_SCALAR_BYTES_LEN);
+    assert_eq!(
+        decode_scalar_bound(&enc_min, false).unwrap(),
+        Some(ScalarValue::Utf8("a".repeat(MAX_SCALAR_BYTES_LEN)))
+    );
+    assert_eq!(decode_scalar_bound(&enc_max, true).unwrap(), None);
+
+    // 3. Multi-stripe delta append with long max followed by short max must NOT overwrite max!
+    let dir = TestDir::new();
+    let spath = dir.0.join("long_str.goose");
+    let sschema = Schema::new(vec![Field::new("s", DataType::Utf8, false)]);
+    let b1 = batch(
+        &sschema,
+        &[vec![
+            ScalarValue::Utf8(long_a),
+            ScalarValue::Utf8(long_z.clone()),
+        ]],
+    );
+    let b2 = batch(
+        &sschema,
+        &[vec![
+            ScalarValue::Utf8("b".into()),
+            ScalarValue::Utf8("c".into()),
+        ]],
+    );
+    GooseDb::append_batches(&spath, "t", &sschema, &[b1]).unwrap();
+    GooseDb::append_batches(&spath, "t", &sschema, &[b2]).unwrap();
+    let db = inspect(&spath);
+    let summary = &db.catalog.tables["t"].column_summaries[0];
+    assert!(summary.min.is_some());
+    assert!(
+        summary.max.is_none(),
+        "truncated upper bound must stay None across subsequent delta appends"
+    );
+    let src = db.open_table("t", None).unwrap();
+    let st = src.column_stats("s").unwrap();
+    assert!(st.max_value.is_none());
+
+    // 4. NaN stripe poisons table-level min/max so optimizer never prunes valid values on that
+    //    stripe, and non-all-null NaN column must never report Exact(0) distinct count.
+    let fpath = dir.0.join("nan_summary.goose");
+    let fschema = Schema::new(vec![Field::new("f", DataType::Float64, false)]);
+    let fb1 = batch(
+        &fschema,
+        &[vec![ScalarValue::Float64(1.0), ScalarValue::Float64(2.0)]],
+    );
+    let fb2 = batch(
+        &fschema,
+        &[vec![
+            ScalarValue::Float64(f64::NAN),
+            ScalarValue::Float64(100.0),
+        ]],
+    );
+    GooseDb::append_batches(&fpath, "t", &fschema, &[fb1]).unwrap();
+    GooseDb::append_batches(&fpath, "t", &fschema, &[fb2]).unwrap();
+    let fsrc = inspect(&fpath).open_table("t", None).unwrap();
+    let fst = fsrc.column_stats("f").unwrap();
+    assert!(fst.min_value.is_none());
+    assert!(fst.max_value.is_none());
+    assert!(
+        !matches!(
+            fst.distinct_count,
+            Some(goose_ir::stats::Estimate::Exact { value: 0, .. })
+        ),
+        "non-all-null NaN column must never report Exact(0)"
+    );
+    let filt = goose_ir::col("f").gt(Expr::Literal(ScalarValue::Float64(50.0)));
+    let (morsels, _) = fsrc.plan_morsels(None, &[filt], 4096).unwrap();
+    let mut found = Vec::new();
+    for m in &morsels {
+        for rv in fsrc.read_morsel(m, 4096).unwrap() {
+            for r in 0..rv.num_rows {
+                found.push(rv.column(0).get_scalar(r));
+            }
+        }
+    }
+    assert!(
+        found.contains(&ScalarValue::Float64(100.0)),
+        "stripe with NaN must not be pruned when querying f > 50.0 (got {found:?})"
+    );
+}
+
+#[test]
+fn large_binary_sub_blocks_byte_capped_stripes_pruning_and_projection() {
+    use goose_vector::BinaryViewBuilder;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("large_blobs.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("blob", DataType::Binary, false),
+    ]));
+    // 70 rows x 1 MiB binary (70 MiB total) -> auto-splits into byte-capped stripes (63 + 7 <= 64
+    // MiB) and `PageEncoding::SubBlocks` (each sub-block ~1 MiB).
+    let n_rows = 70usize;
+    let blob_len = 1 << 20;
+    let mut ids = goose_vector::MutableBuffer::<i64>::with_capacity(n_rows);
+    ids.resize(n_rows, 0);
+    let mut bv = BinaryViewBuilder::with_capacity_and_bytes(n_rows, n_rows * blob_len);
+    let mut blob_buf = vec![0u8; blob_len];
+    for i in 0..n_rows {
+        ids.as_mut_slice()[i] = i as i64;
+        // Deterministic incompressible-ish pattern with row tag at start & end.
+        for (j, byte) in blob_buf.iter_mut().enumerate() {
+            *byte = ((i * 31 + j * 17) & 0xFF) as u8;
+        }
+        blob_buf[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+        bv.try_append(&blob_buf).unwrap();
+    }
+    let rv = RowVector::new(
+        schema.clone(),
+        vec![
+            Arc::new(goose_vector::Vector::Flat(
+                goose_vector::FlatVector::Int64 {
+                    values: ids.freeze(),
+                    nulls: None,
+                },
+            )),
+            Arc::new(goose_vector::Vector::Flat(bv.finish())),
+        ],
+    )
+    .unwrap();
+    GooseDb::append_batches(&path, "blobs", &schema, &[rv]).unwrap();
+
+    let db = inspect(&path);
+    let tv = db.catalog.table("blobs").unwrap();
+    assert!(
+        tv.num_stripes() >= 2,
+        "40 MiB large-binary table should auto-split into multiple byte-capped stripes (got {})",
+        tv.num_stripes()
+    );
+
+    // Verify PGI1 contains `PageEncoding::SubBlocks` with <= ~1 MiB (+ header) sub-blocks.
+    let sv0 = tv.stripe(0).unwrap();
+    let blob_pm = sv0.column(1).unwrap().paged_meta().unwrap().unwrap();
+    let file_bytes = std::fs::read(&path).unwrap();
+    let pi_s = blob_pm.page_index.offset as usize;
+    let pi_e = pi_s + blob_pm.page_index.compressed_len as usize;
+    let pi = PageIndex::decode(
+        &file_bytes[pi_s..pi_e],
+        blob_pm.page_count,
+        blob_pm.data_len,
+    )
+    .unwrap();
+    assert_eq!(pi.pages[0].encoding, PageEncoding::SubBlocks);
+    assert!(pi.pages[0].sub_blocks.len() > 1);
+    for sb in &pi.pages[0].sub_blocks {
+        assert!(sb.num_rows >= 1);
+        assert!(sb.uncompressed_len <= (2 << 20));
+    }
+
+    // 1. Point lookup `WHERE id = 23` reads ONLY the single matching ~1 MiB sub-block!
+    let src = db.open_table("blobs", None).unwrap();
+    let pred = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(23)));
+    let (morsels, _) = src.plan_morsels(None, &[pred], 4096).unwrap();
+    assert_eq!(morsels.len(), 1);
+    let out = src.read_morsel(&morsels[0], 4096).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].num_rows, 1);
+    assert_eq!(out[0].column(0).get_scalar(0), ScalarValue::Int64(23));
+    if let ScalarValue::Binary(got_blob) = out[0].column(1).get_scalar(0) {
+        assert_eq!(got_blob.len(), blob_len);
+        assert_eq!(&got_blob[0..8], &23u64.to_le_bytes());
+    } else {
+        panic!("expected binary scalar");
+    }
+    let pt_metrics = src.scan_metrics();
+    assert!(
+        pt_metrics.bytes_read < (4 << 20),
+        "point lookup on 40 MiB blob table should read ~1 MiB, got {} bytes",
+        pt_metrics.bytes_read
+    );
+
+    // 2. Projection excluding `blob` (`SELECT id`) never reads the blob column at all!
+    let src_proj = db.open_table("blobs", None).unwrap();
+    let (pmorsels, _) = src_proj.plan_morsels(Some(&[0]), &[], 4096).unwrap();
+    let mut count = 0usize;
+    for m in &pmorsels {
+        for b in src_proj.read_morsel(m, 4096).unwrap() {
+            count += b.num_rows;
+        }
+    }
+    assert_eq!(count, n_rows);
+    let proj_metrics = src_proj.scan_metrics();
+    assert!(
+        proj_metrics.bytes_read < (512 << 10),
+        "id-only projection should never read blobs, got {} bytes",
+        proj_metrics.bytes_read
+    );
+}
+
+#[test]
+fn overlapping_stripes_report_true_bounds_and_corrupt_lz4_root_never_overflows() {
+    // 1. Corrupt LZ4 root with `uncompressed_len = u64::MAX` must return Invalid (no overflow!).
+    let bad_root = Root {
+        version: VERSION,
+        catalog_codec: CATALOG_CODEC_LZ4,
+        incompat_features: 0,
+        ro_compat_features: 0,
+        generation: 1,
+        committed_len: DATA_START + ROOT_BYTES as u64 + 16,
+        catalog_offset: DATA_START,
+        compressed_len: 16,
+        uncompressed_len: u64::MAX,
+        catalog_crc32: 0,
+    };
+    let encoded = bad_root.encode(HEADER);
+    assert!(matches!(
+        Root::decode_checked(&encoded, HEADER, bad_root.committed_len),
+        RootDecode::Unsupported(_)
+    ));
+
+    // 2. Overlapping stripes expose their true overlapping bounds so grouping/ranges detects
+    //    overlap and falls back cleanly instead of assuming disjointness.
+    let dir = TestDir::new();
+    let path = dir.0.join("overlap.goose");
+    let s1 = ints(&(1..=100).collect::<Vec<_>>());
+    let s2 = ints(&(50..=150).collect::<Vec<_>>());
+    GooseDb::append_batches(&path, "k", &s1.schema, std::slice::from_ref(&s1)).unwrap();
+    GooseDb::append_batches(&path, "k", &s2.schema, std::slice::from_ref(&s2)).unwrap();
+    let src = inspect(&path).open_table("k", None).unwrap();
+    let (morsels, _) = src.plan_morsels(None, &[], 4096).unwrap();
+    assert_eq!(morsels.len(), 2);
+    let b0 = src.replayable_integer_bounds(&morsels[0], 0).unwrap();
+    let b1 = src.replayable_integer_bounds(&morsels[1], 0).unwrap();
+    assert_eq!(b0, (1, 100));
+    assert_eq!(b1, (50, 150));
+    assert!(
+        b1.0 <= b0.1,
+        "overlapping stripes must retain overlapping bounds"
+    );
+}
+
+#[test]
+fn minimal_64bit_physical_types_and_sort_keys_roundtrip() {
+    use super::catalog::SortKey;
+    use super::catalog_generated::goose::format as fb;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("minimal_types.goose");
+    let schema = Schema::new(vec![
+        Field::new("i8", DataType::Int8, false),
+        Field::new("i16", DataType::Int16, false),
+        Field::new("i32", DataType::Int32, false),
+        Field::new("i64", DataType::Int64, false),
+        Field::new("u8", DataType::UInt8, false),
+        Field::new("u16", DataType::UInt16, false),
+        Field::new("u32", DataType::UInt32, false),
+        Field::new("u64", DataType::UInt64, false),
+        Field::new("f32", DataType::Float32, false),
+        Field::new("f64", DataType::Float64, false),
+        Field::new("d", DataType::Date32, false),
+        Field::new("ts", DataType::TimestampMicros, false),
+        Field::new("dec64", DataType::Decimal(12, 2), false),
+        Field::new("dec128", DataType::Decimal(30, 4), false),
+        Field::new("b", DataType::Boolean, false),
+        Field::new("s", DataType::Utf8, false),
+        Field::new("bin", DataType::Binary, false),
+    ]);
+    let data = batch(
+        &schema,
+        &[
+            vec![ScalarValue::Int8(-5), ScalarValue::Int8(120)],
+            vec![ScalarValue::Int16(-1000), ScalarValue::Int16(2000)],
+            vec![ScalarValue::Int32(-100_000), ScalarValue::Int32(200_000)],
+            vec![
+                ScalarValue::Int64(-1_000_000_000),
+                ScalarValue::Int64(9_000_000_000),
+            ],
+            vec![ScalarValue::UInt8(0), ScalarValue::UInt8(255)],
+            vec![ScalarValue::UInt16(0), ScalarValue::UInt16(65_535)],
+            vec![ScalarValue::UInt32(0), ScalarValue::UInt32(u32::MAX)],
+            vec![ScalarValue::UInt64(0), ScalarValue::UInt64(u64::MAX)],
+            vec![ScalarValue::Float32(-1.5), ScalarValue::Float32(3.25)],
+            vec![ScalarValue::Float64(-1e12), ScalarValue::Float64(2.5e12)],
+            vec![ScalarValue::Date32(19_000), ScalarValue::Date32(19_500)],
+            vec![
+                ScalarValue::TimestampMicros(1_700_000_000_000_000),
+                ScalarValue::TimestampMicros(1_700_000_001_000_000),
+            ],
+            vec![
+                ScalarValue::Decimal128(12345, 12, 2),
+                ScalarValue::Decimal128(-99999, 12, 2),
+            ],
+            vec![
+                ScalarValue::Decimal128(10i128.pow(25), 30, 4),
+                ScalarValue::Decimal128(-10i128.pow(25), 30, 4),
+            ],
+            vec![ScalarValue::Boolean(false), ScalarValue::Boolean(true)],
+            vec![
+                ScalarValue::Utf8("alpha".into()),
+                ScalarValue::Utf8("omega".into()),
+            ],
+            vec![
+                ScalarValue::Binary(vec![0, 1, 2]),
+                ScalarValue::Binary(vec![3, 4, 5]),
+            ],
+        ],
+    );
+    let opts = GooseWriteOptions {
+        page_rows: Some(1024),
+        ..Default::default()
+    };
+    {
+        let _lock = lock_sink_target(&path).unwrap();
+        write_table_local_locked(
+            &path,
+            "all_types",
+            &schema,
+            SinkWriteMode::Append,
+            Some(&opts),
+            |file, target| {
+                let mut writer = StripeWriter::new(&schema, target.prepare_options(&schema)?);
+                target.push_batch(file, &mut writer, &data)?;
+                target.flush_writer(file, &mut writer)
+            },
+        )
+        .unwrap();
+    }
+    let db = inspect(&path);
+    let mut owned = db.catalog.materialize_owned().unwrap();
+    owned.tables.get_mut("all_types").unwrap().sort_keys = vec![SortKey {
+        field_id: 4,
+        descending: false,
+        nulls_first: false,
+    }];
+    let fb_bytes = encode_snapshot_fb(&owned).unwrap();
+    let mut out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    out.seek(SeekFrom::End(0)).unwrap();
+    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
+    publish_local(&mut admitted, db.root.generation + 1, &fb_bytes).unwrap();
+    drop(admitted);
+
+    let reopened = inspect(&path);
+    let loc = &reopened.catalog.tables["all_types"];
+    assert_eq!(loc.options.page_rows, Some(1024));
+    assert_eq!(
+        loc.sort_keys,
+        vec![SortKey {
+            field_id: 4,
+            descending: false,
+            nulls_first: false
+        }]
+    );
+    // Every field uses only the 7 minimal physical types!
+    for f in &loc.schema.fields {
+        assert!(matches!(
+            f.physical_type,
+            fb::PhysicalType::Null
+                | fb::PhysicalType::Boolean
+                | fb::PhysicalType::Int64
+                | fb::PhysicalType::UInt64
+                | fb::PhysicalType::Float64
+                | fb::PhysicalType::Int128
+                | fb::PhysicalType::Binary
+        ));
+    }
+    let got = scan(&reopened.open_table("all_types", None).unwrap());
+    assert_eq!(got, std::slice::from_ref(&data));
+
+    // Compaction must preserve `sort_keys`, `schema`, and `metadata`.
+    let report = compact_goose_db(&path, false).unwrap();
+    assert_eq!(report.tables, 1);
+    let after_compact = inspect(&path);
+    assert_eq!(
+        after_compact.catalog.tables["all_types"].sort_keys,
+        vec![SortKey {
+            field_id: 4,
+            descending: false,
+            nulls_first: false
+        }]
+    );
+    assert_eq!(
+        scan(&after_compact.open_table("all_types", None).unwrap()),
+        [data]
+    );
+}
+
+#[test]
+fn sub_blocks_reject_aliasing_duplicates_and_oom_and_delta_rejects_sibling_stripes() {
+    use super::catalog_generated::goose::format as fb;
+    use super::paged::PageCodec;
+    use super::paged::PageEncoding;
+    use super::paged::PageEntry;
+    use super::paged::PageMinMax;
+    use super::paged::SubBlockEntry;
+
+    // 1. SubBlocks with aliased/overlapping offsets must be rejected by PageIndex::decode.
+    let aliased = PageIndex {
+        pages: vec![PageEntry {
+            rel_offset: 0,
+            compressed_len: 32,
+            uncompressed_len: 64,
+            crc32: 0,
+            num_rows: 4,
+            null_count: 0,
+            encoding: PageEncoding::SubBlocks,
+            codec: PageCodec::None,
+            min_max: PageMinMax::None,
+            sub_blocks: vec![
+                SubBlockEntry {
+                    rel_offset: 0,
+                    compressed_len: 32,
+                    uncompressed_len: 32,
+                    crc32: 0,
+                    num_rows: 2,
+                    codec: PageCodec::None,
+                },
+                SubBlockEntry {
+                    rel_offset: 0, // overlaps sub-block 0!
+                    compressed_len: 32,
+                    uncompressed_len: 32,
+                    crc32: 0,
+                    num_rows: 2,
+                    codec: PageCodec::None,
+                },
+            ],
+        }],
+    };
+    let err = PageIndex::decode(&aliased.encode(), 1, 32).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // 2. SubBlocks exceeding total uncompressed cap (> 128 MiB) must be rejected.
+    let oom_bomb = PageIndex {
+        pages: vec![PageEntry {
+            rel_offset: 0,
+            compressed_len: 96,
+            uncompressed_len: u32::MAX,
+            crc32: 0,
+            num_rows: 3,
+            null_count: 0,
+            encoding: PageEncoding::SubBlocks,
+            codec: PageCodec::None,
+            min_max: PageMinMax::None,
+            sub_blocks: vec![
+                SubBlockEntry {
+                    rel_offset: 0,
+                    compressed_len: 32,
+                    uncompressed_len: 60 << 20,
+                    crc32: 0,
+                    num_rows: 1,
+                    codec: PageCodec::Zstd,
+                },
+                SubBlockEntry {
+                    rel_offset: 32,
+                    compressed_len: 32,
+                    uncompressed_len: 60 << 20,
+                    crc32: 0,
+                    num_rows: 1,
+                    codec: PageCodec::Zstd,
+                },
+                SubBlockEntry {
+                    rel_offset: 64,
+                    compressed_len: 32,
+                    uncompressed_len: 60 << 20,
+                    crc32: 0,
+                    num_rows: 1,
+                    codec: PageCodec::Zstd,
+                },
+            ],
+        }],
+    };
+    let err = PageIndex::decode(&oom_bomb.encode(), 1, 96).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // 3. Duplicate STAT_KIND_SUB_BLOCKS TLV record must be rejected.
+    let valid_sb = PageIndex {
+        pages: vec![PageEntry {
+            rel_offset: 0,
+            compressed_len: 16,
+            uncompressed_len: 16,
+            crc32: 0,
+            num_rows: 2,
+            null_count: 0,
+            encoding: PageEncoding::SubBlocks,
+            codec: PageCodec::None,
+            min_max: PageMinMax::None,
+            sub_blocks: vec![SubBlockEntry {
+                rel_offset: 0,
+                compressed_len: 16,
+                uncompressed_len: 16,
+                crc32: 0,
+                num_rows: 2,
+                codec: PageCodec::None,
+            }],
+        }],
+    }
+    .encode();
+    let stats_len_off = 16 + 26;
+    let orig_tlv = &valid_sb[stats_len_off + 2..];
+    let mut dup_sb = valid_sb[..stats_len_off].to_vec();
+    dup_sb.extend_from_slice(&((orig_tlv.len() * 2) as u16).to_le_bytes());
+    dup_sb.extend_from_slice(orig_tlv);
+    dup_sb.extend_from_slice(orig_tlv);
+    let err = PageIndex::decode(&dup_sb, 1, 16).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // 4. A PutTable delta op carrying both `table` and sibling `stripes` must fail on open.
+    let dir = TestDir::new();
+    let path = dir.0.join("put_table_sibling.goose");
+    let first = ints(&[1, 2]);
+    GooseDb::append_batches(&path, "t", &first.schema, std::slice::from_ref(&first)).unwrap();
+    let base = inspect(&path).root;
+    let mut fbb = flatbuffers::FlatBufferBuilder::new();
+    let tname = fbb.create_string("t");
+    let fname = fbb.create_string("x");
+    let f = fb::Field::create(
+        &mut fbb,
+        &fb::FieldArgs {
+            id: 1,
+            name: Some(fname),
+            physical_type: fb::PhysicalType::Int64,
+            logical_type_type: fb::LogicalType::NONE,
+            logical_type: None,
+            nullable: false,
+            metadata: None,
+        },
+    );
+    let fields_v = fbb.create_vector(&[f]);
+    let schema_fb = fb::Schema::create(
+        &mut fbb,
+        &fb::SchemaArgs {
+            fields: Some(fields_v),
+            metadata: None,
+        },
+    );
+    let tbl_fb = fb::TableEntry::create(
+        &mut fbb,
+        &fb::TableEntryArgs {
+            name: Some(tname),
+            schema: Some(schema_fb),
+            next_stripe_id: 0,
+            total_rows: 0,
+            total_storage_bytes: 0,
+            stripes: None,
+            column_summaries: None,
+            options: None,
+            metadata: None,
+            sort_keys: None,
+        },
+    );
+    let bad_batch = fb::StripeBatch::create(
+        &mut fbb,
+        &fb::StripeBatchArgs {
+            num_columns: 1,
+            ..Default::default()
+        },
+    );
+    let tname2 = fbb.create_string("t");
+    let op = fb::CatalogDeltaOp::create(
+        &mut fbb,
+        &fb::CatalogDeltaOpArgs {
+            kind: fb::DeltaOpKind::PutTable,
+            table_name: Some(tname2),
+            table: Some(tbl_fb),
+            stripes: Some(bad_batch),
+            column_summaries: None,
+            added_rows: 0,
+            added_storage_bytes: 0,
+        },
+    );
+    let ops_v = fbb.create_vector(&[op]);
+    let base_ref = fb::CatalogSegmentRef::new(
+        base.catalog_offset,
+        base.compressed_len,
+        base.uncompressed_len,
+        base.catalog_crc32,
+        base.catalog_codec,
+        0,
+        0,
+    );
+    let seg = fb::CatalogSegment::create(
+        &mut fbb,
+        &fb::CatalogSegmentArgs {
+            version: VERSION,
+            metadata: None,
+            tables: None,
+            base: Some(&base_ref),
+            ops: Some(ops_v),
+        },
+    );
+    fb::finish_catalog_segment_buffer(&mut fbb, seg);
+    let mut out = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    out.seek(SeekFrom::End(0)).unwrap();
+    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
+    publish_local(&mut admitted, base.generation + 1, fbb.finished_data()).unwrap();
+    drop(admitted);
+    let err = GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())
+        .err()
+        .expect("PutTable delta with sibling stripes must be rejected");
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+}
+
+#[test]
+#[ignore = "4 GiB (4096 x 1 MiB) large-binary RSS/sub-block verification — run manually with --ignored --nocapture"]
+fn bench_4096_x_1mib_large_binary_sub_blocks() {
+    use goose_vector::BinaryViewBuilder;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("blobs_4096_1mib.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("blob", DataType::Binary, false),
+    ]));
+    let total_rows = 4_096usize;
+    let batch_rows = 64usize;
+    let blob_len = 1 << 20;
+    let mut blob_buf = vec![0u8; blob_len];
+    {
+        let _lock = lock_sink_target(&path).unwrap();
+        write_table_local_locked(
+            &path,
+            "blobs",
+            &schema,
+            SinkWriteMode::Append,
+            None,
+            |file, target| {
+                let mut writer = StripeWriter::new(&schema, target.prepare_options(&schema)?);
+                for chunk_start in (0..total_rows).step_by(batch_rows) {
+                    let n = (total_rows - chunk_start).min(batch_rows);
+                    let mut ids = goose_vector::MutableBuffer::<i64>::with_capacity(n);
+                    ids.resize(n, 0);
+                    let mut bv = BinaryViewBuilder::with_capacity_and_bytes(n, n * blob_len);
+                    for j in 0..n {
+                        let i = chunk_start + j;
+                        ids.as_mut_slice()[j] = i as i64;
+                        blob_buf[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                        blob_buf[blob_len - 8..blob_len].copy_from_slice(&(i as u64).to_le_bytes());
+                        bv.try_append(&blob_buf).unwrap();
+                    }
+                    let rv = RowVector::new(
+                        schema.clone(),
+                        vec![
+                            Arc::new(goose_vector::Vector::Flat(
+                                goose_vector::FlatVector::Int64 {
+                                    values: ids.freeze(),
+                                    nulls: None,
+                                },
+                            )),
+                            Arc::new(goose_vector::Vector::Flat(bv.finish())),
+                        ],
+                    )
+                    .unwrap();
+                    target.push_batch(file, &mut writer, &rv)?;
+                }
+                target.flush_writer(file, &mut writer)
+            },
+        )
+        .unwrap();
+    }
+
+    let db = inspect(&path);
+    let tv = db.catalog.table("blobs").unwrap();
+    let file_len = std::fs::metadata(&path).unwrap().len();
+    let src = db.open_table("blobs", None).unwrap();
+    let pred = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(2048)));
+    let (morsels, _) = src.plan_morsels(None, &[pred], 4096).unwrap();
+    assert_eq!(morsels.len(), 1);
+    let out = src.read_morsel(&morsels[0], 4096).unwrap();
+    assert_eq!(out[0].num_rows, 1);
+    let pt = src.scan_metrics();
+
+    let src_id = db.open_table("blobs", None).unwrap();
+    let (id_morsels, _) = src_id.plan_morsels(Some(&[0]), &[], 4096).unwrap();
+    let mut rows_seen = 0usize;
+    for m in &id_morsels {
+        for b in src_id.read_morsel(m, 4096).unwrap() {
+            rows_seen += b.num_rows;
+        }
+    }
+    assert_eq!(rows_seen, total_rows);
+    let id_m = src_id.scan_metrics();
+    eprintln!(
+        "4096x1MiB: file={} MiB, stripes={}, point_lookup_bytes_read={} KiB, id_proj_bytes_read={} KiB",
+        file_len >> 20,
+        tv.num_stripes(),
+        pt.bytes_read >> 10,
+        id_m.bytes_read >> 10,
+    );
+    assert!(pt.bytes_read < (4 << 20));
+    assert!(id_m.bytes_read < (2 << 20));
+}
+
+#[test]
+#[ignore = "run manually with --ignored to regenerate frozen greenfield v1 compat corpus"]
+fn regenerate_v1_compat_corpus() {
+    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
+    std::fs::create_dir_all(&fixture_dir).unwrap();
+
+    // 1. Base v1 sample
+    let (schema, data) = compat_corpus_schema_and_batch();
+    let base_path = fixture_dir.join("sample_base.goose");
+    let _ = std::fs::remove_file(&base_path);
+    GooseDb::append_batches(&base_path, "compat", &schema, &[data]).unwrap();
+
+    // 2. RLE / Constant / all-null / wide-Decimal v1 sample
+    let (rle_schema, rle_data) = compat_rle_const_schema_and_batch();
+    let rle_path = fixture_dir.join("sample_rle_const.goose");
+    let _ = std::fs::remove_file(&rle_path);
+    GooseDb::append_batches(&rle_path, "rle_const", &rle_schema, &[rle_data]).unwrap();
+
+    // 3. FSST string v1 sample
+    let (fsst_schema, fsst_data) = compat_fsst_schema_and_batch();
+    let fsst_path = fixture_dir.join("sample_fsst.goose");
+    let _ = std::fs::remove_file(&fsst_path);
+    GooseDb::append_batches(&fsst_path, "traces", &fsst_schema, &[fsst_data]).unwrap();
+
+    // 4. Unknown version 99 sample (valid magic & CRC32)
+    let v99_path = fixture_dir.join("sample_v99_unknown.goose");
+    let _ = std::fs::remove_file(&v99_path);
+    std::fs::copy(&base_path, &v99_path).unwrap();
+    let db = inspect(&v99_path);
+    let mut raw = std::fs::read(&v99_path).unwrap();
+    let mut v99_root = db.root;
+    v99_root.version = 99;
+    let slot0 = v99_root.slot() as usize;
+    let footer_start = (v99_root.committed_len - ROOT_BYTES as u64) as usize;
+    raw[slot0..slot0 + ROOT_BYTES].copy_from_slice(&v99_root.encode(HEADER));
+    raw[footer_start..footer_start + ROOT_BYTES].copy_from_slice(&v99_root.encode(FOOTER));
+    std::fs::write(&v99_path, &raw).unwrap();
 }
