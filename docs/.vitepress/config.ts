@@ -13,7 +13,6 @@
 // limitations under the License.
 
 import { defineConfig, type SiteConfig } from 'vitepress'
-import { STATIC_POSTS_EN, STATIC_POSTS_ZH } from '../blog/static-posts'
 import { writeRssFeed } from './rss'
 import { navEn, sidebarEn } from './sidebar/en'
 import { navZh, sidebarZh } from './sidebar/zh'
@@ -136,6 +135,10 @@ export default defineConfig({
   transformPageData(pageData) {
     if (/^(zh\/)?blog\//.test(pageData.relativePath)) {
       pageData.frontmatter.sidebar ??= false
+      if (/^(zh\/)?blog\/2/.test(pageData.relativePath)) {
+        pageData.frontmatter.aside ??= true
+        pageData.frontmatter.outline ??= [2, 3]
+      }
     }
     applySummaryDescription(pageData)
   },
@@ -145,7 +148,7 @@ export default defineConfig({
   },
   async buildEnd(config) {
     writeLlmsTxt(config, DESCRIPTION_EN)
-    await writeRssFeed(config, SITE, 'blog/2*/**/*.md', 'feed.xml', 'en-US', STATIC_POSTS_EN)
-    await writeRssFeed(config, SITE, 'zh/blog/2*/**/*.md', 'zh/feed.xml', 'zh-CN', STATIC_POSTS_ZH)
+    await writeRssFeed(config, SITE, 'blog/2*/**/*.md', 'feed.xml', 'en-US')
+    await writeRssFeed(config, SITE, 'zh/blog/2*/**/*.md', 'zh/feed.xml', 'zh-CN')
   },
 })

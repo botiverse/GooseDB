@@ -272,6 +272,7 @@ interface LlmsPage {
   url: string
   title: string
   description: string
+  order: number
 }
 
 function llmsPages(siteConfig: SiteConfig): LlmsPage[] {
@@ -284,10 +285,12 @@ function llmsPages(siteConfig: SiteConfig): LlmsPage[] {
       const src = readSource(siteConfig, rel)
       const title = String(fm.title ?? firstHeading(src) ?? pagePath(rel))
       const description = String(fm.summary ?? fm.description ?? '').trim()
-      return { rel, url: `${SITE}${pagePath(rel)}`, title, description }
+      const order = Number.isFinite(Number(fm.order)) ? Number(fm.order) : Number.MAX_SAFE_INTEGER
+      return { rel, url: `${SITE}${pagePath(rel)}`, title, description, order }
     })
     .filter((p): p is LlmsPage => p !== undefined)
-    .sort((a, b) => a.rel.localeCompare(b.rel))
+    // Series posts follow their `order` frontmatter (#0 first); everything else stays alphabetical.
+    .sort((a, b) => a.order - b.order || a.rel.localeCompare(b.rel))
 }
 
 /** Write `llms.txt` (index) and `llms-full.txt` (all English docs and posts as Markdown). */
