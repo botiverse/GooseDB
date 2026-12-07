@@ -311,6 +311,41 @@ impl DistinctSketch {
     }
 }
 
+fn build_direct_exact_bitset(slots: &[u32], drivers: usize) -> Vec<u64> {
+    let words = slots.len().div_ceil(64);
+    let mut bits = vec![0u64; words];
+    let fill_range = |word_start: usize, out: &mut [u64]| {
+        for (i, dst) in out.iter_mut().enumerate() {
+            let base = (word_start + i) * 64;
+            let chunk = &slots[base..(base + 64).min(slots.len())];
+            let mut word = 0u64;
+            for (bit, &entry) in chunk.iter().enumerate() {
+                if entry != super::EMPTY_BUCKET {
+                    word |= 1u64 << bit;
+                }
+            }
+            *dst = word;
+        }
+    };
+    let workers = MorselThreadPool::effective_workers(slots.len(), 4, drivers).min(words);
+    if workers <= 1 {
+        fill_range(0, &mut bits);
+    } else {
+        let chunk_words = words.div_ceil(workers);
+        let tasks: Vec<Mutex<(usize, &mut [u64])>> = bits
+            .chunks_mut(chunk_words)
+            .enumerate()
+            .map(|(i, slice)| Mutex::new((i * chunk_words, slice)))
+            .collect();
+        MorselThreadPool::global().scope(tasks.len(), &|idx| {
+            let mut guard = tasks[idx].lock();
+            let (word_start, slice) = &mut *guard;
+            fill_range(*word_start, slice);
+        });
+    }
+    bits
+}
+
 impl HashJoinTable {
     pub fn build_runtime_filter_at(
         &self,
@@ -330,6 +365,13 @@ impl HashJoinTable {
         };
         if table.is_null_safe_key(index) {
             return None;
+        }
+        if index == 0 {
+            if let Some((min, max, distinct, key_type, buckets)) = table.direct_info() {
+                return self.build_direct_runtime_filter(
+                    name, target, sel, min, max, distinct, key_type, buckets,
+                );
+            }
         }
         let key = table.keys.get(index)?;
         let mut reservation = self.rf_reservation.lock();
@@ -496,6 +538,179 @@ impl HashJoinTable {
             };
             range.with_integer_bloom_budget(
                 (0..key.len()).filter_map(value),
+                bloom_capacity,
+                sparse_bytes,
+            )
+        } else {
+            (sel < super::RF_MAX_SELECTIVITY).then_some(range)
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Unpacks Storage::Direct metadata directly without retaining build key buffers"
+    )]
+    fn build_direct_runtime_filter(
+        &self,
+        name: &str,
+        target: &DataType,
+        sel: f64,
+        min: i64,
+        max: i64,
+        distinct: usize,
+        key_type: &DataType,
+        buckets: &[u32],
+    ) -> Option<RuntimeFilter> {
+        let mut reservation = self.rf_reservation.lock();
+        let remaining = self.rf_memory_budget.saturating_sub(reservation.bytes());
+        let remaining = self
+            .rf_pool
+            .as_ref()
+            .map_or(remaining, |pool| remaining.min(pool.available_bytes()));
+        let mut claim = |bytes: usize| bytes <= remaining && reservation.try_grow(bytes).is_ok();
+        if target.is_integer() && !matches!(target, DataType::Int32 | DataType::Int64) {
+            if !key_type.is_integer()
+                || key_type.is_signed_integer() != target.is_signed_integer()
+                || key_type.nominal_byte_width() < target.nominal_byte_width()
+            {
+                return None;
+            }
+            let (bound_lo, bound_hi) = match target {
+                DataType::Int8 => (i64::from(i8::MIN), i64::from(i8::MAX)),
+                DataType::Int16 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+                _ => return None,
+            };
+            let valid_lo = min.max(bound_lo);
+            let valid_hi = max.min(bound_hi);
+            let mut endpoints = Vec::new();
+            if valid_lo <= valid_hi {
+                let lo_idx = (valid_lo as u64).wrapping_sub(min as u64) as usize;
+                let hi_idx = (valid_hi as u64).wrapping_sub(min as u64) as usize;
+                let slice = &buckets[lo_idx..=hi_idx];
+                if let (Some(first), Some(last)) = (
+                    slice.iter().position(|&b| b != EMPTY_BUCKET),
+                    slice.iter().rposition(|&b| b != EMPTY_BUCKET),
+                ) {
+                    endpoints.push((valid_lo as u64).wrapping_add(first as u64) as i64);
+                    if last != first {
+                        endpoints.push((valid_lo as u64).wrapping_add(last as u64) as i64);
+                    }
+                }
+            }
+            let vec = FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from(endpoints),
+                nulls: None,
+            };
+            let filter = RuntimeFilter::from_key_vectors(name, target, std::slice::from_ref(&vec))?;
+            return claim(filter.allocated_bytes()).then(|| filter.with_selectivity(sel));
+        }
+        let narrow = matches!(target, DataType::Int32 | DataType::Date32);
+        match (key_type, target) {
+            (DataType::Int32 | DataType::Int64, DataType::Int32 | DataType::Int64)
+            | (DataType::Date32, DataType::Date32)
+            | (DataType::TimestampMicros, DataType::TimestampMicros) => {}
+            _ => return None,
+        }
+        let (lo, hi, distinct, start_slot, end_slot) =
+            if !narrow || (i32::try_from(min).is_ok() && i32::try_from(max).is_ok()) {
+                (min, max, distinct, 0usize, buckets.len() - 1)
+            } else {
+                let valid_lo = min.max(i64::from(i32::MIN));
+                let valid_hi = max.min(i64::from(i32::MAX));
+                if valid_lo > valid_hi {
+                    return Some(RuntimeFilter::empty_for_type(name, target));
+                }
+                let lo_idx = (valid_lo as u64).wrapping_sub(min as u64) as usize;
+                let hi_idx = (valid_hi as u64).wrapping_sub(min as u64) as usize;
+                let mut first = None;
+                let mut last = 0usize;
+                let mut count = 0usize;
+                for (s, &entry) in buckets[lo_idx..=hi_idx].iter().enumerate() {
+                    if entry != EMPTY_BUCKET {
+                        let slot = lo_idx + s;
+                        if first.is_none() {
+                            first = Some(slot);
+                        }
+                        last = slot;
+                        count += 1;
+                    }
+                }
+                let Some(first) = first else {
+                    return Some(RuntimeFilter::empty_for_type(name, target));
+                };
+                (
+                    (min as u64).wrapping_add(first as u64) as i64,
+                    (min as u64).wrapping_add(last as u64) as i64,
+                    count,
+                    first,
+                    last,
+                )
+            };
+        let slots = &buckets[start_slot..=end_slot];
+        let span = i128::from(hi) - i128::from(lo);
+        let range = RuntimeFilter::from_int_domain(name, target, lo, hi, None, sel)?;
+        let bloom_bytes = BloomFilter::estimated_bytes(distinct);
+        let max_exact_bytes = if sel >= super::RF_MAX_SELECTIVITY
+            && bloom_bytes > remaining
+            && distinct as i128 * 4 >= (span + 1) * 3
+        {
+            remaining.min(64 * 1024)
+        } else {
+            remaining
+        };
+        if goose_vector::exact_bitset_allowed_with_budget(span, distinct, max_exact_bytes) {
+            let words = (usize::try_from(span).ok()? + 1).div_ceil(64);
+            if claim(words * 8) {
+                let bits = build_direct_exact_bitset(slots, self.drivers);
+                return RuntimeFilter::from_int_domain(
+                    name,
+                    target,
+                    lo,
+                    hi,
+                    Some(bits.into()),
+                    sel,
+                );
+            }
+        }
+        if let Some(plan) = CompressedBitsetPlan::new(span, distinct, distinct, max_exact_bytes)
+            .filter(|plan| sel < super::RF_MAX_SELECTIVITY && claim(plan.max_bytes()))
+        {
+            let reserved = plan.max_bytes();
+            let offsets = slots
+                .iter()
+                .enumerate()
+                .filter(|&(_, &b)| b != EMPTY_BUCKET)
+                .map(|(i, _)| i as u64);
+            let Some(bits) = plan.build(offsets) else {
+                reservation.shrink(reserved);
+                return Some(range);
+            };
+            reservation.shrink(reserved - bits.allocated_bytes());
+            return RuntimeFilter::from_int_domain(name, target, lo, hi, Some(bits), sel);
+        }
+        let bloom_capacity = if bloom_bytes > remaining && sel < super::RF_MAX_SELECTIVITY {
+            distinct.div_ceil(2)
+        } else {
+            distinct
+        };
+        let bloom_bytes = BloomFilter::estimated_bytes(bloom_capacity);
+        if claim(bloom_bytes) {
+            let bytes = if matches!(target, DataType::Int32 | DataType::Int64) {
+                BloomFilter::metadata_key_bytes(distinct, bloom_capacity)
+            } else {
+                BloomFilter::sparse_key_bytes(distinct)
+            };
+            let sparse_bytes = if bytes != 0 && bytes <= remaining - bloom_bytes && claim(bytes) {
+                bytes
+            } else {
+                0
+            };
+            range.with_integer_bloom_budget(
+                slots
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &b)| b != EMPTY_BUCKET)
+                    .map(|(i, _)| (lo as u64).wrapping_add(i as u64) as i64),
                 bloom_capacity,
                 sparse_bytes,
             )

@@ -1952,3 +1952,113 @@ fn parallel_sharded_and_atomic_lookup_match_single_worker() {
         assert_eq!(got, exp_sorted, "atomic fallback row={row}");
     }
 }
+
+#[test]
+fn direct_table_drops_unprojected_key_and_builds_runtime_filters() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int32, false),
+    ]));
+    // 100k unique dense keys (span 200k => 800 KiB buckets; key column alone is 800 KiB).
+    // Project only column 1 ("v"), mirroring Q09 orders (key not projected).
+    let n = 100_000usize;
+    let ks: Vec<i64> = (0..n).map(|i| (i as i64) * 2).collect();
+    let vs: Vec<i32> = (0..n).map(|i| i as i32).collect();
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from(ks),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(FlatVector::Int32 {
+                values: goose_vector::AlignedBuffer::from(vs),
+                nulls: None,
+            })),
+        ],
+    )
+    .unwrap();
+    let pool = MemoryPool::new(64 * 1024 * 1024);
+    let ht = HashJoinTable::build_with_input_charge(
+        vec![batch],
+        Arc::clone(&schema),
+        &[col("k")],
+        JoinType::Inner,
+        Some(&[1]),
+        OperatorMetrics::new_arc(),
+        4,
+        Some(Arc::clone(&pool)),
+        None,
+        &[],
+    )
+    .unwrap();
+    // Payload ("v": 400 KiB) + direct buckets (200k * 4 = 800 KiB) = ~1.2 MiB,
+    // strictly below the ~2.0 MiB it would hold if the 800 KiB Int64 key vector were retained.
+    assert!(ht.index.as_ref().unwrap().is_direct_int());
+    assert!(ht.index.as_ref().unwrap().keys.is_empty());
+    assert!(
+        pool.reserved_bytes() < 1_500_000,
+        "reserved {} bytes; unprojected key vector was not dropped",
+        pool.reserved_bytes()
+    );
+
+    // Exact bitset RF from Storage::Direct buckets (even keys present, odd keys absent).
+    let rf_i64 = ht
+        .build_runtime_filter_at(0, "pk", &DataType::Int64, 0.1)
+        .expect("exact bitset RF should build from Storage::Direct");
+    assert!(rf_i64.is_exact());
+    let probe_i64 = Vector::Flat(FlatVector::Int64 {
+        values: goose_vector::AlignedBuffer::from(vec![0, 1, 2, 199_998, 199_999, 200_000]),
+        nulls: None,
+    });
+    assert_eq!(
+        rf_i64.eval_on_vector(&probe_i64, None).to_indices(),
+        vec![0, 2, 3]
+    );
+
+    // Narrow Int32 RF when Int64 Direct keys extend beyond i32::MAX.
+    let wide_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let base = i64::from(i32::MAX) - 2;
+    let wide_batch = RowVector::new(
+        Arc::clone(&wide_schema),
+        vec![Arc::new(Vector::Flat(FlatVector::Int64 {
+            values: goose_vector::AlignedBuffer::from(vec![base, base + 2, base + 4]),
+            nulls: None,
+        }))],
+    )
+    .unwrap();
+    let wide_ht = HashJoinTable::build(
+        vec![wide_batch],
+        wide_schema,
+        &[col("k")],
+        JoinType::Inner,
+        None,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    assert!(wide_ht.index.as_ref().unwrap().is_direct_int());
+    let rf_i32 = wide_ht
+        .build_runtime_filter_at(0, "pk", &DataType::Int32, 0.1)
+        .expect("narrow Int32 RF should clamp out-of-range Direct keys");
+    let probe_i32 = Vector::Flat(FlatVector::Int32 {
+        values: goose_vector::AlignedBuffer::from(vec![i32::MAX - 2, i32::MAX - 1, i32::MAX]),
+        nulls: None,
+    });
+    assert_eq!(
+        rf_i32.eval_on_vector(&probe_i32, None).to_indices(),
+        vec![0, 2]
+    );
+
+    // Int16 RF from Direct Int64 table.
+    let rf_i16 = ht
+        .build_runtime_filter_at(0, "pk", &DataType::Int16, 0.1)
+        .expect("Int16 range RF should build from Storage::Direct");
+    let probe_i16 = Vector::Flat(FlatVector::Int16 {
+        values: goose_vector::AlignedBuffer::from(vec![-1, 0, 100, 32766, 32767]),
+        nulls: None,
+    });
+    assert_eq!(
+        rf_i16.eval_on_vector(&probe_i16, None).to_indices(),
+        vec![1, 2, 3]
+    );
+}

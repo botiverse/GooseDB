@@ -196,6 +196,7 @@ enum Storage {
         min: i64,
         max: i64,
         distinct: usize,
+        key_type: DataType,
     },
     DomainU64 {
         values: Vec<u64>,
@@ -726,19 +727,32 @@ impl Lookup {
             })();
             if let Some(slots) = direct {
                 // Budget the duplicate links before attempting this layout. Return the unused
-                // portion once uniqueness has been established from the input itself.
+                // portion once uniqueness has been established and the key buffer is dropped.
                 match reserve(cost(slots, 0)) {
                     Ok(()) => {
+                        let key_type = keys[0].data_type();
                         let (buckets, next, distinct) = with_int_slice!(&keys[0], |s| {
                             build_direct(s, valid.as_ref(), min, slots, workers, valid_cnt)
                         });
-                        if next.is_empty() {
-                            reserve(key_bytes.saturating_add(slots.saturating_mul(4)))?;
-                        }
+                        drop(keys);
+                        drop(valid);
+                        let final_bytes = buckets
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<u32>())
+                            .saturating_add(
+                                next.capacity().saturating_mul(std::mem::size_of::<u32>()),
+                            )
+                            .saturating_add(null_equals_null.len());
+                        reserve(final_bytes)?;
                         return Ok(Self {
-                            keys,
+                            keys: Vec::new(),
                             null_equals_null: null_equals_null.to_vec(),
-                            storage: Storage::Direct { min, max, distinct },
+                            storage: Storage::Direct {
+                                min,
+                                max,
+                                distinct,
+                                key_type,
+                            },
                             buckets,
                             next,
                             rows,
@@ -914,9 +928,9 @@ impl Lookup {
     }
 
     pub(crate) fn unique_direct_info(&self) -> Option<(u64, &[u32], DataType)> {
-        match self.storage {
-            Storage::Direct { min, .. } if self.next.is_empty() => {
-                Some((min as u64, &self.buckets, self.keys[0].data_type()))
+        match &self.storage {
+            Storage::Direct { min, key_type, .. } if self.next.is_empty() => {
+                Some((*min as u64, &self.buckets, key_type.clone()))
             }
             _ => None,
         }
@@ -925,8 +939,8 @@ impl Lookup {
     /// Prove uniqueness of matching integer keys. Hash collisions do not imply
     /// duplicate keys; abandon this optional proof if comparisons exceed O(rows).
     pub(crate) fn unique_integer_type(&self) -> Option<DataType> {
-        if matches!(self.storage, Storage::Direct { .. }) {
-            return self.next.is_empty().then(|| self.keys[0].data_type());
+        if let Storage::Direct { key_type, .. } = &self.storage {
+            return self.next.is_empty().then(|| key_type.clone());
         }
         let Storage::DomainU64 {
             values,
@@ -1010,9 +1024,23 @@ impl Lookup {
             .saturating_add(next_bytes)
     }
 
+    pub(crate) fn direct_info(&self) -> Option<(i64, i64, usize, &DataType, &[u32])> {
+        match &self.storage {
+            Storage::Direct {
+                min,
+                max,
+                distinct,
+                key_type,
+            } => Some((*min, *max, *distinct, key_type, self.buckets.as_slice())),
+            _ => None,
+        }
+    }
+
     pub(crate) fn direct_domain(&self) -> Option<(i64, i64, usize)> {
         match self.storage {
-            Storage::Direct { min, max, distinct } => Some((min, max, distinct)),
+            Storage::Direct {
+                min, max, distinct, ..
+            } => Some((min, max, distinct)),
             _ => None,
         }
     }
@@ -1023,20 +1051,32 @@ impl Lookup {
         rows: usize,
         scratch: (&'a mut Vec<u64>, &'a mut Vec<u128>),
     ) -> Probe<'a> {
-        let exact = keys.len() == self.keys.len()
-            && keys
-                .iter()
-                .zip(&self.keys)
-                .all(|(p, b)| p.data_type() == b.data_type());
+        let exact = match &self.storage {
+            Storage::Direct { key_type, .. } => keys.len() == 1 && keys[0].data_type() == *key_type,
+            _ => {
+                keys.len() == self.keys.len()
+                    && keys
+                        .iter()
+                        .zip(&self.keys)
+                        .all(|(p, b)| p.data_type() == b.data_type())
+            }
+        };
         let compatible = exact
             || match &self.storage {
+                Storage::Direct { key_type, .. } => {
+                    keys.len() == 1
+                        && matches!(
+                            (keys[0].data_type(), key_type),
+                            (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32)
+                        )
+                }
                 Storage::DomainU64 {
                     layout: NarrowDomain::Decimal(_),
                     ..
                 } => {
                     matches!(keys, [FlatVector::Decimal128 { .. }])
                 }
-                Storage::Direct { .. } | Storage::DomainU64 { .. } | Storage::DomainU128 { .. } => {
+                Storage::DomainU64 { .. } | Storage::DomainU128 { .. } => {
                     keys.len() == self.keys.len()
                         && keys.iter().zip(&self.keys).all(|(p, b)| {
                             let (pt, bt) = (p.data_type(), b.data_type());
@@ -1162,7 +1202,32 @@ impl Probe<'_> {
                     equal_value_with_nulls(p, row, b, br, index.is_null_safe_key(idx))
                 })
         };
-        if !self.compatible || matches!(index.storage, Storage::All) {
+        if !self.compatible {
+            if let Storage::Direct { min, key_type, .. } = &index.storage {
+                if self.keys.len() == 1 {
+                    let probe = self.keys[0].get_scalar(row);
+                    if let Some(offset) =
+                        direct_find_scalar(&probe, *min, index.buckets.len(), key_type)
+                    {
+                        let head = index.buckets[offset];
+                        if head != EMPTY_BUCKET && visit(head) && !index.next.is_empty() {
+                            let mut cur = index.next[head as usize];
+                            while cur != EMPTY_BUCKET && visit(cur) {
+                                cur = index.next[cur as usize];
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            for br in 0..index.rows {
+                if equal(br) && !visit(br as u32) {
+                    break;
+                }
+            }
+            return;
+        }
+        if matches!(index.storage, Storage::All) {
             for br in 0..index.rows {
                 if equal(br) && !visit(br as u32) {
                     break;
@@ -1220,6 +1285,37 @@ impl Probe<'_> {
         });
         found
     }
+}
+
+fn direct_scalar(key_type: &DataType, value: i64) -> goose_ir::ScalarValue {
+    match key_type {
+        DataType::Int32 => goose_ir::ScalarValue::Int32(value as i32),
+        DataType::Date32 => goose_ir::ScalarValue::Date32(value as i32),
+        DataType::Int64 => goose_ir::ScalarValue::Int64(value),
+        DataType::TimestampMicros => goose_ir::ScalarValue::TimestampMicros(value),
+        _ => unreachable!("Storage::Direct only stores 32/64-bit integer or temporal keys"),
+    }
+}
+
+/// Binary-searches a `Storage::Direct` slot range for a cross-type probe scalar using
+/// `ScalarValue::sql_partial_cmp`, which is strictly monotonic in the integer build key.
+fn direct_find_scalar(
+    probe: &goose_ir::ScalarValue,
+    min: i64,
+    slots: usize,
+    key_type: &DataType,
+) -> Option<usize> {
+    let (mut lo, mut hi) = (0usize, slots);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = direct_scalar(key_type, (min as u64).wrapping_add(mid as u64) as i64);
+        match probe.sql_partial_cmp(&candidate)? {
+            std::cmp::Ordering::Equal => return Some(mid),
+            std::cmp::Ordering::Less => hi = mid,
+            std::cmp::Ordering::Greater => lo = mid + 1,
+        }
+    }
+    None
 }
 
 pub(crate) fn equal_value(p: &FlatVector, i: usize, b: &FlatVector, j: usize) -> bool {
@@ -1685,5 +1781,132 @@ mod tests {
         // Tight budget (128 KiB < 400 KiB) -> falls back cleanly to hashed lookup.
         let hashed = Lookup::build_with_budget(vec![key], vals.len(), 2, 128 * 1024).unwrap();
         assert!(!hashed.is_direct_int());
+    }
+
+    #[test]
+    fn direct_lookup_drops_keys_releases_reservation_and_handles_cross_type_probes() {
+        let vals: Vec<i64> = (10..10_010).collect();
+        let key_bytes = vals.len() * std::mem::size_of::<i64>();
+        let key = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&vals),
+            nulls: None,
+        };
+        let mut final_reserved = 0usize;
+        let idx = Lookup::build_reserved(vec![key], vals.len(), 2, 1024 * 1024, &[], |bytes| {
+            final_reserved = bytes;
+            Ok(())
+        })
+        .unwrap();
+        assert!(idx.is_direct_int());
+        assert!(idx.is_unique_direct());
+        assert!(idx.keys.is_empty(), "Storage::Direct must drop key vectors");
+        assert_eq!(idx.unique_integer_type(), Some(DataType::Int64));
+        assert_eq!(idx.direct_domain(), Some((10, 10_009, 10_000)));
+        assert!(
+            idx.approx_memory_bytes() < key_bytes,
+            "approx_memory_bytes ({}) must exclude dropped key vector ({key_bytes})",
+            idx.approx_memory_bytes()
+        );
+        assert_eq!(final_reserved, idx.approx_memory_bytes());
+
+        // Cross-type probes against a Direct Int64 index with duplicates and a NULL build key.
+        let dup_vals = vec![10i64, 15, 10, 20, 99];
+        let dup_valid = Bitmap::from_bools(&[true, true, true, true, false]);
+        let dup_key = FlatVector::Int64 {
+            values: AlignedBuffer::from_slice(&dup_vals),
+            nulls: Some(dup_valid),
+        };
+        let dup_idx = Lookup::build(vec![dup_key], dup_vals.len(), 1).unwrap();
+        assert!(dup_idx.is_direct_int());
+        assert!(dup_idx.keys.is_empty());
+
+        let mut scratch = KeyScratch::default();
+        let probe_and_collect = |probe_vec: FlatVector, rows: usize, scratch: &mut KeyScratch| {
+            let keys = [probe_vec];
+            let p = dup_idx.probe(&keys, rows, scratch.buffers());
+            (0..rows)
+                .map(|r| {
+                    let mut out = Vec::new();
+                    p.visit(r, |id| {
+                        out.push(id);
+                        true
+                    });
+                    out.sort_unstable();
+                    out
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Exact Int64 + compatible Int32
+        assert_eq!(
+            probe_and_collect(
+                FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(&[10, 15, 99, 25]),
+                    nulls: None,
+                },
+                4,
+                &mut scratch,
+            ),
+            vec![vec![0, 2], vec![1], vec![], vec![]]
+        );
+        assert_eq!(
+            probe_and_collect(
+                FlatVector::Int32 {
+                    values: AlignedBuffer::from_slice(&[10, 20, 11]),
+                    nulls: None,
+                },
+                3,
+                &mut scratch,
+            ),
+            vec![vec![0, 2], vec![3], vec![]]
+        );
+        // Incompatible types (Float64 including NaN and fractional, Decimal128, Int16, UInt64,
+        // Utf8)
+        assert_eq!(
+            probe_and_collect(
+                FlatVector::Float64 {
+                    values: AlignedBuffer::from_slice(&[10.0, 15.5, f64::NAN, 20.0]),
+                    nulls: None,
+                },
+                4,
+                &mut scratch,
+            ),
+            vec![vec![0, 2], vec![], vec![], vec![3]]
+        );
+        assert_eq!(
+            probe_and_collect(
+                FlatVector::Decimal128 {
+                    values: AlignedBuffer::from_slice(&[1000, 1550, 2000]),
+                    precision: 10,
+                    scale: 2,
+                    nulls: None,
+                },
+                3,
+                &mut scratch,
+            ),
+            vec![vec![0, 2], vec![], vec![3]]
+        );
+        assert_eq!(
+            probe_and_collect(
+                FlatVector::Int16 {
+                    values: AlignedBuffer::from_slice(&[10, 15, 99]),
+                    nulls: None,
+                },
+                3,
+                &mut scratch,
+            ),
+            vec![vec![0, 2], vec![1], vec![]]
+        );
+        assert_eq!(
+            probe_and_collect(
+                FlatVector::UInt64 {
+                    values: AlignedBuffer::from_slice(&[10, 20, u64::MAX]),
+                    nulls: None,
+                },
+                3,
+                &mut scratch,
+            ),
+            vec![vec![0, 2], vec![3], vec![]]
+        );
     }
 }

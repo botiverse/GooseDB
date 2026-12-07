@@ -641,8 +641,10 @@ impl HashJoinTable {
         drop(keys_phase);
         let lookup = {
             let _phase = goose_ir::timeline::phase("construct lookup");
+            let flat_keys: Vec<_> = build_keys.iter().map(|v| v.to_flat()).collect();
+            drop(build_keys);
             Lookup::build_reserved(
-                build_keys.iter().map(|v| v.to_flat()).collect(),
+                flat_keys,
                 n,
                 drivers,
                 max_direct_bytes,
