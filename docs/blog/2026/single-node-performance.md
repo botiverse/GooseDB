@@ -19,7 +19,7 @@ prev:
 
 We ran all 22 TPC-H and all 99 TPC-DS queries at scale factor 100 on one 16-core machine, GooseDB against DuckDB 2.0.1, cold cache, three alternating pairs per query. Summed over per-query medians, GooseDB took **139.0 s** and DuckDB took **201.7 s**. That's 1.45× faster overall, 31% less wall time.
 
-This is part 1 of a two-part series, and it is about one machine. Part 2 is about what happens when you add more of them.
+This is part 1 of a two-part series, and it starts where every long journey does: with a single step, one machine. Part 2 is about what happens when you add more of them.
 
 ## The result
 
@@ -36,7 +36,7 @@ This is part 1 of a two-part series, and it is about one machine. Part 2 is abou
 | Queries at or below DuckDB's peak RSS | 120 / 121 | | |
 | Result parity | 367 / 367 runs | | |
 
-The ratios run from 0.08× (TPC-DS Q88, 0.32 s vs 3.87 s) to 0.99× (TPC-DS Q11, a tie). The full per-query table, with run history and sparklines, is on the [benchmarks page](/benchmarks/).
+The ratios run from 0.08× (TPC-DS Q88, 0.31 s vs 3.86 s) to 0.99× (TPC-DS Q11, a tie). The full per-query table, with run history and sparklines, is on the [benchmarks page](/benchmarks/).
 
 "Faster on every query" needs a footnote, and we'll get to it. Two days earlier the same comparison was 174.5 s with 27 queries slower than DuckDB; a day after that, 147.8 s with 6. This post covers where the remaining margin comes from, not how we got there week by week.
 
@@ -68,7 +68,7 @@ Q88 is eight scalar subqueries cross-joined together. Each one counts `store_sal
 
 We have an optimizer rule that merges scalar aggregates over the same scan into one scan, with each original aggregate getting its own `CASE WHEN` on whatever is specific to its branch. Q88 didn't trigger it, for a slightly silly reason: one of the shared household filters is written `hd_vehicle_count <= 4+2`. Until constants were folded, the eight branches didn't look identical to the rule. Folding constants first, then lifting the conditions shared by every branch into one filter that can be pushed down to the scan and joins, turns Q88 into one scan of `store_sales` with eight conditional counts.
 
-Result: **0.32 s vs 3.87 s**, 3.6 vs 37.2 core-seconds, and peak memory dropped from 1.38 GiB in our previous full run to 0.20 GiB (DuckDB: 0.75 GiB). TPC-DS Q28, six aggregate branches over `store_sales` with different quantity and price ranges, works the same way: 1.17 s vs 4.21 s.
+Result: **0.31 s vs 3.86 s**, 3.6 vs 37.2 core-seconds, and peak memory dropped from 1.38 GiB in our previous full run to 0.20 GiB (DuckDB: 0.75 GiB). TPC-DS Q28, six aggregate branches over `store_sales` with different quantity and price ranges, works the same way: 1.17 s vs 4.21 s.
 
 ### TPC-DS Q78: don't aggregate groups nobody will keep
 
