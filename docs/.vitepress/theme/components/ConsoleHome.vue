@@ -251,11 +251,13 @@ async function copyRepro() {
 
 <template>
   <div class="console-home">
-    <!-- 1. Hero: wordmark, one-line pitch, install, numbers, two buttons; the goose peeks up from behind the chart -->
+    <!-- 1. Hero: wordmark, one-line pitch, install, numbers, two buttons; the goose peeks up from behind the chart card -->
     <section class="home-hero" aria-labelledby="home-heading">
-      <svg class="hero-goose" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
-        <path fill="currentColor" fill-rule="evenodd" :d="LOGO_PATH" />
-      </svg>
+      <div class="hero-goose-wrap" aria-hidden="true">
+        <svg class="hero-goose" viewBox="0 0 64 64" focusable="false">
+          <path fill="currentColor" fill-rule="evenodd" :d="LOGO_PATH" />
+        </svg>
+      </div>
       <div class="home-badges">
         <span class="pill accent">{{ isZh ? '开源分析型 SQL 引擎' : 'Open-source SQL engine' }}</span>
         <span class="pill">Rust · Apache-2.0 · v0.1</span>
