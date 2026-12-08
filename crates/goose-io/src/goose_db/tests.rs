@@ -3494,6 +3494,722 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
 }
 
 #[test]
+fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
+    use goose_ir::BinaryOp;
+    use goose_ir::Expr;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::FlatVector;
+    use goose_vector::StringViewBuilder;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("sub_stripe.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    // 65,536 rows = 1 stripe of 16 aligned 4,096-row pages.
+    let rows = 65_536usize;
+    let keys: Vec<i64> = (0..rows as i64).collect();
+    let mut tags = StringViewBuilder::with_capacity(rows);
+    for i in 0..rows {
+        tags.try_append_str(&format!("row-payload-{i:06}-alpha"))
+            .unwrap();
+    }
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: AlignedBuffer::from_slice(&keys),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(tags.finish())),
+        ],
+    )
+    .unwrap();
+    GooseDb::append_batches(&path, "items", &schema, std::slice::from_ref(&batch)).unwrap();
+
+    let db = inspect(&path);
+    // 1. Unfiltered 8-driver scan splits the 16-page stripe across drivers with exact rows &
+    //    non-double-counted `total_pages`, and suppresses `replayable_integer_bounds`.
+    let src_1 = db.open_table("items", Some("items")).unwrap();
+    let (m1, _) = src_1
+        .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 1)
+        .unwrap();
+    assert_eq!(m1.len(), 1);
+    assert!(src_1.replayable_integer_bounds(&m1[0], 0).is_some());
+
+    let src_1_unfiltered = db.open_table("items", Some("items")).unwrap();
+    let (m1_u, _) = src_1_unfiltered
+        .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 1)
+        .unwrap();
+    for m in &m1_u {
+        let _ = src_1_unfiltered.read_morsel(m, READ_BATCH_ROWS).unwrap();
+    }
+    let bytes_1_unfiltered = src_1_unfiltered.scan_metrics().bytes_read;
+
+    let src_8 = db.open_table("items", Some("items")).unwrap();
+    let (m8, _) = src_8
+        .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 8)
+        .unwrap();
+    assert!(
+        m8.len() >= 8,
+        "expected sub-stripe splitting for 8 drivers, got {} morsels",
+        m8.len()
+    );
+    for m in &m8 {
+        assert!(
+            src_8.replayable_integer_bounds(m, 0).is_none(),
+            "sub-stripe morsels must not report overlapping stripe integer bounds"
+        );
+    }
+    let mut got_keys = Vec::with_capacity(rows);
+    let mut got_len_sum = 0usize;
+    for m in &m8 {
+        for b in src_8.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            for r in 0..b.num_rows {
+                if let ScalarValue::Int64(v) = b.column(0).get_scalar(r) {
+                    got_keys.push(v);
+                }
+                if let ScalarValue::Utf8(s) = b.column(1).get_scalar(r) {
+                    got_len_sum += s.len();
+                }
+            }
+        }
+    }
+    assert_eq!(got_keys, keys);
+    assert_eq!(got_len_sum, rows * "row-payload-000000-alpha".len());
+    assert_eq!(src_8.scan_metrics().total_pages, 16);
+    assert!(
+        src_8.scan_metrics().bytes_read <= bytes_1_unfiltered,
+        "sub-stripe morsels must share stripe metadata without I/O amplification: 8d={} > 1d={}",
+        src_8.scan_metrics().bytes_read,
+        bytes_1_unfiltered
+    );
+    // Verify the last sibling morsel clears `SharedStripeMeta` eagerly so prefetched column
+    // buffers are released before the full scan's morsel vector drops.
+    if let Some(gm) = m8[0].downcast_custom::<GooseMorsel>() {
+        if let Some(shared) = &gm.shared_meta {
+            assert_eq!(shared.remaining_morsels.load(Ordering::Acquire), 0);
+            assert!(
+                shared
+                    .cols
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|slot| slot.is_none()),
+                "SharedStripeMeta should release cached columns once all sibling morsels finish"
+            );
+        }
+    }
+
+    // 2. Filtered range scan (`k < 10_000`) splits and preserves exact rows & pruned_pages.
+    let range_pred = Expr::BinaryExpr {
+        left: Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        }),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(10_000))),
+        data_type: DataType::Boolean,
+    };
+    let src_f1 = db.open_table("items", Some("items")).unwrap();
+    let (mf1, _) = src_f1
+        .plan_morsels_for_drivers(
+            None,
+            std::slice::from_ref(&range_pred),
+            &[],
+            READ_BATCH_ROWS,
+            1,
+        )
+        .unwrap();
+    let mut rows_f1 = 0usize;
+    for m in &mf1 {
+        for b in src_f1.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            rows_f1 += b.active_rows();
+        }
+    }
+    let src_f8 = db.open_table("items", Some("items")).unwrap();
+    let (mf8, _) = src_f8
+        .plan_morsels_for_drivers(
+            None,
+            std::slice::from_ref(&range_pred),
+            &[],
+            READ_BATCH_ROWS,
+            8,
+        )
+        .unwrap();
+    assert!(mf8.len() >= 8);
+    let mut got_f8 = Vec::new();
+    for m in &mf8 {
+        for b in src_f8.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            let b = b.compact();
+            for r in 0..b.num_rows {
+                if let ScalarValue::Int64(v) = b.column(0).get_scalar(r) {
+                    got_f8.push(v);
+                }
+            }
+        }
+    }
+    assert_eq!(rows_f1, 10_000);
+    assert_eq!(got_f8, (0..10_000i64).collect::<Vec<_>>());
+    assert_eq!(src_f8.scan_metrics().total_pages, 16);
+    assert_eq!(
+        src_f8.scan_metrics().pruned_pages,
+        src_f1.scan_metrics().pruned_pages
+    );
+    assert!(
+        src_f8.scan_metrics().bytes_read <= src_f1.scan_metrics().bytes_read,
+        "filtered sub-stripe morsels must not amplify metadata reads: 8d={} > 1d={}",
+        src_f8.scan_metrics().bytes_read,
+        src_f1.scan_metrics().bytes_read
+    );
+
+    // 3. Single-stripe equality point lookup stays 1 morsel even with 8 drivers.
+    let eq_pred = Expr::BinaryExpr {
+        left: Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        }),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(12_345))),
+        data_type: DataType::Boolean,
+    };
+    let src_eq = db.open_table("items", Some("items")).unwrap();
+    let (meq, _) = src_eq
+        .plan_morsels_for_drivers(None, &[eq_pred], &[], READ_BATCH_ROWS, 8)
+        .unwrap();
+    assert_eq!(
+        meq.len(),
+        1,
+        "single-stripe equality point lookup should not multiply metadata reads across drivers"
+    );
+}
+
+#[test]
+fn plain_bytes_zero_copy_owned_and_selective_decode_handles_utf8_nulls_and_corruption() {
+    use goose_ir::BinaryOp;
+    use goose_vector::BinaryViewBuilder;
+    use goose_vector::FlatVector;
+    use goose_vector::StringViewBuilder;
+
+    let dir = TestDir::new();
+    let path = dir.0.join("strings.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("fixed_ascii", DataType::Utf8, false),
+        Field::new("fixed_inline", DataType::Utf8, false),
+        Field::new("var_utf8", DataType::Utf8, false),
+        Field::new("nullable_utf8", DataType::Utf8, true),
+        Field::new("bin_col", DataType::Binary, true),
+    ]));
+
+    // Exceeds MAX_DICT_CARD (4096) so every string/binary column encodes as Plain + Zstd.
+    let rows = 10_000usize;
+    let ids: Vec<i64> = (0..rows as i64).collect();
+    let mut fixed_ascii = StringViewBuilder::with_capacity(rows);
+    let mut fixed_inline = StringViewBuilder::with_capacity(rows);
+    let mut var_utf8 = StringViewBuilder::with_capacity(rows);
+    let mut nullable_utf8 = StringViewBuilder::with_capacity(rows);
+    let mut bin_col = BinaryViewBuilder::with_capacity(rows);
+
+    let mut exp_fixed_ascii = Vec::with_capacity(rows);
+    let mut exp_fixed_inline = Vec::with_capacity(rows);
+    let mut exp_var_utf8 = Vec::with_capacity(rows);
+    let mut exp_nullable_utf8 = Vec::with_capacity(rows);
+    let mut exp_bin = Vec::with_capacity(rows);
+
+    for i in 0..rows {
+        let fa = format!("Clerk#{i:09}"); // fixed 15 bytes (> INLINE_MAX)
+        let fi = format!("K{i:06}"); // fixed 7 bytes (<= INLINE_MAX)
+        let vu = if i % 3 == 0 {
+            format!("short-{i}")
+        } else if i % 3 == 1 {
+            format!("日本語-café-🚀-row-{i:06}-payload")
+        } else {
+            format!("ascii-long-comment-row-{i:06}-extra-text")
+        };
+        fixed_ascii.try_append_str(&fa).unwrap();
+        fixed_inline.try_append_str(&fi).unwrap();
+        var_utf8.try_append_str(&vu).unwrap();
+        exp_fixed_ascii.push(fa);
+        exp_fixed_inline.push(fi);
+        exp_var_utf8.push(vu);
+
+        if i % 7 == 0 {
+            nullable_utf8.append_null();
+            exp_nullable_utf8.push(None);
+            bin_col.append_null();
+            exp_bin.push(None);
+        } else {
+            let nu = format!("über-nullable-row-{i:05}");
+            nullable_utf8.try_append_str(&nu).unwrap();
+            exp_nullable_utf8.push(Some(nu));
+            let b = vec![
+                (i & 0xff) as u8,
+                0xff,
+                0xfe,
+                0x00,
+                ((i >> 8) & 0xff) as u8,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+            ];
+            bin_col.try_append(&b).unwrap();
+            exp_bin.push(Some(b));
+        }
+    }
+
+    let batch = RowVector::new_with_rows(
+        schema.clone(),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: ids.into(),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(fixed_ascii.finish())),
+            Arc::new(Vector::Flat(fixed_inline.finish())),
+            Arc::new(Vector::Flat(var_utf8.finish())),
+            Arc::new(Vector::Flat(nullable_utf8.finish())),
+            Arc::new(Vector::Flat(bin_col.finish())),
+        ],
+        rows,
+    )
+    .unwrap();
+
+    GooseDb::append_batches(&path, "t", &schema, &[batch]).unwrap();
+
+    // 1. Full scan exercises zero-copy `decode_v2_plain_bytes_owned` + pooled `V2StripeDecomp`.
+    let db = inspect(&path);
+    let src = db.open_table("t", Some("t")).unwrap();
+    let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+    let mut seen = 0usize;
+    for m in &morsels {
+        for b in src.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            for r in 0..b.num_rows {
+                let idx = seen;
+                assert_eq!(
+                    b.column(1).get_scalar(r),
+                    ScalarValue::Utf8(exp_fixed_ascii[idx].clone())
+                );
+                assert_eq!(
+                    b.column(2).get_scalar(r),
+                    ScalarValue::Utf8(exp_fixed_inline[idx].clone())
+                );
+                assert_eq!(
+                    b.column(3).get_scalar(r),
+                    ScalarValue::Utf8(exp_var_utf8[idx].clone())
+                );
+                match &exp_nullable_utf8[idx] {
+                    Some(s) => assert_eq!(b.column(4).get_scalar(r), ScalarValue::Utf8(s.clone())),
+                    None => assert!(b.column(4).is_null(r)),
+                }
+                match &exp_bin[idx] {
+                    Some(v) => {
+                        assert_eq!(b.column(5).get_scalar(r), ScalarValue::Binary(v.clone()))
+                    }
+                    None => assert!(b.column(5).is_null(r)),
+                }
+                seen += 1;
+            }
+        }
+    }
+    assert_eq!(seen, rows);
+
+    // 2. Sparse (<25%) filtered scan exercises `decode_plain_bytes_selected_to_vector`.
+    let sparse_pred = Expr::BinaryExpr {
+        left: Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "id".into(),
+            data_type: DataType::Int64,
+        }),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(250))),
+        data_type: DataType::Boolean,
+    };
+    let (fmorsels, _) = src
+        .plan_morsels(None, &[sparse_pred], READ_BATCH_ROWS)
+        .unwrap();
+    let mut sparse_seen = 0usize;
+    for m in &fmorsels {
+        for b in src.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+            let b = b.compact();
+            for r in 0..b.num_rows {
+                let ScalarValue::Int64(id) = b.column(0).get_scalar(r) else {
+                    panic!("expected Int64 id");
+                };
+                let idx = id as usize;
+                assert_eq!(
+                    b.column(1).get_scalar(r),
+                    ScalarValue::Utf8(exp_fixed_ascii[idx].clone())
+                );
+                assert_eq!(
+                    b.column(2).get_scalar(r),
+                    ScalarValue::Utf8(exp_fixed_inline[idx].clone())
+                );
+                assert_eq!(
+                    b.column(3).get_scalar(r),
+                    ScalarValue::Utf8(exp_var_utf8[idx].clone())
+                );
+                match &exp_nullable_utf8[idx] {
+                    Some(s) => assert_eq!(b.column(4).get_scalar(r), ScalarValue::Utf8(s.clone())),
+                    None => assert!(b.column(4).is_null(r)),
+                }
+                match &exp_bin[idx] {
+                    Some(v) => {
+                        assert_eq!(b.column(5).get_scalar(r), ScalarValue::Binary(v.clone()))
+                    }
+                    None => assert!(b.column(5).is_null(r)),
+                }
+                sparse_seen += 1;
+            }
+        }
+    }
+    assert_eq!(sparse_seen, 250);
+
+    // 3. Whole-page valid UTF-8 whose row boundary splits a multi-byte char must be rejected.
+    // "é" is [0xC3, 0xA9]; split into two 1-byte rows [0xC3] and [0xA9].
+    let mut bad_raw = Vec::new();
+    bad_raw.push(0u8); // null header: no nulls
+    bad_raw.extend_from_slice(&1u32.to_le_bytes()); // min_l = 1
+    bad_raw.push(0u8); // bw = 0 (fixed length 1)
+    bad_raw.extend_from_slice("é".as_bytes());
+    let mut scratch = PageDecodeScratch::new();
+    let err = decode_v2_plain_bytes_owned(bad_raw, 2, &DataType::Utf8, &mut scratch).unwrap_err();
+    assert!(
+        err.to_string().contains("Invalid UTF-8"),
+        "expected split multi-byte UTF-8 rejection, got: {err}"
+    );
+}
+
+#[test]
+fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
+    use goose_ir::stats::Estimate;
+    use goose_ir::BinaryOp;
+    use goose_vector::FlatVector;
+    use goose_vector::StringViewBuilder;
+
+    // 1. Single-stripe small dimension table: unique Int64 reports Upper(25), unique Utf8 reports
+    //    None (matching Parquet without HLL Capped(24,25) undercount), and low-cardinality column
+    //    reports Exact(5).
+    let dir = TestDir::new();
+    let dim_path = dir.0.join("dim.goose");
+    let dim_schema = Arc::new(Schema::new(vec![
+        Field::new("n_key", DataType::Int64, false),
+        Field::new("n_name", DataType::Utf8, false),
+        Field::new("n_region", DataType::Utf8, false),
+    ]));
+    let mut names = StringViewBuilder::with_capacity(25);
+    let mut regions = StringViewBuilder::with_capacity(25);
+    for i in 0..25 {
+        names.try_append_str(&format!("NATION_{i:02}")).unwrap();
+        regions
+            .try_append_str(&format!("REGION_{}", i % 5))
+            .unwrap();
+    }
+    let dim_batch = RowVector::new_with_rows(
+        dim_schema.clone(),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: (0..25i64).collect::<Vec<_>>().into(),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(names.finish())),
+            Arc::new(Vector::Flat(regions.finish())),
+        ],
+        25,
+    )
+    .unwrap();
+    GooseDb::append_batches(&dim_path, "nation", &dim_schema, &[dim_batch]).unwrap();
+    let dim_src = inspect(&dim_path)
+        .open_table("nation", Some("nation"))
+        .unwrap();
+    assert!(
+        matches!(
+            dim_src.distinct_estimate("n_key"),
+            Some(Estimate::Upper { limit: 25, .. })
+        ),
+        "expected Upper(25) for unique n_key, got {:?}",
+        dim_src.distinct_estimate("n_key")
+    );
+    assert!(
+        dim_src.distinct_estimate("n_name").is_none(),
+        "expected None for unique non-dict string n_name, got {:?}",
+        dim_src.distinct_estimate("n_name")
+    );
+    assert!(
+        matches!(
+            dim_src.distinct_estimate("n_region"),
+            Some(Estimate::Exact { value: 5, .. })
+        ),
+        "expected Exact(5) for single-stripe dict n_region, got {:?}",
+        dim_src.distinct_estimate("n_region")
+    );
+
+    // 2. Multi-stripe table (12 stripes): sorted key with boundary-shared value, full-domain FK,
+    //    and near-unique string column.
+    let fact_path = dir.0.join("fact.goose");
+    let fact_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("fk", DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, false),
+    ]));
+    let num_stripes = 12usize;
+    let rows_per_stripe = 1_000usize;
+    for s in 0..num_stripes {
+        // Deliberately overlap the boundary value `s * 1000` between stripe s-1 and stripe s.
+        let mut ks = Vec::with_capacity(rows_per_stripe);
+        let mut fks = Vec::with_capacity(rows_per_stripe);
+        let mut tags = StringViewBuilder::with_capacity(rows_per_stripe);
+        for r in 0..rows_per_stripe {
+            let k = if r == 0 && s > 0 {
+                (s * rows_per_stripe - 1) as i64
+            } else {
+                (s * rows_per_stripe + r) as i64
+            };
+            ks.push(k);
+            fks.push((r % 25) as i64);
+            tags.try_append_str(&format!("unique-payload-{s:02}-{r:04}"))
+                .unwrap();
+        }
+        let b = RowVector::new_with_rows(
+            fact_schema.clone(),
+            vec![
+                Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: ks.into(),
+                    nulls: None,
+                })),
+                Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: fks.into(),
+                    nulls: None,
+                })),
+                Arc::new(Vector::Flat(tags.finish())),
+            ],
+            rows_per_stripe,
+        )
+        .unwrap();
+        GooseDb::append_batches(&fact_path, "fact", &fact_schema, &[b]).unwrap();
+    }
+
+    let fact_src = inspect(&fact_path)
+        .open_table("fact", Some("fact"))
+        .unwrap();
+    // Multi-stripe FK in 0..25 reports Exact(25) or Capped(25,25); near-unique string returns None.
+    assert!(
+        matches!(
+            fact_src.distinct_estimate("fk"),
+            Some(
+                Estimate::Exact { value: 25, .. }
+                    | Estimate::Capped {
+                        point: 25,
+                        limit: 25,
+                        ..
+                    }
+            )
+        ),
+        "expected Exact(25) or Capped(25,25) for full-span multi-stripe fk, got {:?}",
+        fact_src.distinct_estimate("fk")
+    );
+    assert!(
+        fact_src.distinct_estimate("tag").is_none(),
+        "expected None for near-unique multi-stripe string tag, got {:?}",
+        fact_src.distinct_estimate("tag")
+    );
+    assert!(
+        fact_src.sorted_stripe_bounds(0).is_some(),
+        "expected SortedStripeBounds for monotonic key column k"
+    );
+    assert!(
+        fact_src.sorted_stripe_bounds(1).is_none(),
+        "expected no SortedStripeBounds for unsorted cyclic fk column"
+    );
+
+    let k_col = || {
+        Box::new(Expr::Column {
+            id: Default::default(),
+            qualifier: None,
+            name: "k".into(),
+            data_type: DataType::Int64,
+        })
+    };
+    let count_rows = |filters: &[Expr]| -> (usize, usize) {
+        let src = inspect(&fact_path)
+            .open_table("fact", Some("fact"))
+            .unwrap();
+        let (ms, stats) = src
+            .plan_morsels(Some(&[0]), filters, READ_BATCH_ROWS)
+            .unwrap();
+        let mut rows = 0usize;
+        for m in &ms {
+            for b in src.read_morsel(m, READ_BATCH_ROWS).unwrap() {
+                rows += b.active_rows();
+            }
+        }
+        (rows, stats.pruned_files)
+    };
+
+    // Interior point lookup: hits exactly 1 stripe, prunes 11.
+    let eq_mid = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(5_500))),
+        data_type: DataType::Boolean,
+    };
+    assert_eq!(count_rows(&[eq_mid]), (1, 11));
+
+    // Boundary-shared key (appears as last row of stripe 2 AND first row of stripe 3):
+    // binary search must retain BOTH stripes and return 2 matching rows.
+    let eq_boundary = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(2_999))),
+        data_type: DataType::Boolean,
+    };
+    assert_eq!(count_rows(&[eq_boundary]), (2, 10));
+
+    // Out-of-range point lookup & contradictory predicates prune all 12 stripes in O(log S).
+    let eq_oob = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Eq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(999_999))),
+        data_type: DataType::Boolean,
+    };
+    assert_eq!(count_rows(&[eq_oob]), (0, 12));
+
+    let gt_500 = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Gt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(500))),
+        data_type: DataType::Boolean,
+    };
+    let lt_400 = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(400))),
+        data_type: DataType::Boolean,
+    };
+    assert_eq!(count_rows(&[gt_500, lt_400]), (0, 12));
+
+    // Range lookup spanning 2 stripes.
+    let ge_4500 = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::GtEq,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(4_500))),
+        data_type: DataType::Boolean,
+    };
+    let lt_5500 = Expr::BinaryExpr {
+        left: k_col(),
+        op: BinaryOp::Lt,
+        right: Box::new(Expr::Literal(ScalarValue::Int64(5_500))),
+        data_type: DataType::Boolean,
+    };
+    assert_eq!(count_rows(&[ge_4500, lt_5500]), (1_000, 10));
+}
+
+#[tokio::test]
+async fn inspect_with_store_reads_s3_and_tracks_metrics() {
+    use std::collections::HashMap;
+
+    use goose_vector::FlatVector;
+
+    use crate::ObjectStore;
+    use crate::OpenDalObjectStore;
+
+    let dir = TestDir::new();
+    let local_path = dir.0.join("events.goose");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let batch = RowVector::new(
+        schema.clone(),
+        vec![
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from_slice(&(0..512_i64).collect::<Vec<_>>()),
+                nulls: None,
+            })),
+            Arc::new(Vector::Flat(FlatVector::Int64 {
+                values: goose_vector::AlignedBuffer::from_slice(
+                    &(0..512_i64).map(|i| i * 3).collect::<Vec<_>>(),
+                ),
+                nulls: None,
+            })),
+        ],
+    )
+    .unwrap();
+    GooseDb::append_batches(&local_path, "events", &schema, &[batch]).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let config = s1::Config {
+        bucket: "fixture-bucket".into(),
+        root: dir.0.clone(),
+        min_part_size: s1::DEFAULT_MIN_PART_SIZE,
+        faults: Default::default(),
+    };
+    let server = tokio::spawn(s1::serve(config, listener, Arc::new(s1::Stats::new())));
+    let uri = "s3://fixture-bucket/events.goose".to_owned();
+    let uri_clone = uri.clone();
+    tokio::task::spawn_blocking(move || {
+        let creds = StorageCredentials::from_properties(
+            "s3://fixture-bucket",
+            HashMap::from([
+                ("s3.endpoint".into(), endpoint),
+                ("s3.region".into(), "us-east-1".into()),
+                ("s3.access-key-id".into(), "fixture".into()),
+                ("s3.secret-access-key".into(), "fixture".into()),
+            ]),
+        )
+        .unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(OpenDalObjectStore::from_uri(&uri_clone, creds).unwrap());
+        let db = GooseDb::inspect_with_store(&uri_clone, Arc::clone(&store)).unwrap();
+        assert_eq!(
+            db.storage_stats().file_bytes,
+            std::fs::metadata(&local_path).unwrap().len()
+        );
+        let open_snap = store.metrics().unwrap().snapshot();
+        assert!(
+            open_snap.get_requests >= 1,
+            "open must perform at least one GET"
+        );
+        assert!(open_snap.bytes_transferred > 0);
+
+        store.metrics().unwrap().reset();
+        let src = db.open_table("events", Some("events")).unwrap();
+        let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
+        let mut rows = 0usize;
+        for m in &morsels {
+            src.read_morsel_streaming(m, READ_BATCH_ROWS, usize::MAX, &mut |b| {
+                rows += b.active_rows();
+                Ok(true)
+            })
+            .unwrap();
+        }
+        assert_eq!(rows, 512);
+        let scan_snap = store.metrics().unwrap().snapshot();
+        assert!(
+            scan_snap.get_requests >= 1,
+            "scan must perform at least one GET"
+        );
+        assert!(scan_snap.bytes_transferred > 0);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[test]
 #[ignore = "run manually with --ignored to regenerate frozen greenfield v1 compat corpus"]
 fn regenerate_v1_compat_corpus() {
     let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/goose_compat");
