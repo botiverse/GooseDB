@@ -38,6 +38,13 @@ This is part 1 of a two-part series, and it starts where every long journey does
 
 The ratios run from 0.08× (TPC-DS Q88, 0.31 s vs 3.86 s) to 0.99× (TPC-DS Q11, a tie). The full per-query table, with run history and sparklines, is on the [benchmarks page](/benchmarks/).
 
+<PerfRatioWidget>
+
+Figure 1. Every query's median wall time on GooseDB divided by its median on DuckDB, sorted from the biggest win to the smallest. The y axis is logarithmic, and the dashed line at 1.0 is where the two engines tie. Squares are TPC-H, circles are TPC-DS. Labeled points are the queries discussed in this post.
+
+</PerfRatioWidget>
+
+
 "Faster on every query" needs a footnote, and we'll get to it. Two days earlier the same comparison was 174.5 s with 27 queries slower than DuckDB; a day after that, 147.8 s with 6. This post covers where the remaining margin comes from, not how we got there week by week.
 
 ## How we measured
@@ -61,6 +68,13 @@ The first thing we checked was whether we were winning by keeping the 16 cores b
 So nearly all of the 31% saved in wall time comes from the 35% saved in CPU time. GooseDB used less CPU than DuckDB on 109 of the 121 queries.
 
 That's the result we'd hope for. DuckDB's executor is morsel-driven and parallel, and we don't expect a structural edge in how well 16 cores get fed. Where we can differ is in how much work each query turns into: how many times a table is scanned, how many rows reach a hash table, how many bytes get decoded and copied along the way. Five queries show the main patterns.
+
+<PerfWorkWidget>
+
+Figure 2. The five queries below, median wall time and median CPU time (user + system across all threads) for each engine. The CPU bars shrink roughly in step with the wall-time bars: the time saved is work not done, not extra cores put to use.
+
+</PerfWorkWidget>
+
 
 ### TPC-DS Q88: one scan instead of eight
 
@@ -114,6 +128,13 @@ Across the 121 queries, the geometric mean of GooseDB's peak RSS over DuckDB's i
 | TPC-H Q18 | 1.51 GiB | 8.03 GiB |
 | TPC-DS Q47 | 0.60 GiB | 3.80 GiB |
 | TPC-DS Q95 | 0.68 GiB | 4.29 GiB |
+
+<PerfMemoryWidget>
+
+Figure 3. Median peak RSS per query, DuckDB on the x axis and GooseDB on the y axis, both logarithmic. Points below the solid line used less memory on GooseDB; below the dashed line, less than half. The one point above the line is TPC-DS Q75, covered below.
+
+</PerfMemoryWidget>
+
 
 Most of it is the same story as the CPU: fewer rows reach the places that hold memory. Runtime join filters drop rows at the scan before they reach a hash table. Aggregating below a join means the hash table holds hundreds of thousands of groups instead of hundreds of millions of rows. The Q78 semi-filter and the Q88 fused scan above save memory for the same reason they save time.
 
