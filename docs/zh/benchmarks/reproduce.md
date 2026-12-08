@@ -16,7 +16,7 @@ source: /benchmarks/reproduce
 git clone https://github.com/leiysky/GooseDB.git
 cd GooseDB
 # 2026-12-08 基准图表对应的精确提交：
-git checkout 50f6c53c97367c02f5f430abe61e4c1dcb17a35d
+git checkout 259eb758dc2e57aeba5468b6d3d02b9b3b93c34c
 
 # 以 release 模式构建 GooseDB Python 扩展（pygoose）
 cargo build --release -p goose-dataframe
