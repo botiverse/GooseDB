@@ -15,9 +15,9 @@ const props = withDefaults(
 
 const isZh = computed(() => props.lang === 'zh')
 
-// Same path as docs/public/goose-logo-mono.svg, inlined so it can take currentColor.
+// docs/public/goose-logo-mono.svg's path without the beak line, inlined so it can take currentColor.
 const LOGO_PATH =
-  'M61.2 13.4 L52 8.8 C51.4 8.1 50.7 7.8 49.9 7.9 L44.2 5.6 C42.2 4.9 40.2 5 38.8 6 C37.2 7.2 36.8 9.2 37.2 11.2 C37.6 13.6 38.6 16.4 38.4 20.8 C38.1 26.4 35.6 32.4 31 37.4 C25.2 43.6 12.4 47.6 3 55.4 L3 64 L57.4 64 C56.8 56.6 53.8 50.6 49.8 45.6 C45.8 40.6 44 36 44 30.6 C44 25 45.8 21 49.6 17.6 L51.8 16.2 L61 14.5 Q62 14 61.2 13.4 Z M45 8.1 a1.3 1.3 0 1 0 0.01 0 Z M50.6 9.2 C51.1 11.2 51.1 13.6 50.7 15.6 L51.4 15.4 C51.8 13.4 51.8 11 51.3 9 Z'
+  'M61.2 13.4 L52 8.8 C51.4 8.1 50.7 7.8 49.9 7.9 L44.2 5.6 C42.2 4.9 40.2 5 38.8 6 C37.2 7.2 36.8 9.2 37.2 11.2 C37.6 13.6 38.6 16.4 38.4 20.8 C38.1 26.4 35.6 32.4 31 37.4 C25.2 43.6 12.4 47.6 3 55.4 L3 64 L57.4 64 C56.8 56.6 53.8 50.6 49.8 45.6 C45.8 40.6 44 36 44 30.6 C44 25 45.8 21 49.6 17.6 L51.8 16.2 L61 14.5 Q62 14 61.2 13.4 Z M45 8.1 a1.3 1.3 0 1 0 0.01 0 Z'
 
 const installCmd = 'pip install pygoose'
 const installCopyStatus = ref('')
