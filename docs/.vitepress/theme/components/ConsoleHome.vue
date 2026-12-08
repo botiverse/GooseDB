@@ -19,7 +19,7 @@ const isZh = computed(() => props.lang === 'zh')
 // scaled up). Two placements are under review; GOOSE_VARIANT picks one.
 //   'card': peeks up over the benchmark card's top edge, right third.
 //   'edge': neck curves in from the right page edge beside the headline.
-const GOOSE_VARIANT: 'card' | 'edge' = 'edge'
+const GOOSE_VARIANT: 'card' | 'edge' = 'card'
 const GOOSE = {
   card: { viewBox: '0 0 140 260', d: 'M47 24 C49 14 57 9 67 9 C79 9 86 18 85 31 C84 46 89 63 87 85 C85 108 78 126 84 150 C92 186 108 224 124 260 L36 260 C46 226 52 190 56 160 C60 130 71 112 69 90 C67 70 62 58 57 51 C47 52 34 51 22 47 C32 42 41 34 47 24 Z M66 23 a3.2 3.2 0 1 0 0.01 0 Z' },
   edge: { viewBox: '0 0 260 170', d: 'M47 24 C49 14 57 9 67 9 C79 9 86 18 85 31 C84 46 89 62 89 78 C89 98 100 110 130 112 C170 114 214 108 260 110 L260 166 C214 150 172 136 130 136 C88 136 69 116 69 92 C68 72 62 58 57 51 C47 52 34 51 22 47 C32 42 41 34 47 24 Z M66 23 a3.2 3.2 0 1 0 0.01 0 Z' },
