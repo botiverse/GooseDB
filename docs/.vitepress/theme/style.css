@@ -1744,6 +1744,165 @@ html.dark {
   margin: 1.5rem auto;
 }
 
+/* Collapsed "View SQL" disclosure under a blog section heading. */
+.is-blog-post .vp-doc details.blog-sql {
+  max-width: var(--blog-prose-w);
+  margin: -0.35rem auto 0.9rem;
+}
+
+.is-blog-post .vp-doc details.blog-sql > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: 12.5px/1.6 var(--font-mono);
+  color: var(--ink-muted);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  margin: 0;
+  padding: 0;
+  border-radius: 4px;
+}
+
+.is-blog-post .vp-doc details.blog-sql > summary::-webkit-details-marker {
+  display: none;
+}
+
+.is-blog-post .vp-doc details.blog-sql > summary::before {
+  content: "";
+  width: 0;
+  height: 0;
+  border-left: 5px solid currentColor;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  transition: transform 0.12s ease;
+}
+
+.is-blog-post .vp-doc details.blog-sql[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.is-blog-post .vp-doc details.blog-sql > summary:hover {
+  color: var(--ink);
+}
+
+.is-blog-post .vp-doc details.blog-sql > summary:focus-visible {
+  outline: 2px solid var(--blog-fig-blue);
+  outline-offset: 2px;
+}
+
+.is-blog-post .vp-doc details.blog-sql div[class*="language-"] {
+  max-width: none;
+  margin: 0.5rem 0 0;
+}
+
+/* The summary already says SQL; the corner label would sit under the copy button. */
+.is-blog-post .vp-doc details.blog-sql div[class*="language-"] > span.lang {
+  display: none;
+}
+
+.is-blog-post .vp-doc details.blog-sql div[class*="language-"] pre {
+  max-height: min(60vh, 30rem);
+  overflow: auto;
+}
+
+/* SQL popover opened from the perf figures' readout line. */
+.blog-sql-btn {
+  font: 11px/1.5 var(--font-mono);
+  color: var(--blog-fig-blue);
+  background: transparent;
+  border: 1px solid var(--blog-fig-rule);
+  border-radius: 4px;
+  padding: 0 6px;
+  margin-left: 8px;
+  cursor: pointer;
+  vertical-align: 1px;
+}
+
+.blog-sql-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--blog-fig-blue);
+}
+
+.blog-sql-btn:focus-visible {
+  outline: 2px solid var(--blog-fig-blue);
+  outline-offset: 1px;
+}
+
+dialog.blog-sql-dlg {
+  width: min(760px, calc(100vw - 24px));
+  max-height: min(80vh, 640px);
+  padding: 0;
+  border: var(--bw, 1px) solid var(--border);
+  border-radius: var(--radius, 8px);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+
+dialog.blog-sql-dlg[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.blog-sql-dlg::backdrop {
+  background: rgba(10, 14, 20, 0.45);
+}
+
+.blog-sql-dlg header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 8px 14px;
+  border-bottom: 1px solid var(--border-soft);
+  font: 12.5px/1.5 var(--font-mono);
+}
+
+.blog-sql-dlg header .t {
+  font: 600 13px/1.5 var(--font-mono);
+  color: var(--ink);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.blog-sql-dlg header button {
+  font: 12px/1.5 var(--font-mono);
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  padding: 2px 9px;
+  cursor: pointer;
+}
+
+.blog-sql-dlg header button:hover {
+  background: var(--surface-hover);
+}
+
+.blog-sql-dlg header button:focus-visible {
+  outline: 2px solid var(--blog-fig-blue);
+  outline-offset: 1px;
+}
+
+.blog-sql-dlg pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 4rem;
+  font: 12.5px/1.6 var(--font-mono);
+  color: var(--ink);
+  background: var(--surface-subtle);
+  white-space: pre;
+  tab-size: 4;
+}
+
+.blog-sql-dlg pre .k {
+  color: var(--brand-text);
+  font-weight: 600;
+}
+
 .is-blog-post .vp-doc table {
   max-width: 780px;
   margin: 1.5rem auto;

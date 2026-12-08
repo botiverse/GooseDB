@@ -2,6 +2,7 @@
 import { useData } from 'vitepress'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { PERF_ROWS } from './data/perfData'
+import PerfSqlButton from './PerfSqlButton.vue'
 
 const props = defineProps<{ lang?: 'zh' | 'en' }>()
 const { lang: vpLang } = useData()
@@ -201,6 +202,7 @@ function labelPos(m: { name: string; cx: number; cy: number }) {
           <b>{{ sel.name }}</b>
           <span class="m"> · GooseDB </span>{{ fmtG(sel.g) }} <span class="m">· DuckDB </span>{{ fmtG(sel.d) }}
           <span class="m">→ </span><b>{{ (sel.g / sel.d).toFixed(2) }}×</b>
+          <PerfSqlButton :name="sel.name" :zh="isZh" />
         </template>
         <br />
         <span class="m">{{

@@ -2,6 +2,7 @@
 import { useData } from 'vitepress'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { PERF_DEEP_DIVE, PERF_ROWS } from './data/perfData'
+import PerfSqlButton from './PerfSqlButton.vue'
 
 const props = defineProps<{ lang?: 'zh' | 'en' }>()
 const { lang: vpLang } = useData()
@@ -159,6 +160,7 @@ const sel = computed(() => (selIdx.value >= 0 ? rows[selIdx.value] : null))
           <span class="m">· CPU </span>{{ (sel.gc / sel.dc).toFixed(2) }}×
           <span class="m">{{ isZh ? ' · 平均在用核数 ' : ' · avg cores in use ' }}</span>{{ (sel.gc / sel.gw).toFixed(1) }}
           <span class="m">{{ isZh ? '对' : 'vs' }}</span> {{ (sel.dc / sel.dw).toFixed(1) }}
+          <PerfSqlButton :name="sel.name" :zh="isZh" />
         </template>
         <span v-else class="m">{{ isZh ? '悬停或点一行看比值' : 'Hover or tap a row for ratios' }}</span>
         <br />

@@ -2,6 +2,7 @@
 import { useData } from 'vitepress'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { PERF_CALLOUTS, PERF_ROWS } from './data/perfData'
+import PerfSqlButton from './PerfSqlButton.vue'
 
 const props = defineProps<{ lang?: 'zh' | 'en' }>()
 const { lang: vpLang } = useData()
@@ -255,6 +256,7 @@ const suiteLabels = computed(() =>
           <b>{{ sel.name }}</b>
           <span class="m"> · GooseDB </span>{{ fmtS(sel.g) }} s <span class="m">· DuckDB </span>{{ fmtS(sel.d) }} s
           <span class="m">→ </span><b>{{ sel.ratio.toFixed(2) }}×</b>
+          <PerfSqlButton :name="sel.name" :zh="isZh" />
         </template>
         <br />
         <span class="m">
