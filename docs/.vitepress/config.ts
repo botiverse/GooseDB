@@ -12,17 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { defineConfig } from 'vitepress'
+import { defineConfig, type SiteConfig } from 'vitepress'
 import { writeRssFeed } from './rss'
 import { navEn, sidebarEn } from './sidebar/en'
 import { navZh, sidebarZh } from './sidebar/zh'
 import { paletteInitScript } from './theme/palette'
+import { SITE, applySummaryDescription, seoHead, sitemapItems, writeLlmsTxt } from './seo'
 
-const SITE = 'https://goosedb.org'
 const DESCRIPTION_EN =
   'Open-source analytical SQL engine in Rust — query Parquet, Iceberg, CSV, and JSON in-process, from the CLI, or across stateless workers'
 const DESCRIPTION_ZH =
   '开源分析型 SQL 引擎（Rust）——原地查询 Parquet、Iceberg、CSV 与 JSON，支持进程内嵌入、命令行与无状态集群'
+
+// Set by the first transformHead call; the sitemap is generated after all pages render.
+let siteConfigRef: SiteConfig | undefined
 
 export default defineConfig({
   title: 'GooseDB',
@@ -30,7 +33,10 @@ export default defineConfig({
   cleanUrls: true,
   lastUpdated: false,
   appearance: true,
-  sitemap: { hostname: SITE },
+  sitemap: {
+    hostname: SITE,
+    transformItems: (items) => sitemapItems(items, siteConfigRef!),
+  },
   head: [
     ['script', { id: 'goose-docs-palette' }, paletteInitScript],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
@@ -41,10 +47,7 @@ export default defineConfig({
     ['link', { rel: 'alternate', type: 'application/rss+xml', title: 'GooseDB 博客', href: '/zh/feed.xml' }],
     ['meta', { name: 'theme-color', media: '(prefers-color-scheme: light)', content: '#0B6E69' }],
     ['meta', { name: 'theme-color', media: '(prefers-color-scheme: dark)', content: '#0F1215' }],
-    ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:site_name', content: 'GooseDB' }],
-    ['meta', { property: 'og:title', content: 'GooseDB' }],
-    ['meta', { property: 'og:description', content: DESCRIPTION_EN }],
     ['meta', { property: 'og:image', content: `${SITE}/og-image-1200x630.png` }],
     ['meta', { property: 'og:image:width', content: '1200' }],
     ['meta', { property: 'og:image:height', content: '630' }],
@@ -135,15 +138,16 @@ export default defineConfig({
       if (/^(zh\/)?blog\/2/.test(pageData.relativePath)) {
         pageData.frontmatter.aside ??= true
         pageData.frontmatter.outline ??= [2, 3]
-        pageData.frontmatter.head ??= []
-        pageData.frontmatter.head.push(
-          ['meta', { property: 'og:type', content: 'article' }],
-          ['meta', { property: 'og:description', content: String(pageData.frontmatter.summary ?? '') }],
-        )
       }
     }
+    applySummaryDescription(pageData)
+  },
+  transformHead(ctx) {
+    siteConfigRef ??= ctx.siteConfig
+    return seoHead(ctx)
   },
   async buildEnd(config) {
+    writeLlmsTxt(config, DESCRIPTION_EN)
     await writeRssFeed(config, SITE, 'blog/2*/**/*.md', 'feed.xml', 'en-US')
     await writeRssFeed(config, SITE, 'zh/blog/2*/**/*.md', 'zh/feed.xml', 'zh-CN')
   },
