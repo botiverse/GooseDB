@@ -15,15 +15,12 @@ const props = withDefaults(
 
 const isZh = computed(() => props.lang === 'zh')
 
-// Hero goose: a head-and-neck silhouette drawn for the hero (not the logo
-// scaled up). Two placements are under review; GOOSE_VARIANT picks one.
-//   'card': peeks up over the benchmark card's top edge, right third.
-//   'edge': neck curves in from the right page edge beside the headline.
-const GOOSE_VARIANT: 'card' | 'edge' = 'card'
-const GOOSE = {
-  card: { viewBox: '0 0 140 260', d: 'M47 24 C49 14 57 9 67 9 C79 9 86 18 85 31 C84 46 89 63 87 85 C85 108 78 126 84 150 C92 186 108 224 124 260 L36 260 C46 226 52 190 56 160 C60 130 71 112 69 90 C67 70 62 58 57 51 C47 52 34 51 22 47 C32 42 41 34 47 24 Z M66 23 a3.2 3.2 0 1 0 0.01 0 Z' },
-  edge: { viewBox: '0 0 260 170', d: 'M47 24 C49 14 57 9 67 9 C79 9 86 18 85 31 C84 46 89 62 89 78 C89 98 100 110 130 112 C170 114 214 108 260 110 L260 166 C214 150 172 136 130 136 C88 136 69 116 69 92 C68 72 62 58 57 51 C47 52 34 51 22 47 C32 42 41 34 47 24 Z M66 23 a3.2 3.2 0 1 0 0.01 0 Z' },
-}[GOOSE_VARIANT]
+// Hero goose: a round, logo-coloured goose leaning out from behind the
+// benchmark card (head, neck, chest and wing show; the rest is hidden by the
+// card). GOOSE_STYLE picks the look:
+//   'cute': orange beak and a pink cheek.
+//   'mono': all brand teal like the logo, beak a shade darker.
+const GOOSE_STYLE: 'cute' | 'mono' = 'cute'
 
 const installCmd = 'pip install pygoose'
 const installCopyStatus = ref('')
@@ -257,11 +254,24 @@ async function copyRepro() {
 
 <template>
   <div class="console-home">
-    <!-- 1. Hero: wordmark, one-line pitch, install, numbers, two buttons; the goose peeks up from behind the chart card -->
-    <section class="home-hero" :class="`goose-${GOOSE_VARIANT}`" aria-labelledby="home-heading">
+    <!-- 1. Hero: wordmark, one-line pitch, install, numbers, two buttons; the goose leans out from behind the chart card -->
+    <section class="home-hero" :class="`goose-${GOOSE_STYLE}`" aria-labelledby="home-heading">
       <div class="hero-goose-wrap" aria-hidden="true">
-        <svg class="hero-goose" :viewBox="GOOSE.viewBox" focusable="false">
-          <path fill="currentColor" fill-rule="evenodd" :d="GOOSE.d" />
+        <svg class="hero-goose" viewBox="0 0 240 240" focusable="false">
+          <g class="goose-beak">
+            <path d="M74 60 C50 56 28 60 20 71 C26 84 48 88 74 82 Z" />
+            <path v-if="GOOSE_STYLE === 'mono'" d="M74 60 C50 56 28 60 20 71 C26 84 48 88 74 82 Z" fill="#000" opacity=".28" />
+          </g>
+          <g fill="currentColor">
+            <ellipse cx="150" cy="210" rx="84" ry="64" />
+            <path d="M64 84 C58 120 78 152 110 168 L172 162 C136 140 120 120 118 86 Z" />
+            <circle cx="90" cy="70" r="38" />
+            <path d="M212 178 C222 166 230 154 240 144 C240 162 238 182 228 194 Z" />
+          </g>
+          <path d="M142 166 C178 148 220 162 232 200 L150 206 C140 194 136 180 142 166 Z" fill="#000" opacity=".18" />
+          <ellipse v-if="GOOSE_STYLE === 'cute'" cx="103" cy="85" rx="9" ry="5.5" fill="#FF6F8E" opacity=".75" />
+          <circle cx="80" cy="60" r="7.5" fill="#132423" />
+          <circle cx="82.6" cy="57.4" r="2.6" fill="#fff" />
         </svg>
       </div>
       <div class="home-badges">

@@ -455,7 +455,7 @@ body .VPLocalSearchBox .shell {
   padding-top: 6px;
 }
 
-/* Hero goose (see GOOSE_VARIANT in ConsoleHome.vue). The wrapper is clipped
+/* Hero goose (see GOOSE_STYLE in ConsoleHome.vue). The wrapper is clipped
    at the hero's bottom edge, which is the benchmark card's top border, so the
    goose's body stays hidden behind the card. It may run past the content box
    to the right; .VPContent clips it at the page edge. */
@@ -478,23 +478,18 @@ body .VPLocalSearchBox .shell {
   color: var(--vp-c-brand-1);
 }
 
-/* A: 2.1px per unit (head ≈ 90px); the card cuts it where the neck flares into the chest. */
-.goose-card .hero-goose {
-  bottom: -231px;
+/* 1.25px per unit: viewBox y≈200 sits on the card's top border, so the
+   chest and wing show and the rest of the body is behind the card. */
+.hero-goose {
+  bottom: -50px;
   left: calc(100% - 330px);
-  width: 294px;
-  transform: rotate(-8deg);
-  transform-origin: 50% 20%;
+  width: 300px;
+  transform: rotate(-6deg);
+  transform-origin: 60% 90%;
 }
 
-/* B: 2px per unit; head level with the headline, neck running off the right page edge. */
-.goose-edge .hero-goose-wrap { right: -50vw; }
-
-.goose-edge .hero-goose {
-  top: 34px;
-  left: calc(100% - 50vw - 300px);
-  width: 520px;
-}
+.goose-cute .goose-beak { fill: #F4A340; }
+.goose-mono .goose-beak { fill: currentColor; }
 
 .home-badges,
 .home-actions {
@@ -1555,8 +1550,7 @@ html.dark {
 
 @media (max-width: 959px) {
   /* Single column: a smaller goose peeks up at the right edge beside the buttons. */
-  .goose-card .hero-goose { bottom: -221px; left: calc(100% - 150px); width: 182px; }
-  .goose-edge .hero-goose { top: calc(100% - 96px); left: calc(100% - 50vw - 118px); width: 286px; }
+  .hero-goose { bottom: -28px; left: calc(100% - 172px); width: 170px; }
   .bench-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .bench-kpi:nth-child(2n) { border-right: 0; }
   .bench-kpi:nth-child(-n+2) { border-bottom: 1px solid var(--border-soft); }
