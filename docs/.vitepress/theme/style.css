@@ -448,35 +448,26 @@ body .VPLocalSearchBox .shell {
   padding: clamp(20px, 3.2vw, 44px) clamp(18px, 4vw, 36px) 64px;
 }
 
-.home-intro {
-  display: grid;
-  grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
-  align-items: center;
-  gap: clamp(24px, 4vw, 48px);
-}
-
 .home-hero {
   position: relative;
   isolation: isolate;
+  min-height: 330px;
+  padding-top: 6px;
 }
 
-/* Large low-contrast logo silhouette behind the wordmark. Decorative only;
-   it sits under the text (z-index -1) and is clipped by the page on phones. */
-.hero-silhouette {
+/* The GooseDB goose, opaque and mirrored to face the text, peeking up from
+   behind the benchmark card below (its flat base sits on the card's top edge). */
+.hero-goose {
   position: absolute;
   z-index: -1;
-  top: -64px;
-  left: clamp(120px, 17vw, 190px);
-  width: clamp(240px, 28vw, 360px);
+  right: clamp(0px, 13vw, 190px);
+  bottom: 0;
+  width: clamp(300px, 34vw, 400px);
   height: auto;
   color: var(--vp-c-brand-1);
-  opacity: 0.1;
+  transform: scaleX(-1);
   pointer-events: none;
-  -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent 92%);
-  mask-image: linear-gradient(to bottom, #000 55%, transparent 92%);
 }
-
-.dark .hero-silhouette { opacity: 0.16; }
 
 .home-badges,
 .home-actions {
@@ -486,17 +477,19 @@ body .VPLocalSearchBox .shell {
 }
 
 .home-hero h1 {
-  margin: 10px 0 6px;
+  margin: 10px 0 8px;
   color: var(--ink);
-  font: 800 clamp(56px, 7.6vw, 96px)/1 var(--font-display);
-  letter-spacing: -0.035em;
+  font: 800 clamp(60px, 9vw, 120px)/0.95 var(--font-display);
+  letter-spacing: -0.04em;
+  /* halo keeps the letters legible where they overlap the goose */
+  text-shadow: 0 0 0 transparent, 3px 0 0 var(--bg), -3px 0 0 var(--bg), 0 3px 0 var(--bg), 0 -3px 0 var(--bg);
 }
 
 .home-lead {
-  max-width: 46ch;
+  max-width: 44ch;
   margin: 0;
   color: var(--ink-2);
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 600;
   line-height: 1.45;
   letter-spacing: normal;
@@ -504,68 +497,43 @@ body .VPLocalSearchBox .shell {
 
 .hero-install {
   display: inline-flex;
-  align-items: center;
-  gap: 10px;
+  align-items: baseline;
+  gap: 12px;
   margin-top: 16px;
-  padding: 6px 6px 6px 12px;
-  border: var(--bw) solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
+  font: 700 14px/1.4 var(--font-mono);
 }
 
-.hero-install code {
-  color: var(--ink);
-  font: 700 13.5px/1.4 var(--font-mono);
-  white-space: nowrap;
-}
-
+.hero-install code { color: var(--ink); white-space: nowrap; }
 .hero-install code span { color: var(--ink-muted); }
 
-.home-actions { margin-top: 14px; }
+.hero-copy {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--brand-text);
+  font: 700 12px/1.4 var(--font-mono);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
 
-.hero-kpis {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  margin-top: clamp(20px, 2.6vw, 32px);
-  border: var(--bw) solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  box-shadow: var(--shadow-md);
-  color: inherit;
+.hero-stats {
+  display: block;
+  max-width: 72ch;
+  margin-top: 10px;
+  color: var(--ink-2);
+  font: 600 13px/1.5 var(--font-mono);
   text-decoration: none;
 }
 
-.hero-kpis:hover { background: var(--surface-hover); }
+.hero-stats strong { color: var(--brand-text); font-weight: 800; white-space: nowrap; }
+.hero-stats-src { color: var(--ink-muted); white-space: nowrap; }
+.hero-stats:hover strong { text-decoration: underline; text-underline-offset: 3px; }
 
-.hero-kpi {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 12px 16px;
-  border-right: 1px solid var(--border-soft);
-}
+.home-actions { margin-top: 18px; padding-bottom: 28px; }
 
-.hero-kpi:nth-child(4) { border-right: 0; }
-
-.hero-kpi-value {
-  color: var(--brand-text);
-  font: 800 clamp(22px, 2.4vw, 30px)/1.1 var(--font-mono);
-  font-variant-numeric: tabular-nums;
-}
-
-.hero-kpi-label {
-  color: var(--ink-2);
-  font: 600 11.5px/1.35 var(--font-mono);
-}
-
-.hero-kpi-src {
-  grid-column: 1 / -1;
-  padding: 5px 16px;
-  border-top: 1px solid var(--border-soft);
-  color: var(--ink-muted);
-  font: 600 10.5px/1.4 var(--font-mono);
-  letter-spacing: 0.02em;
-}
+/* The chart card is the ledge the goose stands behind. */
+.console-home > .home-bench { position: relative; z-index: 1; margin-top: 0; }
 
 .console-home .btn {
   display: inline-flex;
@@ -673,7 +641,6 @@ body .VPLocalSearchBox .shell {
 }
 
 .home-section { margin-top: clamp(36px, 5vw, 54px); }
-.hero-kpis + .home-section { margin-top: 28px; }
 
 .section-head {
   display: flex;
@@ -1560,17 +1527,7 @@ html.dark {
 }
 
 @media (max-width: 959px) {
-  .home-intro { grid-template-columns: 1fr; }
-  .hero-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  /* Single column: hero, then numbers, then the code card. */
-  .console-home { display: flex; flex-direction: column; }
-  .home-intro { display: contents; }
-  .home-hero { order: 1; }
-  .hero-kpis { order: 2; }
-  .home-intro > .example-card { order: 3; margin-top: 24px; }
-  .console-home > .home-section, .console-home > .home-footer-nav { order: 4; }
-  .hero-kpi:nth-child(2n) { border-right: 0; }
-  .hero-kpi:nth-child(-n+2) { border-bottom: 1px solid var(--border-soft); }
+  .hero-goose { right: -10px; width: 240px; }
   .bench-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .bench-kpi:nth-child(2n) { border-right: 0; }
   .bench-kpi:nth-child(-n+2) { border-bottom: 1px solid var(--border-soft); }
@@ -1592,13 +1549,12 @@ html.dark {
 }
 
 @media (max-width: 480px) {
-  .hero-silhouette { top: -28px; left: auto; right: -36px; width: 250px; }
-  .home-hero h1 { font-size: 60px; }
-  .home-lead { font-size: 15px; }
-  .console-home .home-actions .btn { padding: 7px 10px; }
-  .hero-kpi { padding: 10px 12px; }
-  .hero-kpi-label { font-size: 10.5px; }
-  .hero-kpi-src { padding: 5px 12px; font-size: 9.5px; }
+  .home-hero { min-height: 0; }
+  .hero-goose { right: -34px; width: 150px; }
+  .home-hero h1 { font-size: 64px; }
+  .home-lead { max-width: none; font-size: 15px; }
+  .hero-stats { max-width: 26ch; font-size: 12px; }
+  .hero-stats-src { display: none; }
   .bench-kpis { grid-template-columns: 1fr; }
   .bench-kpi { border-right: 0; border-bottom: 1px solid var(--border-soft); }
   .bench-kpi:last-child { border-bottom: 0; }

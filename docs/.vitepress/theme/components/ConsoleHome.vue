@@ -22,29 +22,13 @@ const LOGO_PATH =
 const installCmd = 'pip install pygoose'
 const installCopyStatus = ref('')
 
-const heroKpis = computed(() => {
+const heroStats = computed(() => {
   const all = dataset.summary.all
-  const parity = dataset.parity
   const zh = isZh.value
   return [
-    {
-      value: `${(all.duck_total_s / all.goose_total_s).toFixed(2)}×`,
-      label: zh
-        ? `总耗时更快 · ${all.goose_total_s.toFixed(1)} s vs ${all.duck_total_s.toFixed(1)} s`
-        : `faster total · ${all.goose_total_s.toFixed(1)} s vs ${all.duck_total_s.toFixed(1)} s`,
-    },
-    {
-      value: `${all.goose_wins}/${all.count}`,
-      label: zh ? '查询胜出（按中位数）' : 'queries won (median)',
-    },
-    {
-      value: `${all.rss_geomean_ratio.toFixed(2)}×`,
-      label: zh ? '峰值内存（几何平均）' : 'peak memory (geomean)',
-    },
-    {
-      value: `${parity.verified_pairs}/${parity.pairs}`,
-      label: zh ? `结果一致 · ${parity.spill_bytes} 落盘` : `result parity · ${parity.spill_bytes} spill`,
-    },
+    `${(all.duck_total_s / all.goose_total_s).toFixed(2)}× ${zh ? '更快' : 'faster'}`,
+    `${all.rss_geomean_ratio.toFixed(2)}× ${zh ? '内存' : 'memory'}`,
+    `${all.goose_wins}/${all.count} ${zh ? '查询胜出' : 'queries won'}`,
   ]
 })
 
@@ -267,38 +251,48 @@ async function copyRepro() {
 
 <template>
   <div class="console-home">
-    <!-- 1. Dense hero: logo silhouette behind the wordmark, one-line pitch, install, links -->
-    <div class="home-intro">
-      <section class="home-hero" aria-labelledby="home-heading">
-        <svg class="hero-silhouette" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
-          <path fill="currentColor" fill-rule="evenodd" :d="LOGO_PATH" />
-        </svg>
-        <div class="home-badges">
-          <span class="pill accent">{{ isZh ? '开源分析型 SQL 引擎' : 'Open-source SQL engine' }}</span>
-          <span class="pill">Rust · Apache-2.0 · v0.1</span>
-        </div>
-        <h1 id="home-heading">GooseDB</h1>
-        <p class="home-lead">
-          {{ isZh ? '原地查询 Parquet / Iceberg / CSV / JSON。嵌入、命令行、集群，同一个引擎。' : 'SQL on Parquet, Iceberg, CSV & JSON in place. Embedded, CLI, or cluster — one engine.' }}
-        </p>
-        <div class="hero-install">
-          <code><span aria-hidden="true">$ </span>{{ installCmd }}</code>
-          <button class="btn btn-sm" type="button" @click="copyInstall">
-            {{ installCopyStatus || (isZh ? '复制' : 'Copy') }}
-          </button>
-        </div>
-        <nav class="home-actions" :aria-label="isZh ? '主要入口' : 'Primary links'">
-          <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')" class="btn btn-run">
-            {{ isZh ? '文档' : 'Docs' }} <span aria-hidden="true">→</span>
-          </a>
-          <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="btn btn-primary">
-            {{ isZh ? '基准测试' : 'Benchmarks' }}
-          </a>
-          <a :href="withBase(isZh ? '/zh/blog/' : '/blog/')" class="btn">{{ isZh ? '博客' : 'Blog' }}</a>
-          <a href="https://github.com/leiysky/GooseDB" class="btn" target="_blank" rel="noopener noreferrer">GitHub</a>
-        </nav>
-      </section>
+    <!-- 1. Hero: wordmark, one-line pitch, install, numbers, two buttons; the goose peeks up from behind the chart -->
+    <section class="home-hero" aria-labelledby="home-heading">
+      <svg class="hero-goose" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+        <path fill="currentColor" fill-rule="evenodd" :d="LOGO_PATH" />
+      </svg>
+      <div class="home-badges">
+        <span class="pill accent">{{ isZh ? '开源分析型 SQL 引擎' : 'Open-source SQL engine' }}</span>
+        <span class="pill">Rust · Apache-2.0 · v0.1</span>
+      </div>
+      <h1 id="home-heading">GooseDB</h1>
+      <p class="home-lead">
+        {{ isZh ? '原地查询 Parquet / Iceberg / CSV / JSON。嵌入、命令行、集群，同一个引擎。' : 'SQL on Parquet, Iceberg, CSV & JSON in place. Embedded, CLI, or cluster — one engine.' }}
+      </p>
+      <div class="hero-install">
+        <code><span aria-hidden="true">$ </span>{{ installCmd }}</code>
+        <button class="hero-copy" type="button" @click="copyInstall">
+          {{ installCopyStatus || (isZh ? '复制' : 'Copy') }}
+        </button>
+      </div>
+      <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="hero-stats">
+        <template v-for="(k, i) in heroStats" :key="k">
+          <span v-if="i" aria-hidden="true"> · </span><strong>{{ k }}</strong>
+        </template>
+        <span class="hero-stats-src">{{ isZh ? ` — SF100，对比 DuckDB ${dataset.duckdb_version}` : ` — SF100 vs DuckDB ${dataset.duckdb_version}` }}</span>
+      </a>
+      <div class="home-actions">
+        <a :href="withBase(isZh ? '/zh/guide/quickstart' : '/guide/quickstart')" class="btn btn-run">
+          {{ isZh ? '文档' : 'Docs' }} <span aria-hidden="true">→</span>
+        </a>
+        <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="btn btn-primary">
+          {{ isZh ? '基准测试' : 'Benchmarks' }}
+        </a>
+      </div>
+    </section>
 
+    <!-- 2. Benchmark chart (121q SF100) -->
+    <div class="home-section home-bench">
+      <BenchmarkChart :lang="lang" :show-table-link="true" />
+    </div>
+
+    <!-- 2b. Quickstart snippets -->
+    <div class="home-section">
       <section class="card example-card" aria-labelledby="examples-heading">
         <header class="card-hd">
           <h2 id="examples-heading" class="card-title">
@@ -340,22 +334,6 @@ async function copyRepro() {
           <pre><code>{{ example.code }}</code></pre>
         </div>
       </section>
-    </div>
-
-    <!-- 1b. Headline numbers from the latest SF100 run (same data as the chart below) -->
-    <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="hero-kpis" :aria-label="isZh ? '最新 SF100 基准结果' : 'Latest SF100 benchmark results'">
-      <div v-for="k in heroKpis" :key="k.label" class="hero-kpi">
-        <span class="hero-kpi-value">{{ k.value }}</span>
-        <span class="hero-kpi-label">{{ k.label }}</span>
-      </div>
-      <span class="hero-kpi-src">
-        SF100 · 121 TPC-H + TPC-DS · vs DuckDB {{ dataset.duckdb_version }} · {{ dataset.goose_revision }} · {{ dataset.date }}
-      </span>
-    </a>
-
-    <!-- 2. Benchmark chart (121q SF100) -->
-    <div class="home-section">
-      <BenchmarkChart :lang="lang" :show-table-link="true" />
     </div>
 
     <!-- 3. Reproduce -->
