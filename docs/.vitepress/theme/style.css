@@ -455,28 +455,45 @@ body .VPLocalSearchBox .shell {
   padding-top: 6px;
 }
 
-/* The GooseDB goose, opaque and mirrored to look left at the headline. It
-   peeks up from behind the benchmark card: the wrapper is clipped at the
-   hero's bottom edge, which is the card's top border, so only the head, neck
-   and upper chest show. Sizes are in logo units (64 per width). */
+/* Hero goose (see GOOSE_VARIANT in ConsoleHome.vue). The wrapper is clipped
+   at the hero's bottom edge, which is the benchmark card's top border, so the
+   goose's body stays hidden behind the card. It may run past the content box
+   to the right; .VPContent clips it at the page edge. */
+.VPContent:has(.console-home) { overflow-x: clip; }
+
 .hero-goose-wrap {
   position: absolute;
   z-index: -1;
-  inset: 0;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  right: 0;
   overflow: hidden;
   pointer-events: none;
 }
 
 .hero-goose {
   position: absolute;
-  /* 640px wide = 10px per unit: head top (y≈5) sits level with the badges,
-     beak (x≈3 mirrored) at ~57% of the column, card cuts at the chest. */
-  top: -44px;
-  left: calc(100% - 480px);
-  width: 640px;
   height: auto;
   color: var(--vp-c-brand-1);
-  transform: scaleX(-1);
+}
+
+/* A: 2.1px per unit (head ≈ 90px); the card cuts it where the neck flares into the chest. */
+.goose-card .hero-goose {
+  bottom: -231px;
+  left: calc(100% - 330px);
+  width: 294px;
+  transform: rotate(-8deg);
+  transform-origin: 50% 20%;
+}
+
+/* B: 2px per unit; head level with the headline, neck running off the right page edge. */
+.goose-edge .hero-goose-wrap { right: -50vw; }
+
+.goose-edge .hero-goose {
+  top: 34px;
+  left: calc(100% - 50vw - 300px);
+  width: 520px;
 }
 
 .home-badges,
@@ -1538,7 +1555,8 @@ html.dark {
 
 @media (max-width: 959px) {
   /* Single column: a smaller goose peeks up at the right edge beside the buttons. */
-  .hero-goose { top: calc(100% - 98px); left: calc(100% - 120px); width: 256px; }
+  .goose-card .hero-goose { bottom: -221px; left: calc(100% - 150px); width: 182px; }
+  .goose-edge .hero-goose { top: calc(100% - 96px); left: calc(100% - 50vw - 118px); width: 286px; }
   .bench-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .bench-kpi:nth-child(2n) { border-right: 0; }
   .bench-kpi:nth-child(-n+2) { border-bottom: 1px solid var(--border-soft); }

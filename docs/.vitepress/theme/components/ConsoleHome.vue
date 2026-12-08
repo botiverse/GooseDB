@@ -15,9 +15,15 @@ const props = withDefaults(
 
 const isZh = computed(() => props.lang === 'zh')
 
-// docs/public/goose-logo-mono.svg's path without the beak line, inlined so it can take currentColor.
-const LOGO_PATH =
-  'M61.2 13.4 L52 8.8 C51.4 8.1 50.7 7.8 49.9 7.9 L44.2 5.6 C42.2 4.9 40.2 5 38.8 6 C37.2 7.2 36.8 9.2 37.2 11.2 C37.6 13.6 38.6 16.4 38.4 20.8 C38.1 26.4 35.6 32.4 31 37.4 C25.2 43.6 12.4 47.6 3 55.4 L3 64 L57.4 64 C56.8 56.6 53.8 50.6 49.8 45.6 C45.8 40.6 44 36 44 30.6 C44 25 45.8 21 49.6 17.6 L51.8 16.2 L61 14.5 Q62 14 61.2 13.4 Z M45 8.1 a1.3 1.3 0 1 0 0.01 0 Z'
+// Hero goose: a head-and-neck silhouette drawn for the hero (not the logo
+// scaled up). Two placements are under review; GOOSE_VARIANT picks one.
+//   'card': peeks up over the benchmark card's top edge, right third.
+//   'edge': neck curves in from the right page edge beside the headline.
+const GOOSE_VARIANT: 'card' | 'edge' = 'card'
+const GOOSE = {
+  card: { viewBox: '0 0 140 260', d: 'M47 24 C49 14 57 9 67 9 C79 9 86 18 85 31 C84 46 89 63 87 85 C85 108 78 126 84 150 C92 186 108 224 124 260 L36 260 C46 226 52 190 56 160 C60 130 71 112 69 90 C67 70 62 58 57 51 C47 52 34 51 22 47 C32 42 41 34 47 24 Z M66 23 a3.2 3.2 0 1 0 0.01 0 Z' },
+  edge: { viewBox: '0 0 260 170', d: 'M47 24 C49 14 57 9 67 9 C79 9 86 18 85 31 C84 46 89 62 89 78 C89 98 100 110 130 112 C170 114 214 108 260 110 L260 166 C214 150 172 136 130 136 C88 136 69 116 69 92 C68 72 62 58 57 51 C47 52 34 51 22 47 C32 42 41 34 47 24 Z M66 23 a3.2 3.2 0 1 0 0.01 0 Z' },
+}[GOOSE_VARIANT]
 
 const installCmd = 'pip install pygoose'
 const installCopyStatus = ref('')
@@ -252,10 +258,10 @@ async function copyRepro() {
 <template>
   <div class="console-home">
     <!-- 1. Hero: wordmark, one-line pitch, install, numbers, two buttons; the goose peeks up from behind the chart card -->
-    <section class="home-hero" aria-labelledby="home-heading">
+    <section class="home-hero" :class="`goose-${GOOSE_VARIANT}`" aria-labelledby="home-heading">
       <div class="hero-goose-wrap" aria-hidden="true">
-        <svg class="hero-goose" viewBox="0 0 64 64" focusable="false">
-          <path fill="currentColor" fill-rule="evenodd" :d="LOGO_PATH" />
+        <svg class="hero-goose" :viewBox="GOOSE.viewBox" focusable="false">
+          <path fill="currentColor" fill-rule="evenodd" :d="GOOSE.d" />
         </svg>
       </div>
       <div class="home-badges">
