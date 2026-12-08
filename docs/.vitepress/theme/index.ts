@@ -23,6 +23,9 @@ import CardQ05Widget from './components/blog/CardQ05Widget.vue'
 import CardQErrorWidget from './components/blog/CardQErrorWidget.vue'
 import HeartCounterWidget from './components/blog/HeartCounterWidget.vue'
 import HeartQ9ReplayWidget from './components/blog/HeartQ9ReplayWidget.vue'
+import PerfMemoryWidget from './components/blog/PerfMemoryWidget.vue'
+import PerfRatioWidget from './components/blog/PerfRatioWidget.vue'
+import PerfWorkWidget from './components/blog/PerfWorkWidget.vue'
 import PrefetchLatencyWidget from './components/blog/PrefetchLatencyWidget.vue'
 import PrefetchSaturationWidget from './components/blog/PrefetchSaturationWidget.vue'
 import PrefetchSsdWidget from './components/blog/PrefetchSsdWidget.vue'
@@ -55,5 +58,8 @@ export default {
     app.component('PrologueTimelineWidget', PrologueTimelineWidget)
     app.component('PrologueScaleWidget', PrologueScaleWidget)
     app.component('PrologueFormatsWidget', PrologueFormatsWidget)
+    app.component('PerfRatioWidget', PerfRatioWidget)
+    app.component('PerfWorkWidget', PerfWorkWidget)
+    app.component('PerfMemoryWidget', PerfMemoryWidget)
   },
 } satisfies Theme
