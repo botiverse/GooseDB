@@ -15,7 +15,7 @@ Requirements: Linux x86-64/arm64 (for `posix_fadvise` + `mincore` cold-cache ver
 git clone https://github.com/leiysky/GooseDB.git
 cd GooseDB
 # Exact commit measured in the 2026-12-08 chart:
-git checkout 50f6c53c97367c02f5f430abe61e4c1dcb17a35d
+git checkout 259eb758dc2e57aeba5468b6d3d02b9b3b93c34c
 
 # Build the GooseDB Python extension (`pygoose`) in release mode
 cargo build --release -p goose-dataframe
