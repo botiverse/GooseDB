@@ -3,6 +3,7 @@ import { useData } from 'vitepress'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { PERF_DEEP_DIVE, PERF_ROWS } from './data/perfData'
 import PerfSqlButton from './PerfSqlButton.vue'
+import { plotPointer } from './plotPointer'
 
 const props = defineProps<{ lang?: 'zh' | 'en' }>()
 const { lang: vpLang } = useData()
@@ -81,6 +82,26 @@ function title(p: Panel): string {
 }
 
 const sel = computed(() => (selIdx.value >= 0 ? rows[selIdx.value] : null))
+
+// Pick a row from anywhere in the plot (gaps between rows, the other panel's band), so a
+// tap doesn't have to land on a bar. Mouse hover only reacts inside the row bands.
+function pick(evt: PointerEvent | MouseEvent, touch: boolean) {
+  const svg = evt.currentTarget as SVGSVGElement
+  const rect = svg.getBoundingClientRect()
+  if (!rect.width) return
+  const s = geo.value.W / rect.width
+  const vx = (evt.clientX - rect.left) * s
+  const vy = (evt.clientY - rect.top) * s
+  const { PH, panels } = geo.value
+  const p = panels.find((q) => vy >= q.oy && vy < q.oy + PH && vx >= q.ox - 4 && vx <= q.ox + q.w + 4) ??
+    panels.find((q) => vy >= q.oy && vy < q.oy + PH)
+  if (!p) return
+  const f = (vy - p.oy - TOP + 3) / ROW
+  if (evt.type === 'pointermove' && !touch && (f < 0 || f >= rows.length)) return
+  selIdx.value = Math.max(0, Math.min(rows.length - 1, Math.floor(f)))
+}
+
+const ptr = plotPointer(pick)
 </script>
 
 <template>
@@ -94,6 +115,12 @@ const sel = computed(() => (selIdx.value >= 0 ? rows[selIdx.value] : null))
       <svg
         :viewBox="`0 0 ${geo.W} ${geo.H}`"
         role="img"
+        class="pw-plot"
+        @pointerdown="ptr.onPointerdown"
+        @pointermove="ptr.onPointermove"
+        @pointerup="ptr.onPointerup"
+        @pointercancel="ptr.onPointercancel"
+        @click="ptr.onClick"
         :aria-label="
           isZh
             ? '五道题的墙钟时间和 CPU 核·秒，GooseDB 与 DuckDB 对比。TPC-DS Q88 0.31 对 3.86 秒、3.6 对 37.2 核·秒；Q78 2.83 对 4.62 秒；TPC-H Q21 3.97 对 5.77 秒；Q01 1.86 对 2.04 秒；TPC-DS Q67 3.56 对 7.24 秒。'
@@ -118,9 +145,7 @@ const sel = computed(() => (selIdx.value >= 0 ? rows[selIdx.value] : null))
             role="button"
             tabindex="0"
             :aria-label="r.name"
-            @mouseenter="selIdx = i"
             @focus="selIdx = i"
-            @click="selIdx = i"
           >
             <rect
               :x="p.ox"
@@ -162,7 +187,7 @@ const sel = computed(() => (selIdx.value >= 0 ? rows[selIdx.value] : null))
           <span class="m">{{ isZh ? '对' : 'vs' }}</span> {{ (sel.dc / sel.dw).toFixed(1) }}
           <PerfSqlButton :name="sel.name" :zh="isZh" />
         </template>
-        <span v-else class="m">{{ isZh ? '悬停或点一行看比值' : 'Hover or tap a row for ratios' }}</span>
+        <span v-else class="m">{{ isZh ? '悬停或点按任意一行看比值' : 'Hover or tap a row for ratios' }}</span>
         <br />
         <span class="m">
           {{ isZh ? '全部 121 道：墙钟 ' : 'All 121: wall ' }}{{ (totals.gw / totals.dw).toFixed(2) }}× · CPU
@@ -178,6 +203,15 @@ const sel = computed(() => (selIdx.value >= 0 ? rows[selIdx.value] : null))
 </template>
 
 <style scoped>
+.pw-plot {
+  cursor: pointer;
+  touch-action: pan-y;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
 .pw-legend {
   display: inline-flex;
   align-items: center;

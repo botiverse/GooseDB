@@ -1819,9 +1819,28 @@ html.dark {
   vertical-align: 1px;
 }
 
-.blog-sql-btn:hover {
-  background: var(--surface-hover);
-  border-color: var(--blog-fig-blue);
+@media (hover: hover) {
+  .blog-sql-btn:hover {
+    background: var(--surface-hover);
+    border-color: var(--blog-fig-blue);
+  }
+}
+
+.blog-sql-btn {
+  touch-action: manipulation;
+}
+
+/* Phones / touch: give the readout's SQL button a fingertip-sized target. */
+@media (pointer: coarse), (max-width: 640px) {
+  .blog-sql-btn {
+    font-size: 12px;
+    min-height: 40px;
+    min-width: 52px;
+    padding: 0 12px;
+    margin: 2px 0 2px 8px;
+    border-radius: 6px;
+    vertical-align: middle;
+  }
 }
 
 .blog-sql-btn:focus-visible {
@@ -2062,12 +2081,17 @@ html.dark .blog-widget {
   border: 1px solid var(--blog-fig-rule);
   padding: 2px 10px;
   cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
   transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
-.blog-seg button:hover {
-  color: var(--blog-fig-fg);
-  background: var(--surface-hover);
+/* Hover styles only where hover exists: iOS keeps :hover "stuck" after a tap. */
+@media (hover: hover) {
+  .blog-seg button:hover {
+    color: var(--blog-fig-fg);
+    background: var(--surface-hover);
+  }
 }
 
 .blog-seg button:first-child {
@@ -2099,8 +2123,30 @@ html.dark .blog-widget {
   transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
-.blog-btn:hover {
-  background: var(--surface-hover);
+@media (hover: hover) {
+  .blog-btn:hover {
+    background: var(--surface-hover);
+  }
+}
+
+.blog-btn {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Phones / touch: segmented controls and buttons at least 40px tall. */
+@media (pointer: coarse), (max-width: 640px) {
+  .blog-seg {
+    position: relative;
+    z-index: 1;
+  }
+
+  .blog-seg button,
+  .blog-btn {
+    min-height: 40px;
+    padding: 6px 14px;
+    font-size: 13px;
+  }
 }
 
 .blog-btn[aria-pressed="true"] {

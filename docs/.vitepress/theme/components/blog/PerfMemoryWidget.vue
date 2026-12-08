@@ -3,6 +3,7 @@ import { useData } from 'vitepress'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { PERF_ROWS } from './data/perfData'
 import PerfSqlButton from './PerfSqlButton.vue'
+import { plotPointer } from './plotPointer'
 
 const props = defineProps<{ lang?: 'zh' | 'en' }>()
 const { lang: vpLang } = useData()
@@ -63,14 +64,18 @@ function diag(k: number) {
 const selName = ref('DS75')
 const sel = computed(() => marks.value.find((m) => m.name === selName.value) ?? null)
 
-function pick(evt: PointerEvent | MouseEvent) {
+// Nearest point within a radius given in CSS px (so it doesn't shrink on phones, where the
+// 360-unit viewBox is drawn at ~340 px). Touch gets a fingertip-sized radius.
+function pick(evt: PointerEvent | MouseEvent, touch: boolean) {
   const svg = evt.currentTarget as SVGSVGElement
   const rect = svg.getBoundingClientRect()
+  if (!rect.width) return
   const s = geo.value.W / rect.width
   const vx = (evt.clientX - rect.left) * s
   const vy = (evt.clientY - rect.top) * s
+  const r = (touch ? 28 : 20) * s
   let best = ''
-  let bd = 24 * 24
+  let bd = r * r
   for (const m of marks.value) {
     const dd = (m.cx - vx) ** 2 + (m.cy - vy) ** 2
     if (dd < bd) {
@@ -80,6 +85,8 @@ function pick(evt: PointerEvent | MouseEvent) {
   }
   if (best) selName.value = best
 }
+
+const ptr = plotPointer(pick)
 
 function fmtTick(v: number): string {
   if (narrow.value) return v < 1 ? `${v * 1024}M` : `${v}G`
@@ -126,8 +133,11 @@ function labelPos(m: { name: string; cx: number; cy: number }) {
             ? '双对数散点图：横轴 DuckDB 峰值 RSS，纵轴 GooseDB 峰值 RSS，每个点一道题。实线是两边相等，虚线是一半。121 道题里 120 道在实线下方，只有 TPC-DS Q75 在上方（4.31 GiB 对 2.94 GiB）。'
             : 'Log-log scatter: DuckDB peak RSS on the x axis, GooseDB peak RSS on the y axis, one point per query. The solid line is equal memory, the dashed line is half. 120 of 121 points are below the solid line; only TPC-DS Q75 is above it (4.31 GiB vs 2.94 GiB).'
         "
-        @pointermove="pick"
-        @click="pick"
+        @pointerdown="ptr.onPointerdown"
+        @pointermove="ptr.onPointermove"
+        @pointerup="ptr.onPointerup"
+        @pointercancel="ptr.onPointercancel"
+        @click="ptr.onClick"
       >
         <g v-for="t in ticks" :key="'t-' + t">
           <line class="bf-grid" :x1="geo.x(t)" :x2="geo.x(t)" :y1="geo.Y1" :y2="geo.Y0" />
@@ -207,8 +217,8 @@ function labelPos(m: { name: string; cx: number; cy: number }) {
         <br />
         <span class="m">{{
           isZh
-            ? `${nBelow} / ${pts.length} 道不高于实线 · 几何平均 ${gmean.toFixed(2)}× · 悬停或点一下看单题`
-            : `${nBelow} / ${pts.length} at or below the solid line · geomean ${gmean.toFixed(2)}× · hover or tap for a query`
+            ? `${nBelow} / ${pts.length} 道不高于实线 · 几何平均 ${gmean.toFixed(2)}× · 悬停、点按或拖动看单题`
+            : `${nBelow} / ${pts.length} at or below the solid line · geomean ${gmean.toFixed(2)}× · hover, tap or drag for a query`
         }}</span>
       </div>
     </div>
@@ -237,5 +247,9 @@ function labelPos(m: { name: string; cx: number; cy: number }) {
 .pm-plot {
   cursor: crosshair;
   touch-action: pan-y;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
 }
 </style>

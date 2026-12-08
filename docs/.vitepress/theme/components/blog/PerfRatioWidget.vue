@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { useData } from 'vitepress'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PERF_CALLOUTS, PERF_ROWS } from './data/perfData'
 import PerfSqlButton from './PerfSqlButton.vue'
+import { plotPointer } from './plotPointer'
 
 const props = defineProps<{ lang?: 'zh' | 'en' }>()
 const { lang: vpLang } = useData()
@@ -101,20 +102,51 @@ function fmtTick(r: number): string {
   return r === 1 ? '1.0×' : `${r}×`
 }
 
+// Nearest in-suite query by x. Faded (other-suite) points are not pickable, so the
+// readout always describes something the current filter shows.
+function nearestIdx(i: number): number {
+  let best = -1
+  for (let k = 0; k < pts.length; k++) {
+    if (!inSuite(pts[k].ds)) continue
+    if (best < 0 || Math.abs(k - i) < Math.abs(best - i)) best = k
+  }
+  return best
+}
+
 function pick(evt: PointerEvent | MouseEvent) {
   const svg = evt.currentTarget as SVGSVGElement
   const rect = svg.getBoundingClientRect()
+  if (!rect.width) return
   const vx = ((evt.clientX - rect.left) / rect.width) * geo.value.W
-  const i = Math.floor((vx - geo.value.X0) / geo.value.step)
-  if (i >= 0 && i < pts.length) selName.value = pts[i].name
+  const i = Math.max(0, Math.min(pts.length - 1, Math.floor((vx - geo.value.X0) / geo.value.step)))
+  // Ignore hovers far outside the plot area (axis labels, margins); touches always pick.
+  if ((evt as PointerEvent).pointerType !== 'touch' && evt.type === 'pointermove') {
+    if (vx < geo.value.X0 - 8 || vx > geo.value.X1 + 8) return
+  }
+  const k = nearestIdx(i)
+  if (k >= 0) selName.value = pts[k].name
 }
+
+const ptr = plotPointer(pick)
+
+// Switching the suite moves the selection onto a visible query.
+watch(suite, () => {
+  const i = pts.findIndex((p) => p.name === selName.value)
+  if (i >= 0 && inSuite(pts[i].ds)) return
+  const k = nearestIdx(i)
+  if (k >= 0) selName.value = pts[k].name
+})
 
 function onKey(evt: KeyboardEvent) {
   const i = pts.findIndex((p) => p.name === selName.value)
-  if (evt.key === 'ArrowRight' && i < pts.length - 1) selName.value = pts[i + 1].name
-  else if (evt.key === 'ArrowLeft' && i > 0) selName.value = pts[i - 1].name
-  else return
+  let k = -1
+  if (evt.key === 'ArrowRight') {
+    for (let j = i + 1; j < pts.length; j++) if (inSuite(pts[j].ds)) { k = j; break }
+  } else if (evt.key === 'ArrowLeft') {
+    for (let j = i - 1; j >= 0; j--) if (inSuite(pts[j].ds)) { k = j; break }
+  } else return
   evt.preventDefault()
+  if (k >= 0) selName.value = pts[k].name
 }
 
 const suiteLabels = computed(() =>
@@ -168,8 +200,11 @@ const suiteLabels = computed(() =>
             ? '121 道题按 GooseDB 与 DuckDB 墙钟时间之比从小到大排列，纵轴是对数坐标的比值，虚线是 1.0。所有点都在 1.0 以下，最低的是 TPC-DS Q88 的 0.08，最高的是 TPC-DS Q11 的 0.99。方块是 TPC-H，圆点是 TPC-DS。'
             : 'All 121 queries sorted by the ratio of GooseDB to DuckDB wall time, on a log y axis, with a dashed line at 1.0. Every point is below 1.0, from TPC-DS Q88 at 0.08 to TPC-DS Q11 at 0.99. Squares are TPC-H, circles are TPC-DS.'
         "
-        @pointermove="pick"
-        @click="pick"
+        @pointerdown="ptr.onPointerdown"
+        @pointermove="ptr.onPointermove"
+        @pointerup="ptr.onPointerup"
+        @pointercancel="ptr.onPointercancel"
+        @click="ptr.onClick"
         @keydown="onKey"
       >
         <g v-for="t in yTicks" :key="'yt-' + t">
@@ -262,11 +297,11 @@ const suiteLabels = computed(() =>
         <span class="m">
           <template v-if="isZh">
             {{ summary.n }} 道：合计 {{ summary.g.toFixed(1) }} s 对 {{ summary.d.toFixed(1) }} s，几何平均
-            {{ summary.gm.toFixed(2) }}×，{{ summary.below }}/{{ summary.n }} 低于 1.0 · 悬停或点一下看单题
+            {{ summary.gm.toFixed(2) }}×，{{ summary.below }}/{{ summary.n }} 低于 1.0 · 悬停、点按或横向拖动看单题
           </template>
           <template v-else>
             {{ summary.n }} queries: {{ summary.g.toFixed(1) }} s vs {{ summary.d.toFixed(1) }} s total, geomean
-            {{ summary.gm.toFixed(2) }}×, {{ summary.below }}/{{ summary.n }} below 1.0 · hover or tap for a query
+            {{ summary.gm.toFixed(2) }}×, {{ summary.below }}/{{ summary.n }} below 1.0 · hover, tap or drag sideways for a query
           </template>
         </span>
       </div>
@@ -296,6 +331,10 @@ const suiteLabels = computed(() =>
 .pr-plot {
   cursor: crosshair;
   touch-action: pan-y;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
   outline: none;
 }
 
